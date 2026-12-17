@@ -28,6 +28,7 @@ function Invoke-ReplaySuite {
 }
 
 $expectedLibReplays = @(
+    'engine::visual_policy::tests::release_replay_priority_and_pressure_never_delay_review',
     'scenarios::my_league::points_entry_tests::release_replay_item_aim_interrupted_scroll_does_not_retry_on_weak_evidence',
     'engine::recovery::tests::release_replay_rebind_rejects_old_evidence_in_every_scenario',
     'engine::tests::release_replay_real_frames_match_uncached_decisions',

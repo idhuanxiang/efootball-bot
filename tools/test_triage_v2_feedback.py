@@ -6,7 +6,7 @@ import warnings
 from pathlib import Path
 from zipfile import ZipFile
 
-from triage_v2_feedback import PNG, inspect
+from triage_v2_feedback import PNG, inspect, diagnose, check_case
 
 
 class TriageTests(unittest.TestCase):
@@ -110,6 +110,38 @@ class TriageTests(unittest.TestCase):
         self.assertEqual(signals(), [])
         events.pop()
         self.assertEqual(signals(), ["pending"])
+
+    def test_scoped_replay_excludes_old_visits_and_private_fields(self):
+        events = []
+        for i in range(3):
+            events.extend([dict(type="decision_frame", frame=i, at_ms=18990000+i*10,
+                                focus=72, action="private", **{"from": "private"}),
+                           dict(type="observation", frame=i+1, decision_frame=i,
+                                at_ms=18990001+i*10, focus=72, screen="private")])
+        summary = dict(first_frame=2, last_frame=2, events=1)
+        data = dict(schema=1, events=events, navigation_summary=summary)
+        case = {}
+        self.assertEqual(diagnose(json.dumps(data), case=case)["signals"], [])
+        self.assertEqual(len(case["timeline"]["events"]), 2)
+        self.assertNotIn("private", json.dumps(case))
+        self.assertNotIn("189900", json.dumps(case))
+        summary.update(first_frame=1, events=2)
+        diagnose(json.dumps(data), case=case)
+        self.assertEqual(case["expected_signals"], ["repeated_stationary_focus"])
+        self.assertEqual(diagnose(json.dumps(case["timeline"]))["signals"], case["expected_signals"])
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = Path(tmp) / "case.json"
+            saved.write_text(json.dumps(case), encoding="utf8")
+            self.assertTrue(check_case(saved))
+            results = case.pop("expected_results")
+            saved.write_text(json.dumps(case), encoding="utf8")
+            self.assertFalse(check_case(saved))
+            case["expected_results"] = results
+            case["expected_signals"] = []
+            saved.write_text(json.dumps(case), encoding="utf8")
+            self.assertFalse(check_case(saved))
+        summary.update(events=3)
+        self.assertFalse(diagnose(json.dumps(data))["available"])
 
     def test_traversal_duplicate_and_excessive_members_rejected(self):
         for entries in [

@@ -159,23 +159,18 @@ impl BotEngine {
         if !match_popup_context || quick.is_some_and(|q| q.ordinary_pitch) {
             self.last_match_wake_cue = None;
         }
-        let steady_match = was_steady
-            && quick.is_some_and(|q| q.ordinary_pitch)
-            && !force_ocr
-            && !self.pending_ui_refresh
-            && !self.step_once;
-        // The first abnormal frame always wakes immediately. Later animated
-        // frames can accelerate OCR below, but with a small retry floor.
+        let policy = visual_policy::FramePolicy::new(
+            quick, self.last_page, was_steady,
+            force_ocr || self.step_once || self.collection_guard || self.pending_ui_refresh
+                || self.ocr_stale_failures > 0,
+        );
+        let steady_match = policy.steady;
         let wakeup_now = was_steady && !steady_match;
-        if wakeup_now || quick.is_some_and(|q| q.popup_hint()) {
+        if wakeup_now || policy.transition {
             self.steady_in_match_streak = 0;
             self.pitch_pressure = 0;
         }
-        let interval = if steady_match {
-            base_interval.max(STEADY_IN_MATCH_OCR_INTERVAL_MS + if self.pitch_pressure >= 2 { 1000 } else { 0 })
-        } else {
-            base_interval
-        };
+        let interval = policy.interval(base_interval, self.pitch_pressure);
         let periodic = self.last_ocr_at.is_none_or(|t| t.elapsed().as_millis() >= interval);
         // IdleTap can actually press A. Refresh before a due tap instead of
         // allowing an old screenshot to authorize input, even on a green pitch.
@@ -202,9 +197,7 @@ impl BotEngine {
         let menu_woke = exact.is_none() && self.static_ocr_pixels.as_ref().is_some_and(|s| s.settled());
         let detect_enabled = self.cfg.yolo.enabled && vision.yolo.is_some();
         let ocr_changed = self.last_ocr_frame != Some(frame_key);
-        let popup_or_transition = quick.is_some_and(|q| {
-            q.popup_hint() || (self.last_page == PageKind::InMatch && !q.ordinary_pitch)
-        });
+        let popup_or_transition = policy.transition;
         let now = Instant::now();
         let cue = quick.and_then(|q| q.cue);
         let edge_wake = self.match_wake_edge_due(cue, ocr_changed, now);
@@ -290,11 +283,6 @@ impl BotEngine {
                     if self.perf_trace_sink.is_some() {
                         self.runtime_raw_ocr = words.iter().map(|word| word.text.clone()).collect();
                     }
-                    if steady_match {
-                        self.pitch_pressure = pitch_pressure(self.pitch_pressure, started.elapsed());
-                    } else {
-                        self.pitch_pressure = 0;
-                    }
                     fresh_ocr = true;
                     self.last_ocr_at = Some(Instant::now());
                     self.last_ocr_frame = Some(frame_key);
@@ -337,11 +325,18 @@ impl BotEngine {
         } else {
             self.last_words.clone()
         };
-        let skip_pitch = self.last_page == PageKind::InMatch
-            && !ocr_due && !force_ocr && !self.step_once && !self.collection_guard
-            && !popup_or_transition && quick.is_some_and(|q| q.ordinary_pitch);
+        let skip_pitch = policy.skip_detection(ocr_due, input_due);
         use super::detection::DetectionRead;
         let read = self.observe_detections(frame, vision, frame_key, detect_enabled, skip_pitch)?;
+        if fresh_ocr {
+            // Both inference calls share the same frame budget. No CPU polling
+            // on the hot path, and no changes to the user's timing settings.
+            let cost = self.last_ocr_cost.unwrap_or_default()
+                .saturating_add(self.last_yolo_cost.unwrap_or_default());
+            self.pitch_pressure = if steady_match && !input_due {
+                pitch_pressure(self.pitch_pressure, cost)
+            } else { 0 };
+        }
         let fresh_yolo = matches!(read, DetectionRead::Fresh(_));
         let skipped = matches!(read, DetectionRead::Skipped);
         let detects = match read {
@@ -469,9 +464,11 @@ impl BotEngine {
                 self.add_roi_ocr_cost(start.elapsed());
             }
         }
+        PopupBrain::observe_buttons(&mut obs, frame);
         // The active scenario can ask for one missing UI label. The full frame
         // must still agree on the page; popup/transition frames never use this scenario crop.
         if (fresh_ocr || reuse_static)
+            && obs.popup_buttons.is_empty()
             && !obs.evidence_stale && !obs.mostly_black && !obs.probes.dialog_panel_on_black
             && !looks_like_own_gui(&obs)
         {
@@ -510,6 +507,7 @@ impl BotEngine {
                                 augmented.probes.weekly_difficulty_focus =
                                     crate::probes::recompute_weekly_difficulty_focus(frame, &augmented.words);
                             }
+                            PopupBrain::observe_buttons(&mut augmented, frame);
                             self.last_words = augmented.words.clone();
                             obs = augmented;
                         }
@@ -517,7 +515,6 @@ impl BotEngine {
                 }
             }
         }
-        PopupBrain::observe_buttons(&mut obs, frame);
         // Limit this cache to unambiguous menu frames, and bound retained
         // memory to at most one normal 4K BGRA capture. Recheck hub focus on each poll.
         if cacheable_menu && obs.popup_buttons.is_empty() && frame.bgra.len() <= 32 * 1024 * 1024 {

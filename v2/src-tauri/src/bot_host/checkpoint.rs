@@ -175,9 +175,20 @@ impl Recorder {
 
     fn persist_for(&mut self, dir: &Path, update: Option<Checkpoint>, current: Option<u32>) {
         self.retry_at = None;
-        let Some(cp) = update.filter(|c| Some(c.account) == current) else {
+        let Some(cp) = update else { return clear(dir); };
+        if current.is_none() {
+            // Never offer old progress while identity is unknown. Retry with
+            // a new engine snapshot, even if no new match has finished.
+            clear(dir);
+            self.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+            crate::file_log::write("warn", "暂时无法确认 Steam 账号，30 秒后重新核对场次断点");
+            return;
+        }
+        if current != self.user || current != Some(cp.account) {
+            // A verified account switch invalidates this session's tally.
+            self.user = None;
             return clear(dir);
-        };
+        }
         if let Err(e) = cp.save(dir) {
             clear(dir);
             self.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
@@ -236,11 +247,20 @@ mod tests {
         recorder.persist_for(&root, retry, Some(1));
         assert_eq!(Checkpoint::read(&root).unwrap().completed, 1);
         assert!(recorder.retry_at.is_none());
-        recorder.persist_for(&root, Checkpoint::read(&root), Some(2));
+        recorder.persist_for(&root, Checkpoint::read(&root), None);
         assert!(Checkpoint::read(&root).is_none());
-        fs::remove_dir_all(root).unwrap();
+        assert!(recorder.retry_at.is_some() && recorder.snapshot(&engine).is_none());
+        recorder.retry_at = Some(std::time::Instant::now());
+        let retry = recorder.snapshot(&engine).unwrap();
+        recorder.persist_for(&root, retry, Some(1));
+        assert_eq!(Checkpoint::read(&root).unwrap().completed, 1);
         engine.note_match_done(false);
         assert!(recorder.snapshot(&engine).unwrap().is_none());
+        recorder.persist_for(&root, Checkpoint::read(&root), Some(2));
+        assert_eq!(recorder.user, None);
+        assert!(Checkpoint::read(&root).is_none());
+        fs::remove_dir_all(root).unwrap();
+        assert!(recorder.snapshot(&engine).is_none());
     }
 
     #[test]

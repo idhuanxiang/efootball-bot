@@ -158,13 +158,7 @@ fn planned_tasks(cfg: &AppConfig, scenario: &str) -> Option<Vec<String>> {
 }
 
 fn task_key(task: &str) -> Option<&'static str> {
-    Some(match task {
-        "intl" => "intl",
-        "intlweekly" => "intlweekly",
-        "intlladder" => "intlladder",
-        "intlstudbuy" | "intlstudtrain" => "stud",
-        _ => return None,
-    })
+    v2_bot::scenarios::MODULES.iter().find(|m| m.id == task)?.queue_slot
 }
 
 fn validate_tasks(tasks: &[String]) -> Result<(), String> {
@@ -240,6 +234,11 @@ fn skip_account(view: &mut QueueView, id: &str, login_unconfirmed: bool) {
 
 #[cfg(any(windows, test))]
 fn task_finished(view: &mut QueueView, task: &str) {
+    if view.completed_tasks.len() >= view.total_tasks
+        || view.completed_tasks.iter().any(|done| done == task)
+    {
+        return;
+    }
     view.completed_tasks.push(task.to_owned());
     if view.completed_tasks.len() == view.total_tasks {
         if let Some(account) = view.account_id.as_ref() {
@@ -722,6 +721,16 @@ mod tests {
         assert!(validate_tasks(&list(&["intlweekly", "intl", "intlstudtrain"])).is_ok());
         assert!(validate_tasks(&list(&["intlstudbuy", "intlstudtrain"])).is_err());
         assert!(validate_tasks(&list(&["custom"])).is_err());
+        for id in ["intlswaptest", "intlmanualsample"] {
+            assert!(validate_tasks(&list(&[id])).is_err());
+        }
+        let mut view = QueueView { total_tasks: 2, ..Default::default() };
+        set_account(&mut view, "1");
+        for task in ["intl", "intl", "intlweekly", "intlweekly"] {
+            task_finished(&mut view, task);
+        }
+        assert_eq!(view.completed_tasks, ["intl", "intlweekly"]);
+        assert_eq!(view.completed_accounts, ["1"]);
         assert!(validate_tasks(&[]).is_err());
     }
 }

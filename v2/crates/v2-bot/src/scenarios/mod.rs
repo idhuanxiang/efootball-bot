@@ -77,6 +77,8 @@ pub struct ModuleInfo {
     /// 是否可作为周活动刷完后的接力目标。
     pub handoff_eligible: bool,
     match_goal: MatchGoal,
+    /// Mutually exclusive alternatives share the same queue slot.
+    pub queue_slot: Option<&'static str>,
 }
 
 /// 注册表（顺序 = C# `BotModuleCatalog.Registry` 里 GUI 的模块顺序）。
@@ -87,6 +89,7 @@ pub struct ModuleInfo {
 pub const MODULES: &[ModuleInfo] = &[
     ModuleInfo {
         id: "intl",
+        queue_slot: Some("league"),
         match_goal: MatchGoal::League,
         display_name: "我的联赛",
         summary: "我的联赛：道具核验/难度选择/开赛/满级换人巡检",
@@ -94,6 +97,7 @@ pub const MODULES: &[ModuleInfo] = &[
     },
     ModuleInfo {
         id: "intlweekly",
+        queue_slot: Some("weekly"),
         match_goal: MatchGoal::Weekly,
         display_name: "周活动",
         summary: "周活动：活动列表/介绍页/挑战清单/阵容挑战(Team Effort)/赛后活动地图",
@@ -101,6 +105,7 @@ pub const MODULES: &[ModuleInfo] = &[
     },
     ModuleInfo {
         id: "intlladder",
+        queue_slot: Some("ladder"),
         match_goal: MatchGoal::Ladder,
         display_name: "AI天梯联赛",
         summary: "AI 天梯联赛：组别主页→比赛循环",
@@ -108,6 +113,7 @@ pub const MODULES: &[ModuleInfo] = &[
     },
     ModuleInfo {
         id: "intlstudbuy",
+        queue_slot: Some("stud"),
         match_goal: MatchGoal::None,
         display_name: "种马购买",
         summary: "种马购买：合同页筛选/购买/到手确认",
@@ -115,6 +121,7 @@ pub const MODULES: &[ModuleInfo] = &[
     },
     ModuleInfo {
         id: "intlstudtrain",
+        queue_slot: Some("stud"),
         match_goal: MatchGoal::None,
         display_name: "种马培训",
         summary: "种马培训：筛选 + 技巧训练",
@@ -122,6 +129,7 @@ pub const MODULES: &[ModuleInfo] = &[
     },
     ModuleInfo {
         id: "intlswaptest",
+        queue_slot: None,
         match_goal: MatchGoal::None,
         display_name: "满级换人测试",
         summary: "满级换人测试：站位页逐人读数",
@@ -129,6 +137,7 @@ pub const MODULES: &[ModuleInfo] = &[
     },
     ModuleInfo {
         id: "intlmanualsample",
+        queue_slot: None,
         match_goal: MatchGoal::None,
         display_name: "手动采样",
         summary: "手动采样：按间隔保存游戏画面帧",

@@ -16,6 +16,8 @@ on:
       - 'tools/*ocr_resource_guard.ps1'
       - 'tools/test_ocr_soak.ps1'
       - 'v2/crates/v2-vision/examples/ocr_regression.rs'
+      - 'v2/crates/v2-bot/src/engine/visual_policy.rs'
+      - 'v2/crates/v2-bot/src/engine/observation.rs'
       - 'v2/crates/v2-vision/src/rust_ocr/**'
   pull_request:
     paths:
@@ -23,6 +25,8 @@ on:
       - 'tools/*ocr_resource_guard.ps1'
       - 'tools/test_ocr_soak.ps1'
       - 'v2/crates/v2-vision/examples/ocr_regression.rs'
+      - 'v2/crates/v2-bot/src/engine/visual_policy.rs'
+      - 'v2/crates/v2-bot/src/engine/observation.rs'
       - 'v2/crates/v2-vision/src/rust_ocr/**'
 
 permissions:
@@ -50,6 +54,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: v2
+      - name: Verify real-frame wakeups and pressure limits
+        shell: pwsh
+        run: |
+          $tests = @(
+            'engine::visual_policy::tests::release_replay_priority_and_pressure_never_delay_review'
+            'engine::tests::running_match_wakes_real_replay_before_interval_and_rechecks_current_frame'
+          )
+          $lines = cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib -- --exact @tests --format pretty --color never
+          $lines
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($test in $tests) {
+            if ($lines -cnotcontains "test $test ... ok") { throw "Missing test $test" }
+          }
       - name: Build offline OCR replay
         run: cargo build --locked --release --manifest-path v2/Cargo.toml -p v2-vision --example ocr_regression
       - name: Compare Tiny and Small results and monitor resources

@@ -50,7 +50,43 @@ SUGGESTIONS = {
 }
 
 
-def diagnose(raw):
+ACTIONS = ("Confirm", "Back", "DpadUp", "DpadDown", "DpadLeft", "DpadRight")
+
+
+def navigation_case(decisions, observations, black):
+    """Reproduce diagnostic rules without carrying text, IDs, images or absolute time."""
+    pages, focuses, events = {}, {}, []
+
+    def focus_id(value):
+        return focuses.setdefault(value, len(focuses)) if _number(value) else None
+
+    def alias(page):
+        if not isinstance(page, str) or not page:
+            return None
+        return pages.setdefault(page, f"p{len(pages)}")
+    start = min((event["at_ms"] for event in decisions.values()), default=0)
+    for i, (frame, d) in enumerate(sorted(decisions.items(), key=lambda row: row[1]["at_ms"])):
+        action = d.get("action")
+        focus = d.get("focus")
+        events.append(dict(type="decision_frame", frame=2*i, at_ms=d["at_ms"]-start,
+                           action=action if action in ACTIONS else "other",
+                           focus=focus_id(focus), **{"from": alias(d.get("from"))}))
+        o = observations.get(frame)
+        if o is None:
+            continue
+        valid = _number(o.get("frame")) and o["frame"] > frame and o["at_ms"] >= d["at_ms"]
+        after = o.get("focus")
+        evidence = o.get("evidence")
+        current = isinstance(evidence, dict) and evidence.get("ocr") == "current_frame"
+        events.append(dict(type="observation", decision_frame=2*i, frame=2*i+int(valid),
+                           at_ms=max(0, o["at_ms"]-start), screen=alias(o.get("screen")),
+                           focus=focus_id(after),
+                           evidence={"ocr": "current_frame" if current else "unknown"},
+                           ocr_words=0 if _number(o.get("ocr_words")) and o["ocr_words"] == 0 else 1))
+    return dict(schema=1, events=events, preview={"black": black})
+
+
+def diagnose(raw, *, case=None):
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
@@ -81,6 +117,20 @@ def diagnose(raw):
                 return {"available": False, "ambiguous_frames": True}
             target[frame] = event
 
+    # v3.0.1+ records the contiguous task visit. Never join a loop across
+    # account/task boundaries. Older archives keep the original time filter.
+    summary = data.get("navigation_summary")
+    if isinstance(summary, dict):
+        first, last, count = (summary.get(k) for k in ("first_frame", "last_frame", "events"))
+        if _number(count) and count == 0:
+            decisions.clear()
+        elif _number(first) and _number(last) and _number(count) and first <= last:
+            decisions = {k: v for k, v in decisions.items() if first <= k <= last}
+            if len(decisions) != count or first not in decisions or last not in decisions:
+                return {"available": False, "ambiguous_frames": True}
+        else:
+            return {"available": False, "ambiguous_frames": True}
+
     trace, last_change = [], None
     for frame, before in sorted(decisions.items(), key=lambda row: row[1]["at_ms"]):
         after = observations.get(frame)
@@ -105,7 +155,7 @@ def diagnose(raw):
                     else:
                         state = "unchanged" if known else "focus_unknown"
         action = before.get("action")
-        if action not in ("Confirm", "Back", "DpadUp", "DpadDown", "DpadLeft", "DpadRight"):
+        if action not in ACTIONS:
             action = "other"
         record = dict(frame=frame, action=action, result=state)
         if _number(before.get("dequeue_to_pad_ms")):
@@ -142,6 +192,13 @@ def diagnose(raw):
                         for i, t in enumerate(tail))
                 and observations[tail[-1]["frame"]]["at_ms"] - decisions[tail[0]["frame"]]["at_ms"] <= 60000):
             signals.append("navigation_cycle")
+    if case is not None and decisions:
+        fixture = navigation_case(decisions, observations, "black_preview" in signals)
+        replay = diagnose(json.dumps(fixture))
+        results = [row["result"] for row in trace[-8:]]
+        if replay.get("signals") != signals or [row["result"] for row in replay.get("recent", [])] != results:
+            raise ValueError("non-reproducible diagnosis")
+        case.update(timeline=fixture, expected_signals=signals, expected_results=results)
     group = data.get("group_id")
     return dict(available=True, signals=signals, warning_count=warnings,
                 suggestions=[SUGGESTIONS[code] for code in signals],
@@ -149,7 +206,7 @@ def diagnose(raw):
                 last_change_decision=last_change, recent=trace[-8:])
 
 
-def inspect(path: Path) -> dict:
+def inspect(path: Path, *, case=None) -> dict:
     if path.stat().st_size > 32 * MIB:
         raise ValueError("archive exceeds 32 MiB")
     with ZipFile(path) as archive:
@@ -205,17 +262,48 @@ def inspect(path: Path) -> dict:
             "snapshot_header_size": size,
             "reasons": reasons,
             "sequence_verified": False,
-            "diagnosis": diagnose(read("timeline.json", 4 * MIB) or b""),
+            "diagnosis": diagnose(read("timeline.json", 4 * MIB) or b"", case=case),
             "performance": performance(read("performance.txt", 128 * 1024) or b""),
         }
+
+
+def check_case(path: Path) -> bool:
+    # Treat fixtures as data. Only compare derived outcomes, never print
+    # text from the case or execute an action captured in a feedback archive.
+    with path.open("rb") as source:
+        raw = source.read(4 * MIB + 1)
+    if len(raw) > 4 * MIB:
+        return False
+    data = json.loads(raw)
+    if not isinstance(data, dict) or not isinstance(data.get("timeline"), dict):
+        return False
+    result = diagnose(json.dumps(data["timeline"]))
+    return bool(result.get("available") and result.get("recent")
+                and result["signals"] == data.get("expected_signals")
+                and [row["result"] for row in result["recent"]] == data.get("expected_results"))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--save-case", type=Path, help="Write a new anonymized diagnostic replay JSON")
+    mode.add_argument("--check-case", action="store_true", help="Check a saved diagnostic replay JSON")
     args = parser.parse_args()
     try:
-        print(json.dumps(inspect(args.archive), ensure_ascii=False))
+        if args.check_case:
+            if not check_case(args.archive):
+                parser.exit(1, "Diagnostic replay mismatch or invalid case.\n")
+            print("Diagnostic replay passed")
+            return
+        case = {} if args.save_case else None
+        result = inspect(args.archive, case=case)
+        if args.save_case:
+            if not case:
+                raise ValueError("no usable timeline")
+            with args.save_case.open("x", encoding="utf-8") as dest:
+                json.dump(case, dest, indent=2)
+        print(json.dumps(result, ensure_ascii=False))
     except (OSError, BadZipFile, ValueError, RuntimeError, NotImplementedError, ZlibError) as exc:
         parser.exit(2, f"Archive not reviewed ({type(exc).__name__}).\n")
 

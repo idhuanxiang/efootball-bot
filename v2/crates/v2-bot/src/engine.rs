@@ -197,6 +197,7 @@ mod telemetry;
 mod execution;
 mod menu_labels;
 mod observation;
+mod visual_policy;
 mod progress;
 mod wait_watch;
 mod loop_watch;
