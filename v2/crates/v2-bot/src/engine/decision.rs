@@ -697,8 +697,12 @@ impl BotEngine {
         } else { input_review::Outcome::Proceed };
         match focus_outcome {
             _ if self.field_review.pending() && !self.paused => BotAction::Wait(120),
-            input_review::Outcome::Wait => BotAction::Wait(self.page_transition.difficulty_review
-                .as_ref().map_or(120, |review| review.poll_ms(Instant::now()))),
+            input_review::Outcome::Wait => {
+                let now = Instant::now();
+                BotAction::Wait(self.page_transition.difficulty_review.as_ref().map(|r| r.poll_ms(now))
+                    .or_else(|| self.page_transition.focus_review.as_ref().map(|r| r.poll_ms(now)))
+                    .unwrap_or(120))
+            }
             input_review::Outcome::Proceed => self.tick_frame(frame_page, fresh_ocr, reread),
             other => {
                 self.diag_logs.push(match other {

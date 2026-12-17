@@ -7,6 +7,7 @@ use v2_core::config::AppConfig;
 
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct QueueView {
+    pub resume_count: usize,
     pub phase: &'static str,
     pub message: String,
     pub account_id: Option<String>,
@@ -66,8 +67,12 @@ pub(crate) async fn steam_queue_avatar(id: String) -> Result<Option<String>, Str
 }
 
 #[tauri::command]
-pub(crate) fn steam_queue_status(host: State<'_, BotHost>) -> QueueView {
-    lock(&host.state).rotation_view.clone()
+pub(crate) fn steam_queue_status(host: State<'_, BotHost>, include_resume: Option<bool>) -> QueueView {
+    let mut view = lock(&host.state).rotation_view.clone();
+    if include_resume == Some(true) {
+        view.resume_count = super::queue_progress::Progress::offered(&host.data_dir);
+    }
+    view
 }
 
 #[tauri::command]
@@ -121,17 +126,19 @@ pub(crate) async fn steam_queue_save(
 pub(super) fn start_from_button(
     host: &BotHost,
     scenario: &str,
+    resume: bool,
 ) -> Result<super::BotStatus, String> {
     let cfg = host.load_config();
     if cfg.steam_rotation_enabled || cfg.task_queue_enabled {
         #[cfg(windows)]
         {
-            host.start_queue(scenario)?;
+            host.start_queue(scenario, resume)?;
             return Ok(host.status());
         }
         #[cfg(not(windows))]
         return Err("自动换号与任务队列仅支持 Windows".into());
     }
+    if resume { return Err("队列已关闭，无法继续上次任务".into()); }
     host.start(scenario)
 }
 
@@ -310,7 +317,7 @@ mod runner {
     }
 
     impl BotHost {
-        pub(super) fn start_queue(&self, scenario: &str) -> Result<QueueView, String> {
+        pub(super) fn start_queue(&self, scenario: &str, resume: bool) -> Result<QueueView, String> {
             // Match write_config lock order; the saved plan cannot change under reservation.
             let _write = lock(&self.config_write);
             let cfg = self.load_config();
@@ -357,6 +364,8 @@ mod runner {
                     Vec::new(),
                 )
             };
+            let mut saved = super::super::queue_progress::Progress::new(&cfg, &ids, &tasks);
+            if resume { saved.restore(&self.data_dir, tasks.len())?; }
             let canonical_ids: Vec<String> = ids.iter().map(|id| steam::steam_id64(*id)).collect();
             let token = Arc::new(AtomicBool::new(false));
             let (app, view) = {
@@ -372,6 +381,7 @@ mod runner {
                     return Err("请结束当前挂机、采集或更新后再开始队列".into());
                 }
                 let app = st.emitter.clone().ok_or("应用尚未就绪")?;
+                if !resume { super::super::queue_progress::Progress::clear(&self.data_dir)?; }
                 st.rotation_owner = Some(Arc::clone(&token));
                 st.rotation_view = QueueView {
                     phase: "preparing",
@@ -400,6 +410,7 @@ mod runner {
                             &canonical_ids,
                             &tasks,
                             switch_accounts,
+                            saved,
                             &token,
                         )
                     }))
@@ -496,11 +507,17 @@ mod runner {
             labels: &[String],
             tasks: &[String],
             switch_accounts: bool,
+            mut saved: super::super::queue_progress::Progress,
             cancel: &Arc<AtomicBool>,
         ) -> Result<(), String> {
             for (idx, target) in ids.iter().copied().enumerate() {
                 if cancel.load(Ordering::Acquire) {
                     return Ok(());
+                }
+                let completed = saved.completed(ids, target);
+                if completed == tasks.len() {
+                    lock(&self.state).rotation_view.completed_accounts.push(labels[idx].clone());
+                    continue;
                 }
                 // A known unusable entry can be skipped before closing anything.
                 // A read error or a login as a different identity is still a hard stop.
@@ -517,7 +534,14 @@ mod runner {
                     );
                     continue;
                 }
-                set_account(&mut lock(&self.state).rotation_view, &labels[idx]);
+                {
+                    let mut st = lock(&self.state);
+                    set_account(&mut st.rotation_view, &labels[idx]);
+                    st.rotation_view.completed_tasks.extend_from_slice(&tasks[..completed]);
+                    if completed > 0 {
+                        st.push_log("info", format!("[队列续跑] 已跳过本账号完成的 {completed} 项任务"));
+                    }
+                }
                 let mut game_ready = false;
                 if current != Some(target) {
                     if !switch_accounts {
@@ -547,12 +571,12 @@ mod runner {
                     }
                 }
                 current = Some(target);
-                for (task_idx, task) in tasks.iter().enumerate() {
+                for (task_idx, task) in tasks.iter().enumerate().skip(completed) {
                     if cancel.load(Ordering::Acquire) {
                         return Ok(());
                     }
                     lock(&self.state).rotation_view.task_id = Some(task.clone());
-                    if !game_ready || task_idx > 0 {
+                    if !game_ready || task_idx > completed {
                         self.queue_message(
                             "preparing",
                             if task_idx > 0 {
@@ -625,8 +649,14 @@ mod runner {
                         thread::sleep(Duration::from_millis(250));
                     }
                     self.notify.session_stop();
+                    if steam::active_user()? != Some(target) {
+                        return Err("完成时账号已变化，未更新队列断点".into());
+                    }
+                    saved.record(&self.data_dir, ids, target, task_idx + 1)
+                        .map_err(|e| format!("写入队列进度失败，已停止，{e}"))?;
                 }
             }
+            super::super::queue_progress::Progress::clear(&self.data_dir)?;
             Ok(())
         }
     }

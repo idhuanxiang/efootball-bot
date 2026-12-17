@@ -1075,7 +1075,20 @@ fn worker_loop_windows_tick(
     let mut verifying_unpark = false;
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
     let mut last_heartbeat = Instant::now();
+    let sampling_origin = last_heartbeat;
+    let mut next_memory_sample = 0;
     let reason = loop {
+        let elapsed = sampling_origin.elapsed().as_secs();
+        if elapsed >= next_memory_sample {
+            next_memory_sample = elapsed + 300;
+            if let Some((mb, _)) = crate::tools::process_memory_mb() {
+                let mut st = lock(state);
+                if st.memory_samples.len() >= 289 {
+                    st.memory_samples.pop_front();
+                }
+                st.memory_samples.push_back((elapsed, mb.round() as u64));
+            }
+        }
         if stop.load(Ordering::Relaxed) {
             break StopReason::UserStop;
         }
@@ -1513,11 +1526,14 @@ fn worker_loop_windows_tick(
                 if reload_requested && !stop.load(Ordering::Acquire) {
                     // No held input or engine/state lock while ORT constructs new sessions.
                     pad.publish(&v2_input::PadState::neutral());
-                    lock(state).push_log("warn", "推理连续失败，按本次任务配置重载视觉模型一次");
+                    lock(state).push_log("warn", "[识别恢复] 连续推理失败，已释放输入并尝试重载模型");
                     let next = reload_vision();
                     if stop.load(Ordering::Acquire)
                         || tick.collection.as_ref().is_some_and(|run| run.is_cancelled()) {
                         break StopReason::UserStop;
+                    }
+                    if !next.as_ref().is_ok_and(|v| v.has_ocr() && (vision.yolo.is_none() || v.yolo.is_some())) {
+                        if let Some(e) = lock(engine).as_mut() { e.vision_reload_failed(); }
                     }
                     match next {
                         Ok(mut replacement) if replacement.has_ocr()
@@ -1525,7 +1541,7 @@ fn worker_loop_windows_tick(
                             replacement.set_stop_flag(Arc::clone(stop));
                             *vision = replacement;
                             if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
-                            lock(state).push_log("info", format!("视觉模型已重载，等待有效识别。{}", vision.ep_diagnostic()));
+                            lock(state).push_log("info", format!("[识别恢复] 模型已重载，等待新画面验证。{}", vision.ep_diagnostic()));
                         }
                         Ok(_) => lock(state).push_log("warn", "重载后缺少必要模型，保留原会话并继续有限重试"),
                         Err(err) => lock(state).push_log("warn", format!("视觉模型重载失败，保留原会话：{err}")),

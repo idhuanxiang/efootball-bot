@@ -57,7 +57,7 @@ export interface BotStatus {
     last_completed_ms?: number | null;
     paused_ms?: number;
     capture_attempts: number;
-    recovery: ["menu_review" | "step_retry", number] | null;
+    recovery: ["menu_review" | "step_retry" | "vision_reload", number] | null;
   } | null;
   hotkey_active?: string | null;
   resume_hotkey_active?: string | null;
@@ -723,7 +723,7 @@ export async function getSteamQueueConfig(): Promise<AppConfig> {
   return getConfig();
 }
 
-export async function botStart(scenarioId: string, resumeCheckpoint = false): Promise<BotStatus> {
+export async function botStart(scenarioId: string, resumeCheckpoint = false, resumeQueue = false): Promise<BotStatus> {
   const failed = await steamQueueSaveGate.wait();
   if (failed.size > 0) {
     const cfg = await getConfig();
@@ -731,7 +731,7 @@ export async function botStart(scenarioId: string, resumeCheckpoint = false): Pr
       throw new Error("自动切换或换号设置未保存成功，请检查后再开始。");
     }
   }
-  return call<BotStatus>("bot_start", { scenario_id: scenarioId, resume_checkpoint: resumeCheckpoint });
+  return call<BotStatus>("bot_start", { scenario_id: scenarioId, resume_checkpoint: resumeCheckpoint, resume_queue: resumeQueue });
 }
 
 export async function botStop(): Promise<BotStatus> {
@@ -1262,6 +1262,7 @@ export interface SteamAccountCard {
   current: boolean;
 }
 export interface SteamQueueView {
+  resume_count?: number;
   account_order?: string[];
   phase: "" | "preparing" | "switching" | "running" | "complete" | "failed" | "stopped";
   message: string;
@@ -1277,6 +1278,7 @@ export interface SteamQueueView {
 export const steamQueueAccounts = () => call<SteamAccountCard[]>("steam_queue_accounts");
 export const steamQueueAvatar = (id: string) => call<string | null>("steam_queue_avatar", { id });
 export const steamQueueStatus = () => call<SteamQueueView>("steam_queue_status");
+export const queueResumeCount = async () => (await call<SteamQueueView>("steam_queue_status", { includeResume: true })).resume_count ?? 0;
 export const steamQueueSave = (enabled?: boolean, accounts?: string[], tasks?: string[], manualOrder?: boolean,
   expected?: { ids: string[]; manual: boolean }, taskQueueEnabled?: boolean) => {
   const args = { enabled, accounts, tasks, manualOrder, taskQueueEnabled };

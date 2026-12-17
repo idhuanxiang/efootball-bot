@@ -76,6 +76,7 @@ pub(super) struct Snapshot {
     history: Vec<Arc<LatestFrame>>,
     images: Vec<serde_json::Value>,
     navigation: Vec<NavigationEvent>,
+    memory_samples: Vec<(u64, u64)>,
     logs: Vec<LogEntry>,
     pub logs_read_at: DateTime<Utc>,
     performance: Option<String>,
@@ -116,6 +117,7 @@ impl Snapshot {
             status: host.status(),
             preview, history, images: Vec::new(),
             navigation: host.navigation_history(),
+            memory_samples: host.memory_samples(),
             logs: host.logs(500),
             logs_read_at: Utc::now(),
             performance: host.performance_summary(),
@@ -259,6 +261,7 @@ impl Snapshot {
             save("performance.txt", perf)?;
         }
         let mut events = Vec::new();
+        let mut recovery = Vec::new();
         let mut lines = Vec::new();
         let mut alerts = Vec::new();
         for log in &self.logs {
@@ -276,6 +279,20 @@ impl Snapshot {
             let ms = DateTime::parse_from_rfc3339(&log.ts)
                 .ok()
                 .map(|t| t.timestamp_millis());
+            if let (Some(at), Some(start)) = (ms, status.started_at_ms) {
+                if at >= start {
+                    let code = match log.message.as_str() {
+                        m if m.starts_with("[识别恢复] 连续") => Some("vision_reload"),
+                        m if m.starts_with("[识别恢复] 模型") => Some("vision_loaded"),
+                        m if m.starts_with("视觉模型重载失败") || m.starts_with("重载后缺少必要模型") => Some("vision_failed"),
+                        m if m.starts_with("捕获重建未通过") => Some("capture_failed"),
+                        m if m.starts_with("捕获已恢复") => Some("capture_ready"),
+                        m if m.starts_with("[队列续跑]") => Some("queue_resumed"),
+                        _ => None,
+                    };
+                    if let Some(code) = code { recovery.push((at.saturating_sub(start), code)); }
+                }
+            }
             events.push(json!({"at_ms":ms, "type":"log", "log":log}));
         }
         save("runtime-log.txt", &lines.join("\n"))?;
@@ -443,10 +460,13 @@ impl Snapshot {
             self.parking_mode, if self.desktop_smooth_mode {"开"} else {"关"},
             if recent.is_empty() {"无".into()} else {recent.join("\n")},
             if alerts.is_empty() {"无".into()} else {alerts.join("\n")});
-        let guide = format!("{guide}\n\n{}", self.replay_guide());
+        recovery.sort_by_key(|entry| entry.0);
+        let guide = format!("{guide}\n本次运行有 {} 条恢复记录，详见 timeline.json 的 recovery_events（相对毫秒、事件类型）。\n\n{}", recovery.len(), self.replay_guide());
         save("00-start-here.txt", &guide)?;
         let timeline = redactor.config(json!({
             "schema":1, "group_id":group, "last_change_frame":progress.map(|n| n.frame),
+            "worker_elapsed_sec_working_set_mb": &self.memory_samples,
+            "recovery_events": recovery,
             "navigation_summary": {
                 "events": visit_count, "pending": pending, "ignored_frames": ignored,
                 "unchanged_focus_tail": unchanged,
@@ -540,6 +560,7 @@ mod tests {
         snap.status.running = true;
         snap.status.session_phase = "running";
         snap.status.last_error = Some("private-error fake-monitor-key".into());
+        snap.memory_samples = vec![(0, 124), (300, 126)];
         snap.logs = [
             "2026-12-12T22:00:03+08:00",
             "2026-12-12T14:00:01Z",
@@ -557,6 +578,9 @@ mod tests {
             message: "private-error fake-monitor-key".into(),
         })
         .collect();
+        snap.status.started_at_ms = Some(DateTime::parse_from_rfc3339("2026-12-12T14:00:02Z").unwrap().timestamp_millis());
+        snap.logs[0].message = "捕获已恢复：fake-monitor-key".into();
+        snap.logs[1].message = "[识别恢复] 连续推理失败".into();
         let mut files = Vec::new();
         let redactor = Redactor::new(&json!({"token":"fake-monitor-key"}));
         let public = snap
@@ -578,6 +602,8 @@ mod tests {
         }
         let timeline: serde_json::Value =
             serde_json::from_slice(&fs::read(base.join("timeline.json")).unwrap()).unwrap();
+        assert_eq!(timeline["worker_elapsed_sec_working_set_mb"], json!([[0,124],[300,126]]));
+        assert_eq!(timeline["recovery_events"], json!([[1000, "capture_ready"]]));
         let events = &timeline["events"];
         assert_eq!(events[0]["log"]["ts"], "2026-12-12T14:00:01Z");
         assert_eq!(events[1]["log"]["module"], "capture");

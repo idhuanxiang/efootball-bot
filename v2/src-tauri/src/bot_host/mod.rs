@@ -84,6 +84,7 @@ use session_events::{heartbeat_line, session_terminal_line, NotifyWatcher, StopR
 pub(crate) mod collection;
 mod preview_lifecycle;
 mod checkpoint;
+mod queue_progress;
 #[cfg(any(windows, test))]
 mod capture_recovery;
 mod preview_read;
@@ -1457,6 +1458,10 @@ impl BotHost {
         logs_inner(&self.state, limit)
     }
 
+    pub(crate) fn memory_samples(&self) -> Vec<(u64, u64)> {
+        lock(&self.state).memory_samples.iter().copied().collect()
+    }
+
     pub(crate) fn performance_summary(&self) -> Option<String> {
         let performance = lock(&self.frame_ring).performance.clone()?;
         performance.render()
@@ -1604,12 +1609,12 @@ pub fn list_modules() -> Vec<ModuleDto> {
 /// pause/resume/step only enqueue a request for the worker.
 /// G29：启动成功且 `monitor.enabled` 时自动起 LAN 监控服务（失败只记日志，不挡启动）。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn bot_start(app: AppHandle, scenario_id: String, resume_checkpoint: Option<bool>) -> Result<BotStatus, String> {
+pub async fn bot_start(app: AppHandle, scenario_id: String, resume_checkpoint: Option<bool>, resume_queue: Option<bool>) -> Result<BotStatus, String> {
     run_blocking(app, move |host| {
         let status = if resume_checkpoint == Some(true) {
             host.start_impl(&scenario_id, None, None, true)?
         } else {
-            rotation::start_from_button(host, &scenario_id)?
+            rotation::start_from_button(host, &scenario_id, resume_queue.unwrap_or(false))?
         };
         if status.running {
             if let Err(e) = host.ensure_lan_server() {

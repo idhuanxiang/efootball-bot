@@ -303,7 +303,7 @@ impl BotEngine {
                             self.add_roi_ocr_cost(cost);
                         }
                     }
-                    self.last_words = words.clone();
+                    self.last_words.clone_from(&words);
                     words
                 }
                 Err(e) => {
@@ -329,7 +329,15 @@ impl BotEngine {
         };
         let skip_pitch = policy.skip_detection(ocr_due, input_due);
         use super::detection::DetectionRead;
-        let read = self.observe_detections(frame, vision, frame_key, detect_enabled, skip_pitch)?;
+        // A failed OCR attempt cannot authorize input, even on an unchanged image.
+        // Keep the old words for diagnostics, but never mix them with new boxes.
+        let read = if self.ocr_stale_failures > 0 {
+            self.last_detect_frame = None;
+            self.last_detects.clear();
+            DetectionRead::Skipped
+        } else {
+            self.observe_detections(frame, vision, frame_key, detect_enabled, skip_pitch)?
+        };
         if fresh_ocr {
             // Both inference calls share the same frame budget. No CPU polling
             // on the hot path, and no changes to the user's timing settings.

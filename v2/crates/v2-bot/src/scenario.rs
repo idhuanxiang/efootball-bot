@@ -61,6 +61,7 @@ pub trait Scenario: Send {
     fn wants_league_exp_reread(&self, _cfg: &AppConfig) -> bool { false }
 
     /// A pending decision needs another capture with uncached OCR.
+    fn discard_frame_review(&mut self) {}
     fn needs_frame_review(&self) -> bool { false }
     fn review_frame(&mut self, _obs: &Observation, _fresh: bool,
         _read: &mut dyn FnMut([f32; 4]) -> Option<String>) {}

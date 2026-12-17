@@ -107,6 +107,7 @@ pub(crate) struct RustOcr {
     det_resize: Resampler,
     menu_detector_input: Vec<f32>,
     menu_idle: u8,
+    menu_words: Option<Vec<Word>>,
     menu_pixels: Vec<u8>,
     menu_layout: Option<(u32, u32)>,
     tensor: Vec<f32>,
@@ -227,6 +228,7 @@ impl RustOcr {
             det_resize: Resampler::new(DET_NORM, true),
             menu_detector_input: Vec::new(),
             menu_idle: 0,
+            menu_words: None,
             menu_pixels: Vec::new(),
             menu_layout: None,
             tensor: Vec::new(),
@@ -277,6 +279,19 @@ impl RustOcr {
         }).map(|f| &f.data[..image.w * image.h * 4]);
         let identical = previous == Some(layout)
             && pixels.is_some_and(|p| p == self.menu_pixels);
+        // A full pixel match includes all text crops and their padding. Never
+        // reuse a partial or failed result, or a result from a different mode.
+        if identical {
+            if let Some(words) = &self.menu_words {
+                times.preprocess = start.elapsed();
+                times.lines = self.lines.len();
+                times.cached = times.lines;
+                self.menu_layout = previous;
+                self.timings = times;
+                return Ok(words.clone());
+            }
+        }
+        self.menu_words = None;
         let len = 3 * iw * ih;
         // On an exact hit the detector never consumes a tensor. Leave the
         // recognition buffer at its current size until a real miss.
@@ -453,6 +468,10 @@ impl RustOcr {
         }
         words.retain(|w| !w.text.trim().is_empty());
         reading_order(&mut words);
+        if retain && !self.menu_pixels.is_empty() && !words.is_empty() && words.len() <= 128
+            && !plan && self.menu_layout == Some(layout) {
+            self.menu_words = Some(words.clone());
+        }
         times.recognize = recognition_start.elapsed();
         self.timings = times;
         Ok(words)

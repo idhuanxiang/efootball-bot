@@ -222,7 +222,7 @@ export function MyLeagueRunSettings({
   const ml = draft.MyLeague ?? {};
   return (
     <div>
-      <SettingRow title="比赛难度" desc="与游戏内难度下拉一致。">
+      <SettingRow title="比赛难度" desc="请选择与游戏内一致的难度。">
         <StringSelect
           value={ml.Difficulty ?? "新手"}
           ariaLabel="比赛难度"
@@ -235,7 +235,7 @@ export function MyLeagueRunSettings({
         />
       </SettingRow>
       {/* 原版顺序：停止条件紧跟难度，在“只打关键比赛”之前。 */}
-      <SettingRow title="打满场次后停止" desc="本次挂机累计场次，0 = 无限跑。">
+      <SettingRow title="场次上限" desc="完成指定场次后停止，填 0 不限场次。">
         <StopChips
           value={ml.StopAfterMatches ?? 0}
           label="打满场次后停止"
@@ -247,7 +247,7 @@ export function MyLeagueRunSettings({
         />
       </SettingRow>
       <AdvancedSettings>
-        <SettingRow title="打满关键场后停止" desc="本次挂机累计关键场次，0 = 无限跑。">
+        <SettingRow title="关键比赛上限" desc="达到上限后停止。填 0 不限制关键场次。">
           <StopChips
             value={ml.StopAfterKeyMatches ?? 0}
             label="打满关键场后停止"
@@ -295,7 +295,7 @@ export function MyLeagueRunSettings({
           className="mt-4 text-sm font-semibold"
           style={{ color: "var(--text-primary)" }}
         >
-          物品页自动购买
+          赛前道具
         </div>
         <SettingRow title="购买经验加成" desc="开赛前自动购买经验加成道具。">
           <span className="flex items-center gap-2">
@@ -446,7 +446,7 @@ export function WeeklyRunSettings({
   const w = draft.Weekly ?? {};
   return (
     <div>
-      <SettingRow title="赛事等级" desc="与游戏内活动设置下拉一致的 7 档。">
+      <SettingRow title="赛事等级" desc="按活动设置中的七档难度选择。">
         <StringSelect
           value={w.EventLevel ?? "传奇"}
           ariaLabel="赛事等级"
@@ -458,7 +458,7 @@ export function WeeklyRunSettings({
           }
         />
       </SettingRow>
-      <SettingRow title="打满场次后停止" desc="本次挂机累计场次，0 = 无限跑。">
+      <SettingRow title="场次上限" desc="完成指定场次后停止，填 0 不限场次。">
         <StopChips
           value={w.StopAfterMatches ?? 0}
           label="打满场次后停止"
@@ -483,7 +483,7 @@ export function LadderRunSettings({
   const a = draft.AiLadder ?? {};
   return (
     <div>
-      <SettingRow title="达到组别停止" desc="组别 10 最低、1 最高；达到设定组别（含更高）自动停止；不启用则一直打到完成场次或手动停止。">
+      <SettingRow title="达到组别停止" desc="组别 1 最高。达到目标或更高组别后停止。">
         <StringSelect
           value={String(a.StopAtDivision ?? 0)}
           ariaLabel="目标组别"
@@ -504,7 +504,7 @@ export function LadderRunSettings({
           }
         />
       </SettingRow>
-      <SettingRow title="打满场次后停止" desc="本次挂机累计场次，0 = 无限跑。">
+      <SettingRow title="场次上限" desc="完成指定场次后停止，填 0 不限场次。">
         <StopChips
           value={a.StopAfterMatches ?? 0}
           label="打满场次后停止"
@@ -516,7 +516,7 @@ export function LadderRunSettings({
         />
       </SettingRow>
       <AdvancedSettings>
-        <SettingRow title="达到分数停止" desc="达到实力评分（组别主页读到，含更高）自动停止；0 = 不启用；仅组别 1~3 有评分。">
+        <SettingRow title="达到分数停止" desc="仅组别 1 至 3 显示评分。达到目标后停止，填 0 关闭。">
           <NumberField
             value={a.StopAtRating ?? 0}
             ariaLabel="目标实力评分"

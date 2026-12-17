@@ -33,6 +33,7 @@ impl BotEngine {
     /// Read-only view. Never consume a pending request from the status path.
     pub fn recovery_status(&self) -> Option<(&'static str, u32)> {
         if self.stopped || self.paused { return None; }
+        if self.step_faults.reloads > 0 { return Some(("vision_reload", self.step_faults.reloads)); }
         if self.step_faults.count > 0 {
             return Some(("step_retry", self.step_faults.count));
         }
@@ -80,6 +81,7 @@ impl BotEngine {
     /// Never transfer old pixels or a pending confirmation to a new capture.
     pub fn capture_rebound(&mut self) {
         self.progress.invalidate_read();
+        if let Some(i) = self.active { self.scenarios[i].discard_frame_review(); }
         self.page_transition.focus_review = None;
         self.page_transition.difficulty_review = None;
         self.pitch_pressure = 0;

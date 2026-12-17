@@ -396,7 +396,9 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     }
     // 难度选择页置顶：该页盖在联赛主页上，不先判会被 LeaguePage 抢走。
     // 准：弹窗遮挡时不误判为难度页；支持 Tiny OCR 漏掉「选择」只读出「赛事等级」且命中 ≥2 个难度项时兜底。
-    if !obs.probes.dialog_panel_on_black
+    if !obs.probes.dialog_panel_on_black && !obs.probes.unlabelled_popup_button
+        && !obs.mostly_black && !obs.evidence_stale
+        && !obs.contains_joined("付款确认") && !crate::match_brain::is_key_match_dialog(obs)
         && (obs
             .words
             .iter()
@@ -620,6 +622,16 @@ mod tests {
             detects,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn difficulty_title_cannot_override_payment_or_obscured_focus() {
+        let mut o = obs(vec![w("选择赛事等级", 0.1, 0.08)], vec![]);
+        assert_eq!(classify_menu(&o), MenuScreen::DifficultyPage);
+        o.probes.unlabelled_popup_button = true;
+        assert_ne!(classify_menu(&o), MenuScreen::DifficultyPage);
+        let pay = obs(vec![w("选择赛事等级", 0.1, 0.08), w("付款确认", 0.4, 0.45)], vec![]);
+        assert_eq!(classify_menu(&pay), MenuScreen::PaymentConfirm);
     }
 
     #[test]

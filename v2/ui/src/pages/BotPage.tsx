@@ -1,3 +1,4 @@
+import "./botWorkspace.css";
 import { botRailStats } from "../botRailStats";
 import type { RailStat } from "../botRailStats";
 import { recoveryText, taskPresentation } from "../eta";
@@ -5,6 +6,7 @@ import { resolveRecentIssue } from "../recentIssue";
 import { createUnreadLogTracker } from "../unreadLogs";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  queueResumeCount,
   botPause,
   botResume,
   botStart,
@@ -70,14 +72,7 @@ import {
   hotkeySpecDisplay,
 } from "../components/ModuleForms";
 
-/**
- * 挂机页（原版 v1.2.0 三栏版式 1:1）：左栏游戏模块 / 中栏模块内容 /
- * 右栏全部·画面·统计·日志。模块清单来自后端 list_modules；后端未接入
- * 时显示约定清单（与 C# BotModuleCatalog.Registry 的 5 个场景一致），
- * 并明确标注未接入，启动等操作会如实报错——不编造运行状态。
- * 顶部赛前快捷设置（D1）+ 选中模块配置表单（D2–D5）+ 手动停止（D8）
- * + 开始前确认（D9）+ 热键徽标（D11，Ctrl+T 直接写在按钮上）。
- */
+// Module labels remain available while the host is connecting.
 const FALLBACK_MODULES: BotModule[] = [
   {
     id: "intl",
@@ -139,23 +134,23 @@ const MODULE_META: Record<
 > = {
   intl: {
     title: "我的联赛",
-    desc: "自动核对难度、按需购买加成道具，全程打完「我的联赛」并支持满级换人",
+    desc: "按设定难度进行比赛。可在高级设置中选择赛前加成和满级换人。",
   },
   intlweekly: {
     title: "每周活动",
-    desc: "自动刷完各类每周活动，拿满主要奖励后继续下一项活动",
+    desc: "核对主要奖励和下一档积分奖励，完成后切换到下一个活动。",
   },
   intlladder: {
     title: "AI排位",
-    desc: "自动进行「eFootball™联赛·对阵 AI」循环冲分，达到目标组别自动停止",
+    desc: "对阵 AI，达到场次、组别或评分目标后停止。",
   },
   intlstudbuy: {
     title: "种马球员培训（购买）",
-    desc: "批量签下 0GP 种马（按价格升序取前两张，第 1 张留给门将）",
+    desc: "按价格从低到高选择前两张 0 GP 球员卡，第一张用于门将。",
   },
   intlstudtrain: {
     title: "种马球员培训（培训）",
-    desc: "筛选待培训球员并自动消耗随机技巧训练道具",
+    desc: "筛选符合条件的球员。开始后会消耗随机技巧训练道具。",
   },
 };
 
@@ -214,17 +209,17 @@ const BotStatsGrid = memo(function BotStatsGrid({
 }) {
   if (cells.length === 0) return null;
   return (
-    <div className="grid grid-cols-2 gap-1.5" aria-label="本次挂机统计">
+    <div className="run-metrics grid grid-cols-2 gap-2" aria-label="本次挂机统计">
       {cells.map((c) => (
         <div
           key={c.label}
-          className="surface-stat flex h-9 min-w-0 items-center justify-between gap-2 rounded-lg px-2.5"
+          className="surface-stat flex min-w-0 flex-col gap-1 rounded-xl px-3 py-2.5"
           style={{ gridColumn: c.slot % 2 + 1, gridRow: Math.floor(c.slot / 2) + 1 }}
         >
-          <span className="text-mut min-w-0 truncate text-[11.5px]" title={c.label}>
+          <span className="text-sec min-w-0 truncate text-xs" title={c.label}>
             {c.label}
           </span>
-          <span className="shrink-0 text-[14px] font-semibold tabular-nums">
+          <span className="shrink-0 text-lg font-semibold tabular-nums">
             {c.startedAt ? <SessionElapsed startedAt={c.startedAt} /> : c.value}
           </span>
         </div>
@@ -660,6 +655,15 @@ export default function BotPage({
   // 概览展示预览、场次和最近异常。
   const [railTab, setRailTab] = useState<"overview" | "preview" | "stats" | "log">("overview");
   const [issueExpanded, setIssueExpanded] = useState(false);
+  // Match the single-column breakpoint in index.css. Mount only one preview.
+  const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 800px)").matches);
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 800px)");
+    const sync = () => setCompact(query.matches);
+    query.addEventListener("change", sync);
+    sync();
+    return () => query.removeEventListener("change", sync);
+  }, []);
   const [previewOn, setPreviewOn] = useState(false);
   const [previewMsg, setPreviewMsg] = useState<string | null>(null);
   // 状态来自共享 BotStatusProvider（全应用唯一的 1s 轮询），本页
@@ -952,6 +956,17 @@ export default function BotPage({
   // T1：开始前草稿 dirty（草稿 ≠ 最近一次落盘快照），先自动 set_config
   // 再 bot_start——否则后台读的是落盘旧配置，刚拨的开关（如“只打关键比赛”）
   // 会被静默丢掉；保存失败则不启动（saveConfigNow 已显示错误并重读磁盘）。
+  const resumeQueue = useRef(false);
+  const [resumeCount, setResumeCount] = useState(0);
+  const queued = Boolean(config?.TaskQueueEnabled || config?.SteamRotationEnabled);
+  useEffect(() => {
+    let current = true;
+    setResumeCount(0);
+    if (queued && !status?.running && !status?.steam_rotation_active) {
+      void queueResumeCount().then(n => { if (current) setResumeCount(n); }).catch(() => {});
+    }
+    return () => { current = false; };
+  }, [queued, status?.running, status?.steam_rotation_active, effectiveModuleId]);
   const doStart = async (skipProxyCheck = false) => {
     if (!selectedModule || busy !== null) return;
     setBusy("start");
@@ -985,10 +1000,11 @@ export default function BotPage({
       }
     }
     markTransition("starting");
-    void run("start", () => botStart(selectedModule.id), "启动");
+    void run("start", () => botStart(selectedModule.id, false, resumeQueue.current), "启动");
   };
 
-  const requestStart = () => {
+  const requestStart = (resume = false) => {
+    resumeQueue.current = resume;
     if (!selectedModule) return;
     if (firstTime) setShowConfirm(true);
     else void doStart();
@@ -1030,7 +1046,7 @@ export default function BotPage({
     }
   };
 
-  // D8：发现问题手动停止——确认后采集停止前的缓存状态。
+  // D8：停止并反馈——确认后采集停止前的缓存状态。
   const onManualStop = async (note: string) => {
     setShowManualStop(false);
     setBusy("manual-stop");
@@ -1061,6 +1077,7 @@ export default function BotPage({
   });
   const railWidthRef = useRef(railWidth);
   const [railCollapsed, setRailCollapsed] = useState(false);
+  const topPreview = compact && !railCollapsed && railTab === "overview";
   // 配置到手且本地没有记忆时，用配置里的宽度（换机器/清缓存后还原）。
   useEffect(() => {
     if (!config) return;
@@ -1158,9 +1175,9 @@ export default function BotPage({
           />
         ) : (
           <div
-            className="flex h-[176px] w-full flex-col items-center justify-center gap-2 rounded-xl"
+            className="run-preview-empty flex w-full items-center justify-center gap-2 rounded-xl"
             style={{
-              background: "#000",
+              background: "var(--surface-subtle)",
               border: "1px solid var(--border)",
             }}
           >
@@ -1168,7 +1185,7 @@ export default function BotPage({
               <ModuleIcon icon="monitor" size={30} />
             </span>
             <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
-              预览未开启
+              开启预览后可查看游戏画面
             </span>
           </div>
         )}
@@ -1180,6 +1197,11 @@ export default function BotPage({
   const statCells = botRailStats(status);
   const recovery = running && !paused && !pausePending && !status?.stop_pending && !transition &&
     status?.session_phase === "running" && !statusError ? recoveryText(status.task_status) : null;
+  const task = running && status?.task_status && !status.active_scenario?.startsWith("intlstud")
+    ? taskPresentation(status.task_status, paused) : null;
+  const stateLabel = statusError ? "连接异常" : status?.stop_pending ? "停止中" :
+    pausePending ? "切换中" : paused ? "已暂停" : recovery ? "恢复中" :
+    running ? "运行中" : status?.steam_rotation_active ? "队列切换中" : busy === "start" ? "启动中" : "待机";
   const statsBlock = (() => {
     if (!status) return <Muted>{error ?? statusError ?? "读取中…"}</Muted>;
     if (statCells.length === 0 && !status.stop_reason && !status.last_error && status.matches_done === 0) {
@@ -1238,7 +1260,7 @@ export default function BotPage({
     <div className="bot-layout">
         {/* 左栏：赛前快捷设置与四个功能模块 */}
         <SideList
-          title="游戏模块"
+          title="选择任务"
           responsive
           active={selected}
           onSelect={(id) => pickModule(id as LeftId)}
@@ -1260,11 +1282,12 @@ export default function BotPage({
         />
         {/* 中栏：模块内容（独立纵向滚动） */}
         <div className="bot-content">
+          {topPreview && <Card className="p-3">{previewBlock}</Card>}
           {selected === "prematch" ? (
             <div className="flex min-w-0 flex-col gap-3">
               <Card>
                 <SectionTitle>赛前快捷设置</SectionTitle>
-                <Muted>挂机前快速启动游戏或打开官方 Settings 工具，调好 720p 窗口化与键位</Muted>
+                <Muted>启动游戏，或打开官方设置工具调整窗口分辨率和按键。</Muted>
                 <div className="mt-3">
                   <PreMatch />
                 </div>
@@ -1277,17 +1300,25 @@ export default function BotPage({
             </div>
           ) : meta && selectedModule ? (
             <>
-              <Card>
-                <h2 className="text-lg font-bold">{meta.title}</h2>
+              <Card className="run-console">
+                <div className="run-heading">
+                  <span className="run-symbol"><ModuleIcon icon={LEFT_ITEMS.find(it => it.id === selected)?.icon ?? "monitor"} size={25} /></span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-xl font-bold">{meta.title}</h2>
+                      <span className="run-state text-xs" data-tone={statusError || recovery || paused ? "warn" : running ? "live" : "idle"}>{stateLabel}</span>
+                    </div>
                 <p
                   className="mt-1 text-sm"
                   style={{ color: "var(--text-secondary)" }}
                 >
                   {meta.desc}
                 </p>
+                  </div>
+                </div>
                 <RunStepIndicator
                   active={running && !paused && !pausePending && !status?.stop_pending && !recovery && !statusError}
-                  label={recovery ?? describeRunStep(status, modules.find((m) => m.id === status?.active_scenario)?.display_name, transition)}
+                  label={statusError ?? recovery ?? describeRunStep(status, modules.find((m) => m.id === status?.active_scenario)?.display_name, transition)}
                   meta={
                     running &&
                     !paused &&
@@ -1298,13 +1329,28 @@ export default function BotPage({
                       : null
                   }
                 />
-                <div className="mt-3 flex flex-wrap items-center gap-2">
-                  {!running ? (
+                {task && (
+                  <div className="run-progress text-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <strong>{status?.active_scenario !== selectedModule.id ? modules.find(m => m.id === status?.active_scenario)?.display_name : "本次进度"}</strong>
+                      <span className="tabular-nums">{[task.counts, task.key].filter(Boolean).join(" · ")}</span>
+                    </div>
+                    {task.percent != null && <progress aria-label="已完成场次" max={100} value={task.percent} />}
+                  </div>
+                )}
+                {!running && queued && resumeCount > 0 && (
+                  <div className="run-resume text-sm">
+                    <span>上次队列已完成 {resumeCount} 项。继续时会核对账号和设置，未完成的任务从头开始。</span>
+                    <GhostButton disabled={busy !== null || !!status?.steam_rotation_active} onClick={() => requestStart(true)}>继续队列</GhostButton>
+                  </div>
+                )}
+                <div className="run-actions flex flex-wrap items-center gap-2">
+                  {!running && !status?.steam_rotation_active ? (
                     <AccentButton
                       disabled={busy !== null || !selectedModule || status?.stop_pending}
-                      onClick={requestStart}
+                      onClick={() => requestStart()}
                     >
-                      {status?.stop_pending ? "停止中…" : busy === "start" ? "启动中…" : config?.SteamRotationEnabled ? "开始挂机 · 自动换号" : "开始"}
+                      {status?.stop_pending ? "停止中…" : busy === "start" ? "启动中…" : queued && resumeCount > 0 ? "重新开始队列" : config?.SteamRotationEnabled ? "开始自动换号" : queued ? "开始任务队列" : "开始挂机"}
                     </AccentButton>
                   ) : (
                     <AccentButton
@@ -1317,7 +1363,7 @@ export default function BotPage({
                       {busy === "stop" ? "停止中…" : "停止"}
                     </AccentButton>
                   )}
-                  {paused ? (
+                  {running && (paused ? (
                     <GhostButton
                       disabled={busy !== null || pausePending}
                       onClick={() => void run("resume", botResume, "继续")}
@@ -1331,8 +1377,8 @@ export default function BotPage({
                     >
                       {busy === "pause" || pausePending ? "暂停中…" : pauseKey ? `暂停（${pauseKey}）` : "暂停"}
                     </GhostButton>
-                  )}
-                  <button
+                  ))}
+                  {running && <button
                     type="button"
                     onClick={() => setShowManualStop(true)}
                     disabled={busy !== null || !running}
@@ -1343,9 +1389,9 @@ export default function BotPage({
                       border: "1px solid var(--danger)",
                     }}
                   >
-                    {busy === "manual-stop" ? "处理中…" : "发现问题手动停止"}
-                  </button>
-                  <span className="flex items-center gap-2 text-sm">
+                    {busy === "manual-stop" ? "处理中…" : "停止并反馈"}
+                  </button>}
+                  <span className="run-mute flex items-center gap-2 text-sm">
                     <Toggle
                       label="挂机时静音游戏"
                       checked={config?.Audio?.MuteGame ?? true}
@@ -1436,14 +1482,20 @@ export default function BotPage({
                 </div>
               ) : null}
 
-              <Card>
+              <Card className="run-form">
+                <div className="run-form-head flex flex-wrap items-center justify-between gap-2">
                 <SectionTitle>
                   {selected === "stud"
                     ? studTab === "buy"
                       ? "买入设置"
                       : "培训设置"
-                    : "运行设置"}
+                    : "任务设置"}
                 </SectionTitle>
+                <GhostButton small onClick={() => void saveConfig()} disabled={configSaving || !config}>
+                  {configSaving ? "保存中…" : "保存设置"}
+                </GhostButton>
+                </div>
+                {configMsg && <p role="status" className="mt-2 text-sm text-sec">{configMsg}</p>}
                 {configError ? (
                   <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
                     配置读取失败：{configError}
@@ -1463,22 +1515,6 @@ export default function BotPage({
                 )}
               </Card>
 
-              <div className="flex flex-wrap items-center gap-3">
-                <AccentButton
-                  onClick={() => void saveConfig()}
-                  disabled={configSaving || !config}
-                >
-                  {configSaving ? "保存中…" : "保存模块设置"}
-                </AccentButton>
-                {configMsg ? (
-                  <span
-                    className="text-sm"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    {configMsg}
-                  </span>
-                ) : null}
-              </div>
             </>
           ) : (
             <Card>
@@ -1557,10 +1593,10 @@ export default function BotPage({
             </button>
             </div>
             <div className={`bot-rail-body ${railTab === "log" ? "bot-rail-log" : ""}`}>
-              {(railTab === "overview" || railTab === "preview") && previewBlock}
+              {!topPreview && (railTab === "overview" || railTab === "preview") && previewBlock}
+              {railTab === "overview" && <BotStatsGrid cells={statCells} />}
               {railTab === "overview" && (
                 <>
-                  <BotStatsGrid cells={statCells} />
                   <section className="bot-issue">
                     {(() => {
                       const recentIssue = resolveRecentIssue({
@@ -1574,7 +1610,7 @@ export default function BotPage({
                       return (
                         <>
                           <div className="flex items-center justify-between gap-2">
-                            <h3 className="text-sm font-semibold">最近异常</h3>
+                            <h3 className="text-sm font-semibold">{recentIssue.hasIssue ? "最近异常" : "运行检查"}</h3>
                             <span className="flex items-center gap-2">
                               {recentIssue.isLong && (
                                 <button
@@ -1675,7 +1711,7 @@ export default function BotPage({
       ) : null}
       {showManualStop ? (
         <TextInputModal
-          title="发现问题，手动停止"
+          title="停止挂机并生成反馈包"
           intro="确认时记录当前状态并停止挂机，反馈包只保存在本机。请写下卡住的步骤和预期结果。"
           extra={
             <label className="mt-2 flex items-start gap-2 text-sm">

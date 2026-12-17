@@ -73,6 +73,11 @@ impl FocusReview {
         (from != target).then_some(target)
     }
 
+    pub(super) fn poll_ms(&self, now: Instant) -> u64 {
+        self.settle.as_ref().filter(|(until, _)| *until > now)
+            .map_or(120, |(until, _)| until.duration_since(now).as_micros().div_ceil(1000).clamp(1, 120) as u64)
+    }
+
     pub(super) fn needs_refresh(&self) -> bool { self.waited }
 
     pub(super) fn defer(&mut self, title: String, until: Instant) {

@@ -2554,6 +2554,7 @@ impl Scenario for WeeklyScenario {
         true
     }
 
+    fn discard_frame_review(&mut self) { self.reward = Default::default(); }
     fn needs_frame_review(&self) -> bool { self.reward.pending() }
 
     fn review_frame(&mut self, obs: &Observation, fresh: bool,

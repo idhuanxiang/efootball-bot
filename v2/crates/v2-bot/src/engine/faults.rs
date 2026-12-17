@@ -6,6 +6,8 @@ pub(super) struct StepFaults {
     pub(super) count: u32,
     inference: u32,
     reload_pending: bool,
+    reload_failed: bool,
+    pub(super) reloads: u32,
 }
 
 impl BotEngine {
@@ -14,7 +16,7 @@ impl BotEngine {
         faults.count = faults.count.saturating_add(1);
         if matches!(error, EngineError::Inference(_)) {
             faults.inference = faults.inference.saturating_add(1);
-            if faults.inference == 3 {
+            if faults.inference == 3 || (faults.inference == 6 && faults.reload_failed && faults.reloads == 1) {
                 faults.reload_pending = true;
             }
         }
@@ -35,10 +37,18 @@ impl BotEngine {
     /// Call from the host outside the actual model construction. Only a fresh
     /// successful observation clears the failure budget, even after a reload.
     pub fn take_vision_reload_request(&mut self) -> bool {
-        !self.stopped
-            && !self.paused
-            && !self.step_interrupted()
-            && std::mem::take(&mut self.step_faults.reload_pending)
+        let take = !self.stopped && !self.paused && !self.step_interrupted()
+            && std::mem::take(&mut self.step_faults.reload_pending);
+        if take {
+            self.step_faults.reloads += 1;
+            self.step_faults.reload_failed = false;
+        }
+        take
+    }
+
+    /// Construction failure permits one later retry, never a reset of the stop budget.
+    pub fn vision_reload_failed(&mut self) {
+        self.step_faults.reload_failed = self.step_faults.reloads == 1;
     }
 
     pub(super) fn observed_live_frame(&mut self, fresh_ocr: bool, mostly_black: bool) {
@@ -52,6 +62,18 @@ impl BotEngine {
 mod tests {
     use super::*;
     use v2_core::config::AppConfig;
+    #[test]
+    fn failed_reload_gets_one_more_attempt_without_resetting_the_stop_deadline() {
+        let mut e = BotEngine::new(AppConfig::default());
+        for n in 1..=10 {
+            e.step_failure(&EngineError::Inference("simulated".into()));
+            let requested = e.take_vision_reload_request();
+            assert_eq!(requested, matches!(n, 3 | 6));
+            if requested { e.vision_reload_failed(); }
+            assert_eq!(e.is_stopped(), n == 10);
+        }
+    }
+
     #[test]
     fn timeouts_and_black_frames_do_not_renew_the_retry_budget() {
         let mut e = BotEngine::new(AppConfig::default());
