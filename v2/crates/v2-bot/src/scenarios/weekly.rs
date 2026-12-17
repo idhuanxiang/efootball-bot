@@ -465,7 +465,7 @@ fn is_reward_track(obs: &Observation) -> bool {
 
 /// Full-screen notices can place their only confirm button in the footer.
 /// The title is layout evidence, not a keyword; the actual button supplies the action.
-fn verified_footer_notice(obs: &Observation) -> bool {
+pub(crate) fn verified_footer_notice(obs: &Observation) -> bool {
     if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
         || obs.probes.pitch_like || obs.probes.unlabelled_popup_button
         || obs.probes.weekly_footer_unlabelled_button

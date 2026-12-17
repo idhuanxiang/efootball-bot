@@ -21,6 +21,30 @@
 
 use crate::{BotAction, Observation};
 
+pub(crate) fn verified_activity_center_reward(obs: &Observation) -> bool {
+    if !crate::scenarios::weekly::verified_footer_notice(obs)
+        || !matches!(obs.popup_buttons.as_slice(), [ok] if ok.is_confirm && ok.label == "ok")
+        || obs.contains_joined("取消")
+    {
+        return false;
+    }
+    let centered = |w: &crate::Word, lo: f32, hi: f32| {
+        (0.34..=0.66).contains(&(w.x + w.w * 0.5))
+            && (lo..=hi).contains(&(w.y + w.h * 0.5))
+    };
+    crate::perception::find_local_label(&obs.words, "活动中心奖励", |w| centered(w, 0.20, 0.33)).is_some()
+        && obs.words.iter().any(|w| centered(w, 0.31, 0.44)
+            && crate::ocr_norm::normalize_text(&w.text).contains("已发送至收件箱"))
+}
+
+/// Reuse the exact v3.2.0 weekly track classifier; only action routing is shared.
+pub(crate) fn verified_campaign_progress(obs: &Observation) -> bool {
+    obs.contains_joined("奖励")
+        && obs.contains_joined("下一步")
+        && crate::scenarios::weekly::classify_weekly(obs)
+            == crate::scenarios::weekly::WkScreen::RewardTrack
+}
+
 /// 赛后活动任务页界面类型（`PmScreen`，None = 非该模块界面）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PmScreen {
