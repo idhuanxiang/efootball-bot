@@ -1,0 +1,208 @@
+name: Validate Tauri 2.13.1 without publishing
+on:
+  push:
+    branches: [verify-tauri-2.13.1]
+    paths: [.github/workflows/verify-tauri-2.13.1.yml]
+permissions:
+  contents: read
+jobs:
+  test:
+    # Separate Windows runner; the isolated timing gate remains sequential here.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 6d2ed5a02fb6267e7b59eeccc86440e0f75afe24
+
+
+      - name: Verify locked Tauri version
+        shell: pwsh
+        run: |
+          $lock = Get-Content v2/Cargo.lock -Raw
+          if ($lock -cnotmatch 'name = "tauri"\r?\nversion = "2\.13\.1"') { throw 'Unexpected Tauri version' }
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: v2/ui/package-lock.json
+
+      - name: Install frontend deps
+        run: npm ci
+        working-directory: v2/ui
+
+      - name: Type-check and build frontend
+        run: npm run build
+        working-directory: v2/ui
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+          key: release-test
+
+      - name: Test weekly and league difficulty against real screenshots
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test weekly_ocr --test league_difficulty
+
+      - name: Verify Tiny and Small OCR against full-frame references
+        timeout-minutes: 12
+        shell: pwsh
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: |
+          cargo build --locked --manifest-path v2/Cargo.toml -p v2-vision --example ocr_regression
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($tier in 'tiny', 'small') {
+            & ./v2/target/debug/examples/ocr_regression.exe $tier 3 incremental
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+      - name: Test in-process Rust OCR
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-vision --lib
+
+      - name: Offline match action replay gate
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: ./tools/run_v2_replay_gate.ps1
+
+      # Use the same isolated 50 ms performance gate as regular CI.
+      - name: Check capture probe timing in isolation
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib probes::tests::probe_cost_stays_within_heartbeat_budget -- --exact --test-threads=1
+
+      - name: Run v2 test gate
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: |
+          cargo test --locked --manifest-path v2/Cargo.toml -p v2-core -p v2-input -p v2-net --lib --tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib -- --skip single_ocr_failure_still_reuses_last_words_once --skip detect_is_throttled_and_cache_reused_between_detect_ticks --skip ocr_failures_reuse_stale_words_only_up_to_cap_then_error --skip release_replay_ --skip probe_cost_stays_within_heartbeat_budget
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test match_brain --test popup_engine --test scenario_integration --test side_channels -- --skip load_vision_with_corrupt_model_reports_vision_missing
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --test-threads=2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot -- --skip cleanup_expired_only_deletes_old_files --skip cleanup_removes_old_and_excess_files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  build:
+    # Never replace the original byte snapshot when re-running an existing run.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 6d2ed5a02fb6267e7b59eeccc86440e0f75afe24
+
+
+      - name: Verify locked Tauri version
+        shell: pwsh
+        run: |
+          $lock = Get-Content v2/Cargo.lock -Raw
+          if ($lock -cnotmatch 'name = "tauri"\r?\nversion = "2\.13\.1"') { throw 'Unexpected Tauri version' }
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: v2/ui/package-lock.json
+
+      - name: Install frontend deps
+        run: npm ci
+        working-directory: v2/ui
+
+      - name: Type-check and build frontend
+        run: npm run build
+        working-directory: v2/ui
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+
+      - name: Setup MinGW for the V2 proxy DLL
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Build and verify the bundled V2 proxy DLLs
+        shell: msys2 {0}
+        working-directory: tools/xinput-proxy
+        run: |
+          set -e
+          gcc -shared -O2 -Wall -o xinput1_3.dll xinput1_3.c xinput1_3.def -lkernel32 -luser32 -static-libgcc
+          gcc -shared -O2 -Wall -o xinput1_4.dll xinput1_3.c xinput1_4.def -lkernel32 -luser32 -static-libgcc
+          gcc -O2 -Wall -static-libgcc -o pad-proxy-ci-selftest.exe tests/selftest.c -lkernel32 -luser32
+
+      - name: Verify DLL exports
+        shell: pwsh
+        working-directory: tools/xinput-proxy
+        run: |
+          ./verify-dll.ps1 -Path ./xinput1_3.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./verify-dll.ps1 -Path ./xinput1_4.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test DLL telemetry in an isolated harness
+        shell: pwsh
+        working-directory: tools/xinput-proxy
+        run: ./tests/run-selftest.ps1 -HarnessExe ./pad-proxy-ci-selftest.exe
+
+      - name: Build locked Windows release executable
+        env:
+          EFOOTBALL_APP_VERSION: 3.2.5
+        run: cargo build --locked --manifest-path v2/Cargo.toml --release -p efootball-bot --features embed-resources
+
+      - name: Windows WebView startup and window smoke test
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not [Environment]::UserInteractive) {
+            Write-Host '::warning::Hosted Windows session has no interactive desktop; GUI smoke not run.'
+            exit 0
+          }
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'ef-tauri-local'
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP 'ef-tauri-roaming'
+          New-Item -ItemType Directory -Force -Path $env:LOCALAPPDATA,$env:APPDATA | Out-Null
+          $proc = Start-Process -FilePath (Resolve-Path 'v2/target/release/efootball-bot.exe').Path -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(85)
+            $ready = $false
+            while ((Get-Date) -lt $deadline) {
+              Start-Sleep -Seconds 1
+              $proc.Refresh()
+              if ($proc.HasExited) { throw "Release executable exited before UI ready: $($proc.ExitCode)" }
+              $logs = @(Get-ChildItem $env:LOCALAPPDATA,$env:APPDATA -Recurse -Filter 'bot-*.yml' -ErrorAction SilentlyContinue)
+              $lines = ($logs | ForEach-Object { Get-Content -LiteralPath $_.FullName -ErrorAction SilentlyContinue }) -join "`n"
+              if ($proc.MainWindowHandle -ne 0 -and $lines -match '启动阶段：[^\r\n]*(前端加载完成|页面加载完成|页面加载结束)') {
+                $ready = $true
+                break
+              }
+            }
+            if (-not $ready) {
+              $lines -split "`n" | Select-String '启动阶段' | ForEach-Object { Write-Host $_.Line }
+              throw 'Main WebView did not report a completed load before the deadline'
+            }
+            Write-Host 'Actual app main window found and WebView finished loading.'
+            if (-not $proc.CloseMainWindow()) { throw 'Unable to close test app through its main window' }
+            if (-not $proc.WaitForExit(20000)) { throw 'Test app did not exit normally after closing the window' }
+            if ($proc.ExitCode -ne 0) { throw "Test app exit code: $($proc.ExitCode)" }
+            Write-Host 'Actual app exited normally after main-window close.'
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          }
