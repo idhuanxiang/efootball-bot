@@ -776,6 +776,8 @@ pub struct BotEngine {
     last_full_ocr_cost: Option<Duration>,
     last_roi_ocr_cost: Option<Duration>,
     foreground_notice_confirm_this_tick: bool,
+    last_decision_reason: Option<crate::scenario::DecisionReason>,
+    last_feedback_submitted: bool,
     timing_frame: Option<FrameTiming>,
     last_yolo_cost: Option<Duration>,
     /// PerfTrace 日志宿（任务 7）：宿主接线后，分段耗时经宿主日志通道
@@ -917,6 +919,8 @@ impl BotEngine {
             last_full_ocr_cost: None,
             last_roi_ocr_cost: None,
             foreground_notice_confirm_this_tick: false,
+            last_decision_reason: None,
+            last_feedback_submitted: false,
             timing_frame: None,
             last_yolo_cost: None,
             perf_trace_sink: None,
@@ -1721,6 +1725,8 @@ impl BotEngine {
             &obs, fresh_ocr, fresh_yolo, self.cfg.yolo.enabled && vision.yolo.is_some(),
         );
         self.observation_sequence = self.observation_sequence.saturating_add(1);
+        let mut feedback_observation = None;
+        let mut feedback_progress = false;
         if let Some(mut event) = self.page_transition.observation.take() {
             if obs.evidence_stale || obs.mostly_black {
                 event.ignored_frames = event.ignored_frames.saturating_add(1);
@@ -1748,6 +1754,20 @@ impl BotEngine {
                     follow_up.unchanged_at_ms = Some(captured_at_ms);
                     self.page_transition.observation = Some(follow_up);
                 }
+                let result = if event.from != observed_page.describe() {
+                    if matches!(observed_page, PageKind::Unknown | PageKind::Black) {
+                        "unclassified_page"
+                    } else {
+                        feedback_progress = true;
+                        "page_changed"
+                    }
+                } else if let (Some(before), Some(after)) = (event.focus_before, event.focus_after) {
+                    if before != after {
+                        feedback_progress = true;
+                        "focus_changed"
+                    } else { "no_change_seen" }
+                } else { "focus_unknown" };
+                feedback_observation = Some((event.frame, result));
                 self.navigation_events.push(event);
             }
         }
@@ -1827,7 +1847,9 @@ impl BotEngine {
             let words = result?;
             Some(Self::enrich_fragment_ocr(base, frame, words))
         };
+        self.last_decision_reason = None;
         let action = self.reviewed_decision(&frame_page, fresh_ocr, &mut reread);
+        let requested_input = !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap);
         if let Some(cost) = fragment_cost { self.add_roi_ocr_cost(cost); }
         if let Some(perf) = &self.session_performance {
             perf.evaluated(self.last_ocr_cost, self.last_yolo_cost);
@@ -1868,7 +1890,7 @@ impl BotEngine {
         let (action, submit_cost) =
             self.execute_on_observation(action, &obs, evidence, captured_at_ms, captured.source, pad);
         let execute_cost = t_exec.elapsed();
-        captured.source.annotate_preview(&|| {
+        let decision_json = || {
             // Restrict OCR evidence to known game controls. Never dump names or free text.
             let markers = ["前往比赛", "比赛历史", "活动设置", "主要奖励", "进入", "详情",
                 "使用物品", "取消", "经验值", "4x", "4×", "积分不足", "下一步", "确认", "返回"];
@@ -1879,6 +1901,13 @@ impl BotEngine {
             serde_json::json!({
                 "frame": self.observation_sequence, "captured_at_ms": captured_at_ms,
                 "page": self.last_page.describe(), "action": format!("{action:?}"),
+                "scenario": self.active_scenario_id(),
+                "decision_reason": self.last_decision_reason,
+                "input_submission": if self.last_feedback_submitted { "submitted_to_pad" }
+                    else if requested_input { "not_submitted" } else { "not_requested" },
+                "observation": feedback_observation.map(|(prior, result)| serde_json::json!({
+                    "prior_decision_frame": prior, "result": result
+                })),
                 "focus": navigation_focus(self.last_page, &obs), "evidence": evidence,
                 "ocr_tier": model, "ocr_words": obs.words.len(), "menu_labels": labels,
                 "menu_repairs": self.menu_repairs,
@@ -1888,7 +1917,17 @@ impl BotEngine {
                 "yolo_ms": self.last_yolo_cost.map(|t| t.as_millis()),
                 "detections": obs.detects.len(), "stale": obs.evidence_stale,
             }).to_string()
-        });
+        };
+        let cached_decision = std::cell::OnceCell::<String>::new();
+        let build = || cached_decision.get_or_init(decision_json).clone();
+        captured.source.annotate_preview(&build);
+        captured.source.retain_feedback(frame, v2_vision::FeedbackFrameHint {
+            frame: self.observation_sequence,
+            input_submitted: self.last_feedback_submitted,
+            observed_input: feedback_observation.map(|(prior, _)| prior),
+            visible_progress: feedback_progress,
+            black: obs.mostly_black,
+        }, &build);
         let exec_ms = execute_cost.as_millis();
         if self.perf_trace_sink.is_some() {
             self.step_metrics.record(captured.source.backend_name(), model, self.last_page, [

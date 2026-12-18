@@ -245,7 +245,21 @@ pub enum FrameCaptureSource {
 
 /// 捕获后端统一接口：DXGI（整屏/窗口裁剪）与 WGC（窗口级）都实现它。
 /// Windows-only：Linux 上没有实现，见 [`open_capturer`]。
+/// Metadata only: the host may keep the exact input capture for a feedback package.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FeedbackFrameHint {
+    pub frame: u64,
+    pub input_submitted: bool,
+    pub observed_input: Option<u64>,
+    pub visible_progress: bool,
+    pub black: bool,
+}
+
 pub trait Capturer {
+    /// May retain a bounded, in-memory thumbnail of this exact capture.
+    fn retain_feedback(
+        &self, _frame: &Frame, _hint: FeedbackFrameHint, _build: &dyn Fn() -> String,
+    ) {}
     /// Optional metadata for the preview saved by this very capture call.
     /// The default never evaluates the builder or allocates a trace.
     fn annotate_preview(&self, _build: &dyn Fn() -> String) {}

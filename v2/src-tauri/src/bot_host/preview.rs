@@ -7,11 +7,9 @@ impl BotHost {
     }
 
     pub(crate) fn feedback_frames(&self) -> (
-        Option<Arc<frame_ring::LatestFrame>>, Vec<Arc<frame_ring::LatestFrame>>,
+        Option<Arc<frame_ring::LatestFrame>>, Vec<Arc<frame_ring::LatestFrame>>, Vec<String>,
     ) {
-        self.frame_ring.lock().ok().map(|ring| {
-            (ring.latest.clone(), ring.history())
-        }).unwrap_or_default()
+        self.frame_ring.lock().ok().map(|ring| ring.feedback_frames()).unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -20,7 +18,7 @@ impl BotHost {
         frame: Option<Arc<frame_ring::LatestFrame>>,
     ) -> Self {
         let host = Self::with_data_dir(data_dir);
-        lock(&host.frame_ring).latest = frame;
+        lock(&host.frame_ring).latest = frame.map(|frame| Arc::new(frame.feedback_test_window()));
         host
     }
 

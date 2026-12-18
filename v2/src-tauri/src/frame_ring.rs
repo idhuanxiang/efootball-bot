@@ -53,6 +53,9 @@ pub struct LatestFrame {
     pub height: u32,
     pub black: bool,
     pub at: SystemTime,
+    // Only the worker's game-window WGC source can set this.
+    pub(crate) feedback_window_only: bool,
+    pub(crate) feedback_role: Option<&'static str>,
 }
 
 #[derive(Debug)]
@@ -70,6 +73,8 @@ impl LatestFrame {
             height,
             black,
             at,
+            feedback_window_only: false,
+            feedback_role: None,
         }
     }
 
@@ -79,6 +84,15 @@ impl LatestFrame {
             &frame.bgra, frame.w, frame.h, frame.stride, PREVIEW_MAX_WIDTH,
         )?;
         Some(Self::new(rgb, w, h, black, SystemTime::now()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn feedback_test_window(&self) -> Self {
+        Self {
+            pixels: Arc::clone(&self.pixels), decision: self.decision.clone(), width: self.width,
+            height: self.height, black: self.black, at: self.at, feedback_window_only: true,
+            feedback_role: self.feedback_role,
+        }
     }
 
     pub fn png(&self) -> Option<&[u8]> {
@@ -106,6 +120,17 @@ pub struct FrameBuffer {
     pub preview_requested: bool,
     pub performance: Option<Arc<v2_bot::session_perf::SessionPerformance>>,
     pub session_generation: u64,
+    feedback: FeedbackFrames,
+}
+
+#[derive(Default)]
+struct FeedbackFrames {
+    progress: Option<Arc<LatestFrame>>,
+    pending: Option<(u64, Arc<LatestFrame>)>,
+    before: Option<Arc<LatestFrame>>,
+    after: Option<Arc<LatestFrame>>,
+    latest: Option<Arc<LatestFrame>>,
+    decisions: std::collections::VecDeque<String>,
 }
 
 impl FrameBuffer {
@@ -113,6 +138,7 @@ impl FrameBuffer {
         self.session_generation = generation;
         self.performance = Some(Arc::default());
         self.history.clear();
+        self.feedback = Default::default();
         self.latest = None;
         self.history_enabled = history_enabled;
     }
@@ -142,6 +168,59 @@ impl FrameBuffer {
             self.history.push_back(Arc::clone(&frame));
         }
         self.latest = Some(frame);
+    }
+
+    fn feedback_roles(&self, hint: v2_vision::FeedbackFrameHint, sampled: bool) -> [bool; 4] {
+        [
+            hint.visible_progress,
+            hint.input_submitted,
+            hint.observed_input.is_some_and(|sequence| {
+                self.feedback.pending.as_ref().is_some_and(|(frame, _)| *frame == sequence)
+            }),
+            sampled || self.feedback.latest.is_none(),
+        ]
+    }
+
+    fn retain_feedback(&mut self, hint: v2_vision::FeedbackFrameHint, sampled: bool, image: &LatestFrame, decision: &str) {
+        if !image.feedback_window_only || image.black { return; }
+        let [progress, before, after, latest] = self.feedback_roles(hint, sampled);
+        let frame = |role| {
+            let decision_cell = std::sync::OnceLock::new();
+            let _ = decision_cell.set(decision.to_owned());
+            Arc::new(LatestFrame {
+                pixels: Arc::clone(&image.pixels), decision: decision_cell,
+                width: image.width, height: image.height, black: image.black, at: image.at,
+                feedback_window_only: true, feedback_role: Some(role),
+            })
+        };
+        if progress { self.feedback.progress = Some(frame("last_progress")); }
+        // Commit a pair only when the observation refers to our exact earlier
+        // decision. A new submission in this same frame belongs to the next pair.
+        if after {
+            self.feedback.before = self.feedback.pending.take().map(|(_, frame)| frame);
+            self.feedback.after = Some(frame("after_input"));
+        }
+        if before { self.feedback.pending = Some((hint.frame, frame("before_input"))); }
+        if latest { self.feedback.latest = Some(frame("last_decision")); }
+    }
+
+    fn record_feedback_decision(&mut self, text: &str) {
+        if self.feedback.decisions.len() == 24 {
+            self.feedback.decisions.pop_front();
+        }
+        self.feedback.decisions.push_back(text.to_owned());
+    }
+
+    pub(crate) fn feedback_frames(&self) -> (Option<Arc<LatestFrame>>, Vec<Arc<LatestFrame>>, Vec<String>) {
+        let preview = self.latest.as_ref().filter(|f| f.feedback_window_only).cloned();
+        let frames = [
+            self.feedback.progress.as_ref(), self.feedback.before.as_ref(),
+            self.feedback.after.as_ref(), self.feedback.pending.as_ref().map(|(_, f)| f),
+            self.feedback.latest.as_ref(),
+        ];
+        let mut retained = frames.into_iter().flatten().cloned().collect::<Vec<_>>();
+        retained.sort_by_key(|frame| frame.at);
+        (preview, retained, self.feedback.decisions.iter().cloned().collect())
     }
 
     pub fn history(&self) -> Vec<Arc<LatestFrame>> {
@@ -341,6 +420,7 @@ pub struct TappingCapturer {
     stale: Arc<Mutex<StaleTracker>>,
     last_snapshot: Instant,
     pending_preview: std::sync::Weak<LatestFrame>,
+    session_generation: u64,
     polled: bool,
     fresh_frame_black: Option<bool>,
     diagnostic_source: bool,
@@ -380,12 +460,14 @@ impl TappingCapturer {
                 .performance.as_ref().map(|p| Arc::clone(&p.native_readbacks));
             counter.filter(|count| !inner.set_readback_counter(Arc::clone(count)))
         } else { None };
+        let session_generation = ring.lock().unwrap_or_else(|e| e.into_inner()).session_generation;
         Self {
             inner,
             ring,
             stale,
             last_snapshot: Instant::now() - ENCODE_MIN_INTERVAL,
             pending_preview: Default::default(),
+            session_generation,
             polled: false,
             fresh_frame_black: None,
             diagnostic_source,
@@ -459,7 +541,10 @@ impl v2_vision::Capturer for TappingCapturer {
                     downsample_rgb(&f.bgra, f.w, f.h, f.stride, PREVIEW_MAX_WIDTH)
                 {
                     if let Ok(mut ring) = self.ring.lock() {
-                        let frame = Arc::new(LatestFrame::new(rgb, w, h, black, SystemTime::now()));
+                        if ring.session_generation != self.session_generation { return Ok(frame); }
+                        let mut frame = LatestFrame::new(rgb, w, h, black, SystemTime::now());
+                        frame.feedback_window_only = self.inner.backend_name() == "wgc";
+                        let frame = Arc::new(frame);
                         if self.diagnostic_source {
                             ring.record(frame);
                             if let Some(latest) = &ring.latest {
@@ -478,6 +563,39 @@ impl v2_vision::Capturer for TappingCapturer {
     fn annotate_preview(&self, build: &dyn Fn() -> String) {
         if let Some(frame) = self.pending_preview.upgrade() {
             frame.decision.get_or_init(build);
+        }
+    }
+
+    fn retain_feedback(&self, frame: &v2_vision::Frame, hint: v2_vision::FeedbackFrameHint,
+        build: &dyn Fn() -> String,
+    ) {
+        if !self.diagnostic_source { return; }
+        let sampled = self.pending_preview.upgrade();
+        let window_only = self.inner.backend_name() == "wgc";
+        let recent = sampled.is_some();
+        let keep_image = self.ring.lock().ok().and_then(|ring| {
+            (ring.session_generation == self.session_generation).then(|| {
+                window_only && !hint.black
+                    && ring.feedback_roles(hint, recent).into_iter().any(|role| role)
+            })
+        });
+        let Some(keep_image) = keep_image else { return; };
+        if !keep_image && !recent && !hint.input_submitted && hint.observed_input.is_none() { return; }
+        let text = build();
+        // Reuse sampled pixels from this exact capture; otherwise shrink only
+        // critical frames, without any additional capture or PNG encoding.
+        let image = keep_image.then(|| sampled.as_ref().cloned().or_else(|| {
+            let mut image = LatestFrame::from_capture(frame, false)?;
+            image.feedback_window_only = true;
+            Some(Arc::new(image))
+        })).flatten();
+        if let Ok(mut ring) = self.ring.lock() {
+            if ring.session_generation == self.session_generation {
+                ring.record_feedback_decision(&text);
+                if let Some(image) = image {
+                    ring.retain_feedback(hint, recent, &image, &text);
+                }
+            }
         }
     }
 
@@ -515,6 +633,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn feedback_keeps_exact_navigation_pairs_and_newest_evidence_per_session() {
+        use v2_vision::FeedbackFrameHint as H;
+        let mut buffer = FrameBuffer::default();
+        buffer.begin_session(17, false);
+        let time = SystemTime::now();
+        let frame = |value, ms| {
+            let mut image = LatestFrame::new(vec![value; 3], 1, 1, false, time + Duration::from_millis(ms));
+            image.feedback_window_only = true;
+            image
+        };
+        let input = H {frame: 1, input_submitted: true, ..H::default()};
+        buffer.retain_feedback(input, false, &frame(1, 1), "decision-1");
+        buffer.retain_feedback(H {frame: 2, observed_input: Some(99), ..H::default()},
+            false, &frame(2, 2), "unmatched");
+        assert!(buffer.feedback.after.is_none());
+        buffer.retain_feedback(H {
+            frame: 3, input_submitted: true, observed_input: Some(1), visible_progress: true, ..H::default()
+        }, true, &frame(3, 3), "decision-3");
+        buffer.retain_feedback(H {frame: 4, ..H::default()}, true, &frame(4, 4), "decision-4");
+        let (preview, frames, _) = buffer.feedback_frames();
+        assert!(preview.is_none());
+        assert_eq!(frames.len(), 5);
+        assert_eq!(buffer.feedback.before.as_ref().unwrap().decision.get().unwrap(), "decision-1");
+        assert_eq!(buffer.feedback.after.as_ref().unwrap().decision.get().unwrap(), "decision-3");
+        assert_eq!(buffer.feedback.latest.as_ref().unwrap().decision.get().unwrap(), "decision-4");
+        assert_eq!(buffer.feedback.pending.as_ref().unwrap().0, 3);
+        for i in 0..30 { buffer.record_feedback_decision(&i.to_string()); }
+        assert_eq!(buffer.feedback_frames().2.len(), 24);
+        buffer.begin_session(18, true);
+        assert!(buffer.feedback_frames().1.is_empty());
+        assert!(buffer.feedback_frames().2.is_empty());
+    }
+
+    #[test]
+    fn feedback_rejects_unverified_preview_and_non_window_evidence() {
+        let mut buffer = FrameBuffer::default();
+        buffer.begin_session(1, false);
+        let unsafe_preview = Arc::new(LatestFrame::new(vec![5; 3], 1, 1, false, SystemTime::now()));
+        buffer.record(Arc::clone(&unsafe_preview));
+        buffer.retain_feedback(v2_vision::FeedbackFrameHint {
+            frame: 1, input_submitted: true, ..Default::default()
+        }, true, &unsafe_preview, "untrusted");
+        let (preview, frames, _) = buffer.feedback_frames();
+        assert!(preview.is_none());
+        assert!(frames.is_empty());
+        assert!(buffer.latest.is_some()); // the unrelated display preview is unchanged.
+    }
+
+    #[test]
     #[cfg(target_os = "windows")]
     fn decision_metadata_never_follows_a_later_poll_or_session() {
         use v2_vision::{Capturer, Frame};
@@ -537,6 +704,10 @@ mod tests {
         tap.annotate_preview(&|| panic!("not a snapshot"));
         ring.lock().unwrap().begin_session(2, true);
         tap.last_snapshot = Instant::now() - ENCODE_MIN_INTERVAL;
+        tap.next_frame(0).unwrap().unwrap();
+        tap.annotate_preview(&|| panic!("obsolete generation must not annotate"));
+        assert!(ring.lock().unwrap().latest.is_none());
+        let mut tap = TappingCapturer::new(Box::new(Input), Arc::clone(&ring));
         tap.next_frame(0).unwrap().unwrap();
         tap.annotate_preview(&|| "second".into());
         assert_eq!(ring.lock().unwrap().latest.as_ref().unwrap().decision.get().unwrap(), "second");

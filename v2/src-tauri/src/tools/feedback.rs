@@ -74,6 +74,7 @@ pub(super) struct Snapshot {
     status: BotStatus,
     pub preview: Option<Arc<LatestFrame>>,
     history: Vec<Arc<LatestFrame>>,
+    decisions: Vec<String>,
     images: Vec<serde_json::Value>,
     navigation: Vec<NavigationEvent>,
     memory_samples: Vec<(u64, u64)>,
@@ -101,7 +102,7 @@ fn current_visit<T>(
 
 impl Snapshot {
     pub fn capture(host: &BotHost) -> Self {
-        let (preview, history) = host.feedback_frames();
+        let (preview, history, decisions) = host.feedback_frames();
         let cfg = host.load_config();
         let parking_mode = if !cfg.background_parking.enabled {
             "关闭"
@@ -115,7 +116,7 @@ impl Snapshot {
         Self {
             at: Utc::now(),
             status: host.status(),
-            preview, history, images: Vec::new(),
+            preview, history, decisions, images: Vec::new(),
             navigation: host.navigation_history(),
             memory_samples: host.memory_samples(),
             logs: host.logs(500),
@@ -134,25 +135,36 @@ impl Snapshot {
         requested: bool,
     ) -> Result<usize, String> {
         if requested {
-            let mut used = Vec::new();
-            for frame in self.preview.iter().chain(self.history.iter().rev()) {
-                if self.images.len() == 3 { break; }
+            let mut frames: Vec<_> = self.history.iter()
+                .filter(|frame| frame.feedback_role.is_some()).collect();
+            if frames.is_empty() { frames.extend(self.preview.iter()); }
+            frames.sort_by_key(|frame| std::cmp::Reverse(frame.at));
+            let members = ["screenshot.png", "before-1.png", "before-2.png", "before-3.png", "before-4.png"];
+            for frame in frames {
+                let Some(&member) = members.get(self.images.len()) else { break; };
                 let Some(bytes) = frame.png().filter(|b| !b.is_empty()) else { continue; };
-                if used.contains(&bytes) { continue; }
-                used.push(bytes);
-                let member = match self.images.len() {
-                    0 => "screenshot.png",
-                    1 => "before-1.png",
-                    _ => "before-2.png",
-                };
+                let decision = frame.decision.get()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+                let frame_no = decision.as_ref().and_then(|d| d["frame"].as_u64());
+                if let Some(existing) = self.images.iter_mut().find(|image| {
+                    frame_no.is_some() && image["frame"].as_u64() == frame_no
+                }) {
+                    if let (Some(role), Some(roles)) = (frame.feedback_role, existing["roles"].as_array_mut()) {
+                        if !roles.iter().any(|r| r == role) { roles.push(json!(role)); }
+                    }
+                    continue;
+                }
                 let path = dir.join(member);
                 std::fs::write(&path, bytes).map_err(|e| format!("写入反馈截图失败：{e}"))?;
                 let at = DateTime::<Utc>::from(frame.at);
-                let decision = frame.decision.get()
-                    .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+                let capture_ms = decision.as_ref().and_then(|d| d["captured_at_ms"].as_i64());
                 self.images.push(redactor.config(json!({
-                    "member":member, "source":"cached_preview", "preview_frame_at":at.to_rfc3339(),
-                    "capture_time_source":"preview_frame_timestamp", "at_ms":at.timestamp_millis(),
+                    "member":member,
+                    "source":if frame.feedback_role.is_some() { "decision_capture" } else { "cached_preview" },
+                    "role":frame.feedback_role, "roles":frame.feedback_role.into_iter().collect::<Vec<_>>(),
+                    "preview_frame_at":at.to_rfc3339(), "frame":frame_no,
+                    "capture_time_source":if capture_ms.is_some() { "decision_frame_timestamp" } else { "preview_frame_timestamp" },
+                    "at_ms":capture_ms.unwrap_or_else(|| at.timestamp_millis()),
                     "age_ms":self.at.signed_duration_since(at).num_milliseconds(),
                     "width":frame.width, "height":frame.height, "black":frame.black,
                     "sha256":super::sha256_file(&path)?, "decision":decision,
@@ -169,26 +181,85 @@ impl Snapshot {
         let path = dir.join("evidence.json");
         write_text(&path, &serde_json::to_string_pretty(&evidence).map_err(|e| e.to_string())?)?;
         files.push(path);
+        // Text and observable evidence stay available even when images are not requested.
+        if !self.decisions.is_empty() {
+            let trace: Vec<_> = self.decisions.iter().filter_map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).ok()
+            }).map(|decision| redactor.config(decision)).collect();
+            let path = dir.join("decision-trace.json");
+            write_text(&path, &serde_json::to_string_pretty(&trace).map_err(|e| e.to_string())?)?;
+            files.push(path);
+        }
         Ok(self.images.len())
     }
 
-    fn replay_guide(&self) -> String {
-        if self.images.is_empty() {
-            return "本包无截图。可在问题出现时选择「生成带图反馈包」。".into();
+    fn decision_guide(d: &serde_json::Value) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(reason) = d["decision_reason"]["detail"].as_str() {
+            let page = d["decision_reason"]["page"].as_str().unwrap_or("未细分页面");
+            lines.push(format!("决策理由：{page} · {reason}"));
+        } else {
+            lines.push("该帧未记录具体决策理由。".into());
         }
-        let mut lines = vec!["画面顺序（旧到新），screenshot.png 为最近可用图。".to_string()];
+        if let Some(submission) = d["input_submission"].as_str() {
+            let detail = match submission {
+                "submitted_to_pad" => "已提交到手柄输出，不代表游戏收到",
+                "not_submitted" => "决定按键，但未提交",
+                "not_requested" => "没有决定按键",
+                _ => "未知",
+            };
+            lines.push(format!("输入：{detail}"));
+        }
+        if let Some(prior) = d["observation"]["prior_decision_frame"].as_u64() {
+            let detail = match d["observation"]["result"].as_str() {
+                Some("page_changed") => "观察到页面变化",
+                Some("focus_changed") => "观察到焦点变化",
+                Some("no_change_seen") => "未观察到变化",
+                Some("focus_unknown") => "未识别到焦点",
+                Some("unclassified_page") => "后续页面未识别",
+                _ => "未知",
+            };
+            lines.push(format!("按键后观察（关联决策帧 #{prior}）：{detail}"));
+        }
+        lines
+    }
+
+    fn replay_guide(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(last) = self.decisions.last().and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok()) {
+            lines.push(format!("最近保留的决策帧 #{} · {} · {}。详见 decision-trace.json。",
+                last["frame"], last["page"].as_str().unwrap_or("未知页面"), last["action"].as_str().unwrap_or("未知动作")));
+            lines.extend(Self::decision_guide(&last));
+        }
+        if self.images.is_empty() {
+            lines.push("本包无截图。可选择生成带图反馈包；只有 WGC 游戏窗口画面会被附上。".into());
+            return lines.join("\n");
+        }
+        lines.push("画面顺序（旧到新），screenshot.png 为最近保留的图。".into());
+        let role_name = |role| match role {
+            "last_progress" => "最近一次可见推进",
+            "before_input" => "按键前",
+            "after_input" => "按键后观察",
+            "last_decision" => "最近一次决策",
+            _ => "独立预览",
+        };
         for image in self.images.iter().rev() {
             let d = &image["decision"];
-            let state = if image["black"] == true { "黑帧" } else { "预览" };
+            let roles = image["roles"].as_array().into_iter().flatten().filter_map(|v| v.as_str())
+                .map(role_name).collect::<Vec<_>>();
+            let state = if image["black"] == true { "黑帧".into() }
+                else if roles.is_empty() { "独立预览".into() } else { roles.join(" / ") };
             let member = image["member"].as_str().unwrap_or("?");
-            let time = image["preview_frame_at"].as_str().unwrap_or("?");
-            lines.push(format!("{time}  {member}  {state}"));
+            let at = image["at_ms"].as_i64().and_then(DateTime::<Utc>::from_timestamp_millis)
+                .map(|at| at.to_rfc3339()).unwrap_or_else(|| "时间未知".into());
+            lines.push(format!("{at}  {member}  {state}"));
             if d.is_object() {
                 lines.push(format!("帧 #{} · {} · 动作 {} · 焦点 {} · {} · OCR 词数 {} · Small 局部复核 {} 次（非空 {} 次） · 菜单词 {}",
                     d["frame"], d["page"].as_str().unwrap_or("?"), d["action"].as_str().unwrap_or("?"),
                     d["focus"].as_u64().map_or_else(|| "未知".into(), |x| x.to_string()),
                     d["ocr_tier"].as_str().unwrap_or("?"), d["ocr_words"], d["small_line_attempts"],
                     d["small_line_nonempty"], d["menu_labels"]));
+                lines.extend(Self::decision_guide(d));
                 if d["menu_repairs"].as_array().is_some_and(|v| !v.is_empty()) {
                     lines.push(format!("本帧局部纠错（原词、修正词） {}", d["menu_repairs"]));
                 }
@@ -196,7 +267,7 @@ impl Snapshot {
                 lines.push("没有同次采集的决策记录，不能根据时间接近推断按键。".into());
             }
         }
-        lines.push("查看 evidence.json 核对画面时间、识别来源和耗时。菜单词仅保留指定游戏用语。动作不代表游戏已响应。".into());
+        lines.push("查看 evidence.json 核对帧号和时间。按键后页面变化不代表该按键造成变化。".into());
         lines.join("\n")
     }
 
@@ -316,7 +387,7 @@ impl Snapshot {
         }
         for image in &self.images {
             events.push(json!({"type":"preview_image", "at_ms":image["at_ms"],
-                "member":image["member"], "decision":image["decision"]}));
+                "member":image["member"], "roles":image["roles"], "frame":image["frame"], "decision":image["decision"]}));
         }
         events.sort_by_key(|e| e["at_ms"].as_i64().unwrap_or(i64::MAX));
         let visit = current_visit(&self.navigation, status.started_at_ms, |n| {
@@ -454,7 +525,7 @@ impl Snapshot {
             |(cur, peak)| format!("当前 {cur:.1} MB / 峰值 {peak:.1} MB"),
         );
         let visit_count = visit.len();
-        let guide = format!("{public}\n本段导航共 {visit_count} 次，待观测 {pending} 次，忽略 {ignored} 帧，末尾连续焦点未变 {unchanged} 次。\n最近页面或焦点变化：{last_change}\n首个异常分歧帧：{first_divergence_line}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n运行配置：停靠 {} · 桌面流畅优先 {} · 推理 {inference_label} · 内存 {mem_label}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。预览和日志独立采集，未校验为同一时刻。分享前请检查隐私。",
+        let guide = format!("{public}\n本段导航共 {visit_count} 次，待观测 {pending} 次，忽略 {ignored} 帧，末尾连续焦点未变 {unchanged} 次。\n最近页面或焦点变化：{last_change}\n首个异常分歧帧：{first_divergence_line}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n运行配置：停靠 {} · 桌面流畅优先 {} · 推理 {inference_label} · 内存 {mem_label}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。只按相同帧号关联画面与决策；独立预览不能用来推断按键。分享前请检查隐私。",
             note.unwrap_or("无"), status.stop_reason.as_deref().unwrap_or("无"), status.matches_done,
             if has_screenshot {"有"} else {"无"}, if self.performance.is_some() {"有"} else {"无"},
             self.parking_mode, if self.desktop_smooth_mode {"开"} else {"关"},
@@ -529,19 +600,47 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         let host = BotHost::with_report_test_frame(base.clone(), None);
         let mut snap = Snapshot::capture(&host);
-        let frame = |v| Arc::new(LatestFrame::new(vec![v; 3], 1, 1, false, std::time::SystemTime::now()));
-        snap.history = vec![frame(1), frame(2), frame(3), frame(4)];
-        snap.preview = Some(frame(4));
-        let latest = snap.preview.as_ref().unwrap();
-        latest.decision.set(json!({"frame":42,"page":"test","action":"Wait","secret":"hidden-value"}).to_string()).unwrap();
+        let start = std::time::SystemTime::now();
+        let frame = |n, role| {
+            let mut frame = LatestFrame::new(vec![1; 3], 1, 1, false, start + std::time::Duration::from_millis(n));
+            frame.feedback_role = role;
+            Arc::new(frame)
+        };
+        snap.history = vec![frame(1, Some("last_progress")), frame(2, Some("before_input")),
+            frame(3, Some("after_input")), frame(4, Some("last_decision"))];
+        snap.preview = Some(frame(5, None));
+        for (i, image) in snap.history.iter().enumerate() {
+            image.decision.set(json!({"frame":42+i,"captured_at_ms":1000+i,"page":"test",
+                "action":"Wait","decision_reason":{"detail":"测试"},
+                "input_submission":"submitted_to_pad",
+                "observation":{"prior_decision_frame":41+i,"result":"no_change_seen"},
+                "secret":"hidden-value"}).to_string()).unwrap();
+        }
         let mut files = vec![];
         let mask = Redactor::new(&json!({"token":"hidden-value"}));
-        assert_eq!(snap.attach_images(&base, &mask, &mut files, true).unwrap(), 3);
-        assert_eq!(snap.images[0]["decision"]["frame"], 42);
-        assert_eq!(snap.images[1]["decision_from_same_capture"], false);
-        assert_eq!(fs::read(base.join("before-2.png")).unwrap(), frame(2).png().unwrap());
+        assert_eq!(snap.attach_images(&base, &mask, &mut files, true).unwrap(), 4);
+        assert_eq!(snap.images[0]["decision"]["frame"], 45);
+        assert_eq!(snap.images[2]["role"], "before_input");
+        assert_eq!(snap.images[2]["at_ms"], 1001);
+        assert_eq!(snap.images[3]["decision_from_same_capture"], true);
+        assert_eq!(fs::read(base.join("before-2.png")).unwrap(), frame(2, None).png().unwrap());
         assert!(!fs::read_to_string(base.join("evidence.json")).unwrap().contains("hidden-value"));
-        assert!(snap.replay_guide().contains("#42"));
+        let guide = snap.replay_guide();
+        assert!(guide.contains("#42") && guide.contains("不代表游戏收到") && guide.contains("未观察到变化"));
+        let mut no_images = Snapshot::capture(&host);
+        no_images.preview = Some(frame(6, None));
+        no_images.decisions = vec![snap.history[0].decision.get().unwrap().clone()];
+        let mut text_only = vec![];
+        assert_eq!(no_images.attach_images(&base, &mask, &mut text_only, false).unwrap(), 0);
+        assert_eq!(text_only, vec![base.join("evidence.json"), base.join("decision-trace.json")]);
+        let trace = fs::read_to_string(base.join("decision-trace.json")).unwrap();
+        assert!(!trace.contains("hidden-value"));
+        assert!(no_images.replay_guide().contains("帧 #42"));
+        let mut fallback = Snapshot::capture(&host);
+        fallback.preview = Some(frame(6, None));
+        assert_eq!(fallback.attach_images(&base, &mask, &mut files, true).unwrap(), 1);
+        assert_eq!(fallback.images[0]["decision_from_same_capture"], false);
+        assert_eq!(fallback.images[0]["source"], "cached_preview");
         drop(host);
         fs::remove_dir_all(base).unwrap();
     }

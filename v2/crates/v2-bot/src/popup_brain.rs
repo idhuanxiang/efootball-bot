@@ -236,12 +236,12 @@ enum NoticeKind {
 struct ForegroundNotice {
     kind: NoticeKind,
     confirmed_at: Option<std::time::Instant>,
-    confirm_retried: bool,
+    confirms: u8,
 }
 
 impl ForegroundNotice {
     fn new(kind: NoticeKind) -> Self {
-        Self { kind, confirmed_at: None, confirm_retried: false }
+        Self { kind, confirmed_at: None, confirms: 0 }
     }
 }
 
@@ -709,12 +709,14 @@ impl PopupBrain {
         obs: &Observation,
         fresh_ocr: bool,
         allow_league_points: bool,
+        allow_white_rating: bool,
     ) -> Option<BotAction> {
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
         if obs.evidence_stale || obs.mostly_black || !fresh_ocr {
             return self.foreground_notice_pending().then_some(wait);
         }
-        let Some((kind, title_y)) = Self::current_known_notice(obs, allow_league_points) else {
+        let white_rating = allow_white_rating && Self::has_white_rating_ok(obs);
+        let Some((kind, title_y)) = Self::current_known_notice(obs, allow_league_points, white_rating) else {
             // A new frame belongs to its current page, not to the previous dialog.
             self.foreground_notice = None;
             return None;
@@ -724,9 +726,13 @@ impl PopupBrain {
         }
         let state = self.foreground_notice.as_mut().expect("current notice");
         let now = std::time::Instant::now();
-        let retry = kind == NoticeKind::ItemExpired && !state.confirm_retried
-            && state.confirmed_at.is_some_and(|at|
-                now.saturating_duration_since(at) >= std::time::Duration::from_millis(ORDINARY_CONFIRM_WAIT_MS));
+        let retry_delay = match kind {
+            NoticeKind::ItemExpired if state.confirms < 2 => Some(ORDINARY_CONFIRM_WAIT_MS),
+            NoticeKind::RatingUnchanged if white_rating && state.confirms < 3 => Some(2000),
+            _ => None,
+        };
+        let retry = retry_delay.is_some_and(|ms| state.confirmed_at.is_some_and(|at|
+            now.saturating_duration_since(at) >= std::time::Duration::from_millis(ms)));
         if obs.popup_buttons.len() == 2 && obs.probes.has_pixels && Self::has_verified_choices(obs)
             && (state.confirmed_at.is_none() || retry)
         {
@@ -735,7 +741,7 @@ impl PopupBrain {
             let action = Self::decide_verified_pair(obs, &yes.label, &no.label, ORDINARY_CONFIRM_WAIT_MS);
             if action.is_confirm() {
                 state.confirmed_at = Some(now);
-                state.confirm_retried = retry;
+                state.confirms += 1;
             }
             return Some(action);
         }
@@ -746,7 +752,7 @@ impl PopupBrain {
                     && (0.025..=0.42).contains(&(ok.center_y - title_y))
                     && match kind {
                         NoticeKind::RatingUnchanged =>
-                            ok.luma >= FOCUSED_BUTTON_LUMA && ok.accent >= FOCUSED_ACCENT_SHARE,
+                            white_rating || (ok.luma >= FOCUSED_BUTTON_LUMA && ok.accent >= FOCUSED_ACCENT_SHARE),
                         NoticeKind::LeaguePointsAward =>
                             (0.70..=0.89).contains(&ok.center_y) && ok.luma >= 220,
                         NoticeKind::ItemExpired =>
@@ -757,23 +763,61 @@ impl PopupBrain {
                     })
         {
             state.confirmed_at = Some(now);
-            state.confirm_retried = retry;
+            state.confirms += 1;
             return Some(BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
         }
         Some(wait)
     }
 
-    fn current_known_notice(obs: &Observation, allow_league_points: bool) -> Option<(NoticeKind, f32)> {
+    fn current_known_notice(obs: &Observation, allow_league_points: bool, white_rating: bool) -> Option<(NoticeKind, f32)> {
         (if allow_league_points {
             Self::centered_notice_title_y(obs, "物品已过期").map(|y| (NoticeKind::ItemExpired, y))
                 .or_else(|| Self::centered_notice_title_y(obs, LEAGUE_POINTS_AWARD_TITLE)
                     .map(|y| (NoticeKind::LeaguePointsAward, y)))
         } else { None }).or_else(|| Self::centered_notice_title_y(obs, "实力评分保持不变")
+            .or_else(|| {
+                if !white_rating { return None; }
+                // Tiny sometimes clips the final character from this exact line.
+                obs.words.iter().find_map(|word| {
+                    let (x, y) = center(word);
+                    ((0.35..=0.65).contains(&x) && (0.57..=0.68).contains(&y)
+                        && core(&word.text) == "实力评分保持不").then_some(y)
+                })
+            })
             .map(|y| (NoticeKind::RatingUnchanged, y)))
     }
 
-    pub(crate) fn is_current_known_notice(obs: &Observation, allow_league_points: bool) -> bool {
-        Self::current_known_notice(obs, allow_league_points).is_some()
+    // The AI ladder rating receipt has a white OK, not a blue-filled choice.
+    // Require the text and white pixels to agree with a single detected button.
+    fn has_white_rating_ok(obs: &Observation) -> bool {
+        let [ok] = obs.popup_buttons.as_slice() else { return false; };
+        if !obs.probes.has_pixels || obs.probes.unlabelled_popup_button
+            || obs.probes.weekly_footer_unlabelled_button
+            || ok.label != "ok" || !ok.is_confirm || ok.luma < 235
+            || !(0.42..=0.58).contains(&ok.center_x)
+            || !(0.71..=0.83).contains(&ok.center_y)
+            || obs.words.iter().any(|w| {
+                let (x, y) = center(w);
+                (0.20..=0.80).contains(&x) && (0.68..=0.88).contains(&y)
+                    && CANCEL_WORDS.contains(&core(&w.text).as_str())
+            })
+        {
+            return false;
+        }
+        let mut buttons = obs.detects.iter().filter(|d| {
+            d.c == crate::match_brain::CLASS_BTN_CONFIRM && d.s >= 0.55
+                && (0.66..=0.89).contains(&(d.y + d.h * 0.5))
+        });
+        matches!((buttons.next(), buttons.next()), (Some(d), None)
+            if (0.24..=0.44).contains(&d.w) && (0.04..=0.12).contains(&d.h)
+                && (ok.center_x - (d.x + d.w * 0.5)).abs() <= 0.04
+                && (ok.center_y - (d.y + d.h * 0.5)).abs() <= 0.025)
+    }
+
+    pub(crate) fn is_current_known_notice(
+        obs: &Observation, allow_league_points: bool, allow_white_rating: bool,
+    ) -> bool {
+        Self::current_known_notice(obs, allow_league_points, allow_white_rating && Self::has_white_rating_ok(obs)).is_some()
     }
 
     pub(crate) fn is_league_points_award(obs: &Observation) -> bool {
@@ -1095,21 +1139,71 @@ mod tests {
         let confirm = Some(BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
         let mut brain = PopupBrain::new();
         let item = verified_item_expiry();
-        assert_eq!(PopupBrain::new().arbitrate_foreground_notice(&item, true, true), confirm);
-        assert_eq!(PopupBrain::new().arbitrate_foreground_notice(&item, true, false), None);
-        assert_eq!(brain.arbitrate_foreground_notice(&league_points_word_only(), true, true), wait);
-        assert_eq!(brain.arbitrate_foreground_notice(&item, false, true), wait);
-        assert_eq!(brain.arbitrate_foreground_notice(&item, true, true), confirm);
-        assert_eq!(brain.arbitrate_foreground_notice(&item, true, true), wait);
+        assert_eq!(PopupBrain::new().arbitrate_foreground_notice(&item, true, true, false), confirm);
+        assert_eq!(PopupBrain::new().arbitrate_foreground_notice(&item, true, false, false), None);
+        assert_eq!(brain.arbitrate_foreground_notice(&league_points_word_only(), true, true, false), wait);
+        assert_eq!(brain.arbitrate_foreground_notice(&item, false, true, false), wait);
+        assert_eq!(brain.arbitrate_foreground_notice(&item, true, true, false), confirm);
+        assert_eq!(brain.arbitrate_foreground_notice(&item, true, true, false), wait);
         brain.foreground_notice.as_mut().unwrap().confirmed_at =
             std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3));
         let mut no_focus = item.clone();
         no_focus.popup_buttons[0].accent = 0.0;
-        assert_eq!(brain.arbitrate_foreground_notice(&no_focus, true, true), wait);
-        assert_eq!(brain.arbitrate_foreground_notice(&item, true, true), confirm);
+        assert_eq!(brain.arbitrate_foreground_notice(&no_focus, true, true, false), wait);
+        assert_eq!(brain.arbitrate_foreground_notice(&item, true, true, false), confirm);
         brain.foreground_notice.as_mut().unwrap().confirmed_at =
             std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3));
-        assert_eq!(brain.arbitrate_foreground_notice(&item, true, true), wait);
+        assert_eq!(brain.arbitrate_foreground_notice(&item, true, true, false), wait);
+    }
+
+    #[test]
+    fn ai_rating_white_ok_is_verified_and_has_a_bounded_retry_budget() {
+        let mut rating = Observation {
+            words: vec![word("实力评分保持不", 0.46, 0.65)],
+            popup_buttons: vec![PopupButton {
+                label: "ok".into(), is_confirm: true, center_x: 0.50, center_y: 0.77,
+                w: 0.026, h: 0.04, luma: 255, accent: 0.10,
+            }],
+            detects: vec![v2_vision::Detect {
+                c: crate::match_brain::CLASS_BTN_CONFIRM, s: 0.90, x: 0.33, y: 0.73, w: 0.33, h: 0.075,
+            }],
+            ..Default::default()
+        };
+        rating.probes.has_pixels = true;
+        let wait = Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+        let confirm = Some(BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
+        let mut brain = PopupBrain::new();
+        assert_eq!(brain.arbitrate_foreground_notice(&rating, true, false, false), None);
+        assert_eq!(brain.arbitrate_foreground_notice(&rating, false, false, true), None);
+        assert_eq!(brain.arbitrate_foreground_notice(&rating, true, false, true), confirm);
+        assert_eq!(brain.arbitrate_foreground_notice(&rating, true, false, true), wait);
+        let mut stale = rating.clone();
+        stale.evidence_stale = true;
+        for expected in [confirm.clone(), confirm, wait.clone()] {
+            brain.foreground_notice.as_mut().unwrap().confirmed_at =
+                std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3));
+            assert_eq!(brain.arbitrate_foreground_notice(&stale, true, false, true), wait);
+            assert_eq!(brain.arbitrate_foreground_notice(&rating, true, false, true), expected);
+        }
+        let mut unknown = rating.clone();
+        unknown.replace_words(vec![word("其他弹窗", 0.46, 0.65)]);
+        assert_eq!(brain.arbitrate_foreground_notice(&unknown, true, false, true), None);
+        for variant in 0..5 {
+            let mut unsafe_frame = rating.clone();
+            match variant {
+                0 => unsafe_frame.popup_buttons.push(PopupButton {
+                    label: "取消".into(), is_confirm: false, ..rating.popup_buttons[0].clone()
+                }),
+                1 => unsafe_frame.probes.unlabelled_popup_button = true,
+                2 => unsafe_frame.detects.clear(),
+                3 => unsafe_frame.popup_buttons[0].luma = 180,
+                _ => unsafe_frame.detects.push(v2_vision::Detect {
+                    x: 0.57, ..rating.detects[0].clone()
+                }),
+            }
+            let action = PopupBrain::new().arbitrate_foreground_notice(&unsafe_frame, true, false, true);
+            assert!(!action.is_some_and(|a| a.is_confirm()));
+        }
     }
 
     #[test]
@@ -1119,9 +1213,9 @@ mod tests {
         let old = league_points_word_only();
         let mut unknown = verified_item_expiry();
         unknown.words[0].text = "其他弹窗".into();
-        assert_eq!(brain.arbitrate_foreground_notice(&old, true, true), wait);
-        assert_eq!(brain.arbitrate_foreground_notice(&unknown, false, true), wait);
-        assert_eq!(brain.arbitrate_foreground_notice(&unknown, true, true), None);
+        assert_eq!(brain.arbitrate_foreground_notice(&old, true, true, false), wait);
+        assert_eq!(brain.arbitrate_foreground_notice(&unknown, false, true, false), wait);
+        assert_eq!(brain.arbitrate_foreground_notice(&unknown, true, true, false), None);
         assert!(!brain.foreground_notice_pending());
     }
 
@@ -1141,7 +1235,7 @@ mod tests {
         no_subtitle.words.pop();
         two.popup_buttons[1].accent = two.popup_buttons[0].accent;
         for obs in [hidden, two, no_pixels, no_subtitle] {
-            assert_eq!(PopupBrain::new().arbitrate_foreground_notice(&obs, true, true), wait);
+            assert_eq!(PopupBrain::new().arbitrate_foreground_notice(&obs, true, true, false), wait);
         }
     }
 

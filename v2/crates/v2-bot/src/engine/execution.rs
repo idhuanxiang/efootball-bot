@@ -224,6 +224,7 @@ impl BotEngine {
         source: &mut dyn Capturer,
         pad: &mut dyn PadSink,
     ) -> (BotAction, Duration) {
+        self.last_feedback_submitted = false;
         let timing = self.timing_frame.take();
         let foreground_notice_confirm = std::mem::take(&mut self.foreground_notice_confirm_this_tick)
             && action.is_confirm() && evidence.ocr == EvidenceOrigin::CurrentFrame;
@@ -375,6 +376,8 @@ impl BotEngine {
         } else {
             action
         };
+        self.last_feedback_submitted = measured.pressed_at.is_some()
+            && !self.cfg.dry_run && !matches!(action.inner(), BotAction::IdleTap);
         (action, measured.submit)
     }
 }

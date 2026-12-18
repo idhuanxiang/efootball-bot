@@ -13,6 +13,21 @@ use v2_core::AppConfig;
 
 use crate::{BotAction, Observation};
 
+/// Fixed diagnostic vocabulary for an actual decision branch. Never copy OCR,
+/// configuration values, player names or raw errors into this structure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct DecisionReason {
+    pub code: &'static str,
+    pub page: Option<&'static str>,
+    pub detail: &'static str,
+}
+
+impl DecisionReason {
+    pub const fn new(code: &'static str, page: Option<&'static str>, detail: &'static str) -> Self {
+        Self { code, page, detail }
+    }
+}
+
 /// Optional extra OCR on the exact frame supplying this observation.
 pub type FragmentReread<'a> = dyn FnMut(&Observation) -> Option<Observation> + 'a;
 
@@ -105,6 +120,10 @@ pub trait Scenario: Send {
     fn suppress_popup_on_frame(&self, frame: &ScenarioFrame<'_>) -> bool {
         self.suppress_popup_brain(frame.observation)
     }
+
+    /// Take an optional reason from the immediately preceding scenario step.
+    /// A non-owning scenario must not attach its reason to another handler's action.
+    fn take_decision_reason(&mut self) -> Option<DecisionReason> { None }
 
     /// Consume one bounded navigation failure. The host owns opt-in and quotas.
     fn take_ocr_miss(&mut self) -> Option<&'static str> { None }

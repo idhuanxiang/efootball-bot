@@ -190,19 +190,26 @@ impl BotEngine {
         self.tick_frame(&FramePage::for_scenario(obs, self.active_scenario_id()), fresh_ocr, reread)
     }
 
+    fn diagnostic_reason(&mut self, code: &'static str, detail: &'static str) {
+        self.last_decision_reason = Some(crate::scenario::DecisionReason::new(code, None, detail));
+    }
+
     pub(super) fn tick_frame(
         &mut self, frame_page: &FramePage<'_>, fresh_ocr: bool,
         reread: &mut crate::scenario::FragmentReread<'_>,
     ) -> BotAction {
         let obs = frame_page.obs;
+        self.last_decision_reason = None;
         self.confirm_pacing = ConfirmPacing::Ordinary;
         self.foreground_notice_confirm_this_tick = false;
         if self.stopped {
             // G12：停止时每日统计 end_session 落盘（幂等：无会话时只刷盘）。
+            self.diagnostic_reason("engine_stopped", "本轮决策前挂机已停止。");
             self.end_daily_session();
             return BotAction::Nothing;
         }
         if self.paused && !self.step_once {
+            self.diagnostic_reason("engine_paused", "挂机已暂停。");
             return BotAction::Nothing;
         }
         // During this window the engine may observe, but must not move any
@@ -212,11 +219,13 @@ impl BotEngine {
             .or_else(|| self.cutscene_observation_wait(frame_page, fresh_ocr, now))
         {
             if self.paused { self.step_once = false; }
+            self.diagnostic_reason("post_input_wait", "上一次按键后等待输入间隔或页面复核。");
             return wait;
         }
         // 不把旧词块/检测与新像素混用。等当前帧完成推理后，才让场景推进
         // 状态或消费队列（仅在 execute 丢弃按键会让状态机误认为已执行）。
         if obs.evidence_stale && !obs.mostly_black {
+            self.diagnostic_reason("stale_evidence", "识别证据未与当前画面对应，等待新识别。");
             self.dialog_review.invalidate_frame();
             return BotAction::Wait(if self.steady_observation_skipped {
                 STEADY_IN_MATCH_SKIP_WAIT_MS
@@ -231,6 +240,7 @@ impl BotEngine {
 
         // 黑帧门控：捕获全黑时不识别不按键（单帧黑只是过场闪黑）。
         if obs.mostly_black {
+            self.diagnostic_reason("black_frame", "捕获画面为黑帧，等待可用画面。");
             self.clear_liveness();
             // An actual black transition belongs to the capture recovery
             // path; it doesn't consume any ambiguity retries.
@@ -265,6 +275,7 @@ impl BotEngine {
 
         // G08：自家窗口遮挡游戏画面时整帧丢弃，本拍什么都不做。
         if looks_like_own_gui(obs) {
+            self.diagnostic_reason("own_window_visible", "画面识别为本助手界面，未使用这帧执行操作。");
             return BotAction::Nothing;
         }
 
@@ -323,6 +334,7 @@ impl BotEngine {
             match self.progress.observe_frame(page, obs, Instant::now(), fresh_ocr) {
                 progress::Status::Running => {}
                 progress::Status::Reopen(evidence) => {
+                    self.diagnostic_reason("progress_review_reopen", "未观察到菜单推进，已请求复核捕获。");
                     self.diag_logs.push(format!("[进度告警] {evidence} 请求重建当前捕获会话，原因未确认"));
                     return BotAction::Nothing;
                 }
@@ -331,6 +343,7 @@ impl BotEngine {
                     self.diag_logs.push(format!("[进度告警] {evidence} 原因未确认（模块={scenario}）"));
                 }
                 progress::Status::Stop(evidence) => {
+                    self.diagnostic_reason("progress_guard_stopped", "未核验到有效推进，进度保护停止；未确认游戏是否收到输入。");
                     self.input_not_responding = true;
                     self.failure_dump_requested = true;
                     self.stopped = true;
@@ -341,6 +354,7 @@ impl BotEngine {
         }
 
         if !self.cfg.dry_run && self.progress.needs_confirmation() {
+            self.diagnostic_reason("progress_confirmation_pending", "正在复核页面推进，暂不操作。");
             return BotAction::Nothing;
         }
         if !self.stopped && !self.paused && !self.cfg.dry_run && !self.collection_guard
@@ -350,6 +364,7 @@ impl BotEngine {
             return BotAction::Back.with_wait(1200);
         }
         if !self.cfg.dry_run && self.progress.hold_input() {
+            self.diagnostic_reason("progress_holding_input", "进度保护暂缓按键，等待观测。");
             return BotAction::Nothing;
         }
 
@@ -398,7 +413,8 @@ impl BotEngine {
         match verdict {
             ReconnectVerdict::Act | ReconnectVerdict::Pending
                 if !text_evidence && (obs.probes.unlabelled_popup_button
-                    || PopupBrain::is_current_known_notice(obs, self.active_scenario_id() == Some("intl"))) =>
+                    || PopupBrain::is_current_known_notice(obs, self.active_scenario_id() == Some("intl"),
+                        self.active_scenario_id() == Some("intlladder") && page == PageKind::HasConfirm)) =>
             {
                 // Geometry alone must not steal a currently identified dialog.
                 self.reconnect_watch.reset();
@@ -462,18 +478,24 @@ impl BotEngine {
         }
 
         if let Some(action) = self.review_campaign(obs, page, fresh_ocr, now) {
+            self.diagnostic_reason("campaign_reward_review", "由赛后活动奖励复核分支决定本轮动作。");
             return action;
         }
 
         let active = self.active_scenario_id();
         if matches!(active, Some("intl" | "intlladder")) {
-            if let Some(action) = self.popup.arbitrate_foreground_notice(obs, fresh_ocr, active == Some("intl")) {
+            if let Some(action) = self.popup.arbitrate_foreground_notice(
+                obs, fresh_ocr, active == Some("intl"),
+                active == Some("intlladder") && page == PageKind::HasConfirm,
+            ) {
                 self.foreground_notice_confirm_this_tick = action.is_confirm();
+                self.diagnostic_reason("foreground_notice_review", "由前景提示弹窗复核分支决定本轮动作。");
                 return action;
             }
         }
 
         if let Some(action) = self.review_dialog(frame_page, page, fresh_ocr, now) {
+            self.diagnostic_reason("dialog_review", "由弹窗复核分支决定本轮动作。");
             return action;
         }
 
@@ -493,6 +515,7 @@ impl BotEngine {
             // Only this frame has an unread option. Re-evaluate the next
             // frame normally, without remembering a lock or stopping.
             self.popup.clear_regular_dialog();
+            self.diagnostic_reason("popup_option_unread", "有弹窗按钮未读到，等待重新识别。");
             return BotAction::Wait(if self.match_popup_fast_context() {
                 VERIFIED_POPUP_RECHECK_MS
             } else {
@@ -521,6 +544,7 @@ impl BotEngine {
                 || crate::scenarios::classify_menu(obs) == crate::scenarios::MenuScreen::MatchHub)
         {
             self.wait_watch.force_read = true;
+            self.diagnostic_reason("weekly_entry_needs_current_ocr", "活动入口需要本帧 OCR，暂不使用缓存定位。");
             return BotAction::Wait(100);
         }
 
@@ -531,6 +555,7 @@ impl BotEngine {
             && (page == PageKind::MatchHub
                 || crate::scenarios::classify_menu(obs) == crate::scenarios::MenuScreen::MatchHub);
         if hub_focus_retry && !std::mem::replace(&mut self.hub_focus_waited, true) {
+            self.diagnostic_reason("hub_focus_unverified", "比赛页未确认高亮格，正在复核。");
             return BotAction::Wait(150);
         }
         if !hub_focus_retry {
@@ -548,11 +573,21 @@ impl BotEngine {
         if let Some(i) = self.active {
             let action = self.scenarios[i].step_on_frame(&frame_page.scenario, &self.cfg, reread);
             self.review_short_wait(i, page, obs, &action, now);
-            if self.stopped { return BotAction::Nothing; }
+            let reason = self.scenarios[i].take_decision_reason();
+            if self.stopped {
+                self.diagnostic_reason("scenario_progress_stopped", "场景进度复核已停止挂机。");
+                return BotAction::Nothing;
+            }
             if action == BotAction::Nothing && self.scenarios[i].should_stop() {
+                self.last_decision_reason = reason.or(Some(crate::scenario::DecisionReason::new(
+                    "scenario_requested_stop", None, "当前场景已发出停止请求。",
+                )));
                 return BotAction::Nothing;
             }
             if action != BotAction::Nothing {
+                self.last_decision_reason = reason.or(Some(crate::scenario::DecisionReason::new(
+                    "scenario_decision", None, "由当前场景决定，未记录更细的条件。",
+                )));
                 // G16：非 X 动作清标题宽限计时。
                 if !matches!(action.inner(), BotAction::PressX) {
                     self.title_grace.clear();
@@ -578,6 +613,7 @@ impl BotEngine {
                 if !matches!(popup_action.inner(), BotAction::PressX) {
                     self.title_grace.clear();
                 }
+                self.diagnostic_reason("popup_decision", "由通用弹窗逻辑决定，未记录更细的条件。");
                 return popup_action;
             }
         }
@@ -606,13 +642,16 @@ impl BotEngine {
             if self.can_watch_cutscene_confirm(current_page, obs, &match_action) {
                 self.confirm_pacing = ConfirmPacing::Cutscene;
             }
+            self.diagnostic_reason("match_flow_decision", "由通用比赛流程决定，未记录更细的条件。");
             return match_action;
         }
 
         // ④ 比赛内无事 → 空闲轻点；其它 → 什么都不做。
         if page == PageKind::InMatch {
+            self.diagnostic_reason("match_idle", "比赛内没有优先动作，使用原有空闲处理。");
             BotAction::IdleTap
         } else {
+            self.diagnostic_reason("no_action", "无分支要求提交动作，未记录更细的条件。");
             BotAction::Nothing
         }
     }
@@ -708,6 +747,7 @@ impl BotEngine {
         reread: &mut crate::scenario::FragmentReread<'_>,
     ) -> BotAction {
         let obs = frame_page.obs;
+        self.last_decision_reason = None;
         let focus_outcome = if self.page_transition.difficulty_review.is_some() {
             input_review::DifficultyReview::check(&mut self.page_transition.difficulty_review,
                 frame_page.get(&self.match_brain), obs, fresh_ocr, Instant::now())
@@ -716,8 +756,20 @@ impl BotEngine {
                 frame_page.get(&self.match_brain), obs, fresh_ocr, Instant::now())
         } else { input_review::Outcome::Proceed };
         match focus_outcome {
-            _ if self.field_review.pending() && !self.paused => BotAction::Wait(120),
+            _ if self.field_review.pending() && !self.paused => {
+                if self.active_scenario_id() == Some("intlweekly")
+                    && frame_page.scenario.weekly_page() == crate::scenarios::weekly::WkScreen::EventSettings
+                {
+                    self.last_decision_reason = Some(crate::scenario::DecisionReason::new(
+                        "weekly_settings_level_review", Some("活动设置"), "已对档位做局部识别，等待下一次画面复核。",
+                    ));
+                } else {
+                    self.diagnostic_reason("field_review_pending", "局部识别结果需要下一次画面复核。");
+                }
+                BotAction::Wait(120)
+            },
             input_review::Outcome::Wait => {
+                self.diagnostic_reason("input_observation_pending", "等待同次按键后的画面与焦点复核。");
                 let now = Instant::now();
                 BotAction::Wait(self.page_transition.difficulty_review.as_ref().map(|r| r.poll_ms(now))
                     .or_else(|| self.page_transition.focus_review.as_ref().map(|r| r.poll_ms(now)))
@@ -727,6 +779,7 @@ impl BotEngine {
             other => {
                 if !fresh_ocr || obs.evidence_stale {
                     self.wait_watch.force_read = true;
+                    self.diagnostic_reason("input_review_needs_current_ocr", "上一次按键后的焦点复核缺少当前识别。");
                     return BotAction::Wait(100);
                 }
                 self.diag_logs.push(match other {
@@ -736,5 +789,32 @@ impl BotEngine {
                 self.tick_frame(frame_page, fresh_ocr, reread)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_reason_tests {
+    use super::*;
+
+    #[test]
+    fn feedback_decision_reason_follows_the_same_tick_and_owning_branch() {
+        let mut engine = BotEngine::new(AppConfig::default());
+        engine.register(Box::new(crate::scenarios::weekly::WeeklyScenario::new()));
+        assert!(engine.set_active("intlweekly"));
+        let home = Observation {
+            words: vec![
+                crate::Word { text: "总活动积分".into(), x: 0.52, y: 0.18, w: 0.08, h: 0.04, score: 0.98 },
+                crate::Word { text: "前往比赛".into(), x: 0.15, y: 0.34, w: 0.08, h: 0.04, score: 0.98 },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(engine.tick(&home), BotAction::Wait(800));
+        assert_eq!(engine.last_decision_reason.unwrap().code, "weekly_home_unstable");
+        let stale = Observation { evidence_stale: true, ..Default::default() };
+        assert!(matches!(engine.tick(&stale), BotAction::Wait(_)));
+        assert_eq!(engine.last_decision_reason.unwrap().code, "stale_evidence");
+        let black = Observation { mostly_black: true, ..Default::default() };
+        assert!(matches!(engine.tick(&black), BotAction::Wait(_)));
+        assert_eq!(engine.last_decision_reason.unwrap().code, "black_frame");
     }
 }
