@@ -461,6 +461,10 @@ impl BotEngine {
             };
         }
 
+        if let Some(action) = self.review_campaign(obs, page, fresh_ocr, now) {
+            return action;
+        }
+
         let active = self.active_scenario_id();
         if matches!(active, Some("intl" | "intlladder")) {
             if let Some(action) = self.popup.arbitrate_foreground_notice(obs, fresh_ocr, active == Some("intl")) {

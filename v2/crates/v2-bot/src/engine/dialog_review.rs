@@ -7,6 +7,22 @@ use crate::popup_brain::{PopupButton, FOCUSED_ACCENT_SHARE, FOCUSED_BUTTON_LUMA}
 pub(super) struct DialogReview {
     current: Option<Notice>,
     track: Option<(Instant, u8)>,
+    campaign: Option<(CampaignPage, Instant, u8)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CampaignPage {
+    Reward,
+    Track,
+}
+
+impl CampaignPage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Reward => "活动中心奖励",
+            Self::Track => "奖励进度页",
+        }
+    }
 }
 
 struct Notice {
@@ -34,6 +50,7 @@ struct Notice {
 impl DialogReview {
     pub(super) fn needs_read(&self) -> bool {
         self.current.is_some() || self.track.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
+            || self.campaign.is_some_and(|(_, at, _)| at.elapsed() < Duration::from_secs(3))
     }
 
     pub(super) fn loading(&mut self, now: Instant) {
@@ -139,6 +156,78 @@ impl BotEngine {
         BotAction::Nothing
     }
 
+    /// The two shared post-match campaign pages have one owner and one retry
+    /// budget. A verified switch from OK to Next starts a new budget; missing
+    /// OCR, stale evidence or a loading frame do not.
+    pub(super) fn review_campaign(
+        &mut self, obs: &Observation, page: PageKind, fresh: bool, now: Instant,
+    ) -> Option<BotAction> {
+        if self.collection_guard || !matches!(self.active_scenario_id(), Some("intl" | "intlladder")) {
+            self.dialog_review.campaign = None;
+            return None;
+        }
+        if matches!(page, PageKind::DifficultyPage | PageKind::PurchaseDialog
+            | PageKind::PaymentConfirmDialog | PageKind::MatchPause)
+        {
+            if fresh && !obs.evidence_stale && !obs.mostly_black {
+                self.dialog_review.campaign = None;
+            }
+            return None;
+        }
+        let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+        let kind = if crate::post_match::verified_activity_center_reward(obs) {
+            Some(CampaignPage::Reward)
+        } else if crate::post_match::verified_campaign_progress(obs) {
+            Some(CampaignPage::Track)
+        } else {
+            None
+        };
+        if !fresh || obs.evidence_stale || obs.mostly_black {
+            return (kind.is_some() || self.dialog_review.campaign.is_some()).then_some(wait);
+        }
+        let Some(kind) = kind else {
+            // Don't mistake dimmed background text for the next page if the
+            // activity reward heading or reward footer is still visible.
+            let previous = self.dialog_review.campaign;
+            let still_campaign = previous.is_some_and(|(previous, _, _)| match previous {
+                CampaignPage::Reward => obs.contains_joined("活动中心奖励"),
+                CampaignPage::Track => obs.contains_joined("奖励")
+                    && crate::perception::find_local_label(&obs.words, "下一步", |w| {
+                        (0.80..=0.98).contains(&crate::scenarios::cx(w))
+                            && (0.87..=0.99).contains(&crate::scenarios::cy(w))
+                    }).is_some(),
+            });
+            if still_campaign {
+                let (kind, last, _) = previous.expect("pending campaign page");
+                if now.saturating_duration_since(last) >= Duration::from_secs(8) {
+                    return Some(self.stop_dialog(&format!("{}未能重新核验，已停止继续按键", kind.label())));
+                }
+                return Some(wait);
+            }
+            if !matches!(page, PageKind::Unknown | PageKind::HasConfirm | PageKind::Black | PageKind::Watermark) {
+                self.dialog_review.campaign = None;
+            }
+            return None;
+        };
+        if !self.scenarios[self.active?].prepare_activity_reward() { return None; }
+        let count = match self.dialog_review.campaign {
+            Some((previous, at, n)) if previous == kind => {
+                if now.saturating_duration_since(at) < Duration::from_secs(2) { return Some(wait); }
+                if n >= 3 {
+                    return Some(self.stop_dialog(&format!("{}三次确认后仍未离开，已停止按键", kind.label())));
+                }
+                n
+            }
+            _ => 0,
+        };
+        self.dialog_review.current = None;
+        self.dialog_review.campaign = Some((kind, now, count + 1));
+        self.match_brain.clear_sequence();
+        self.popup.clear_regular_dialog();
+        self.diag_logs.push(format!("[赛后活动] {}已核验，按 A（第 {} 次）", kind.label(), count + 1));
+        Some(BotAction::Confirm.with_wait(VERIFIED_POPUP_RECHECK_MS))
+    }
+
     pub(super) fn review_dialog(
         &mut self, frame: &FramePage<'_>, page: PageKind, fresh: bool, now: Instant,
     ) -> Option<BotAction> {
@@ -156,10 +245,10 @@ impl BotEngine {
             return None;
         }
         // Weekly also validates a pending receipt -> track transition itself.
-        let shared = matches!(active, "intl" | "intlladder");
-        if active != "intlweekly" && crate::post_match::verified_campaign_progress(obs) {
+        if !matches!(active, "intlweekly" | "intl" | "intlladder")
+            && crate::post_match::verified_campaign_progress(obs)
+        {
             if !fresh { return Some(wait); }
-            if shared && !self.scenarios[self.active?].prepare_activity_reward() { return None; }
             self.dialog_review.current = None;
             self.match_brain.clear_sequence();
             self.popup.clear_regular_dialog();
@@ -179,13 +268,7 @@ impl BotEngine {
                     && (0.25..=0.49).contains(&crate::scenarios::cy(w))
                     && crate::ocr_norm::normalize_text(&w.text).contains("已发送至收件")
             });
-        let receipt = shared && crate::post_match::verified_activity_center_reward(obs);
-        if receipt {
-            if !fresh { return Some(wait); }
-            if !self.scenarios[self.active?].prepare_activity_reward() { return None; }
-            self.dialog_review.track = None;
-        }
-        if (!receipt && !league_receipt && self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame.scenario)))
+        if (!league_receipt && self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame.scenario)))
             || !obs.probes.has_pixels || protected(obs)
         {
             if fresh { self.dialog_review.current = None; }
@@ -332,6 +415,76 @@ impl BotEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn campaign_samples() -> (Observation, Observation) {
+        let word = |text: &str, x, y, w, h| crate::Word {
+            text: text.into(), x, y, w, h, score: 0.98,
+        };
+        let mut reward = Observation { words: vec![
+            word("活动中心奖励", 0.40, 0.21, 0.20, 0.05),
+            word("奖励已发送至收件箱。", 0.41, 0.32, 0.18, 0.025),
+            word("OK", 0.48, 0.914, 0.04, 0.032),
+        ], ..Default::default() };
+        reward.probes.has_pixels = true;
+        reward.popup_buttons.push(PopupButton {
+            label: "ok".into(), is_confirm: true, center_x: 0.50, center_y: 0.93,
+            w: 0.04, h: 0.032, luma: 240, accent: 0.0,
+        });
+        let mut track = Observation { words: vec![
+            word("奖励", 0.76, 0.06, 0.08, 0.03),
+            word("下一步", 0.87, 0.91, 0.06, 0.035),
+        ], ..Default::default() };
+        track.probes.has_pixels = true;
+        (reward, track)
+    }
+
+    #[test]
+    fn shared_campaign_has_a_fresh_three_press_budget_per_verified_page() {
+        for mode in ["intl", "intlladder"] {
+            let mut e = BotEngine::new(AppConfig::default());
+            for s in crate::scenarios::all_scenarios() { e.register(s); }
+            assert!(e.set_active(mode));
+            let (reward, track) = campaign_samples();
+            let now = Instant::now();
+            let run = |e: &mut BotEngine, obs, page, fresh, ms| {
+                e.review_campaign(obs, page, fresh, now + Duration::from_millis(ms))
+            };
+            assert!(run(&mut e, &reward, PageKind::HasConfirm, true, 0).unwrap().is_confirm());
+            assert!(!run(&mut e, &reward, PageKind::HasConfirm, true, 1999).unwrap().is_confirm());
+            let mut ambiguous = reward.clone();
+            ambiguous.probes.unlabelled_popup_button = true;
+            assert!(!run(&mut e, &ambiguous, PageKind::HasConfirm, true, 2000).unwrap().is_confirm());
+            assert!(run(&mut e, &reward, PageKind::HasConfirm, true, 2100).unwrap().is_confirm());
+            assert!(!run(&mut e, &track, PageKind::CampaignGridPage, false, 2300).unwrap().is_confirm());
+            assert_eq!(e.dialog_review.campaign.unwrap().2, 2);
+            assert!(run(&mut e, &track, PageKind::CampaignGridPage, true, 2400).unwrap().is_confirm());
+            assert_eq!(e.dialog_review.campaign.unwrap().2, 1);
+            assert!(run(&mut e, &track, PageKind::HasConfirm, true, 4400).unwrap().is_confirm());
+            assert!(run(&mut e, &track, PageKind::Unknown, true, 6400).unwrap().is_confirm());
+            assert_eq!(run(&mut e, &track, PageKind::HasConfirm, true, 8400), Some(BotAction::Nothing));
+            assert!(e.is_stopped());
+            assert!(e.take_failure_dump_request());
+        }
+    }
+
+    #[test]
+    fn shared_campaign_is_routed_through_engine_without_grabbing_other_pages() {
+        for mode in ["intl", "intlladder"] {
+            let mut e = BotEngine::new(AppConfig::default());
+            for s in crate::scenarios::all_scenarios() { e.register(s); }
+            assert!(e.set_active(mode));
+            let (reward, track) = campaign_samples();
+            assert!(e.tick(&reward).is_confirm(), "{mode}");
+            assert!(!e.tick(&reward).is_confirm(), "{mode}");
+            assert!(e.tick(&track).is_confirm(), "{mode}");
+            assert!(!e.tick(&track).is_confirm(), "{mode}");
+            let mut results = track.clone();
+            results.replace_words(track.words.iter().filter(|w| w.text == "下一步").cloned().collect());
+            assert!(e.review_campaign(&results, PageKind::HasConfirm, true, Instant::now()).is_none());
+            assert!(e.review_campaign(&track, PageKind::DifficultyPage, true, Instant::now()).is_none());
+            assert!(e.dialog_review.campaign.is_none());
+        }
+    }
 
     #[test]
     fn league_reward_receipt_preempts_weekly_residual_but_not_unsafe_choices() {

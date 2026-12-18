@@ -2005,15 +2005,6 @@ impl Scenario for MyLeagueScenario {
                 BotAction::Back.with_wait(2600)
             };
         }
-        // This specific post-match reward can appear over the weekly-style
-        // progress page even in My League. Handle it before residual-page
-        // recovery or the shared confirm handler can send B.
-        if (crate::post_match::verified_activity_center_reward(base)
-            || crate::post_match::verified_campaign_progress(base))
-            && self.prepare_activity_reward()
-        {
-            return BotAction::Confirm.with_wait(2000);
-        }
         if let Some(action) = self.seq.dismiss_startup_overlay(base) {
             self.reset_hub_navigation();
             if self.entered_from_hub && action.is_back() {
