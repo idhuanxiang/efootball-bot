@@ -753,11 +753,18 @@ fn weekly_settings_level_mismatch_opens_dropdown() {
     assert_eq!(s.step(&wk_event_home(), &c), BotAction::Wait(800));
     assert_eq!(s.step(&wk_event_home(), &c), BotAction::Wait(600));
     assert_eq!(s.step(&wk_event_home(), &c), BotAction::PressX);
-    // 等级不符 → 打开下拉（首键 DpadUp：上×9 归位再 A 展开）。
-    assert_eq!(
-        s.step(&wk_settings("标准", "开", "关"), &c),
-        BotAction::DpadUp
-    );
+    use v2_bot::probes::WeeklySettingsRow;
+
+    let mut frame = wk_settings("标准", "开", "关");
+    frame.probes.has_pixels = true;
+    // Without a verified highlight, do not move or confirm.
+    assert_eq!(s.step(&frame, &c), BotAction::Wait(600));
+
+    frame.probes.weekly_settings_focus = Some(WeeklySettingsRow::Team);
+    assert_eq!(s.step(&frame, &c), BotAction::DpadUp.with_wait(400));
+
+    frame.probes.weekly_settings_focus = Some(WeeklySettingsRow::Difficulty);
+    assert_eq!(s.step(&frame, &c), BotAction::Confirm.with_wait(450));
 }
 
 #[test]
