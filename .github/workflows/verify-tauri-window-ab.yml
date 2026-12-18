@@ -1,0 +1,168 @@
+name: Compare Tauri desktop windows on Windows
+on:
+  push:
+    branches: [verify-tauri-window-ab]
+    paths: [.github/workflows/verify-tauri-window-ab.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    # Never replace the original byte snapshot when re-running an existing run.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 6d2ed5a02fb6267e7b59eeccc86440e0f75afe24
+
+
+      - name: Verify locked Tauri version
+        shell: pwsh
+        run: |
+          $lock = Get-Content v2/Cargo.lock -Raw
+          if ($lock -cnotmatch 'name = "tauri"\r?\nversion = "2\.13\.1"') { throw 'Unexpected Tauri version' }
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: v2/ui/package-lock.json
+
+      - name: Install frontend deps
+        run: npm ci
+        working-directory: v2/ui
+
+      - name: Type-check and build frontend
+        run: npm run build
+        working-directory: v2/ui
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+
+      - name: Setup MinGW for the V2 proxy DLL
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Build and verify the bundled V2 proxy DLLs
+        shell: msys2 {0}
+        working-directory: tools/xinput-proxy
+        run: |
+          set -e
+          gcc -shared -O2 -Wall -o xinput1_3.dll xinput1_3.c xinput1_3.def -lkernel32 -luser32 -static-libgcc
+          gcc -shared -O2 -Wall -o xinput1_4.dll xinput1_3.c xinput1_4.def -lkernel32 -luser32 -static-libgcc
+          gcc -O2 -Wall -static-libgcc -o pad-proxy-ci-selftest.exe tests/selftest.c -lkernel32 -luser32
+
+      - name: Verify DLL exports
+        shell: pwsh
+        working-directory: tools/xinput-proxy
+        run: |
+          ./verify-dll.ps1 -Path ./xinput1_3.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./verify-dll.ps1 -Path ./xinput1_4.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test DLL telemetry in an isolated harness
+        shell: pwsh
+        working-directory: tools/xinput-proxy
+        run: ./tests/run-selftest.ps1 -HarnessExe ./pad-proxy-ci-selftest.exe
+
+      - name: Build locked Windows release executable
+        env:
+          EFOOTBALL_APP_VERSION: 3.2.5
+        run: cargo build --locked --manifest-path v2/Cargo.toml --release -p efootball-bot --features embed-resources
+
+      - name: Compare released and upgraded executables on the same Windows desktop
+        timeout-minutes: 7
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not [Environment]::UserInteractive) {
+            Write-Host '::warning::No interactive desktop; A/B GUI comparison not executed.'
+            exit 0
+          }
+          $old = Join-Path $env:RUNNER_TEMP 'efootball-verified-baseline.exe'
+          $new = (Resolve-Path 'v2/target/release/efootball-bot.exe').Path
+          Invoke-WebRequest -Uri 'https://github.com/idhuanxiang/efootball-bot/releases/download/v3.2.5/EfootballBot-3.2.5.exe' -OutFile $old -TimeoutSec 90
+          if ((Get-FileHash -LiteralPath $old -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'faadaee0a1afa1674a60d17c53c3b1753179c26f6f8ae124432acf9c8c377ffc') { throw 'Baseline checksum mismatch' }
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class DesktopProbe {
+              [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int n);
+              [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+              [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+              [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr h);
+              [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+              [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+          }
+          '@
+          Add-Type -AssemblyName System.Windows.Forms
+          $other = [System.Windows.Forms.Form]::new()
+          $other.Text = 'Isolated A/B focus target'
+          $other.Show()
+          [System.Windows.Forms.Application]::DoEvents()
+          function Wait-Until([scriptblock]$condition, [int]$ms) {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            do {
+              [System.Windows.Forms.Application]::DoEvents()
+              if (& $condition) { return $true }
+              Start-Sleep -Milliseconds 80
+            } while ($clock.ElapsedMilliseconds -lt $ms)
+            return $false
+          }
+          function Measure-App([string]$label, [string]$exe) {
+            $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP "ef-ab-$label-local"
+            $env:APPDATA = Join-Path $env:RUNNER_TEMP "ef-ab-$label-roaming"
+            New-Item -Force -ItemType Directory -Path $env:LOCALAPPDATA,$env:APPDATA | Out-Null
+            $p = Start-Process -FilePath $exe -PassThru
+            $h = [IntPtr]::Zero
+            function Find-Main {
+              $p.Refresh()
+              if ($p.HasExited) { throw "$label exited before WebView ready: $($p.ExitCode)" }
+              if ($p.MainWindowHandle -eq [IntPtr]::Zero) { return $false }
+              $logs = Get-ChildItem $env:LOCALAPPDATA,$env:APPDATA -Recurse -Filter 'bot-*.yml' -ErrorAction SilentlyContinue
+              $text = ($logs | ForEach-Object { Get-Content $_.FullName -ErrorAction SilentlyContinue }) -join ' '
+              return $text -match '启动阶段：前端加载完成'
+            }
+            try {
+              if (-not (Wait-Until { Find-Main } 65000)) { throw "$label did not open its main WebView" }
+              $h = $p.MainWindowHandle
+              $focusPasses = 0
+              for ($i=0; $i -lt 3; $i++) {
+                [void][DesktopProbe]::SetForegroundWindow($other.Handle)
+                $switched = Wait-Until { [DesktopProbe]::GetForegroundWindow() -eq $other.Handle } 800
+                [void][DesktopProbe]::SetForegroundWindow($h)
+                $returned = Wait-Until { [DesktopProbe]::GetForegroundWindow() -eq $h } 800
+                if ($switched -and $returned) { $focusPasses++ }
+                [void][DesktopProbe]::ShowWindowAsync($h, 6)
+                if (-not (Wait-Until { [DesktopProbe]::IsIconic($h) } 3500)) { throw "$label did not minimize on cycle $i" }
+                [void][DesktopProbe]::ShowWindowAsync($h, 9)
+                if (-not (Wait-Until { (-not [DesktopProbe]::IsIconic($h)) -and [DesktopProbe]::IsWindowVisible($h) -and (-not [DesktopProbe]::IsHungAppWindow($h)) } 3500)) { throw "$label did not restore responsively on cycle $i" }
+              }
+              Write-Host "AB_RESULT label=$label webview_load=pass minimize_restore=3/3 focus=$focusPasses/3"
+              if (-not $p.CloseMainWindow()) { throw "$label rejected main window close" }
+              if (-not $p.WaitForExit(20000)) { throw "$label did not exit after closing main window" }
+              if ($p.ExitCode -ne 0) { throw "$label exited with $($p.ExitCode)" }
+              Write-Host "AB_CLOSE label=$label graceful=pass"
+              return $focusPasses
+            } finally {
+              if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+            }
+          }
+          try {
+            $oldFocus = Measure-App 'baseline-2.13.0' $old
+            $newFocus = Measure-App 'candidate-2.13.1' $new
+            if ($oldFocus -eq 3 -and $newFocus -lt 3) { throw 'Only the candidate failed focus roundtrips; requires investigation' }
+            if ($oldFocus -lt 3 -or $newFocus -lt 3) {
+              Write-Host '::warning::Runner did not allow all foreground switches; focus comparison is inconclusive.'
+            }
+          } finally { $other.Dispose() }
