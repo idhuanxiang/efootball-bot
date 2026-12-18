@@ -821,9 +821,8 @@ pub struct WeeklyScenario {
     settings_switch_evidence: Option<(Option<crate::probes::WeeklySettingsRow>, Option<bool>, Option<bool>)>,
     hub_step: i32,
     hub_entry_rounds: u8,
-    hub_round: i32,
     hub_moves: u8,
-    hub_focus_waits: u8,
+    hub_focus_wait_since: Option<Instant>,
     list_focus_waits: u8,
     slot_index: i32,
     done_slots: HashSet<i32>,
@@ -917,9 +916,8 @@ impl WeeklyScenario {
             settings_switch_evidence: None,
             hub_step: 0,
             hub_entry_rounds: 0,
-            hub_round: 0,
             hub_moves: 0,
-            hub_focus_waits: 0,
+            hub_focus_wait_since: None,
             list_focus_waits: 0,
             slot_index: 0,
             done_slots: HashSet::new(),
@@ -1776,6 +1774,22 @@ impl WeeklyScenario {
 
     fn reset_hub_position(&mut self) {
         self.hub_moves = 0;
+        self.hub_focus_wait_since = None;
+    }
+
+    fn stop_unverified_hub_focus(&mut self, note: &str) -> BotAction {
+        self.stop_requested = true;
+        self.stop_reason = Some(note.into());
+        self.logs.push(format!("[周活动] {note}"));
+        BotAction::Nothing
+    }
+
+    fn wait_for_hub_focus(&mut self) -> BotAction {
+        let since = self.hub_focus_wait_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= Duration::from_secs(4) {
+            return self.stop_unverified_hub_focus("活动入口焦点未确认，已停止，未继续按键");
+        }
+        BotAction::Wait(180)
     }
 
     /// Flow 阶段（菜单导航）。
@@ -1790,7 +1804,6 @@ impl WeeklyScenario {
         let wk_handled: Option<BotAction> = match wk {
             WkScreen::EventsList => {
                 self.hub_step = 0;
-                self.hub_round = 0;
                 self.clear_challenge_scan();
                 Some(self.enter_next_event(obs, cfg))
             }
@@ -1860,65 +1873,48 @@ impl WeeklyScenario {
                 Some(self.seq.enter_match_from_main_menu(obs))
             }
             MenuScreen::MatchHub => {
-                if obs.hub_focus_needs_retry && obs.focused_hub_slot.is_none() {
-                    self.hub_focus_waits = self.hub_focus_waits.saturating_add(1);
-                    if self.hub_focus_waits >= 6 {
-                        self.hub_focus_waits = 0;
-                        return Some(BotAction::Back.with_wait(800));
-                    }
-                    return Some(BotAction::Wait(180));
+                // Confirmation owns its own wait. Never start scanning other
+                // cards when the verified Activities A didn't advance.
+                if self.hub_step != 0 {
+                    return Some(self.stop_unverified_hub_focus("活动入口按 A 后仍停在比赛页，已停止"));
                 }
-                self.hub_focus_waits = 0;
-                // 逐项对应 C# WeeklyEventScenario 的 MatchHub 分支：
-                // 已知焦点时按格位差/标准标题顺序定方向，每次只走一格再观测。
-                let escape = crate::match_brain::NAV_ESCAPE_STREAK as i32;
-                if self.streak >= escape && (self.streak - escape) % 5 == 0 {
-                    self.logs.push("[周活动] 比赛页多轮无进展，B 退回主菜单重导航".to_string());
-                    return Some(BotAction::Back.with_wait(2400));
+                if obs.evidence_stale || obs.mostly_black || obs.hub_focus_needs_retry
+                    || obs.focused_hub_slot.is_none() || obs.probes.unlabelled_popup_button
+                    || !obs.popup_buttons.is_empty()
+                {
+                    return Some(self.wait_for_hub_focus());
                 }
-                if self.hub_step > 3 {
-                    self.hub_round += 1;
-                    self.hub_step = 0;
-                    if self.hub_round > 2 {
-                        self.hub_round = 0;
-                        return Some(BotAction::Wait(30000));
-                    }
-                    return Some(BotAction::Back.with_wait(2500));
+                if self.streak == 0 && self.hub_focus_wait_since.is_none() {
+                    return Some(BotAction::Wait(500));
                 }
-                if self.hub_step == 0 {
-                    if self.streak == 0 {
-                        return Some(BotAction::Wait(500));
-                    }
-                    if let Some(plan) = crate::hub_tiles::plan_c_one_shot_move(
-                        obs, obs.focused_hub_slot, "活动",
-                    ) {
-                        if plan.target_visible && plan.delta == 0 {
-                            self.reset_hub_position();
-                            self.hub_step = 1;
-                            self.logs.push("[周活动] 比赛页：焦点在「活动」磁贴，按 A 后核验页面".into());
-                            self.hub_submitted = Some(Instant::now());
-                            return Some(BotAction::Confirm);
-                        }
-                        if plan.delta != 0 && self.hub_moves < 4 {
-                            self.hub_moves += 1;
-                            let action = if plan.delta > 0 { BotAction::DpadRight } else { BotAction::DpadLeft };
-                            return Some(action.with_wait(350));
-                        }
-                    }
-                }
-                // C 版兜底：先归左，优先试 OCR 指出的卡位，失败后换下一格。
-                let slot = if self.hub_step == 0 {
-                    crate::hub_tiles::find_tile_offset(obs, "活动").unwrap_or(0)
-                } else {
-                    self.hub_step as usize
+                // Prefer the current physical gap. For an off-screen card,
+                // the existing C title order may guide one move and re-read.
+                let Some(plan) = crate::hub_tiles::plan_c_one_shot_move(
+                    obs, obs.focused_hub_slot, "活动",
+                ) else {
+                    return Some(self.wait_for_hub_focus());
                 };
-                self.seq.push_n(BotAction::DpadLeft, 6);
-                self.seq.push_n(BotAction::DpadRight, slot);
-                self.seq.push(BotAction::Confirm);
-                self.hub_step = slot as i32 + 1;
-                self.hub_entry_rounds = 0;
-                self.logs.push(format!("[周活动] 比赛页：归左后试第 {} 格，按 A 后核验页面", slot + 1));
-                self.seq.next()
+                if plan.target_visible && plan.delta == 0
+                    && plan.focused_title == "活动"
+                    && obs.focused_hub_slot.is_some_and(|slot|
+                        crate::hub_tiles::has_unique_activity_hub_title(obs, slot))
+                {
+                    self.reset_hub_position();
+                    self.hub_step = 1;
+                    self.logs.push("[周活动] 比赛页：焦点在「活动」磁贴，按 A 后核验页面".into());
+                    self.hub_submitted = Some(Instant::now());
+                    return Some(BotAction::Confirm);
+                }
+                if plan.delta == 0 {
+                    return Some(self.wait_for_hub_focus());
+                }
+                if self.hub_moves >= 4 {
+                    return Some(self.stop_unverified_hub_focus("活动入口多次移焦后未确认，已停止，未继续按键"));
+                }
+                self.hub_focus_wait_since = None;
+                self.hub_moves += 1;
+                let action = if plan.delta > 0 { BotAction::DpadRight } else { BotAction::DpadLeft };
+                Some(action.with_wait(350))
             }
             MenuScreen::HasConfirm => None,
             _ => None,
@@ -2813,12 +2809,13 @@ impl Scenario for WeeklyScenario {
     }
 
     fn prepare_hub_return(&mut self) -> bool {
-        if self.phase != WkPhase::Flow || self.hub_submitted.is_some() {
+        if self.phase != WkPhase::Flow || self.hub_submitted.is_some() || self.hub_step != 0
+            || self.hub_focus_wait_since.is_some() || self.hub_moves > 0
+        {
             return false;
         }
         self.hub_step = 0;
         self.hub_entry_rounds = 0;
-        self.hub_focus_waits = 0;
         self.reset_hub_position();
         self.seq.clear();
         true
@@ -2925,6 +2922,7 @@ impl Scenario for WeeklyScenario {
     fn wants_fresh_ocr(&self) -> bool {
         self.seq.wants_launch_ocr() || self.seq.wants_main_menu_ocr()
             || self.settings_switch_evidence.is_some()
+            || self.hub_focus_wait_since.is_some()
             || self.track_confirm.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
             || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. })
             || self.challenge_right_scan_waits.is_some()
@@ -4364,8 +4362,10 @@ mod tests {
         let cfg = AppConfig::default();
         let mut o = c_hub(&[("锦标赛", 0.10), ("活动", 0.40), ("eFootball联赛", 0.75)], None);
         o.hub_focus_needs_retry = true;
-        for _ in 0..5 { assert_eq!(s.step(&o, &cfg), BotAction::Wait(180)); }
-        assert_eq!(s.step(&o, &cfg), BotAction::Back.with_wait(800));
+        for _ in 0..8 { assert_eq!(s.step(&o, &cfg), BotAction::Wait(180)); }
+        s.hub_focus_wait_since = Some(Instant::now() - Duration::from_secs(4));
+        assert_eq!(s.step(&o, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
     }
 
     #[test]
@@ -4519,7 +4519,7 @@ mod tests {
     }
 
     #[test]
-    fn c_hub_limits_relative_moves_then_homes() {
+    fn c_hub_limits_relative_moves_without_homing_or_blind_confirm() {
         let cfg = AppConfig::default();
         let mut scenario = WeeklyScenario::new();
         let frame = c_hub(&[("锦标赛", 0.10), ("活动", 0.40)], Some(0));
@@ -4527,35 +4527,40 @@ mod tests {
         for _ in 0..4 {
             assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadRight.with_wait(350));
         }
-        assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadLeft);
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Nothing);
+        assert!(scenario.should_stop());
     }
 
     #[test]
-    fn c_hub_without_focus_tries_ocr_offset_after_homing() {
+    fn c_hub_recovers_from_missing_focus_without_moving_or_resetting() {
         let cfg = AppConfig::default();
         let mut scenario = WeeklyScenario::new();
         let frame = c_hub(&[("锦标赛", 0.10), ("活动", 0.73)], None);
-        assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(500));
-        for _ in 0..6 {
-            assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadLeft);
-        }
-        assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadRight);
+        for _ in 0..6 { assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(180)); }
         let focused = c_hub(&[("锦标赛", 0.10), ("活动", 0.73)], Some(2));
         assert_eq!(scenario.step(&focused, &cfg), BotAction::Confirm);
-        assert_eq!(scenario.hub_step, 2);
+        assert_eq!(scenario.hub_step, 1);
     }
 
     #[test]
-    fn c_hub_without_readable_focus_or_title_pair_uses_original_scan() {
+    fn c_hub_without_readable_focus_or_titles_never_guesses() {
         let cfg = AppConfig::default();
         let mut scenario = WeeklyScenario::new();
         let frame = c_hub(&[("锦标赛", 0.10), ("友谊", 0.40)], None);
+        for _ in 0..8 { assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(180)); }
+        scenario.hub_focus_wait_since = Some(Instant::now() - Duration::from_secs(4));
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Nothing);
+        assert!(scenario.should_stop());
+    }
+
+    #[test]
+    fn c_hub_conflicting_titles_in_target_slot_do_not_press_a() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        let frame = c_hub(&[("锦标赛", 0.10), ("活动", 0.39), ("我的联赛", 0.53)], Some(1));
         assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(500));
-        // C# 没有可靠方向时是左归位，并非固定向右空扫。
-        for _ in 0..6 {
-            assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadLeft);
-        }
-        assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm);
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(180));
+        assert!(scenario.hub_submitted.is_none());
     }
 
     #[test]

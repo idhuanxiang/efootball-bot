@@ -295,6 +295,15 @@ pub(crate) fn plan_c_one_shot_move(
     })
 }
 
+/// Enter Activities only when every known title in the highlighted slot agrees.
+pub(crate) fn has_unique_activity_hub_title(obs: &Observation, slot: usize) -> bool {
+    let Some(&(left, right)) = HUB_SLOT_RANGES.get(slot) else { return false };
+    let mut titles = collect_tiles_in(obs, 0.30, normalize_title, false)
+        .into_iter().filter(|(x, _)| (left..right).contains(x));
+    titles.next().is_some_and(|(_, title)| title == "活动")
+        && titles.all(|(_, title)| title == "活动")
+}
+
 /// 焦点是否确实落在目标磁贴上（以焦点视觉为准，「标题可见≠光标选中」）。
 /// true = 焦点确认在 target 卡（可安全按 A）；false = 焦点明确在别的卡；
 /// `None` = 本帧判不出（焦点格未知或那格标题读不出），调用方保持导航不误判。

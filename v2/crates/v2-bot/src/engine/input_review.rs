@@ -17,6 +17,8 @@ pub(super) struct FocusReview {
     wanted: usize,
     released: Instant,
     waited: bool,
+    weekly_entry: bool,
+    refresh_requested: bool,
     settle: Option<(Instant, String)>,
 }
 
@@ -52,6 +54,8 @@ impl FocusReview {
             wanted,
             released,
             waited: false,
+            weekly_entry: false,
+            refresh_requested: false,
             settle: None,
         })
     }
@@ -81,7 +85,12 @@ impl FocusReview {
             .map_or(120, |(until, _)| until.duration_since(now).as_micros().div_ceil(1000).clamp(1, limit) as u64)
     }
 
-    pub(super) fn needs_refresh(&self) -> bool { self.waited }
+    pub(super) fn needs_refresh(&self) -> bool { self.waited || self.refresh_requested }
+
+    pub(super) fn for_weekly_entry(mut self, weekly_entry: bool) -> Self {
+        self.weekly_entry = weekly_entry;
+        self
+    }
 
     pub(super) fn defer(&mut self, title: String, until: Instant) {
         self.settle = Some((until, title));
@@ -97,7 +106,17 @@ impl FocusReview {
         let Some(mut review) = pending.take() else {
             return Outcome::Proceed;
         };
-        if !fresh && review.settle.is_some() && now.saturating_duration_since(review.released) < Duration::from_secs(4) {
+        if review.weekly_entry && page == PageKind::MatchHub
+            && now.saturating_duration_since(review.released) < Duration::from_secs(4)
+            && (!fresh || !usable(obs) || obs.hub_focus_needs_retry || obs.focused_hub_slot.is_none())
+        {
+            // Request fresh OCR without counting this observation as the
+            // first unchanged focus. Only two usable fresh frames can do that.
+            review.refresh_requested = true;
+            *pending = Some(review);
+            return Outcome::Wait;
+        }
+        if !review.weekly_entry && !fresh && review.settle.is_some() && now.saturating_duration_since(review.released) < Duration::from_secs(4) {
             review.waited = true;
             *pending = Some(review);
             return Outcome::Wait;
@@ -269,6 +288,27 @@ mod tests {
         obs.focused_hub_slot = Some(2);
         assert_eq!(FocusReview::check(&mut p, MatchHub, &obs, false, now + Duration::from_millis(510)), Outcome::Wait);
         assert!(p.unwrap().needs_refresh());
+    }
+
+    #[test]
+    fn weekly_move_does_not_count_cached_or_unknown_focus_as_a_fresh_miss() {
+        let now = Instant::now();
+        let at = |n| now + Duration::from_millis(n);
+        let mut before = Observation::default();
+        before.probes.has_pixels = true;
+        before.focused_hub_slot = Some(0);
+        let mut p = FocusReview::begin(MatchHub, &before, &DpadRight, now)
+            .map(|r| r.for_weekly_entry(true));
+        p.as_mut().unwrap().defer("活动".into(), at(350));
+        let mut unknown = before.clone();
+        unknown.focused_hub_slot = None;
+        unknown.hub_focus_needs_retry = true;
+        assert_eq!(FocusReview::check(&mut p, MatchHub, &unknown, false, at(120)), Outcome::Wait);
+        assert!(p.as_ref().unwrap().needs_refresh());
+        assert_eq!(FocusReview::check(&mut p, MatchHub, &unknown, true, at(390)), Outcome::Wait);
+        assert_eq!(FocusReview::check(&mut p, MatchHub, &before, true, at(420)), Outcome::Wait);
+        assert_eq!(FocusReview::check(&mut p, MatchHub, &before, true, at(550)), Outcome::Unchanged);
+        assert!(p.is_none());
     }
 
     #[test]

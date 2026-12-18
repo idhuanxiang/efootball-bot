@@ -514,6 +514,16 @@ impl BotEngine {
             }
         }
 
+        // Weekly's one-shot path never derives a new direction or A from
+        // cached OCR. Fresh OCR still uses the ordinary fast capture path.
+        if self.active_scenario_id() == Some("intlweekly") && !fresh_ocr
+            && (page == PageKind::MatchHub
+                || crate::scenarios::classify_menu(obs) == crate::scenarios::MenuScreen::MatchHub)
+        {
+            self.wait_watch.force_read = true;
+            return BotAction::Wait(100);
+        }
+
         // Never spend the first ambiguous hub frame on queued navigation.
         // On a persistently ambiguous layout, the next observation can still
         // use the existing bounded fallback instead of waiting indefinitely.

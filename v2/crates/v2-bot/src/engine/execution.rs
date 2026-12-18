@@ -307,8 +307,10 @@ impl BotEngine {
                     row, until: Instant::now() + Duration::from_millis(action.wait_ms()),
                 });
             }
+            let weekly_entry = self.active_scenario_id() == Some("intlweekly");
             self.page_transition.focus_review = measured.released_at.and_then(|released| {
                 input_review::FocusReview::begin(self.last_page, obs, &action, released)
+                    .map(|review| review.for_weekly_entry(weekly_entry))
             });
             if let (Some(review), Some(title)) = (&mut self.page_transition.focus_review, destination) {
                 review.defer(title, Instant::now() + Duration::from_millis(action.wait_ms()));
