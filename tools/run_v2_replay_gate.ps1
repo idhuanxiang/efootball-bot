@@ -113,9 +113,12 @@ Invoke-ReplaySuite -CargoArgs @(
     'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'weekly_settings_row_regression',
     '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
 ) -ExpectedTests @(
-    'ordinary_offsets_follow_the_visible_team_row_and_read_back_one_switch_at_a_time',
-    'three_row_variant_keeps_old_offsets_and_challenge_uses_its_two_settings_rows',
-    'a_missed_team_label_does_not_make_a_four_row_layout_three_rows'
+    'both_switches_wrong_correct_auto_first_then_prove_flexible_disabled',
+    'flexible_only_never_queues_nine_up_from_difficulty_or_confirms_on_other_rows',
+    'auto_only_and_three_row_variant_follow_actual_focus',
+    'challenge_keeps_existing_two_row_navigation',
+    'missing_team_or_unknown_focus_does_not_authorize_a_key_or_start',
+    'settings_focus_probe_requires_one_bright_row_on_a_verified_panel'
 )
 
 Invoke-ReplaySuite -CargoArgs @(
