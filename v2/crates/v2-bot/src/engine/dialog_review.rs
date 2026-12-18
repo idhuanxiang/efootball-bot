@@ -167,13 +167,25 @@ impl BotEngine {
                 &mut self.dialog_review.track, now, &mut self.diag_logs,
             ).unwrap_or_else(|reason| self.stop_dialog(reason)));
         }
+        // This league-owned receipt must beat residual-page recovery even if
+        // OCR also sees dimmed event cues behind it.
+        let league_receipt = matches!(active, "intl" | "intlweekly" | "intlladder")
+            && crate::perception::find_local_label(&obs.words, "我的联赛奖励", |w| {
+                (0.35..=0.65).contains(&crate::scenarios::cx(w))
+                    && (0.16..=0.38).contains(&crate::scenarios::cy(w))
+            }).is_some()
+            && obs.words.iter().any(|w| {
+                (0.35..=0.65).contains(&crate::scenarios::cx(w))
+                    && (0.25..=0.49).contains(&crate::scenarios::cy(w))
+                    && crate::ocr_norm::normalize_text(&w.text).contains("已发送至收件")
+            });
         let receipt = shared && crate::post_match::verified_activity_center_reward(obs);
         if receipt {
             if !fresh { return Some(wait); }
             if !self.scenarios[self.active?].prepare_activity_reward() { return None; }
             self.dialog_review.track = None;
         }
-        if (!receipt && self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame.scenario)))
+        if (!receipt && !league_receipt && self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame.scenario)))
             || !obs.probes.has_pixels || protected(obs)
         {
             if fresh { self.dialog_review.current = None; }
@@ -228,6 +240,12 @@ impl BotEngine {
                 prior.weak_read = false;
                 return Some(wait);
             }
+        }
+        if league_receipt && (!fresh || obs.contains_joined("取消")
+            || !crate::scenarios::weekly::verified_footer_notice(obs)
+            || !matches!(buttons.as_slice(), [ok] if ok.label == "ok" && ok.is_confirm))
+        {
+            return Some(wait);
         }
         let (target, other) = match buttons.as_slice() {
             [only] if ordinary(only) => (only, None),
@@ -314,6 +332,48 @@ impl BotEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn league_reward_receipt_preempts_weekly_residual_but_not_unsafe_choices() {
+        for mode in ["intl", "intlweekly", "intlladder"] {
+            let mut e = BotEngine::new(AppConfig::default());
+            for s in crate::scenarios::all_scenarios() { e.register(s); }
+            assert!(e.set_active(mode));
+            let word = |text: &str, x, y, w, h| crate::Word {
+                text: text.into(), x, y, w, h, score: 0.97,
+            };
+            let mut obs = Observation { words: vec![
+                word("我的联赛奖励", 0.41, 0.21, 0.17, 0.05),
+                word("奖励已发送至收件箱。", 0.42, 0.32, 0.16, 0.025),
+                word("巡回活动", 0.10, 0.45, 0.10, 0.03),
+                word("OK", 0.48, 0.914, 0.04, 0.032),
+            ], ..Default::default() };
+            obs.probes.has_pixels = true;
+            obs.popup_buttons.push(PopupButton {
+                label: "ok".into(), is_confirm: true, center_x: 0.50, center_y: 0.93,
+                w: 0.04, h: 0.032, luma: 240, accent: 0.0,
+            });
+            assert!(crate::scenarios::my_league::is_weekly_residual(&obs));
+            let now = Instant::now();
+            let run = |e: &mut BotEngine, obs: &Observation, fresh, ms| {
+                e.review_dialog(&FramePage::for_scenario(obs, Some(mode)),
+                    PageKind::HasConfirm, fresh, now + Duration::from_millis(ms))
+            };
+            let mut extra = obs.clone();
+            extra.probes.weekly_footer_unlabelled_button = true;
+            assert_eq!(run(&mut e, &extra, true, 0), Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)));
+            extra = obs.clone();
+            extra.popup_buttons[0].luma = 50;
+            assert_eq!(run(&mut e, &extra, true, 30), Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)));
+            assert_eq!(run(&mut e, &obs, false, 60), Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)));
+            assert!(run(&mut e, &obs, true, 220).unwrap().is_confirm());
+            assert!(!run(&mut e, &obs, true, 440).unwrap().is_confirm());
+            let mut words = obs.words.clone();
+            words[0].text = "其他奖励".into();
+            obs.replace_words(words);
+            if mode == "intl" { assert_eq!(run(&mut e, &obs, true, 660), None); }
+        }
+    }
 
     #[test]
     fn release_replay_ordinary_popup_survives_ocr_dropout_and_slow_black_transition() {

@@ -632,7 +632,16 @@ fn activity_settings_switch_rows(obs: &Observation, challenge_card: bool) -> Opt
     let row = |label| crate::perception::find_local_label(&obs.words, label, |w| {
         (0.50..=0.96).contains(&cx(w)) && (0.13..=0.78).contains(&cy(w))
     }).map(|label| label.center_y);
-    let (auto, flexible) = (row("自动控制")?, row("弹性自动控制")?);
+    let flexible = row("弹性自动控制").or_else(|| {
+        let mut hits = obs.words.iter().filter(|w| {
+            let t = norm(&w.text);
+            (0.50..=0.96).contains(&cx(w)) && (0.13..=0.78).contains(&cy(w))
+                && t.starts_with("弹性") && t.ends_with("动控制")
+        });
+        let y = cy(hits.next()?);
+        hits.next().is_none().then_some(y)
+    })?;
+    let auto = row("自动控制")?;
     let row_pitch = flexible - auto;
     if !(0.065..=0.25).contains(&row_pitch) {
         return None;
@@ -830,6 +839,7 @@ pub struct WeeklyScenario {
     seq: Seq,
     phase: WkPhase,
     attempts: i32,
+    settings_switch_evidence: Option<(Option<crate::probes::WeeklySettingsRow>, Option<bool>, Option<bool>)>,
     hub_step: i32,
     hub_entry_rounds: u8,
     hub_round: i32,
@@ -925,6 +935,7 @@ impl WeeklyScenario {
             reward: Default::default(),
             phase: WkPhase::Flow,
             attempts: 0,
+            settings_switch_evidence: None,
             hub_step: 0,
             hub_entry_rounds: 0,
             hub_round: 0,
@@ -1132,6 +1143,7 @@ impl WeeklyScenario {
         self.reward = Default::default();
         self.phase = phase;
         self.attempts = 0;
+        self.settings_switch_evidence = None;
         self.entry_log_state = None;
         if phase == WkPhase::AtHome {
             self.level_attempts = 0;
@@ -2189,13 +2201,55 @@ impl WeeklyScenario {
         if wk != WkScreen::EventSettings {
             return None;
         }
+        let settings = parse_activity_settings(obs);
+        let wanted_level = &cfg.weekly.event_level;
+        let pending_switch = settings.auto_control == Some(false)
+            || settings.flexible_auto_control == Some(true);
+        let challenge_settings = self.challenge_active.is_some()
+            || (settings.level.is_none() && obs.contains_joined("完成的条件"));
+        let ordinary_switch = !challenge_settings
+            && (pending_switch || settings.auto_control.is_none() || settings.flexible_auto_control.is_none())
+            && (settings.level.as_ref() == Some(wanted_level) || settings.level.is_none());
+        if ordinary_switch {
+            use crate::probes::WeeklySettingsRow::*;
+            let focus = obs.probes.weekly_settings_focus;
+            if obs.evidence_stale || obs.mostly_black { return Some(BotAction::Wait(220)); }
+            let evidence = (focus, settings.auto_control, settings.flexible_auto_control);
+            if self.settings_switch_evidence != Some(evidence) {
+                self.settings_switch_evidence = Some(evidence);
+                self.attempts = 0;
+            }
+            self.attempts += 1;
+            if self.attempts > 6 {
+                self.stop_requested = true;
+                self.stop_reason = Some("周活动设置：未核验开关焦点或开关值，未继续开赛".into());
+                return Some(BotAction::Nothing);
+            }
+            if !pending_switch || settings.auto_control.is_none() {
+                return Some(BotAction::Wait(600));
+            }
+            let Some((auto, flexible)) = activity_settings_switch_rows(obs, false) else {
+                return Some(BotAction::Wait(600));
+            };
+            let Some(current) = focus.and_then(|row| match row {
+                Difficulty => Some(0),
+                Team if auto == 2 => Some(1),
+                Team => None,
+                Auto => Some(auto),
+                Flexible => Some(flexible),
+            }) else { return Some(BotAction::Wait(600)); };
+            let target = if settings.auto_control == Some(false) { auto } else { flexible };
+            return Some(match current.cmp(&target) {
+                std::cmp::Ordering::Less => BotAction::DpadDown.with_wait(300),
+                std::cmp::Ordering::Greater => BotAction::DpadUp.with_wait(300),
+                std::cmp::Ordering::Equal => BotAction::Confirm.with_wait(650),
+            });
+        }
         self.attempts += 1;
         if self.attempts > 6 {
             self.set_phase(WkPhase::LaunchReady);
             return Some(BotAction::Back);
         }
-        let settings = parse_activity_settings(obs);
-        let wanted_level = &cfg.weekly.event_level;
         // 赛事等级不对 → 打开下拉选等级（最多改选 2 次）。
         if let Some(level) = &settings.level {
             if level != wanted_level && self.level_attempts < 2 {
@@ -2210,6 +2264,7 @@ impl WeeklyScenario {
         // 自动控制强制开，弹性自动控制强制关；先核对布局，再排原有按键。
         let auto_needs_change = settings.auto_control == Some(false);
         if auto_needs_change || settings.flexible_auto_control == Some(true) {
+            if !challenge_settings { return Some(BotAction::Wait(600)); }
             let Some((auto_row, flexible_row)) = activity_settings_switch_rows(obs, self.challenge_active.is_some())
             else {
                 return Some(BotAction::Wait(600));
@@ -2887,6 +2942,7 @@ impl Scenario for WeeklyScenario {
 
     fn wants_fresh_ocr(&self) -> bool {
         self.seq.wants_launch_ocr() || self.seq.wants_main_menu_ocr()
+            || self.settings_switch_evidence.is_some()
             || self.track_confirm.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
             || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. })
             || self.challenge_right_scan_waits.is_some()

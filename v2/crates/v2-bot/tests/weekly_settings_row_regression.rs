@@ -1,6 +1,7 @@
 use v2_bot::scenarios::weekly::{classify_weekly, WeeklyScenario, WkScreen};
 use v2_bot::{BotAction, Observation, Scenario, Word};
 use v2_core::AppConfig;
+use v2_bot::probes::WeeklySettingsRow::{self, *};
 
 fn word(text: &str, x: f32, y: f32) -> Word {
     Word { text: text.into(), x, y, w: 0.09, h: 0.022, score: 0.95 }
@@ -51,46 +52,107 @@ fn check_tap(s: &mut WeeklyScenario, obs: &Observation, cfg: &AppConfig, offset:
     assert_eq!(s.step(obs, cfg), BotAction::Confirm);
 }
 
-#[test]
-fn ordinary_offsets_follow_the_visible_team_row_and_read_back_one_switch_at_a_time() {
-    let c=cfg();
-    let both_wrong=panel(Layout::Four, "关", "开");
-    let flex_only=panel(Layout::Four, "开", "开");
-    let done=panel(Layout::Four, "开", "关");
-    let mut s=entered(&both_wrong, &c);
-    check_tap(&mut s, &both_wrong, &c, 2);
-    check_tap(&mut s, &flex_only, &c, 3);
-    assert_eq!(s.step(&done, &c), BotAction::Back);
-    let mut ready=entered(&done, &c);
-    assert_eq!(ready.step(&done, &c), BotAction::Back);
-    let auto_only=panel(Layout::Four, "关", "关");
-    let mut s=entered(&auto_only, &c);
-    check_tap(&mut s, &auto_only, &c, 2);
-    assert_eq!(s.step(&done, &c), BotAction::Back);
+fn focus(mut obs: Observation, row: WeeklySettingsRow) -> Observation {
+    obs.probes.weekly_settings_focus = Some(row);
+    obs
+}
+
+fn check(s: &mut WeeklyScenario, obs: &Observation, cfg: &AppConfig, action: BotAction) {
+    assert_eq!(s.step(obs, cfg).inner(), &action);
 }
 
 #[test]
-fn three_row_variant_keeps_old_offsets_and_challenge_uses_its_two_settings_rows() {
-    let c=cfg();
-    for (layout, auto, flexible, offset) in [
-        (Layout::Three, "关", "关", 1),
-        (Layout::Three, "开", "开", 2),
-        (Layout::Challenge, "关", "关", 0),
-        (Layout::Challenge, "开", "开", 1),
-    ] {
-        let obs=panel(layout, auto, flexible);
-        let mut s=entered(&obs, &c);
+fn both_switches_wrong_correct_auto_first_then_prove_flexible_disabled() {
+    let c = cfg();
+    let both = panel(Layout::Four, "关", "开");
+    let flex_only = panel(Layout::Four, "开", "开");
+    let done = panel(Layout::Four, "开", "关");
+    let mut s = entered(&both, &c);
+    check(&mut s, &focus(both.clone(), Difficulty), &c, BotAction::DpadDown);
+    check(&mut s, &focus(both.clone(), Team), &c, BotAction::DpadDown);
+    check(&mut s, &focus(both, Auto), &c, BotAction::Confirm);
+    check(&mut s, &focus(flex_only.clone(), Auto), &c, BotAction::DpadDown);
+    check(&mut s, &focus(flex_only, Flexible), &c, BotAction::Confirm);
+    check(&mut s, &done, &c, BotAction::Back);
+    let mut ready = entered(&done, &c);
+    check(&mut ready, &done, &c, BotAction::Back);
+}
+
+#[test]
+fn flexible_only_never_queues_nine_up_from_difficulty_or_confirms_on_other_rows() {
+    let c = cfg();
+    let obs = panel(Layout::Four, "开", "开");
+    let mut s = entered(&obs, &c);
+    for row in [Difficulty, Team, Auto] {
+        check(&mut s, &focus(obs.clone(), row), &c, BotAction::DpadDown);
+    }
+    let mut stale = focus(obs.clone(), Flexible);
+    stale.evidence_stale = true;
+    check(&mut s, &stale, &c, BotAction::Wait(220));
+    check(&mut s, &focus(obs, Flexible), &c, BotAction::Confirm);
+}
+
+#[test]
+fn auto_only_and_three_row_variant_follow_actual_focus() {
+    let c = cfg();
+    let auto = panel(Layout::Three, "关", "关");
+    let done = panel(Layout::Three, "开", "关");
+    let mut s = entered(&auto, &c);
+    check(&mut s, &focus(auto.clone(), Flexible), &c, BotAction::DpadUp);
+    check(&mut s, &focus(auto, Auto), &c, BotAction::Confirm);
+    check(&mut s, &done, &c, BotAction::Back);
+}
+
+#[test]
+fn challenge_keeps_existing_two_row_navigation() {
+    let c = cfg();
+    for (auto, flexible, offset) in [("关", "关", 0), ("开", "开", 1)] {
+        let obs = panel(Layout::Challenge, auto, flexible);
+        let mut s = entered(&obs, &c);
         check_tap(&mut s, &obs, &c, offset);
     }
 }
 
 #[test]
-fn a_missed_team_label_does_not_make_a_four_row_layout_three_rows() {
-    let c=cfg();
-    let obs=panel(Layout::MissingTeamOcr, "开", "开");
-    let mut s=entered(&obs, &c);
-    assert_eq!(s.step(&obs, &c), BotAction::Wait(600));
-    assert_eq!(s.step(&obs, &c), BotAction::Wait(600));
-    let recovered=panel(Layout::Four, "开", "开");
-    check_tap(&mut s, &recovered, &c, 3);
+fn missing_team_or_unknown_focus_does_not_authorize_a_key_or_start() {
+    let c = cfg();
+    let missing_team = focus(panel(Layout::MissingTeamOcr, "开", "开"), Difficulty);
+    let mut s = entered(&missing_team, &c);
+    check(&mut s, &missing_team, &c, BotAction::Wait(600));
+    let missing_focus = panel(Layout::Four, "开", "开");
+    for _ in 0..6 { check(&mut s, &missing_focus, &c, BotAction::Wait(600)); }
+    check(&mut s, &missing_focus, &c, BotAction::Nothing);
+    assert!(s.should_stop());
+}
+
+#[test]
+fn settings_focus_probe_requires_one_bright_row_on_a_verified_panel() {
+    let obs = panel(Layout::Four, "开", "开");
+    let cases = [
+        (1_u8, Some(Difficulty)),
+        (2, Some(Team)),
+        (4, Some(Auto)),
+        (8, Some(Flexible)),
+        (3, None),
+        (0, None),
+    ];
+    for (mask, selected) in cases {
+        let (w, h) = (640_u32, 360_u32);
+        let mut f = v2_vision::Frame {
+            w, h, stride: w * 4, bgra: [45_u8, 40, 40, 255].repeat((w*h) as usize),
+            dbg: String::new(),
+        };
+        for (i, row_y) in [0.191_f32, 0.325, 0.459, 0.593].into_iter().enumerate() {
+            let center = ((row_y + 0.134 * 0.34) * h as f32) as usize;
+            let color = if mask & (1 << i) != 0 { [255, 255, 255, 255] } else { [75, 70, 70, 255] };
+            for y in center - 9..=center + 9 {
+                for x in 345..610 {
+                    let n = (y * w as usize + x) * 4;
+                    f.bgra[n..n+4].copy_from_slice(&color);
+                }
+            }
+        }
+        let probes = v2_bot::probes::compute_screen_probes(&f, &obs.words);
+        assert_eq!(probes.weekly_settings_focus, selected);
+    }
 }

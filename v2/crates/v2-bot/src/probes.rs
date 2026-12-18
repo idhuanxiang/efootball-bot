@@ -104,6 +104,8 @@ pub enum WeeklyListFocus {
 /// 各大脑退回词路行为。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ScreenProbes {
+    /// Unique bright selection on the weekly activity settings side panel.
+    pub weekly_settings_focus: Option<WeeklySettingsRow>,
     /// 是否有真实像素输入（false = 纯函数单测 / 无帧降级）。
     pub has_pixels: bool,
     /// 右上角（AI 徽标区）有画面内容（`CornerHasContent`，≥10% 非黑）。
@@ -1188,6 +1190,54 @@ pub(crate) fn recover_league_exp_focus(
     Some((row, in_use))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeeklySettingsRow { Difficulty, Team, Auto, Flexible }
+
+fn weekly_settings_focus(v: &BgraView<'_>, words: &[Word]) -> Option<WeeklySettingsRow> {
+    use WeeklySettingsRow::*;
+    let cx = |w: &Word| w.x + w.w * 0.5;
+    let cy = |w: &Word| w.y + w.h * 0.5;
+    if !words.iter().any(|w| cx(w) > 0.52 && cy(w) < 0.19 && w.text.contains("活动设置")) {
+        return None;
+    }
+    let find = |label: &str| {
+        let mut found = words.iter().filter(|w| {
+            (0.52..=0.83).contains(&cx(w)) && (0.13..=0.78).contains(&cy(w))
+                && {
+                    let t = crate::ocr_norm::normalize_text(&w.text);
+                    t == label || (label == "弹性自动控制" && t.starts_with("弹性") && t.ends_with("动控制"))
+                }
+        });
+        let first = found.next()?;
+        found.next().is_none().then_some(cy(first))
+    };
+    let auto = find("自动控制")?;
+    let flexible = find("弹性自动控制")?;
+    let pitch = flexible - auto;
+    if !(0.065..=0.25).contains(&pitch) { return None; }
+    let rows = [(Difficulty, find("赛事等级")), (Team, find("选择的球队")),
+        (Auto, Some(auto)), (Flexible, Some(flexible))];
+    let mut focused = None;
+    let mut gray_rows = 0;
+    for (row, y) in rows {
+        let Some(y) = y else { continue };
+        let fill_y = y + pitch * 0.34;
+        let mut white = 0;
+        let mut gray = 0;
+        for dy in [-0.008, 0.0, 0.008] {
+            for x in [0.67, 0.76, 0.85] {
+                let (b, g, r) = v.px((x * v.w as f32) as usize, ((fill_y + dy) * v.h as f32) as usize);
+                let (hi, lo) = (b.max(g).max(r), b.min(g).min(r));
+                white += usize::from(lo >= 205 && hi - lo <= 32);
+                gray += usize::from(lo >= 49 && hi <= 121 && hi - lo <= 25);
+            }
+        }
+        if white >= 8 && focused.replace(row).is_some() { return None; }
+        gray_rows += usize::from(gray >= 8);
+    }
+    if gray_rows >= 1 { focused } else { None }
+}
+
 /// 对一帧算出全部探针（引擎 `observe()` 每帧调用）。
 ///
 /// 判定阈值（内容角 0.10、草地绿 0.30、暗场兜底 0.60、亮色页 0.60、
@@ -1207,6 +1257,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
     });
     ScreenProbes {
         has_pixels: true,
+        weekly_settings_focus: weekly_settings_focus(&v, words),
         top_right_has_content: corner >= 0.10,
         pitch_like: pitch >= 0.30 || dark >= 0.60,
         mostly_light_page: light >= 0.60,
