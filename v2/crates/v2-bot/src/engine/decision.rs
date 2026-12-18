@@ -282,6 +282,10 @@ impl BotEngine {
         // 比赛会话跟踪：开赛/终场/超时判定 + 场次记账（B3），与派发无关。
         // G01：分类走带探针的入口。
         let page = frame_page.get(&self.match_brain);
+        let stud_training_menu = self.active_scenario_id() == Some("intlstudtrain")
+            && !self.collection_guard
+            && matches!(page, PageKind::LeaguePage | PageKind::HasConfirm | PageKind::Unknown | PageKind::ItemList)
+            && crate::scenarios::stud::owns_training_menu(obs);
         if matches!(page, PageKind::PurchaseDialog | PageKind::HasConfirm)
             && super::menu_labels::spend_prompt(&obs.words)
         {
@@ -353,7 +357,7 @@ impl BotEngine {
             }
         }
 
-        if !self.cfg.dry_run && self.progress.needs_confirmation() {
+        if !self.cfg.dry_run && !stud_training_menu && self.progress.needs_confirmation() {
             self.diagnostic_reason("progress_confirmation_pending", "正在复核页面推进，暂不操作。");
             return BotAction::Nothing;
         }
@@ -475,6 +479,14 @@ impl BotEngine {
             } else {
                 BotAction::Back.with_wait(2600)
             };
+        }
+
+        if stud_training_menu {
+            if let Some(i) = self.active {
+                let action = self.scenarios[i].step_on_frame(&frame_page.scenario, &self.cfg, reread);
+                self.diagnostic_reason("stud_training_menu", "专属菜单由种马训练流程处理。");
+                return action;
+            }
         }
 
         let next_footer = matches!(page, PageKind::HasConfirm | PageKind::Unknown | PageKind::FullTime

@@ -37,7 +37,7 @@ use crate::scenarios::ai_ladder::{classify_ai_ladder, AlScreen};
 use crate::scenarios::my_league::looks_like_league_home;
 use crate::post_match::{is_reward_track, PostMatchActivityController};
 use crate::scenarios::{
-    classify_menu, count_detect, cx, cy, detect_difficulty_options,
+    classify_menu, cx, cy, detect_difficulty_options,
     has_ocr_ok_button, has_ok_button, norm, word_contains, MenuScreen, Seq, DIFFICULTIES,
 };
 use crate::{BotAction, Observation, Scenario};
@@ -517,14 +517,32 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
         return WkScreen::EntryPopup;
     }
     // 盖层弹窗探测：主页词透过暗化背景仍可读，命中推进词/确认按钮即先清弹窗。
+    // A focused activity card has its own white "Continue" button. On this
+    // list only, it is not evidence of a popup sitting above the cards.
+    use crate::probes::WeeklyListFocus;
+    let tab_words = has_match_tab_row(obs);
+    let checked_cards = obs.probes.weekly_card_green_checks.iter().filter(|&&checked| checked).count();
+    let list_pixels = obs.probes.has_pixels && !obs.evidence_stale && !obs.mostly_black
+        && obs.probes.weekly_list_focus != WeeklyListFocus::Unknown
+        && (tab_words || checked_cards >= 2 || (checked_cards == 1
+            && obs.words.iter().any(|w| cx(w) < 0.25 && cy(w) > 0.87
+                && word_contains(w, "返回"))));
+    let in_card_footer = |x: f32, y: f32| {
+        (0.76..=0.87).contains(&y)
+            && [0.20_f32, 0.50, 0.80].into_iter().any(|c| (x - c).abs() <= 0.10)
+    };
+    let is_card_footer = |x, y| list_pixels && !obs.probes.dialog_panel_on_black
+        && !obs.probes.unlabelled_popup_button && in_card_footer(x, y);
+    let card_continue = matches!(obs.popup_buttons.as_slice(), [button]
+        if button.label == "继续" && is_card_footer(button.center_x, button.center_y));
     let ocr_popup_on_top =
         obs.contains_joined("下一步") || obs.contains_joined("确认") || has_ocr_ok_button(obs)
-            || home_notice(obs);
-    let yolo_confirm_on_top = count_detect(obs, 2) >= 1
-        && obs
-            .detects
-            .iter()
-            .any(|d| d.c == 2 && d.s >= 0.45 && d.y + d.h / 2.0 < 0.85);
+            || (!card_continue && home_notice(obs));
+    let yolo_confirm_on_top = obs.detects.iter().any(|d| {
+        let y = d.y + d.h / 2.0;
+        d.c == 2 && d.s >= 0.45 && y < 0.85
+            && !is_card_footer(d.x + d.w / 2.0, y)
+    });
     let settings_title = obs
         .words
         .iter()
@@ -537,7 +555,7 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
     let team_effort_home_body = is_team_effort_home(obs);
     let team_effort_completed = team_effort_home_body && is_activity_completed(obs);
     let popup_on_top = ocr_popup_on_top || (yolo_confirm_on_top && !team_effort_completed);
-    let events_list_tabs = has_match_tab_row(obs);
+    let events_list_tabs = tab_words || list_pixels;
     if popup_on_top
         && (settings_title || event_home_body || team_effort_home_body || events_list_tabs)
     {
@@ -865,9 +883,14 @@ pub struct WeeklyScenario {
     track_confirm: Option<(Instant, u8)>,
     slot_press_queued: bool,
     slot_submitted: Option<Instant>,
+    final_card_submitted: bool,
+    final_card_moves: u8,
+    final_card_waits: u8,
+    final_card_return_moves: u8,
     hub_submitted: Option<Instant>,
     entry_retry_slot: Option<i32>,
     entry_list_returns: u8,
+    slot_entry_return_verified: bool,
     entry_log_state: Option<EntryLogState>,
     challenge_pending: Option<i32>,
     challenge_active: Option<i32>,
@@ -963,9 +986,14 @@ impl WeeklyScenario {
             track_confirm: None,
             slot_press_queued: false,
             slot_submitted: None,
+            final_card_submitted: false,
+            final_card_moves: 0,
+            final_card_waits: 0,
+            final_card_return_moves: 0,
             hub_submitted: None,
             entry_retry_slot: None,
             entry_list_returns: 0,
+            slot_entry_return_verified: false,
             entry_log_state: None,
             challenge_pending: None,
             challenge_active: None,
@@ -1186,12 +1214,31 @@ impl WeeklyScenario {
     fn enter_next_event(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         self.plan_fix_attempts = 0;
         self.completed_retreats = 0;
-        // List checks alone do not verify the next reward on the activity home.
-        while self.slot_index < 4 && self.done_slots.contains(&self.slot_index) {
-            self.slot_index += 1;
+        // v2.8 list behavior: skip a visibly checked card without opening it.
+        // This does not change the separate reward check inside an activity.
+        while self.slot_index < 4 {
+            let slot = self.slot_index;
+            if self.done_slots.contains(&slot) {
+                self.slot_index += 1;
+            } else if !obs.evidence_stale && !obs.mostly_black
+                && !(slot == 3 && obs.probes.has_pixels)
+                && obs.probes.weekly_card_green_checks[slot as usize]
+            {
+                self.done_slots.insert(slot);
+                self.slot_index += 1;
+                self.logs.push(format!("[周活动] 活动列表：第 {} 张卡有绿勾，跳过", slot + 1));
+            } else {
+                break;
+            }
         }
         if self.slot_index >= 4 {
+            if self.final_card_submitted && obs.probes.has_pixels {
+                return self.finish_from_last_card(obs, cfg);
+            }
             return self.finish_all_events(cfg);
+        }
+        if self.slot_index == 3 && obs.probes.has_pixels {
+            return self.verify_last_card(obs);
         }
         if self.entry_retry_slot != Some(self.slot_index) {
             self.entry_retry_slot = Some(self.slot_index);
@@ -1215,6 +1262,67 @@ impl WeeklyScenario {
         self.slot_press_queued = true;
         self.set_phase(WkPhase::IntroPopups);
         self.seq.next().unwrap_or(BotAction::Nothing)
+    }
+
+    fn stop_last_card(&mut self, reason: &str) -> BotAction {
+        self.stop_requested = true;
+        self.stop_reason = Some(reason.into());
+        BotAction::Nothing
+    }
+
+    fn verify_last_card(&mut self, obs: &Observation) -> BotAction {
+        use crate::probes::WeeklyListFocus::AiCard;
+        if self.final_card_submitted {
+            return self.stop_last_card("最后一张活动卡按 A 后未进入详情，未重复进入");
+        }
+        if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black
+            || obs.probes.unlabelled_popup_button || obs.probes.weekly_list_focus != AiCard
+        {
+            self.final_card_waits += 1;
+            if self.final_card_waits >= 12 {
+                return self.stop_last_card("未确认最后一张活动卡的焦点，未按 A");
+            }
+            return BotAction::Wait(220);
+        }
+        if obs.probes.weekly_list_card_edge == Some(3) {
+            self.reset_intro_entry();
+            self.entry_retry_slot = None;
+            self.slot_submitted = Some(Instant::now());
+            self.final_card_submitted = true;
+            self.set_phase(WkPhase::IntroPopups);
+            self.logs.push("[周活动] 已确认最后一张卡焦点，按一次 A 验证详情".into());
+            return BotAction::Confirm;
+        }
+        if self.final_card_moves >= 5 {
+            self.final_card_waits += 1;
+            if self.final_card_waits >= 12 {
+                return self.stop_last_card("右移后未核验到最后一张活动卡，未按 A");
+            }
+            return BotAction::Wait(220);
+        }
+        self.final_card_moves += 1;
+        BotAction::DpadRight.with_wait(180)
+    }
+
+    fn finish_from_last_card(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
+        use crate::probes::WeeklyListFocus::AiCard;
+        if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black
+            || obs.probes.unlabelled_popup_button || obs.probes.weekly_list_focus != AiCard
+        {
+            self.final_card_waits += 1;
+            if self.final_card_waits >= 12 {
+                return self.stop_last_card("周活动已完成，但未核验到第一张卡焦点");
+            }
+            return BotAction::Wait(220);
+        }
+        if obs.probes.weekly_list_card_edge == Some(0) {
+            return self.finish_all_events(cfg);
+        }
+        if self.final_card_return_moves >= 6 {
+            return self.stop_last_card("周活动已完成，但未核验到第一张卡焦点");
+        }
+        self.final_card_return_moves += 1;
+        BotAction::DpadLeft.with_wait(180)
     }
 
     fn ordinary_popup_choice(obs: &Observation, require_pair: bool) -> (BotAction, bool) {
@@ -1339,7 +1447,12 @@ impl WeeklyScenario {
             return None;
         }
         if fresh && wk == WkScreen::EventsList && started.elapsed() >= Duration::from_millis(2800) {
-            // The existing same-slot return counter owns recovery.
+            if self.final_card_submitted {
+                self.slot_submitted = None;
+                return Some(self.stop_last_card("最后一张活动卡按 A 后未进入详情，未重复进入"));
+            }
+            // Count returns only after an A was sent and its wait elapsed.
+            self.slot_entry_return_verified = true;
             self.slot_submitted = None;
             return None;
         }
@@ -1692,6 +1805,9 @@ impl WeeklyScenario {
     /// 活动已完成 → 拉黑槽位并返回列表换下一个（C# `RetireCompletedEventAsync`）。
     fn retire_completed_event(&mut self) -> BotAction {
         self.done_slots.insert(self.slot_index);
+        if self.slot_index == 3 {
+            self.final_card_waits = 0;
+        }
         self.logs.push(format!(
             "[周活动] 槽位 {} 主要奖励/活动已完成，B 返回活动列表换下一个",
             self.slot_index
@@ -2008,6 +2124,12 @@ impl WeeklyScenario {
                 Some(BotAction::Wait(600))
             }
             WkScreen::EventsList => {
+                if !std::mem::take(&mut self.slot_entry_return_verified) {
+                    self.seq.clear();
+                    self.slot_press_queued = false;
+                    self.set_phase(WkPhase::Flow);
+                    return Some(BotAction::Wait(220));
+                }
                 if self.entry_retry_slot == Some(self.slot_index) {
                     self.entry_list_returns = self.entry_list_returns.saturating_add(1);
                     if self.entry_list_returns >= 3 {
@@ -3194,6 +3316,7 @@ impl Scenario for WeeklyScenario {
         {
             self.entry_retry_slot = None;
             self.entry_list_returns = 0;
+            self.slot_entry_return_verified = false;
         }
         let ml = if wk == WkScreen::None {
             classify_menu(obs)
@@ -4420,6 +4543,9 @@ mod tests {
             assert_eq!(scenario.enter_next_event(&frame, &config), BotAction::DpadDown);
             for _ in 0..6 { assert_eq!(scenario.seq.next(), Some(BotAction::DpadLeft)); }
             assert_eq!(scenario.seq.next(), Some(BotAction::Confirm));
+            scenario.slot_press_queued = false;
+            scenario.slot_submitted = Some(Instant::now() - Duration::from_secs(3));
+            assert_eq!(scenario.verify_slot_entry(WkScreen::EventsList, &frame), None);
             let result = scenario.handle_intro_popups(WkScreen::EventsList, MenuScreen::Unknown, &frame);
             assert_eq!(result, Some(if attempt == 3 { BotAction::Nothing } else { BotAction::Wait(800) }));
             let logs = scenario.take_pending_logs();
@@ -4432,6 +4558,45 @@ mod tests {
         }
         assert!(scenario.should_stop());
         assert!(scenario.done_slots().is_empty(), "a failed entry isn't a completed event");
+    }
+
+    #[test]
+    fn final_card_verifies_once_even_with_green_then_returns_to_first() {
+        use crate::probes::WeeklyListFocus::AiCard;
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+        list.probes.has_pixels = true;
+        list.probes.weekly_list_focus = AiCard;
+        list.probes.weekly_card_green_checks = [true; 4];
+        list.probes.weekly_list_card_edge = Some(0);
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+        assert_eq!(s.done_slots().len(), 3);
+        list.probes.weekly_list_card_edge = Some(3);
+        assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
+        assert!(matches!(s.step(&list, &cfg), BotAction::Wait(_)));
+        assert_eq!(s.entry_list_returns, 0);
+        // The ordinary in-activity completion handler, not the outside check,
+        // authorized backing out after inspecting the last card.
+        s.slot_submitted = None;
+        assert_eq!(s.retire_completed_event(), BotAction::Back);
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+        list.probes.weekly_list_card_edge = Some(0);
+        assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+    }
+
+    #[test]
+    fn cancelling_queued_entry_does_not_count_as_a_failed_press() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+        assert_eq!(s.enter_next_event(&list, &cfg), BotAction::DpadDown);
+        s.clear_dialog_navigation();
+        assert_eq!(s.handle_intro_popups(WkScreen::EventsList, MenuScreen::Unknown, &list),
+            Some(BotAction::Wait(220)));
+        assert_eq!(s.entry_list_returns, 0);
     }
 
     fn w(text: &str, x: f32, y: f32) -> Word {
@@ -5045,15 +5210,43 @@ mod tests {
     }
 
     #[test]
-    fn list_green_checks_cannot_complete_an_unverified_slot() {
+    fn list_skips_green_checks_and_selects_the_next_card() {
         let mut s = WeeklyScenario::new();
         let cfg = AppConfig::default();
-        let mut o = obs(vec![w("对阵AI", 0.2, 0.08), w("对阵玩家", 0.4, 0.08)]);
-        o.probes.weekly_card_green_checks = [true; 4];
-        assert_eq!(s.step(&o, &cfg), BotAction::DpadDown);
-        assert_eq!(s.slot_index(), 0);
-        assert!(!s.should_stop());
-        assert!(s.done_slots().is_empty());
+        let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.58, 0.08)]);
+        list.probes.weekly_card_green_checks = [true, true, true, false];
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadDown);
+        assert_eq!(s.slot_index(), 3);
+        assert_eq!(s.done_slots().len(), 3);
+        for _ in 0..6 { assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft); }
+        for _ in 0..3 { assert_eq!(s.step(&list, &cfg), BotAction::DpadRight); }
+        assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
+    }
+
+    #[test]
+    fn weekly_retreat_sees_the_list_instead_of_confirming_the_same_card() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        s.slot_index = 2;
+        assert_eq!(s.retire_completed_event(), BotAction::Back);
+        let mut list = obs(vec![w("对库AI", 0.38, 0.07), w("对陈玩京", 0.58, 0.07),
+                                w("返回", 0.07, 0.92), w("继续", 0.79, 0.80)]);
+        list.probes.has_pixels = true;
+        list.probes.weekly_list_focus = crate::probes::WeeklyListFocus::AiCard;
+        list.probes.weekly_card_green_checks = [true, true, true, false];
+        list.detects.push(crate::Detect { c: 2, s: 0.90, x: 0.69, y: 0.78, w: 0.21, h: 0.05 });
+        list.words.push(w("European Club", 0.47, 0.31));
+        list.popup_buttons.push(crate::popup_brain::PopupButton {
+            label: "继续".into(), is_confirm: true, center_x: 0.50, center_y: 0.80,
+            w: 0.04, h: 0.04, luma: 41, accent: 0.02,
+        });
+        assert_eq!(classify_weekly(&list), WkScreen::EventsList);
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
+        assert_eq!(s.slot_index(), 3);
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+
+        list.words.push(w("OK", 0.49, 0.64));
+        assert_eq!(classify_weekly(&list), WkScreen::EntryPopup);
     }
 
     #[test]

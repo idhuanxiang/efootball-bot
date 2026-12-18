@@ -94,6 +94,44 @@ fn has_filter_done_button(obs: &Observation) -> bool {
         .any(|w| cy(w) > 0.85 && norm(&w.text).ends_with("完成"))
 }
 
+/// Verified training menus, separate from spend/confirmation/result dialogs.
+pub(crate) fn owns_training_menu(obs: &Observation) -> bool {
+    if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black
+        || obs.probes.unlabelled_popup_button
+        || obs.popup_buttons.iter().any(|b| b.is_confirm && (0.24..0.79).contains(&b.center_y))
+    {
+        return false;
+    }
+    match classify_stud(obs) {
+        StudScreen::PlayerActions => obs.probes.stud_player_actions_panel
+            || (obs.words.iter().any(|w| {
+                (0.53..0.72).contains(&w.x) && w.y < 0.22 && norm(&w.text) == "球员动作"
+            }) && obs.words.iter().any(|w| {
+                (0.53..0.72).contains(&w.x) && (0.24..0.52).contains(&w.y) && norm(&w.text) == "技巧训练"
+            })),
+        StudScreen::Filter => obs.probes.stud_filter_focus_y.is_some(),
+        StudScreen::PositionFilter | StudScreen::TrainingFilter | StudScreen::RatingFilter
+        | StudScreen::SkillTraining => obs.probes.has_pixels,
+        _ => false,
+    }
+}
+
+/// One verified move (or A only when the intended control is highlighted).
+fn filter_focus_action(obs: &Observation, label: &str) -> Option<BotAction> {
+    if obs.evidence_stale || obs.mostly_black { return None; }
+    let focus = obs.probes.stud_filter_focus_y?;
+    let mut matches = obs.words.iter().filter(|w| {
+        let wide_filter = (0.19..0.49).contains(&w.x) && (0.15..0.88).contains(&cy(w));
+        let done_button = (0.34..0.66).contains(&(w.x + w.w * 0.5)) && cy(w) > 0.88;
+        norm(&w.text) == label && if label == "完成" { done_button } else { wide_filter }
+    });
+    let y = cy(matches.next()?);
+    if matches.next().is_some() { return None; }
+    Some(if (y - focus).abs() <= 0.023 { BotAction::Confirm }
+        else if y < focus { BotAction::DpadUp }
+        else { BotAction::DpadDown })
+}
+
 /// 界面分类（C# `StudTrainingBrain.Classify` 原样移植，判定顺序一致）。
 #[must_use]
 pub fn classify_stud(obs: &Observation) -> StudScreen {
@@ -119,9 +157,9 @@ pub fn classify_stud(obs: &Observation) -> StudScreen {
     {
         return StudScreen::SkillTraining;
     }
-    if obs.contains_joined("球员动作")
+    if obs.probes.stud_player_actions_panel || (obs.contains_joined("球员动作")
         && obs.contains_joined("技巧训练")
-        && obs.contains_joined("取消")
+        && obs.contains_joined("取消"))
     {
         return StudScreen::PlayerActions;
     }
@@ -1009,13 +1047,16 @@ impl StudScenario {
         }
     }
 
-    fn train_filter_position(&mut self, screen: StudScreen) -> BotAction {
+    fn train_filter_position(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::PositionFilter => {
                 self.phase = Phase::TrainPositionSelect;
                 BotAction::Wait(300)
             }
             StudScreen::Filter => {
+                if let Some(action) = filter_focus_action(obs, "最佳位置") {
+                    return action;
+                }
                 // 筛选：上×9 归位 → 下×3（最佳位置）→ A。
                 // 保持在 TrainFilterPosition 直到真正进入 PositionFilter，避免误分类/未进子页时被跳步。
                 self.seq.push_n(BotAction::DpadUp, 9);
@@ -1057,13 +1098,16 @@ impl StudScenario {
         }
     }
 
-    fn train_filter_training(&mut self, screen: StudScreen) -> BotAction {
+    fn train_filter_training(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::TrainingFilter => {
                 self.phase = Phase::TrainTrainingSelect;
                 BotAction::Wait(300)
             }
             StudScreen::Filter => {
+                if let Some(action) = filter_focus_action(obs, "培育") {
+                    return action;
+                }
                 // 筛选：上×9 归位 → 下×9（培育）→ A。
                 // 保持在 TrainFilterTraining 直到真正进入 TrainingFilter。
                 self.seq.push_n(BotAction::DpadUp, 9);
@@ -1083,6 +1127,10 @@ impl StudScenario {
                 BotAction::Wait(500)
             }
             StudScreen::TrainingFilter => {
+                if obs.probes.stud_training_uncompleted_selected && !obs.evidence_stale {
+                    self.phase = Phase::TrainTrainingConfirm;
+                    return BotAction::Confirm;
+                }
                 if !self.training_seek_started {
                     self.training_seek_started = true;
                     self.training_seek_steps = 0;
@@ -1126,13 +1174,16 @@ impl StudScenario {
         }
     }
 
-    fn train_filter_rating(&mut self, screen: StudScreen) -> BotAction {
+    fn train_filter_rating(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::RatingFilter => {
                 self.phase = Phase::TrainRatingSelect;
                 BotAction::Wait(300)
             }
             StudScreen::Filter => {
+                if let Some(action) = filter_focus_action(obs, "球员评价") {
+                    return action;
+                }
                 // 筛选：上×9 归位 → 下×10（球员评价）→ A。
                 // 保持在 TrainFilterRating 直到真正进入 RatingFilter。
                 self.seq.push_n(BotAction::DpadUp, 9);
@@ -1179,13 +1230,17 @@ impl StudScenario {
         }
     }
 
-    fn train_filter_complete(&mut self, screen: StudScreen) -> BotAction {
+    fn train_filter_complete(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::SquadList => {
                 self.phase = Phase::TrainApplied;
                 BotAction::Wait(300)
             }
             StudScreen::Filter => {
+                if let Some(action) = filter_focus_action(obs, "完成") {
+                    if action.is_confirm() { self.phase = Phase::TrainApplied; }
+                    return action;
+                }
                 // 筛选完成：下移光标至「完成」→ A 应用。
                 self.seq.push_n(BotAction::DpadDown, 20);
                 self.seq.push(BotAction::Confirm);
@@ -1280,7 +1335,7 @@ impl StudScenario {
         }
     }
 
-    fn train_player_actions(&mut self, screen: StudScreen) -> BotAction {
+    fn train_player_actions(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::SkillTraining => {
                 self.phase = Phase::TrainSkillPage;
@@ -1292,7 +1347,9 @@ impl StudScenario {
             }
             StudScreen::PlayerActions => {
                 // 球员动作：上×9 归位 → 下×2（技巧训练）→ A。
-                self.seq.push_n(BotAction::DpadUp, 9);
+                if !obs.probes.stud_player_actions_first_focused {
+                    self.seq.push_n(BotAction::DpadUp, 9);
+                }
                 self.seq.push_n(BotAction::DpadDown, 2);
                 self.seq.push(BotAction::Confirm);
                 self.phase = Phase::TrainSkillPage;
@@ -1682,18 +1739,18 @@ impl Scenario for StudScenario {
             Phase::TrainFilterReset => {
                 self.train_filter_reset(screen, cfg.stud_training.train_goalkeepers)
             }
-            Phase::TrainFilterPosition => self.train_filter_position(screen),
+            Phase::TrainFilterPosition => self.train_filter_position(screen, obs),
             Phase::TrainPositionSelect => self.train_position_select(screen),
-            Phase::TrainFilterTraining => self.train_filter_training(screen),
+            Phase::TrainFilterTraining => self.train_filter_training(screen, obs),
             Phase::TrainTrainingSelect => self.train_training_select(screen, obs),
             Phase::TrainTrainingConfirm => self.train_training_confirm(screen),
-            Phase::TrainFilterRating => self.train_filter_rating(screen),
+            Phase::TrainFilterRating => self.train_filter_rating(screen, obs),
             Phase::TrainRatingSelect => self.train_rating_select(screen),
-            Phase::TrainFilterComplete => self.train_filter_complete(screen),
+            Phase::TrainFilterComplete => self.train_filter_complete(screen, obs),
             Phase::TrainApplied => self.train_applied(screen, obs),
             Phase::TrainPickPlayer => self.train_pick_player(screen),
             Phase::TrainPlayerDetail => self.train_player_detail(screen),
-            Phase::TrainPlayerActions => self.train_player_actions(screen),
+            Phase::TrainPlayerActions => self.train_player_actions(screen, obs),
             Phase::TrainSkillPage => self.train_skill_page(screen, obs),
             Phase::TrainSkillItem => self.train_skill_item(screen),
             Phase::TrainSkillConfirm => self.train_skill_confirm(screen),
@@ -1727,6 +1784,97 @@ mod is_at_menu_tests {
         Observation {
             words: texts.iter().map(|t| w(t)).collect(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn player_actions_skips_homing_only_when_first_row_is_white() {
+        use crate::BotAction;
+        let cfg = v2_core::AppConfig::default();
+        for first_focused in [false, true] {
+            let mut s = StudScenario::train();
+            s.phase = super::Phase::TrainPlayerActions;
+            let mut frame = obs(&["球员动作", "技巧训练", "取消"]);
+            frame.probes.stud_player_actions_first_focused = first_focused;
+            if !first_focused {
+                for _ in 0..9 {
+                    assert_eq!(s.step(&frame, &cfg), BotAction::DpadUp);
+                }
+            }
+            assert_eq!(s.step(&frame, &cfg), BotAction::DpadDown);
+            assert_eq!(s.step(&frame, &cfg), BotAction::DpadDown);
+            assert_eq!(s.step(&frame, &cfg), BotAction::Confirm);
+        }
+    }
+
+    #[test]
+    fn owned_player_actions_keeps_directional_sequence_in_engine() {
+        use crate::BotAction;
+        let mut scenario = StudScenario::train();
+        scenario.phase = super::Phase::TrainPlayerActions;
+        let mut engine = crate::engine::BotEngine::new(v2_core::AppConfig::default());
+        engine.register(Box::new(scenario));
+        let mut frame = obs(&["球员动作", "等级训练", "误读标签"]);
+        frame.words[0].x = 0.54;
+        frame.words[1].x = 0.54;
+        frame.words[1].y = 0.2;
+        frame.probes.has_pixels = true;
+        frame.probes.stud_player_actions_panel = true;
+        frame.probes.stud_player_actions_first_focused = true;
+        assert!(super::owns_training_menu(&frame));
+        assert_eq!(engine.tick(&frame), BotAction::DpadDown);
+        assert_eq!(engine.tick(&frame), BotAction::DpadDown);
+        assert_eq!(engine.tick(&frame), BotAction::Confirm);
+        frame.probes.dialog_panel_on_black = true;
+        assert!(!super::owns_training_menu(&frame));
+    }
+
+    #[test]
+    fn training_menu_does_not_take_a_stale_frame_or_overlaid_confirmation() {
+        let mut frame = obs(&["筛选", "完成", "重设", "俱乐部球队"]);
+        frame.words[1].y = 0.91;
+        frame.probes.has_pixels = true;
+        frame.probes.stud_filter_focus_y = Some(0.93);
+        assert!(super::owns_training_menu(&frame));
+        frame.evidence_stale = true;
+        assert!(!super::owns_training_menu(&frame));
+        frame.evidence_stale = false;
+        let mut confirmation = frame.words.clone();
+        confirmation.push(w("执行训练课"));
+        frame.replace_words(confirmation);
+        assert_eq!(super::classify_stud(&frame), super::StudScreen::SkillConfirm);
+        assert!(!super::owns_training_menu(&frame));
+    }
+
+    #[test]
+    #[ignore = "requires local eFootball screenshot and OCR model assets"]
+    fn actual_filter_frames_use_current_highlight_for_both_tiers() {
+        use crate::BotAction;
+        use v2_core::config::OcrModelTier;
+        use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let model = root.join("src/EfootballBot/models");
+        let samples = root.join("tests/EfootballBot.Tests/TestData/stud");
+        for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+            let mut cfg = v2_core::AppConfig::default();
+            cfg.ocr_tier = tier;
+            let mut vision = Vision::from_models_dir(&model, Ep::Cpu, VisionOptions { tier, ..Default::default() }).unwrap();
+            for (sample, target, expected) in [
+                ("stud_17_filter_top.png", "最佳位置", BotAction::DpadDown),
+                ("stud_18_filter_scrolled.png", "最佳位置", BotAction::Confirm),
+                ("stud_20_filter_after.png", "培育", BotAction::Confirm),
+                ("stud_24_filter_done.png", "完成", BotAction::Confirm),
+                ("stud_24_filter_done.png", "球员评价", BotAction::DpadUp),
+            ] {
+                let mut e = crate::engine::BotEngine::new(cfg.clone());
+                e.register(Box::new(StudScenario::train()));
+                let (bgra, w, h) = load_image_bgra(&samples.join(sample)).unwrap();
+                let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+                let observed = e.observe(&frame, &mut vision).unwrap();
+                let step = super::filter_focus_action(&observed, target);
+                println!("{tier:?} {sample} {:?} {:?} {step:?} {:?}", super::classify_stud(&observed), observed.probes.stud_filter_focus_y, observed.words.iter().filter(|w|w.text.contains(target)||w.text.contains("筛选")).map(|w|(&w.text,w.x,w.y,w.w,w.h)).collect::<Vec<_>>());
+                assert_eq!(step, Some(expected), "{tier:?} {sample}");
+            }
         }
     }
 

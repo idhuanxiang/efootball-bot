@@ -146,6 +146,8 @@ pub struct ScreenProbes {
     pub weekly_card_green_checks: [bool; 4],
     /// Match the selected tab fill and distinguish a white card action from tab focus.
     pub weekly_list_focus: WeeklyListFocus,
+    /// Verified first/last card focus after accounting for horizontal scroll.
+    pub weekly_list_card_edge: Option<usize>,
     /// 周活动主页右栏主要奖励绿勾（C# `WeeklyBrain.IsMainRewardDone` 像素备份）。
     pub weekly_main_reward_green_check: bool,
     /// 未登录页焦点按钮（C# `MatchBrain.DetectNotLoggedInFocus`）。
@@ -187,6 +189,12 @@ pub struct ScreenProbes {
     pub league_item_directional_row: Option<i32>,
     /// 种马技巧训练页是否有空附加技巧槽（5 格蓝 `+` 像素兜底）。
     pub stud_empty_skill_slot: bool,
+    /// Verified OCR header and geometry of the right-hand player-action menu.
+    pub stud_player_actions_panel: bool,
+    /// Right-hand player-action menu with a unique bright selected row.
+    pub stud_player_actions_first_focused: bool,
+    /// Center of the unique white row in the training filter panel.
+    pub stud_filter_focus_y: Option<f32>,
     /// 种马培育筛选页是否已高亮选中「未完成培育」行。
     pub stud_training_uncompleted_selected: bool,
 }
@@ -1279,6 +1287,9 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         let text = crate::ocr_norm::normalize_text(&w.text);
         text.contains("挑战") || text.contains("战清单") || text.contains("比赛次数上限")
     });
+    let (stud_player_actions_panel, stud_player_actions_first_focused) =
+        stud_player_actions_probes(frame, words);
+    let weekly_focus = weekly_list_focus(&v, frame);
     ScreenProbes {
         has_pixels: true,
         weekly_settings_focus: weekly_settings_focus(&v, words),
@@ -1300,7 +1311,9 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         blue_share: blue,
         swap: compute_swap_probes(frame, words),
         weekly_card_green_checks: weekly_card_green_checks(frame),
-        weekly_list_focus: weekly_list_focus(&v, frame),
+        weekly_list_focus: weekly_focus,
+        weekly_list_card_edge: (weekly_focus == WeeklyListFocus::AiCard)
+            .then(|| weekly_list_card_edge(&v, frame)).flatten(),
         weekly_main_reward_green_check: weekly_main_reward_green_check(frame),
         not_logged_in_focus: detect_not_logged_in_focus(frame),
         weekly_challenge_locks: weekly_challenge_locks(frame),
@@ -1323,6 +1336,9 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         league_item_focus: league_item_focus(&v, words),
         league_item_directional_row: None,
         stud_empty_skill_slot: stud_has_empty_skill_slot_pixels(frame),
+        stud_player_actions_panel,
+        stud_player_actions_first_focused,
+        stud_filter_focus_y: stud_filter_focus_y(&v, words),
         stud_training_uncompleted_selected: stud_is_uncompleted_training_selected(frame, words),
     }
 }
@@ -1371,6 +1387,34 @@ fn weekly_list_focus(v: &BgraView<'_>, frame: &Frame) -> WeeklyListFocus {
         (true, true) => AiCard,
         (false, true) => PlayersCard,
         _ => Unknown,
+    }
+}
+
+fn weekly_list_card_edge(v: &BgraView<'_>, frame: &Frame) -> Option<usize> {
+    let (top, height) = client_vertical_bounds(frame);
+    let pixel = |x: f64, y: f64| v.px((x * v.w as f64) as usize, (top + y * height) as usize);
+    let bright_footer = |x: f64| {
+        [-0.072, -0.048, 0.045, 0.072].into_iter()
+            .flat_map(|dx| [0.790, 0.805, 0.818].map(|y| (dx, y)))
+            .filter(|&(dx, y)| {
+                let (b, g, r) = pixel(x + dx, y);
+                b.min(g).min(r) >= 205
+            }).count() >= 9
+    };
+    let artwork = |x: f64| {
+        [0.28, 0.34, 0.40, 0.46, 0.52, 0.58, 0.64, 0.70].into_iter()
+            .filter(|&y| {
+                let (b, g, r) = pixel(x, y);
+                r.max(g) >= 58 || b.min(r).min(g) >= 30
+            }).count()
+    };
+    let (left, right) = (artwork(0.028), artwork(0.979));
+    if left <= 1 && right >= 3 && bright_footer(0.20) {
+        Some(0)
+    } else if left >= 3 && right <= 1 && bright_footer(0.80) {
+        Some(3)
+    } else {
+        None
     }
 }
 
@@ -1845,6 +1889,70 @@ fn detect_league_difficulty(v: &BgraView<'_>, words: &[Word]) -> LeagueDifficult
         result.focus = Some(*only);
     }
     result
+}
+
+/// The training filter has one wide white row or one shorter white Done button.
+fn stud_filter_focus_y(v: &BgraView<'_>, words: &[Word]) -> Option<f32> {
+    if v.w < 320 || v.h < 180 || !words.iter().any(|w| {
+        (0.16..0.39).contains(&w.x) && w.y < 0.18
+            && crate::ocr_norm::normalize_text(&w.text) == "筛选"
+    }) { return None; }
+    let white = |y| [0.38, 0.42, 0.58, 0.62].into_iter().all(|x| {
+        let (b, g, r) = v.px((x * v.w as f64) as usize, y);
+        b.min(g).min(r) >= 225
+    });
+    let mut focus = None;
+    let mut start = None;
+    let lo = (v.h as f64 * 0.14) as usize;
+    let hi = (v.h as f64 * 0.98) as usize;
+    for y in lo..=hi {
+        if y < hi && white(y) {
+            start.get_or_insert(y);
+        } else if let Some(first) = start.take() {
+            let extent = (y - first) as f64 / v.h as f64;
+            if (0.026..=0.106).contains(&extent) {
+                if focus.is_some() { return None; }
+                focus = Some((first + y) as f32 / (2.0 * v.h as f32));
+            }
+        }
+    }
+    focus
+}
+
+/// Stable sidebar layout: two OCR anchors plus nine neutral buttons.
+fn stud_player_actions_probes(frame: &Frame, words: &[Word]) -> (bool, bool) {
+    let (top, height) = client_vertical_bounds(frame);
+    let relative_y = |word: &Word| ((f64::from(word.y + word.h * 0.5) * frame.h as f64) - top) / height;
+    let has = |text: &str, lo, hi| words.iter().any(|w| {
+        (0.53..0.73).contains(&w.x)
+            && (lo..hi).contains(&relative_y(w))
+            && crate::ocr_norm::normalize_text(&w.text) == text
+    });
+    if !has("球员动作", 0.05, 0.17)
+        || !(has("等级训练", 0.17, 0.27) || has("能力点分配", 0.23, 0.33)
+            || has("技巧训练", 0.30, 0.41))
+    {
+        return (false, false);
+    }
+    let Some(v) = BgraView::from_frame(frame) else { return (false, false); };
+    if v.w < 320 || v.h < 180 { return (false, false); }
+    let fill = |x: f64, y: f64| {
+        let (b, g, r) = v.px((x * v.w as f64) as usize, (top + y * height) as usize);
+        (r.abs_diff(g) <= 9 && g.abs_diff(b) <= 12).then_some(r)
+    };
+    let panel = (35..=50).contains(&fill(0.985, 0.42).unwrap_or(0));
+    let mut bright = None;
+    let mut highlights = 0;
+    for (row, y) in [0.217, 0.283, 0.351, 0.418, 0.484, 0.551, 0.619, 0.685, 0.750].into_iter().enumerate() {
+        let samples = [0.70, 0.78, 0.89].map(|x| fill(x, y).unwrap_or(0));
+        if samples.iter().all(|v| *v >= 220) {
+            highlights += 1;
+            bright = Some(row);
+        } else if !samples.iter().all(|v| (60..=90).contains(v)) {
+            return (false, false);
+        }
+    }
+    (panel, panel && highlights == 1 && bright == Some(0))
 }
 
 /// 种马技巧训练页 5 个附加技巧槽是否有空槽（蓝色 `+` 像素兜底，C# `StudTrainingBrain.SkillSlotBlueCounts`）。
@@ -2760,6 +2868,65 @@ pub(crate) fn inspect_hub_focus(frame: &Frame) -> (Option<usize>, String, bool) 
     }
 }
 
+/// Weekly MatchHub only: a raised tile has long, straight, neutral edges
+/// above and below its neighbors. Internal poster highlights are not edges.
+pub(crate) fn weekly_hub_focus(
+    frame: &Frame,
+    legacy: (Option<usize>, bool),
+) -> (Option<usize>, bool) {
+    let Some(v) = BgraView::from_frame(frame) else { return legacy };
+    if v.w < 100 || v.h < 100 {
+        return legacy;
+    }
+    let (top, client_h) = client_vertical_bounds(frame);
+    let outward = (client_h / 360.0).round().max(1.0) as usize;
+    let row_at = |y: f64| ((top + y * client_h) as usize).min(v.h - 1);
+    let has_edge = |x0: f64, x1: f64, y0: f64, y1: f64, upper: bool| {
+        // Ignore the rounded corners; require at least 70% of the interior
+        // span at one y, with a clear contrast to the *outside* of the tile.
+        let start = ((x0 + 0.035) * v.w as f64) as usize;
+        let end = ((x1 - 0.035) * v.w as f64) as usize;
+        let samples = (end - start).div_ceil(2);
+        (row_at(y0)..=row_at(y1)).any(|y| {
+            let outside = if upper { y.saturating_sub(outward) } else { (y + outward).min(v.h - 1) };
+            let hits = (start..end).step_by(2).filter(|&x| {
+                let (b, g, r) = v.px(x, y);
+                let lo = b.min(g).min(r);
+                let hi = b.max(g).max(r);
+                let (ob, og, or) = v.px(x, outside);
+                lo >= 48 && hi - lo <= 20
+                    && lo.saturating_sub(ob.max(og).max(or)) >= 24
+            }).count();
+            hits * 10 >= samples * 7
+        })
+    };
+    let mut candidate = None;
+    for (slot, (x0, x1)) in HUB_SLOTS.into_iter().enumerate() {
+        if has_edge(x0, x1, 0.145, 0.187, true)
+            && has_edge(x0, x1, 0.855, 0.897, false)
+        {
+            if candidate.is_some() {
+                return (None, true);
+            }
+            candidate = Some(slot);
+        }
+    }
+    if candidate.is_some() {
+        return (candidate, false);
+    }
+    // If an imperfect frame has conflicting clues, the ring can be part of
+    // a poster. Hold for a fresh frame rather than steering away from it.
+    let bands = hub_protrusion_bands(frame, 1);
+    let (best, peak, gap) = hub_protrusion_candidate(bands);
+    if peak >= HUB_PROTRUSION_MIN - HUB_PROTRUSION_RECHECK_MARGIN
+        && gap >= HUB_PROTRUSION_GAP - HUB_PROTRUSION_RECHECK_MARGIN
+        && legacy.0.is_some_and(|slot| slot != best)
+    {
+        return (None, true);
+    }
+    legacy
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3128,6 +3295,22 @@ mod tests {
         // 全黑：判不出。
         let black = solid_frame(640, 360, 0, 0, 0);
         assert_eq!(find_focused_slot(&black), None);
+    }
+
+    #[test]
+    fn weekly_hub_dark_outline_beats_bright_poster_and_requires_both_edges() {
+        let mut frame = solid_frame(640, 360, 0, 0, 0);
+        // Bright poster detail is not the raised outline.
+        paint_rect(&mut frame, 0.05, 0.065, 0.23, 0.70, 250, 250, 250);
+        assert_eq!(weekly_hub_focus(&frame, (Some(0), false)), (Some(0), false));
+        // Dark, continuous upper and lower outlines mark the middle tile.
+        paint_rect(&mut frame, 0.37, 0.63, 0.166, 0.171, 75, 75, 75);
+        assert_eq!(weekly_hub_focus(&frame, (Some(0), false)), (None, true));
+        paint_rect(&mut frame, 0.37, 0.63, 0.875, 0.880, 75, 75, 75);
+        assert_eq!(weekly_hub_focus(&frame, (Some(0), false)), (Some(1), false));
+        paint_rect(&mut frame, 0.67, 0.93, 0.166, 0.171, 75, 75, 75);
+        paint_rect(&mut frame, 0.67, 0.93, 0.875, 0.880, 75, 75, 75);
+        assert_eq!(weekly_hub_focus(&frame, (Some(0), false)), (None, true));
     }
 
     #[test]

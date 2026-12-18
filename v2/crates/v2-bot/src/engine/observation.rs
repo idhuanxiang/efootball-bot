@@ -476,6 +476,23 @@ impl BotEngine {
         }
         PopupBrain::observe_buttons(&mut obs, frame);
         if fresh_ocr { self.review_cancel(&mut obs, frame, vision); }
+
+        // Weekly entry needs actual tile edges, not brightness inside a
+        // neighboring poster. Keep the cached/shared probe intact for other
+        // modes; both navigation and its input review see the weekly verdict.
+        if self.active_scenario_id() == Some("intlweekly")
+            && !obs.evidence_stale && !obs.mostly_black
+            && obs.popup_buttons.is_empty() && !obs.probes.dialog_panel_on_black
+            && !obs.probes.unlabelled_popup_button
+            && crate::hub_tiles::is_real_match_hub(
+                &obs,
+                crate::scenarios::classify_menu(&obs) == crate::scenarios::MenuScreen::MatchHub,
+            )
+        {
+            (obs.focused_hub_slot, obs.hub_focus_needs_retry) =
+                crate::probes::weekly_hub_focus(frame, (focused_hub_slot, hub_focus_needs_retry));
+        }
+
         // The active scenario can ask for one missing UI label. The full frame
         // must still agree on the page; popup/transition frames never use this scenario crop.
         if (fresh_ocr || reuse_static)
