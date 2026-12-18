@@ -649,3 +649,159 @@ fn local_weekly_reward_chain() {
         }
     }
 }
+
+#[test]
+#[ignore = "PLAN_NOTICE: local weekly entry game-window screenshot"]
+fn local_plan_notice() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    common::ensure_ort_dylib();
+    let path = std::env::var("PLAN_NOTICE").unwrap();
+    let (bgra, w, h) = load_image_bgra(Path::new(&path)).unwrap();
+    let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+    let mut ok = true;
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut config = AppConfig::default();
+        config.ocr_tier = tier;
+        let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), default_ep(), VisionOptions { tier, ..Default::default() }).unwrap();
+        let mut engine = BotEngine::new(config);
+        engine.register(Box::new(WeeklyScenario::new()));
+        let o = engine.observe(&frame, &mut vision).unwrap();
+        let home = Observation {
+            words: vec![
+                v2_bot::Word { text: "前往比赛".into(), x: 0.1, y: 0.23, w: 0.1, h: 0.03, score: 0.99 },
+                v2_bot::Word { text: "总活动积分".into(), x: 0.6, y: 0.54, w: 0.1, h: 0.03, score: 0.99 },
+            ],
+            ..Default::default()
+        };
+        let mut words = o.words.clone();
+        words.push(v2_bot::Word { text: "赛事等级奖励".into(), x: 0.52, y: 0.20, w: 0.1, h: 0.03, score: 0.99 });
+        let overlay = Observation { words, joined_normalized: Default::default(), joined_normalized_lower: Default::default(), ..o.clone() };
+        for input in [&o, &overlay] {
+            engine.reset_session();
+            engine.tick(&home);
+            engine.tick(&home);
+            let a = engine.tick(input);
+            let repeat = engine.tick(input);
+            println!("{tier:?} {:?} {a:?} {repeat:?}", classify_weekly(input));
+            ok &= a.is_confirm() && matches!(repeat, BotAction::Wait(_));
+        }
+    }
+    assert!(ok);
+}
+
+#[test]
+#[ignore = "WEEKLY_FRAMES: difficulty, expanded list, auto and flexible window screenshots"]
+fn local_weekly_settings() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    common::ensure_ort_dylib();
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), default_ep(), VisionOptions { tier, ..Default::default() }).unwrap();
+        let mut config = AppConfig::default();
+        config.ocr_tier = tier;
+        config.weekly.event_level = "超级球星".into();
+        let mut engine = BotEngine::new(config.clone());
+        engine.register(Box::new(WeeklyScenario::new()));
+        use v2_bot::probes::WeeklySettingsRow::*;
+        let paths: Vec<_> = std::env::split_paths(&std::env::var_os("WEEKLY_FRAMES").unwrap()).collect();
+        assert_eq!(paths.len(), 4);
+        let mut observations = Vec::new();
+        for path in paths {
+            let o = window_observation(&path, &config, &mut vision);
+            assert_eq!(classify_weekly(&o), WkScreen::EventSettings);
+            observations.push(o);
+        }
+        let [closed, open, auto, flexible] = observations.as_slice() else { unreachable!() };
+        assert!(matches!(engine.tick(closed), BotAction::Wait(_)));
+        assert!(engine.tick(closed).is_confirm());
+        assert_eq!(open.probes.weekly_dropdown_focus, Some(6));
+        assert_eq!(engine.tick(open).inner(), &BotAction::DpadUp);
+        config.weekly.event_level = "传奇".into();
+        for (o, row) in [(closed, Difficulty), (auto, Auto), (flexible, Flexible)] {
+            assert_eq!(o.probes.weekly_settings_focus, Some(row));
+            let settings = v2_bot::scenarios::weekly::parse_activity_settings(o);
+            assert_eq!(settings.level.as_deref(), Some("传奇"));
+            assert_eq!((settings.auto_control, settings.flexible_auto_control), (Some(true), Some(false)));
+            let mut s = WeeklyScenario::new();
+            assert!(matches!(s.step(o, &config), BotAction::Wait(_)));
+            assert!(s.step(o, &config).is_back(), "{tier:?} {row:?}");
+        }
+        let mut s = WeeklyScenario::new();
+        assert!(matches!(s.step(open, &config), BotAction::Wait(_)));
+        assert!(s.step(open, &config).is_confirm());
+        assert!(matches!(s.step(open, &config), BotAction::Wait(_)));
+        assert!(matches!(s.step(closed, &config), BotAction::Wait(_)));
+        assert!(s.step(closed, &config).is_back());
+    }
+}
+
+fn window_observation(path: &Path, config: &AppConfig, vision: &mut Vision) -> Observation {
+    let (pixels, w, h) = load_image_bgra(path).unwrap();
+    assert_eq!((w, h), (1283, 765));
+    let bgra = pixels.chunks_exact(w as usize * 4).skip(44).take(720)
+        .flat_map(|row| row[4..4+5120].iter().copied()).collect();
+    let frame = Frame { bgra, w: 1280, h: 720, stride: 5120, dbg: String::new() };
+    BotEngine::new(config.clone()).observe(&frame, vision).unwrap()
+}
+
+#[test]
+#[ignore = "WEEKLY_FRAMES: tour intro, team, contract and missions"]
+fn local_weekly_routes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    common::ensure_ort_dylib();
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), default_ep(), VisionOptions { tier, ..Default::default() }).unwrap();
+        let mut config = AppConfig::default();
+        config.ocr_tier = tier;
+        let paths: Vec<_> = std::env::split_paths(&std::env::var_os("WEEKLY_FRAMES").unwrap()).collect();
+        assert_eq!(paths.len(), 4);
+        for (idx, path) in paths.iter().enumerate() {
+            let o = window_observation(path, &config, &mut vision);
+            for id in ["intlweekly", "intl", "intlladder", "intlstudbuy", "intlstudtrain"] {
+                if idx == 0 && id != "intlweekly" { continue; }
+                let mut engine = BotEngine::new(config.clone());
+                for task in v2_bot::scenarios::all_scenarios() { engine.register(task); }
+                assert!(engine.set_active(id));
+                let first = engine.tick(&o);
+                if idx == 0 { assert!(first.is_confirm()); }
+                else if (idx, id) == (1, "intlstudtrain") || (idx, id) == (2, "intlstudbuy") {
+                    assert!(!first.is_back(), "{tier:?} {idx} {id} {first:?}");
+                    continue;
+                } else { assert!(first.is_back(), "{tier:?} {idx} {id} {first:?}"); }
+                assert!(matches!(engine.tick(&o), BotAction::Wait(_)));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "WEEKLY_FRAMES: campaign game window with bottom-right Next"]
+fn local_next_footer() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    common::ensure_ort_dylib();
+    let path = std::env::var("WEEKLY_FRAMES").unwrap();
+    let (bgra, w, h) = load_image_bgra(Path::new(&path)).unwrap();
+    assert_eq!((w, h), (1280, 759));
+    let frame = Frame { bgra: bgra[38*5120..758*5120].to_vec(), w, h: 720, stride: 5120, dbg: String::new() };
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut config = AppConfig::default();
+        config.ocr_tier = tier;
+        let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), default_ep(), VisionOptions { tier, ..Default::default() }).unwrap();
+        let o = BotEngine::new(config.clone()).observe(&frame, &mut vision).unwrap();
+        let footer = Observation {
+            words: o.words.iter().filter(|w| w.y > 0.85).cloned().collect(),
+            joined_normalized: Default::default(), joined_normalized_lower: Default::default(),
+            detects: vec![], ..o.clone()
+        };
+        println!("{tier:?} blue={} {:?}", o.probes.blue_advance_button, footer.words);
+        for input in [&o, &footer] {
+            for id in ["intlweekly", "intl", "intlladder", "intlstudbuy", "intlstudtrain"] {
+                let mut engine = BotEngine::new(config.clone());
+                for task in v2_bot::scenarios::all_scenarios() { engine.register(task); }
+                assert!(engine.set_active(id));
+                let first = engine.tick(input);
+                assert!(first.is_confirm(), "{tier:?} {id} {:?} {first:?}", classify_weekly(input));
+                assert!(!engine.tick(input).is_confirm(), "{tier:?} {id}");
+            }
+        }
+    }
+}

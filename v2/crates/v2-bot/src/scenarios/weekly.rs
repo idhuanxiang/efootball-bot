@@ -371,6 +371,28 @@ pub(crate) fn is_pause_without_skip(obs: &Observation) -> bool {
         && find_local_label(&obs.words, "返回", |w| cx(w) <= 0.30 && cy(w) >= 0.84).is_some()
 }
 
+// The dimmed event home can still expose "赛事等级奖励", which the
+// shared match flow treats as a foreign menu. Prefer a real foreground OK.
+fn home_notice(obs: &Observation) -> bool {
+    if !obs.probes.has_pixels || obs.mostly_black || obs.evidence_stale
+        || obs.probes.pitch_like || is_team_confirm_popup(obs)
+        || obs.contains_any(&["购买", "付款", "兑换", "消耗", "使用物品", "删除", "覆盖",
+            "退出比赛", "放弃", "换人", "合约", "对阵玩家合作赛活动", "执行训练课", "重试", "解约", "出售", "重置"])
+    { return false; }
+    let [ok] = obs.popup_buttons.as_slice() else { return false };
+    ok.is_confirm && matches!(ok.label.as_str(), "ok" | "确认" | "确定" | "確定" | "继续" | "下一步" | "完成")
+        && (0.37..=0.63).contains(&ok.center_x)
+        && (0.50..=0.81).contains(&ok.center_y)
+        && obs.words.iter().any(|w| (0.32..=0.68).contains(&cx(w))
+            && (0.24..=0.49).contains(&cy(w)) && cy(w) + 0.08 < ok.center_y
+            && w.text.chars().count() >= 4 && w.w >= 0.09)
+}
+
+fn verified_home_notice(obs: &Observation) -> bool {
+    home_notice(obs) && !obs.probes.unlabelled_popup_button
+        && !obs.probes.weekly_footer_unlabelled_button && !obs.contains_joined("取消")
+}
+
 /// Only fresh, same-frame evidence for the one-button activity points receipt.
 /// Its title is below the generic popup title band, and the dimmed event home
 /// behind it also has a selectable-looking "前往比赛" card.
@@ -496,7 +518,8 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
     }
     // 盖层弹窗探测：主页词透过暗化背景仍可读，命中推进词/确认按钮即先清弹窗。
     let ocr_popup_on_top =
-        obs.contains_joined("下一步") || obs.contains_joined("确认") || has_ocr_ok_button(obs);
+        obs.contains_joined("下一步") || obs.contains_joined("确认") || has_ocr_ok_button(obs)
+            || home_notice(obs);
     let yolo_confirm_on_top = count_detect(obs, 2) >= 1
         && obs
             .detects
@@ -743,6 +766,8 @@ enum PopupRetryStage {
 struct WeeklyPopupSubmission {
     id: WeeklyPopupId,
     title: Option<u64>,
+    home_notice: bool,
+    next_notice: Option<u64>,
     receipt_last_a_at: Option<Instant>,
     receipt_retries: u8,
     // Text/button identity, last A, and whether focus was moved since that A.
@@ -835,6 +860,7 @@ pub struct WeeklyScenario {
     intro_back_pending: Option<Instant>,
     popup_focus_wait: Option<PopupFocusWait>,
     popup_submitted: Option<WeeklyPopupSubmission>,
+    home_ok_wait: Option<Instant>,
     footer_stall: Option<(String, Instant)>,
     track_confirm: Option<(Instant, u8)>,
     slot_press_queued: bool,
@@ -865,6 +891,7 @@ pub struct WeeklyScenario {
     options_tries: i32,
     completed_retreats: i32,
     level_attempts: i32,
+    dropdown_submitted: bool,
     difficulty_active: bool,
     difficulty_attempts: u8,
     difficulty_modal_polls: u8,
@@ -931,6 +958,7 @@ impl WeeklyScenario {
             intro_back_pending: None,
             popup_focus_wait: None,
             popup_submitted: None,
+            home_ok_wait: None,
             footer_stall: None,
             track_confirm: None,
             slot_press_queued: false,
@@ -961,6 +989,7 @@ impl WeeklyScenario {
             options_tries: 0,
             completed_retreats: 0,
             level_attempts: 0,
+            dropdown_submitted: false,
             difficulty_active: false,
             difficulty_attempts: 0,
             difficulty_modal_polls: 0,
@@ -1125,6 +1154,7 @@ impl WeeklyScenario {
     fn set_phase(&mut self, phase: WkPhase) {
         self.reward = Default::default();
         self.phase = phase;
+        self.dropdown_submitted = false;
         self.attempts = 0;
         self.settings_switch_evidence = None;
         self.entry_log_state = None;
@@ -1203,22 +1233,7 @@ impl WeeklyScenario {
         let requires_multiple = require_pair || is_team_confirm_popup(obs)
             || obs.probes.unlabelled_popup_button || buttons.len() > 1
             || buttons.iter().any(|b| !b.is_confirm);
-        let action = if obs.probes.unlabelled_popup_button {
-            wait
-        } else {
-            match buttons {
-                [only] if only.is_confirm && !requires_multiple => BotAction::Confirm,
-                [a, b] if a.is_confirm != b.is_confirm => {
-                    let (confirm, cancel) = if a.is_confirm { (a, b) } else { (b, a) };
-                    PopupBrain::decide_verified_pair(obs, &confirm.label, &cancel.label, 0)
-                }
-                [_, _, ..] if buttons.iter().all(|b| b.luma >= 0)
-                    && PopupBrain::accent_focused_button(buttons)
-                        .or_else(|| PopupBrain::focused_button(buttons))
-                        .is_some_and(|b| b.is_confirm) => BotAction::Confirm,
-                _ => wait,
-            }
-        };
+        let action = PopupBrain::ordinary_choice(obs, buttons, requires_multiple);
         (action, requires_multiple)
     }
 
@@ -1289,6 +1304,8 @@ impl WeeklyScenario {
             self.popup_submitted = Some(WeeklyPopupSubmission {
                 id,
                 title: Self::popup_title_fingerprint(obs),
+                home_notice: false,
+                next_notice: None,
                 receipt_last_a_at: None,
                 receipt_retries: 0,
                 escape_candidate: None,
@@ -1421,6 +1438,27 @@ impl WeeklyScenario {
             self.popup_submitted = None;
             return None;
         }
+        // Two different notices can use the same class and button coordinates.
+        // A single changed OCR result is not a transition. A second matching
+        // fresh read hands control to the new prompt, including its own focus.
+        let next = if fresh && wk == WkScreen::EntryPopup && !is_verified_activity_points_award(obs)
+            && (verified_footer_notice(obs) || verified_home_notice(obs))
+            && (!previous.requires_multiple || obs.popup_buttons.len() > 1)
+        {
+            Self::popup_title_fingerprint(obs).filter(|key| previous.title.is_some_and(|old| old != *key))
+        } else { None };
+        if next.is_some() && previous.next_notice == next {
+            self.popup_submitted = None;
+            self.footer_stall = None;
+            self.seq.clear();
+            self.seq_screen = None;
+            self.logs.push("[周活动] 新提示已出现，按当前按钮继续".into());
+            let action = self.handle_popup_with_page(obs, Some(wk));
+            if let Some(current) = &mut self.popup_submitted { current.home_notice = verified_home_notice(obs); }
+            return Some(action);
+        }
+        previous.next_notice = next;
+        self.popup_submitted = Some(previous);
         let age = previous.since.elapsed();
         if age >= Duration::from_secs(8) {
             self.popup_submitted = None;
@@ -1429,6 +1467,7 @@ impl WeeklyScenario {
             return Some(BotAction::Nothing);
         }
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+        if next.is_some() { return Some(wait); }
         // The points receipt owns its own retries before generic recovery.
         // Keep the original deadline, and never send a direction or B here.
         if previous.id.activity_points_award {
@@ -1449,6 +1488,20 @@ impl WeeklyScenario {
                 previous.receipt_retries, MAX_RETRIES));
             self.popup_submitted = Some(previous);
             return Some(BotAction::Confirm);
+        }
+        if previous.home_notice {
+            if fresh && wk == WkScreen::EntryPopup && verified_home_notice(obs)
+                && previous.title.is_some() && previous.title == Self::popup_title_fingerprint(obs)
+                && previous.receipt_retries < 2
+                && previous.receipt_last_a_at.unwrap_or(previous.since).elapsed() >= Duration::from_secs(2)
+            {
+                previous.receipt_retries += 1;
+                previous.receipt_last_a_at = Some(Instant::now());
+                self.popup_submitted = Some(previous);
+                self.logs.push("[周活动] 主页提示仍在，复核唯一确认按钮 后补按 A".into());
+                return Some(BotAction::Confirm);
+            }
+            return Some(wait);
         }
         if previous.escape_used { return Some(wait); }
         let candidate = if wk == WkScreen::None && matches!(ml, MenuScreen::Unknown | MenuScreen::HasConfirm)
@@ -2190,6 +2243,10 @@ impl WeeklyScenario {
         if wk != WkScreen::EventSettings {
             return None;
         }
+        if obs.probes.weekly_dropdown_focus.is_some() {
+            self.set_phase(WkPhase::LevelDropdown);
+            return self.handle_level_dropdown(obs, cfg);
+        }
         let settings = parse_activity_settings(obs);
         let wanted_level = &cfg.weekly.event_level;
         let pending_switch = settings.auto_control == Some(false)
@@ -2324,27 +2381,42 @@ impl WeeklyScenario {
         Some(BotAction::Back)
     }
 
-    /// LevelDropdown 阶段：按配置选等级（下拉内焦点默认在首项，见实现注释）。
+    /// 下拉展开时保留已选档位，实际焦点可能在另一行。每帧只走一步。
     fn handle_level_dropdown(&mut self, obs: &Observation, cfg: &AppConfig) -> Option<BotAction> {
         let wanted = &cfg.weekly.event_level;
         if obs.evidence_stale || obs.mostly_black { return Some(BotAction::Wait(220)); }
         let options = if obs.probes.has_pixels {
-            // A closed dropdown can still show a difficulty name and mention
-            // another one in its help text. Require distinct actual options.
-            let mut rows: Vec<_> = DIFFICULTIES.iter().filter_map(|name| {
-                obs.words.iter().find(|w| cx(w) > 0.51 && norm(&w.text) == *name)
-                    .map(|w| (cy(w), *name))
-            }).collect();
-            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
-            if !rows.windows(2).any(|row| row[1].0 - row[0].0 >= 0.025) {
-                self.note_decision("weekly_settings_dropdown_unverified", "赛事等级下拉",
-                    "尚未看到足够的独立难度选项，未确认下拉打开。");
-                self.attempts += 1;
-                if self.attempts <= 3 { return Some(BotAction::Wait(300)); }
-                self.set_phase(WkPhase::Settings);
-                return Some(BotAction::Wait(400));
+            self.attempts += 1;
+            if self.attempts > 12 {
+                self.stop_requested = true;
+                self.stop_reason = Some(format!("周活动设置：未能核验赛事等级下拉框或选中「{wanted}」"));
+                return Some(BotAction::Nothing);
             }
-            rows.into_iter().map(|(_, name)| name.to_owned()).collect()
+            if classify_weekly(obs) != WkScreen::EventSettings || !obs.popup_buttons.is_empty()
+                || obs.probes.unlabelled_popup_button
+            {
+                return Some(BotAction::Wait(300));
+            }
+            let Some(current) = obs.probes.weekly_dropdown_focus else {
+                if obs.probes.weekly_settings_focus.is_some() && (self.dropdown_submitted || self.attempts >= 4) {
+                    self.set_phase(WkPhase::Settings);
+                }
+                return Some(BotAction::Wait(300));
+            };
+            if self.dropdown_submitted { return Some(BotAction::Wait(300)); }
+            let Some(target) = DIFFICULTIES.iter().position(|d| *d == wanted.as_str()) else {
+                self.stop_requested = true;
+                self.stop_reason = Some(format!("活动设置未识别目标档位「{wanted}」"));
+                return Some(BotAction::Nothing);
+            };
+            return Some(match current.cmp(&target) {
+                std::cmp::Ordering::Greater => BotAction::DpadUp.with_wait(300),
+                std::cmp::Ordering::Less => BotAction::DpadDown.with_wait(300),
+                std::cmp::Ordering::Equal => {
+                    self.dropdown_submitted = true;
+                    BotAction::Confirm.with_wait(450)
+                }
+            });
         } else {
             detect_difficulty_options(obs)
         };
@@ -3000,6 +3072,8 @@ impl Scenario for WeeklyScenario {
 
     fn wants_fresh_ocr(&self) -> bool {
         self.seq.wants_launch_ocr() || self.seq.wants_main_menu_ocr()
+            || matches!(self.phase, WkPhase::Settings | WkPhase::LevelDropdown)
+            || self.home_ok_wait.is_some() || self.popup_submitted.is_some()
             || self.settings_switch_evidence.is_some()
             || self.hub_focus_wait_since.is_some()
             || self.track_confirm.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
@@ -3038,6 +3112,12 @@ impl Scenario for WeeklyScenario {
         } else {
             self.intro_pending.is_some() && is_intro_destination(wk)
         }
+    }
+
+    fn clear_dialog_navigation(&mut self) {
+        self.seq.clear();
+        self.seq_screen = None;
+        self.slot_press_queued = false;
     }
 
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
@@ -3098,6 +3178,9 @@ impl Scenario for WeeklyScenario {
             return BotAction::Nothing;
         }
         let raw_wk = frame.weekly_page();
+        if raw_wk != WkScreen::EntryPopup && !obs.evidence_stale && !obs.mostly_black {
+            self.home_ok_wait = None;
+        }
         let mut wk = raw_wk;
         if wk == WkScreen::ChallengeList
             && matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. } | ChallengeProbe::Consumed)
@@ -3153,6 +3236,28 @@ impl Scenario for WeeklyScenario {
             self.seq.clear();
             self.seq_screen = None;
             return self.handle_popup_with_page(obs, Some(raw_wk));
+        }
+        if matches!(self.phase, WkPhase::AtHome | WkPhase::LaunchReady | WkPhase::Settings)
+            && wk == WkScreen::EntryPopup && !self.difficulty_modal_submitted
+            && self.difficulty_submit_deadline.is_none() && !self.difficulty_active
+            && home_notice(obs)
+        {
+            self.seq.clear();
+            self.seq_screen = None;
+            if !verified_home_notice(obs) || self.popup_focus_wait.as_ref().is_some_and(|w| w.requires_multiple) {
+                if self.home_ok_wait.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(8) {
+                    self.stop_requested = true;
+                    self.stop_reason = Some("每周活动：主页提示未确认唯一确认按钮，停止按键".into());
+                    return BotAction::Nothing;
+                }
+                self.note_decision("weekly_home_wait_ok", "活动主页提示", "等待唯一确认按钮，不按返回。");
+                return BotAction::Wait(crate::popup_brain::VERIFIED_POPUP_RECHECK_MS);
+            }
+            self.home_ok_wait = None;
+            self.note_decision("weekly_home_ok", "活动主页提示", "唯一确认按钮 优先于背景菜单，按 A 后复核。");
+            let action = self.handle_popup_with_page(obs, Some(raw_wk));
+            if let Some(previous) = &mut self.popup_submitted { previous.home_notice = true; }
+            return action;
         }
         // A fallback, not a replacement for a known modal's handler.
         let popup_id = WeeklyPopupId::classify(wk, obs);
@@ -3666,6 +3771,69 @@ mod tests {
         s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(2);
         assert_eq!(s.step(&stale, &cfg), BotAction::Wait(220));
         assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
+    }
+
+    #[test]
+    fn release_replay_delayed_and_consecutive_notices() {
+        let cfg = AppConfig::default();
+        let mut s = WeeklyScenario::new();
+        let home = obs(vec![w("前往比赛", 0.1, 0.23), w("总活动积分", 0.6, 0.54)]);
+        s.step(&home, &cfg);
+        s.step(&home, &cfg);
+        let notice = |title: &str, label: &str| {
+            let mut o = obs(vec![
+                w("前往比赛", 0.1, 0.23), w("总活动积分", 0.6, 0.54),
+                Word { w: 0.24, h: 0.06, ..w(title, 0.38, 0.32) },
+                w(label, 0.46, 0.64),
+            ]);
+            o.probes.has_pixels = true;
+            o.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&o);
+            o
+        };
+        let first = notice("本周比赛说明", "OK");
+        assert!(s.step(&first, &cfg).is_confirm());
+        for (title, label) in [("任务完成通知", "确定"), ("新奖励到账", "继续"), ("奖励领取成功", "确认")] {
+            let o = notice(title, label);
+            assert!(matches!(s.step(&o, &cfg), BotAction::Wait(_)));
+            assert!(s.step(&o, &cfg).is_confirm(), "{title}");
+            assert!(matches!(s.step(&o, &cfg), BotAction::Wait(_)));
+        }
+        let danger = notice("确认购买物品", "确认");
+        for _ in 0..4 { assert!(!s.step(&danger, &cfg).is_confirm()); }
+        assert!(!s.should_stop());
+    }
+
+    #[test]
+    fn release_replay_weekly_home_ok_preempts_background_back() {
+        let cfg = AppConfig::default();
+        let mut modal = obs(vec![
+            w("赛事等级奖励", 0.52, 0.2), w("前往比赛", 0.1, 0.23),
+            Word { w: 0.22, h: 0.05, ..w("设置专用比赛计划", 0.39, 0.38) },
+            Word { w: 0.03, ..w("OK", 0.48, 0.58) }, w("返回", 0.08, 0.94),
+        ]);
+        modal.probes.has_pixels = true;
+        modal.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&modal);
+        modal.popup_buttons[0].luma = 141;
+        modal.popup_buttons[0].accent = 0.89;
+        for phase in [WkPhase::AtHome, WkPhase::LaunchReady, WkPhase::Settings] {
+            let mut s = WeeklyScenario::new();
+            s.set_phase(phase);
+            let mut ambiguous = modal.clone();
+            ambiguous.probes.unlabelled_popup_button = true;
+            assert!(matches!(s.step(&ambiguous, &cfg), BotAction::Wait(_)));
+            assert_eq!(s.step(&modal, &cfg), BotAction::Confirm);
+            assert!(s.wants_fresh_ocr());
+            for _ in 0..24 { assert_eq!(s.step(&modal, &cfg), BotAction::Wait(220)); }
+            for i in 0..3 {
+                let p = s.popup_submitted.as_mut().unwrap();
+                p.receipt_last_a_at = Some(Instant::now() - Duration::from_secs(3));
+                assert_eq!(s.step(&ambiguous, &cfg), BotAction::Wait(220));
+                assert_eq!(s.step(&modal, &cfg), if i < 2 { BotAction::Confirm } else { BotAction::Wait(220) });
+            }
+            s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(9);
+            assert_eq!(s.step(&modal, &cfg), BotAction::Nothing);
+            assert!(s.should_stop());
+        }
     }
 
     #[test]
@@ -4348,9 +4516,20 @@ mod tests {
         assert_eq!(scenario.handle_settings(WkScreen::EventSettings, &closed, &cfg), Some(BotAction::Confirm.with_wait(450)));
         assert!(scenario.seq.is_empty());
         assert_eq!(scenario.handle_level_dropdown(&closed, &cfg), Some(BotAction::Wait(300)));
-        let mut dropdown = obs(vec![w("顶尖球员", 0.55, 0.52), w("传奇", 0.55, 0.67)]);
+        let mut dropdown = obs(vec![w("活动设置", 0.55, 0.08), w("赛事等级", 0.55, 0.19), w("顶尖球员", 0.55, 0.52), w("传奇", 0.55, 0.67)]);
         dropdown.probes.has_pixels = true;
-        assert_eq!(scenario.handle_level_dropdown(&dropdown, &cfg), Some(BotAction::DpadDown));
+        assert_eq!(scenario.handle_level_dropdown(&dropdown, &cfg), Some(BotAction::Wait(300)));
+        dropdown.probes.weekly_dropdown_focus = Some(4);
+        assert_eq!(scenario.handle_level_dropdown(&dropdown, &cfg), Some(BotAction::DpadDown.with_wait(300)));
+        assert!(scenario.seq.is_empty());
+        dropdown.probes.weekly_dropdown_focus = Some(6);
+        cfg.weekly.event_level = "超级球星".into();
+        assert_eq!(scenario.handle_level_dropdown(&dropdown, &cfg), Some(BotAction::DpadUp.with_wait(300)));
+        dropdown.probes.weekly_dropdown_focus = Some(5);
+        assert_eq!(scenario.handle_level_dropdown(&dropdown, &cfg), Some(BotAction::Confirm.with_wait(450)));
+        assert_eq!(scenario.handle_level_dropdown(&dropdown, &cfg), Some(BotAction::Wait(300)));
+        assert_eq!(scenario.handle_level_dropdown(&closed, &cfg), Some(BotAction::Wait(300)));
+        assert_eq!(scenario.phase, WkPhase::Settings);
     }
 
     #[test]

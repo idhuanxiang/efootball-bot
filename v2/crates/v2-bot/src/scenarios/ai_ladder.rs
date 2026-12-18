@@ -634,6 +634,11 @@ impl Scenario for AiLadderScenario {
         self.seq.wants_launch_ocr() || self.seq.wants_main_menu_ocr()
     }
 
+    fn clear_dialog_navigation(&mut self) {
+        self.seq.clear();
+        self.seq_screen = None;
+    }
+
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
         // 只认「别的模块」的证据；天梯自己的组别/类别页（组别分布、当前实力评分）
         // 不算——那些页上的奖励/满级弹窗仍要弹窗大脑处理。

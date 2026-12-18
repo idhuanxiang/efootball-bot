@@ -58,6 +58,9 @@ pub trait Scenario: Send {
     /// 复位到初始状态（对应 C# `IModuleLifecycle.Reset`）。
     fn reset(&mut self);
 
+    /// Discard menu input planned for the screen behind a verified dialog.
+    fn clear_dialog_navigation(&mut self) {}
+
     /// Clear pending input only if this task can yield to an activity reward.
     fn prepare_activity_reward(&mut self) -> bool { false }
 

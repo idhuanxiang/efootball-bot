@@ -1,11 +1,13 @@
 //! Verify ordinary foreground choices before a scenario can consume menu input.
 //! Purchases, squad changes, match controls and scenario-owned dialogs stay local.
 use super::*;
-use crate::popup_brain::{PopupButton, FOCUSED_ACCENT_SHARE, FOCUSED_BUTTON_LUMA};
+use crate::popup_brain::PopupButton;
 
 #[derive(Default)]
 pub(super) struct DialogReview {
     current: Option<Notice>,
+    submenu: Option<(&'static str, Instant, u8)>,
+    unknown: Option<UnknownPage>,
     track: Option<(Instant, u8)>,
     campaign: Option<(CampaignPage, Instant, u8)>,
 }
@@ -23,6 +25,16 @@ impl CampaignPage {
             Self::Track => "奖励进度页",
         }
     }
+}
+
+#[derive(Default)]
+struct UnknownPage {
+    since: Option<Instant>,
+    refreshed: bool,
+    confirms: u8,
+    last_press: Option<Instant>,
+    backed: bool,
+    reopened: bool,
 }
 
 struct Notice {
@@ -48,12 +60,22 @@ struct Notice {
 }
 
 impl DialogReview {
+    pub(super) fn clear_unknown(&mut self) { self.unknown = None; }
+
+    pub(super) fn has_next_footer(obs: &Observation) -> bool {
+        obs.probes.blue_advance_button && obs.words.iter().any(|w| {
+            crate::scenarios::cx(w) >= 0.78 && crate::scenarios::cy(w) > 0.84
+                && matches!(w.text.trim(), "下一步" | "下一步A" | "下一步a" | "继续" | "完成")
+        })
+    }
+
     pub(super) fn needs_read(&self) -> bool {
-        self.current.is_some() || self.track.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
+        self.submenu.is_some_and(|(_, at, _)| at.elapsed() < Duration::from_secs(3)) || self.current.is_some() || self.track.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
             || self.campaign.is_some_and(|(_, at, _)| at.elapsed() < Duration::from_secs(3))
     }
 
     pub(super) fn loading(&mut self, now: Instant) {
+        self.unknown = None;
         self.invalidate_frame();
         if let Some(n) = &mut self.current {
             n.blackout.get_or_insert(now);
@@ -74,6 +96,7 @@ fn protected(obs: &Observation) -> bool {
     obs.probes.pitch_like || obs.contains_any(&[
         "付款", "购买", "覆盖", "消耗", "兑换", "使用物品", "使用的物品", "删除",
         "退出比赛", "放弃", "换人", "合约", "重新开始", "使用GP", "重试",
+        "执行训练课", "选择要使用的物品", "解约", "出售", "重置", "离开比赛",
     ]) || crate::match_brain::is_difficulty_choice(obs)
         || crate::match_brain::is_game_settings_dialog(obs)
         || crate::post_match::is_popup(obs) || crate::post_match::is_map(obs)
@@ -81,7 +104,7 @@ fn protected(obs: &Observation) -> bool {
 }
 
 fn ordinary(b: &PopupButton) -> bool {
-    b.is_confirm && matches!(b.label.as_str(), "ok" | "确认" | "确定" | "確定" | "confirm" | "下一步")
+    b.is_confirm && matches!(b.label.as_str(), "ok" | "确认" | "确定" | "確定" | "confirm" | "下一步" | "继续" | "完成" | "next")
         && (0.24..=0.76).contains(&b.center_x) && (0.38..=0.96).contains(&b.center_y)
 }
 
@@ -101,6 +124,103 @@ fn title(obs: &Observation, button: &PopupButton) -> Option<String> {
 }
 
 impl BotEngine {
+    // A task may intentionally enter its own submenu. Only leave unrelated
+    // top-level card grids, never a player detail, transaction or match.
+    pub(super) fn leave_wrong_submenu(&mut self, obs: &Observation, page: PageKind, fresh: bool, now: Instant) -> Option<BotAction> {
+        let id = self.active_scenario_id()?;
+        if self.collection_guard || self.match_active || !obs.probes.has_pixels || DialogReview::has_next_footer(obs)
+            || !matches!(id, "intl" | "intlweekly" | "intlladder" | "intlstudbuy" | "intlstudtrain")
+            || matches!(page, PageKind::InMatch | PageKind::MatchPause | PageKind::PurchaseDialog | PageKind::PaymentConfirmDialog)
+            || obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button
+            || !obs.popup_buttons.is_empty() || obs.contains_any(&["付款", "购买", "取消", "消耗", "确认", "删除"])
+        { return None; }
+        let has = |label: &str, top: bool| obs.words.iter().any(|w| {
+            let (x, y) = (crate::scenarios::cx(w), crate::scenarios::cy(w));
+            x < 0.27 && (if top { y < 0.19 } else { y > 0.86 }) && w.text.trim() == label
+        });
+        let menu = if has("我的球队", true) && obs.contains_any(&["比赛计划", "自定义球场", "球衣"]) {
+            if id == "intlstudtrain" { return None; }
+            "我的球队"
+        } else if has("合约", true) && obs.contains_any(&["特殊球员名单", "组合包", "可自定义物品"]) {
+            if id == "intlstudbuy" { return None; }
+            "合约"
+        } else if has("任务", true) && obs.contains_joined("查看") && obs.contains_any(&["活动中心", "登录奖励", "目标"]) {
+            "任务"
+        } else {
+            if fresh && page == PageKind::MainMenu { self.dialog_review.submenu = None; }
+            return None;
+        };
+        let wait = BotAction::Wait(250);
+        if !has("返回", false) { return None; }
+        if !fresh || obs.evidence_stale {
+            self.wait_watch.force_read = true;
+            return Some(wait);
+        }
+        let count = match self.dialog_review.submenu {
+            Some((prev, last, count)) if prev == menu => {
+                if now.saturating_duration_since(last) < Duration::from_secs(2) { return Some(wait); }
+                if count >= 3 { return Some(self.stop_dialog("子菜单连续返回后仍未离开，已停止按键")); }
+                count
+            }
+            _ => 0,
+        };
+        self.dialog_review.submenu = Some((menu, now, count + 1));
+        self.dialog_review.current = None;
+        self.match_brain.clear_sequence();
+        self.popup.clear_regular_dialog();
+        self.scenarios[self.active?].clear_dialog_navigation();
+        self.diag_logs.push(format!("[导航] 误入{menu}，按 B 返回后重新定位（第 {} 次）", count + 1));
+        Some(BotAction::Back.with_wait(450))
+    }
+
+    // Called only after the active scenario and foreground dialogs decline a frame.
+    pub(super) fn review_unknown_menu(&mut self, obs: &Observation, fresh: bool, now: Instant) -> Option<BotAction> {
+        let next = DialogReview::has_next_footer(obs);
+        if self.collection_guard || self.match_active || (!next && self.match_brain.in_match_recently())
+            || !obs.probes.has_pixels || !matches!(self.active_scenario_id()?, "intl" | "intlweekly" | "intlladder" | "intlstudbuy" | "intlstudtrain")
+            || crate::match_brain::has_live_match_hud(obs) || (!next && crate::match_brain::is_settlement_evidence(obs))
+            || obs.probes.pitch_like || obs.mostly_black
+        { return None; }
+        let state = self.dialog_review.unknown.get_or_insert_with(Default::default);
+        let age = now.saturating_duration_since(*state.since.get_or_insert(now));
+        if age >= Duration::from_secs(30) {
+            return Some(self.stop_dialog("未知页面持续 30 秒未推进，已请求保存诊断信息"));
+        }
+        if age >= Duration::from_secs(20) && !state.reopened && !self.cfg.dry_run {
+            state.reopened = true;
+            self.progress.reopen_pending = true;
+            self.diag_logs.push("[导航] 未知页面持续 20 秒，请求重建捕获".into());
+        }
+        if age >= Duration::from_secs(1) && !state.refreshed {
+            state.refreshed = true;
+            self.wait_watch.force_read = true;
+        }
+        let wait = BotAction::Wait(350);
+        if !fresh || obs.evidence_stale || protected(obs) || !obs.popup_buttons.is_empty()
+            || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
+            || obs.probes.dialog_panel_on_black || obs.contains_any(&["取消", "确认", "确定", "退出", "结束比赛"])
+            || state.last_press.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
+        { return Some(wait); }
+        let back = || obs.words.iter().any(|w| {
+            let x = crate::scenarios::cx(w);
+            crate::scenarios::cy(w) > 0.84 && x < 0.28 && matches!(w.text.trim(), "返回" | "B返回")
+        });
+        let action = if !state.backed && state.confirms < 2 && age < Duration::from_secs(8)
+            && next {
+            state.confirms += 1;
+            BotAction::Confirm
+        } else if !state.backed && age >= Duration::from_secs(8) && back() {
+            state.backed = true;
+            BotAction::Back
+        } else { return Some(wait); };
+        state.last_press = Some(now);
+        self.dialog_review.current = None;
+        self.match_brain.clear_sequence();
+        self.scenarios[self.active?].clear_dialog_navigation();
+        self.diag_logs.push(format!("[导航] 未知页底栏命中 {action:?}，等待画面变化"));
+        Some(action.with_wait(350))
+    }
+
     // One crop per dialog. Old coordinates can locate a missing sibling but
     // only the current text and current pixel probes can authorize a move.
     pub(super) fn review_cancel(&mut self, obs: &mut Observation, frame: &v2_vision::Frame, vision: &mut v2_vision::Vision) {
@@ -197,6 +317,12 @@ impl BotEngine {
                             && (0.87..=0.99).contains(&crate::scenarios::cy(w))
                     }).is_some(),
             });
+            if still_campaign && obs.popup_buttons.iter().any(ordinary)
+                && !obs.contains_joined("活动中心奖励")
+            {
+                self.dialog_review.campaign = None;
+                return None;
+            }
             if still_campaign {
                 let (kind, last, _) = previous.expect("pending campaign page");
                 if now.saturating_duration_since(last) >= Duration::from_secs(8) {
@@ -237,7 +363,15 @@ impl BotEngine {
             return None;
         }
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
-        if !matches!(page, PageKind::HasConfirm | PageKind::Unknown) {
+        // A dimmed menu can outrank HasConfirm. Only a centered, titled
+        // foreground control may preempt it. Scenario-owned dialogs still win.
+        let centered = obs.popup_buttons.iter().any(|button| ordinary(button)
+            && (0.46..=0.96).contains(&button.center_y)
+            && (obs.popup_buttons.len() > 1 || (0.38..=0.62).contains(&button.center_x))
+            && title(obs, button).is_some());
+        let overlay = centered && matches!(page, PageKind::MainMenu | PageKind::MatchHub
+            | PageKind::LeaguePage | PageKind::PointsPage | PageKind::FullTime);
+        if !overlay && !matches!(page, PageKind::HasConfirm | PageKind::Unknown) {
             if fresh {
                 self.dialog_review.current = None;
                 if !matches!(page, PageKind::Black) { self.dialog_review.track = None; }
@@ -268,8 +402,13 @@ impl BotEngine {
                     && (0.25..=0.49).contains(&crate::scenarios::cy(w))
                     && crate::ocr_norm::normalize_text(&w.text).contains("已发送至收件")
             });
-        if (!league_receipt && self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame.scenario)))
-            || !obs.probes.has_pixels || protected(obs)
+        let suppressed = !league_receipt && self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame.scenario));
+        // A late result dialog can still expose weekly/ladder words underneath.
+        // Reuse the task's yield check so purchases and swaps keep ownership.
+        let late_result = centered && matches!(active, "intl" | "intlladder")
+            && !obs.contains_joined("收件箱"); // Inbox receipts have their own subtype and validation.
+        if !obs.probes.has_pixels || protected(obs)
+            || (suppressed && !(late_result && self.scenarios[self.active?].prepare_activity_reward()))
         {
             if fresh { self.dialog_review.current = None; }
             return None;
@@ -332,14 +471,21 @@ impl BotEngine {
         }
         let (target, other) = match buttons.as_slice() {
             [only] if ordinary(only) => (only, None),
-            [a, b] if ordinary(a) && b.label == "取消" => (a, Some(b)),
-            [a, b] if ordinary(b) && a.label == "取消" => (b, Some(a)),
+            [_, _, ..] if buttons.iter().any(ordinary)
+                && buttons.iter().filter(|b| b.is_confirm).all(ordinary) => {
+                let target = buttons.iter().find(|b| b.is_confirm)?;
+                (target, buttons.iter().find(|b| !b.is_confirm))
+            }
             _ => {
                 self.dialog_review.invalidate_frame();
                 return self.dialog_review.current.is_some().then_some(wait);
             }
         };
-        if !fresh || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button {
+        if !fresh || obs.evidence_stale || obs.mostly_black
+            || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
+            || (other.is_none() && obs.contains_joined("取消"))
+        {
+            self.wait_watch.force_read = true;
             return Some(wait);
         }
         let heading = title(obs, target);
@@ -353,8 +499,7 @@ impl BotEngine {
                 let Some(new) = heading.as_ref().filter(|t| Some(*t) != prior.title.as_ref()) else {
                     return Some(wait);
                 };
-                if prior.paired && other.is_none() && (target.center_x - prior.center.0).abs() < 0.06
-                    && (target.center_y - prior.center.1).abs() < 0.06 { return Some(wait); }
+                if prior.paired && buttons.len() == 1 && prior.last_confirm.is_none() { return Some(wait); }
                 if prior.conflict.as_ref() != Some(new) {
                     prior.conflict = Some(new.clone());
                     return Some(wait);
@@ -362,17 +507,17 @@ impl BotEngine {
                 self.dialog_review.current = None;
             } else {
                 prior.conflict = None;
-                if prior.paired && other.is_none() { return Some(wait); }
+                if prior.paired && buttons.len() < 2 { return Some(wait); }
             }
         }
         let prior = self.dialog_review.current.get_or_insert_with(|| Notice {
             label: target.label.clone(), title: heading, center: (target.center_x, target.center_y),
-            paired: other.is_some(), cancel: other.cloned(), since: now, last_move: None, last_confirm: None,
+            paired: buttons.len() > 1, cancel: other.cloned(), since: now, last_move: None, last_confirm: None,
             blackout: None, loading: Duration::ZERO, missing: false, weak_read: false,
             last_pixels: self.last_ocr_frame, still_since: now, reopened: false,
             moves: 0, confirms: 0, conflict: None, refreshed: false,
         });
-        if !prior.paired && other.is_some() { prior.cancel = other.cloned(); prior.paired = true; }
+        if !prior.paired && buttons.len() > 1 { prior.cancel = other.cloned(); prior.paired = true; }
         let score = label_score(obs, target);
         if score.is_some_and(|s| !s.is_finite() || s < 0.55) {
             prior.weak_read = false;
@@ -385,12 +530,9 @@ impl BotEngine {
         prior.weak_read = false;
         if prior.last_confirm.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
             || prior.confirms >= 3 { return Some(wait); }
-        let action = if let Some(other) = other {
-            PopupBrain::decide_verified_pair(obs, &target.label, &other.label, 0)
-        } else if target.luma >= FOCUSED_BUTTON_LUMA || target.accent >= FOCUSED_ACCENT_SHARE {
-            BotAction::Confirm
-        } else { wait.clone() };
+        let action = PopupBrain::ordinary_choice(obs, buttons, prior.paired);
         if action.is_confirm() {
+            self.scenarios[self.active?].clear_dialog_navigation();
             prior.confirms += 1;
             prior.last_confirm = Some(now);
             self.popup.clear_regular_dialog();
@@ -403,6 +545,8 @@ impl BotEngine {
         if matches!(action.inner(), BotAction::DpadUp | BotAction::DpadDown | BotAction::DpadLeft | BotAction::DpadRight)
             && prior.moves < 2 && prior.last_move.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(700))
         {
+            self.scenarios[self.active?].clear_dialog_navigation();
+            self.match_brain.clear_sequence();
             prior.moves += 1;
             prior.last_move = Some(now);
             self.diag_logs.push(format!("[弹窗复核] 移动焦点 {action:?}，等待新画面"));
@@ -436,6 +580,65 @@ mod tests {
         ], ..Default::default() };
         track.probes.has_pixels = true;
         (reward, track)
+    }
+
+    #[test]
+    fn release_replay_late_dialog_over_foreign_menu_preempts_back() {
+        let word = |text: &str, x, y| crate::Word {
+            text: text.into(), x, y, w: 0.1, h: 0.04, score: 0.99,
+        };
+        for id in ["intl", "intlladder"] {
+            let mut engine = BotEngine::new(AppConfig::default());
+            for s in crate::scenarios::all_scenarios() { engine.register(s); }
+            assert!(engine.set_active(id));
+            let mut screen = Observation::default();
+            screen.probes.has_pixels = true;
+            screen.replace_words(vec![word("前往比赛", 0.08, 0.22), word("我的联赛", 0.08, 0.1)]);
+            engine.tick(&screen);
+            for (idx, (name, label)) in [("比赛结束通知", "OK"), ("任务完成通知", "确定"), ("奖励领取成功", "继续")].into_iter().enumerate() {
+                screen.replace_words(vec![word("巡回活动", 0.08, 0.18), word(name, 0.45, 0.34), word(label, 0.45, 0.65)]);
+                screen.popup_buttons = PopupBrain::find_buttons(&screen);
+                assert!(crate::scenarios::my_league::is_weekly_residual(&screen));
+                let first = engine.tick(&screen);
+                let action = if idx > 0 && matches!(first, BotAction::Wait(_)) { engine.tick(&screen) } else { first };
+                assert!(action.is_confirm(), "{id} {name} {action:?}");
+                assert!(!engine.tick(&screen).is_confirm());
+            }
+            screen.replace_words(vec![word("巡回活动", 0.08, 0.18), word("下一步", 0.85, 0.91)]);
+            screen.popup_buttons.clear();
+            screen.probes.blue_advance_button = true;
+            let action = engine.tick(&screen);
+            assert!(action.is_confirm(), "{id} {action:?}");
+            assert!(!engine.tick(&screen).is_confirm());
+        }
+    }
+
+    #[test]
+    fn release_replay_unknown_footer_retries_then_relocates_and_stops() {
+        let mut e = BotEngine::new(AppConfig::default());
+        e.cfg.dry_run = false;
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intlweekly"));
+        let (_, mut o) = campaign_samples();
+        o.words.remove(0);
+        o.probes.blue_advance_button = true;
+        let start = Instant::now();
+        let run = |e: &mut BotEngine, obs: &Observation, secs| {
+            e.review_unknown_menu(obs, true, start + Duration::from_secs(secs)).unwrap()
+        };
+        assert!(run(&mut e, &o, 0).is_confirm());
+        assert!(!run(&mut e, &o, 1).is_confirm());
+        assert!(run(&mut e, &o, 3).is_confirm());
+        assert!(!run(&mut e, &o, 6).is_confirm());
+        o.words.push(crate::Word { text: "返回".into(), x: 0.05, y: 0.93, w: 0.08, h: 0.03, score: 0.98 });
+        assert!(run(&mut e, &o, 8).is_back());
+        assert!(matches!(run(&mut e, &o, 12), BotAction::Wait(_)));
+        assert!(matches!(run(&mut e, &o, 20), BotAction::Wait(_)));
+        assert!(e.take_capture_reopen_request());
+        assert!(matches!(run(&mut e, &o, 24), BotAction::Wait(_)));
+        assert!(!e.take_capture_reopen_request());
+        assert_eq!(run(&mut e, &o, 30), BotAction::Nothing);
+        assert!(e.is_stopped() && e.failure_dump_requested);
     }
 
     #[test]

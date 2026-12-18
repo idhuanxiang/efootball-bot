@@ -106,6 +106,8 @@ pub enum WeeklyListFocus {
 pub struct ScreenProbes {
     /// Unique bright selection on the weekly activity settings side panel.
     pub weekly_settings_focus: Option<WeeklySettingsRow>,
+    /// Highlighted option in the expanded right-hand list, excluding the value above it.
+    pub weekly_dropdown_focus: Option<usize>,
     /// 是否有真实像素输入（false = 纯函数单测 / 无帧降级）。
     pub has_pixels: bool,
     /// 右上角（AI 徽标区）有画面内容（`CornerHasContent`，≥10% 非黑）。
@@ -1193,6 +1195,28 @@ pub(crate) fn recover_league_exp_focus(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WeeklySettingsRow { Difficulty, Team, Auto, Flexible }
 
+fn weekly_dropdown_focus(v: &BgraView<'_>, words: &[Word]) -> Option<usize> {
+    if !words.iter().any(|w| w.x > 0.5 && w.y < 0.18 && w.text.contains("活动设置")) {
+        return None;
+    }
+    let mut rows = 0u8;
+    let mut focus = None;
+    for word in words {
+        let y = word.y + word.h * 0.5;
+        // The collapsed value stays white at y=0.25 even while the list is open.
+        if !(0.53..0.72).contains(&word.x) || !(0.285..0.66).contains(&y) { continue; }
+        let text = crate::ocr_norm::normalize_text(&word.text);
+        let Some(idx) = crate::scenarios::DIFFICULTIES.iter().position(|name| *name == text) else { continue };
+        rows |= 1 << idx;
+        let bright = [0.72, 0.79, 0.86].into_iter().all(|x| {
+            let (b, g, r) = v.px((x * v.w as f32) as usize, (y * v.h as f32) as usize);
+            b.min(g).min(r) >= 210
+        });
+        if bright && focus.replace(idx).is_some() { return None; }
+    }
+    if rows.count_ones() >= 2 { focus } else { None }
+}
+
 fn weekly_settings_focus(v: &BgraView<'_>, words: &[Word]) -> Option<WeeklySettingsRow> {
     use WeeklySettingsRow::*;
     let cx = |w: &Word| w.x + w.w * 0.5;
@@ -1258,6 +1282,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
     ScreenProbes {
         has_pixels: true,
         weekly_settings_focus: weekly_settings_focus(&v, words),
+        weekly_dropdown_focus: weekly_dropdown_focus(&v, words),
         top_right_has_content: corner >= 0.10,
         pitch_like: pitch >= 0.30 || dark >= 0.60,
         mostly_light_page: light >= 0.60,

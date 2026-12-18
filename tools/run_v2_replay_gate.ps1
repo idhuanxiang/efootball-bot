@@ -40,6 +40,10 @@ $expectedLibReplays = @(
     'engine::dialog_review::tests::release_replay_dialog_refresh_distinguishes_frozen_and_animated_frames',
     'engine::tests::release_replay_settlement_is_recorded_once',
     'scenarios::weekly::tests::release_replay_weekly_setup_waits_for_the_activity_list',
+    'scenarios::weekly::tests::release_replay_weekly_home_ok_preempts_background_back',
+    'scenarios::weekly::tests::release_replay_delayed_and_consecutive_notices',
+    'engine::dialog_review::tests::release_replay_unknown_footer_retries_then_relocates_and_stops',
+    'engine::dialog_review::tests::release_replay_late_dialog_over_foreign_menu_preempts_back',
     'scenarios::weekly::tests::release_replay_weekly_retries_are_bounded'
 )
 

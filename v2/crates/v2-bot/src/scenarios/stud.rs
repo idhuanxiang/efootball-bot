@@ -1532,6 +1532,11 @@ impl Scenario for StudScenario {
         }
     }
 
+    fn clear_dialog_navigation(&mut self) {
+        self.seq.clear();
+        self.seq_screen = None;
+    }
+
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
         matches!(
             classify_stud(obs),

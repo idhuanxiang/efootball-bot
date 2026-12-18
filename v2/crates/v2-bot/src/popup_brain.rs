@@ -301,7 +301,9 @@ impl PopupBrain {
             if c.is_empty() || c.chars().count() > MAX_BUTTON_CHARS {
                 continue;
             }
-            let is_confirm = CONFIRM_WORDS.contains(&c.as_str())
+            // Exclude the settings panel's B 完成 footer.
+            let is_confirm = (c == "完成" && (0.37..=0.63).contains(&cx) && (0.45..=0.81).contains(&cy))
+                || CONFIRM_WORDS.contains(&c.as_str())
                 || (c == "重试" && find_title_word(obs).is_some() && in_dialog_band(w));
             let is_cancel = CANCEL_WORDS.contains(&c.as_str());
             if !is_confirm && !is_cancel {
@@ -513,6 +515,28 @@ impl PopupBrain {
         }
         // 无像素帧：版式兜底（黑底居中面板）无法判定。
         false
+    }
+
+    /// Ordinary controls only. A direction never queues a later confirmation.
+    pub(crate) fn ordinary_choice(obs: &Observation, buttons: &[PopupButton], require_pair: bool) -> BotAction {
+        let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+        if obs.evidence_stale || obs.mostly_black || obs.probes.unlabelled_popup_button
+            || obs.probes.weekly_footer_unlabelled_button { return wait; }
+        match buttons {
+            [only] if only.is_confirm && !require_pair && !obs.contains_joined("取消") => BotAction::Confirm,
+            [a, b] if a.is_confirm != b.is_confirm => {
+                let (target, other) = if a.is_confirm { (a, b) } else { (b, a) };
+                Self::decide_verified_pair(obs, &target.label, &other.label, 0)
+            }
+            [_, _, ..] if buttons.iter().all(|b| b.luma >= 0) => {
+                let focus = Self::accent_focused_button(buttons).or_else(|| Self::focused_button(buttons));
+                if focus.is_some_and(|b| b.is_confirm) { BotAction::Confirm }
+                else if buttons.iter().filter(|b| b.is_confirm).count() == 1 {
+                    Self::decide_verified_replay_dialog(obs)
+                } else { wait }
+            }
+            _ => wait,
+        }
     }
 
     /// 双按钮回放框只在本帧确认焦点后发 A；模糊时不走通用盲确认兜底。

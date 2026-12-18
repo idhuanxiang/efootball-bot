@@ -477,6 +477,15 @@ impl BotEngine {
             };
         }
 
+        let next_footer = matches!(page, PageKind::HasConfirm | PageKind::Unknown | PageKind::FullTime
+            | PageKind::LeaguePage | PageKind::MatchHub | PageKind::MainMenu)
+            && dialog_review::DialogReview::has_next_footer(obs);
+        if fresh_ocr && page != PageKind::Unknown && !next_footer { self.dialog_review.clear_unknown(); }
+        if let Some(action) = self.leave_wrong_submenu(obs, page, fresh_ocr, now) {
+            self.diagnostic_reason("wrong_submenu", "非目标子菜单，返回后重新定位。");
+            return action;
+        }
+
         if let Some(action) = self.review_campaign(obs, page, fresh_ocr, now) {
             self.diagnostic_reason("campaign_reward_review", "由赛后活动奖励复核分支决定本轮动作。");
             return action;
@@ -490,6 +499,18 @@ impl BotEngine {
             ) {
                 self.foreground_notice_confirm_this_tick = action.is_confirm();
                 self.diagnostic_reason("foreground_notice_review", "由前景提示弹窗复核分支决定本轮动作。");
+                return action;
+            }
+        }
+
+        // Known reward tracks have their own retry budget. Use the footer
+        // fallback only when the page-specific route cannot identify the track.
+        if next_footer && obs.popup_buttons.is_empty() && !crate::post_match::verified_campaign_progress(obs)
+            && self.active.is_some_and(|i| !self.scenarios[i].suppress_popup_on_frame(&frame_page.scenario)
+                || (matches!(self.scenarios[i].id(), "intl" | "intlladder") && self.scenarios[i].prepare_activity_reward()))
+        {
+            if let Some(action) = self.review_unknown_menu(obs, fresh_ocr, now) {
+                self.diagnostic_reason("next_footer", "右下角有推进提示，按底栏导航。");
                 return action;
             }
         }
@@ -615,6 +636,13 @@ impl BotEngine {
                 }
                 self.diagnostic_reason("popup_decision", "由通用弹窗逻辑决定，未记录更细的条件。");
                 return popup_action;
+            }
+        }
+
+        if page == PageKind::Unknown {
+            if let Some(action) = self.review_unknown_menu(obs, fresh_ocr, now) {
+                self.diagnostic_reason("unknown_menu_review", "未知页仅按当前可见的推进或返回提示操作。");
+                return action;
             }
         }
 

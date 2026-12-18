@@ -1980,6 +1980,11 @@ impl Scenario for MyLeagueScenario {
         }
     }
 
+    fn clear_dialog_navigation(&mut self) {
+        self.seq.clear();
+        self.seq_screen = None;
+    }
+
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
         self.difficulty_launch_deadline.is_some()
             || self.item_dialog_deadline.is_some_and(|deadline| Instant::now() < deadline)
