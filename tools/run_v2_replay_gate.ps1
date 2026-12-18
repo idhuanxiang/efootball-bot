@@ -34,6 +34,10 @@ $expectedLibReplays = @(
     'engine::recovery::tests::release_replay_rebind_rejects_old_evidence_in_every_scenario',
     'engine::tests::release_replay_real_frames_match_uncached_decisions',
     'engine::tests::release_replay_dialog_never_confirms_old_focus_or_repeats_while_waiting',
+    'engine::dialog_review::tests::release_replay_ordinary_popup_survives_ocr_dropout_and_slow_black_transition',
+    'engine::input_review::release_replay_delayed_difficulty_input_waits_for_target_but_has_a_deadline',
+    'engine::loop_watch::tests::release_replay_three_page_cycle_requires_inputs_fresh_return_and_same_route_to_stop',
+    'engine::dialog_review::tests::release_replay_dialog_refresh_distinguishes_frozen_and_animated_frames',
     'engine::tests::release_replay_settlement_is_recorded_once',
     'scenarios::weekly::tests::release_replay_weekly_setup_waits_for_the_activity_list',
     'scenarios::weekly::tests::release_replay_weekly_retries_are_bounded'

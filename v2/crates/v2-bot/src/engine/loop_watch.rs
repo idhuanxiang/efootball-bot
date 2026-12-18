@@ -1,4 +1,4 @@
-//! Require an actual six-input pattern and a fresh return to its origin.
+//! Require repeated input and a fresh return to the original position.
 //! Page classification oscillations alone remain diagnostic only.
 use super::{BotAction, BotEngine, Observation, PageKind};
 use std::{
@@ -52,7 +52,7 @@ enum Key {
 #[derive(Default)]
 pub(super) struct LoopWatch {
     moves: VecDeque<(Position, Key, Instant)>,
-    previous: Option<(Position, Position, Instant)>,
+    previous: Option<(Vec<(Position, Key)>, Instant)>,
 }
 
 impl LoopWatch {
@@ -71,7 +71,7 @@ impl LoopWatch {
             _ => None,
         };
         if let (Some(k), Some(p)) = (key, position(page, obs)) {
-            if self.moves.len() == 6 {
+            if self.moves.len() == 9 {
                 self.moves.pop_front();
             }
             self.moves.push_back((p, k, now));
@@ -80,40 +80,47 @@ impl LoopWatch {
         }
     }
 
-    pub(super) fn needs_review(&self) -> bool {
+    fn period(&self) -> Option<usize> {
         let m = &self.moves;
-        m.len() == 6
-            && m[0].0 != m[1].0
-            && (2..6).all(|i| m[i].0 == m[i % 2].0 && m[i].1 == m[i % 2].1)
+        for width in [2, 3] {
+            let Some(start) = m.len().checked_sub(width * 3) else { continue };
+            let at = |i: usize| &m[start + i];
+            if !(width..width * 3).all(|i| at(i).0 == at(i % width).0 && at(i).1 == at(i % width).1) {
+                continue;
+            }
+            use Key::*;
+            if width == 2 {
+                match (&at(0).1, &at(1).1) {
+                    (Enter, Back) | (Back, Enter) if at(0).0.page != at(1).0.page => return Some(2),
+                    (Left, Right) | (Right, Left) if at(0).0 != at(1).0 => return Some(2),
+                    _ => continue,
+                }
+            }
+            // Never treat scrolling through three cards or a forward-only route as a loop.
+            if (0..3).all(|i| at(i).0.page != at((i + 1) % 3).0.page)
+                && (0..3).any(|i| at(i).1 == Back) && (0..3).any(|i| at(i).1 == Enter)
+            { return Some(3); }
+        }
+        None
     }
 
+    pub(super) fn needs_review(&self) -> bool { self.period().is_some() }
+
     fn check(&mut self, page: PageKind, obs: &Observation, now: Instant) -> Option<bool> {
-        if !self.needs_review() {
-            return None;
-        }
-        let m = &self.moves;
-        if now.saturating_duration_since(m[0].2) > Duration::from_secs(60) {
+        let width = self.period()?;
+        let start = self.moves.len() - 3 * width;
+        if now.saturating_duration_since(self.moves[start].2) > Duration::from_secs(60) {
             self.moves.clear();
             return None;
         }
-        let a = &m[0].0;
-        let b = &m[1].0;
-        use Key::*;
-        let alternating = match (&m[0].1, &m[1].1) {
-            (Enter, Back) | (Back, Enter) => a.page != b.page,
-            (Left, Right) | (Right, Left) => {
-                a.page == PageKind::MatchHub && b.page == PageKind::MatchHub
-            }
-            _ => false,
-        };
-        if !alternating || position(page, obs).as_ref() != Some(a) {
-            return None;
-        }
-        let repeated = self.previous.as_ref().is_some_and(|(x, y, t)| {
-            ((a == x && b == y) || (a == y && b == x))
-                && now.saturating_duration_since(*t) <= Duration::from_secs(90)
+        if position(page, obs)? != self.moves[start].0 { return None; }
+        let route: Vec<_> = self.moves.iter().skip(start).take(width)
+            .map(|(p, k, _)| (p.clone(), k.clone())).collect();
+        let repeated = self.previous.as_ref().is_some_and(|(prev, t)| {
+            prev.len() == width && now.saturating_duration_since(*t) <= Duration::from_secs(90)
+                && (0..width).any(|offset| (0..width).all(|i| route[i] == prev[(offset + i) % width]))
         });
-        self.previous = Some((a.clone(), b.clone(), now));
+        self.previous = Some((route, now));
         self.moves.clear();
         Some(repeated)
     }
@@ -147,8 +154,14 @@ impl BotEngine {
             return None;
         }
         let repeated = self.loop_watch.check(page, obs, now)?;
-        let pair = self.loop_watch.previous.as_ref()?;
-        let detail = format!("连续三次往返 {:?} ↔ {:?}", pair.0, pair.1);
+        let (route, _) = self.loop_watch.previous.as_ref()?;
+        let steps = route.iter().map(|(p, k)| {
+            let button = match k { Key::Enter => "A", Key::Back => "B", Key::Left => "左", Key::Right => "右" };
+            let slot = p.tile.as_ref().map_or_else(String::new, |t| format!("第{}项", t.0 + 1));
+            format!("{}{slot} 按{button}", p.page.describe())
+        })
+            .collect::<Vec<_>>().join(" → ");
+        let detail = format!("连续三次往返 {steps}");
         if repeated {
             self.failure_dump_requested = true;
             self.stopped = true;
@@ -159,7 +172,7 @@ impl BotEngine {
         // Never abandon an in-flight purchase. Only the active scenario can
         // verify that this is its optional, unsubmitted home navigation.
         let skipped = page == PageKind::LeaguePage
-            && (pair.0.page == PageKind::PointsPage || pair.1.page == PageKind::PointsPage)
+            && route.len() == 2 && route.iter().any(|(p, _)| p.page == PageKind::PointsPage)
             && self.active.is_some_and(|i| {
                 self.scenarios[i].navigation_wait_reason().is_some()
                     && self.scenarios[i].skip_optional_navigation(obs)
@@ -178,5 +191,35 @@ impl BotEngine {
             "[导航保护] {detail}，重新识别画面，已清理比赛入口导航={reset}"
         ));
         Some(BotAction::Wait(120))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_replay_three_page_cycle_requires_inputs_fresh_return_and_same_route_to_stop() {
+        let now = Instant::now();
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+        let mut watch = LoopWatch::default();
+        use PageKind::*;
+        let route = [(MainMenu, BotAction::Confirm), (LeaguePage, BotAction::Confirm), (PointsPage, BotAction::Back)];
+        for i in [0, 1] {
+            for (page, action) in route.iter().cycle().skip(i).take(9) {
+                watch.pressed(*page, &obs, action, now);
+            }
+            assert!(watch.needs_review());
+            obs.evidence_stale = true;
+            assert_eq!(watch.check(route[i].0, &obs, now), None);
+            obs.evidence_stale = false;
+            assert_eq!(watch.check(route[i + 1].0, &obs, now), None);
+            assert_eq!(watch.check(route[i].0, &obs, now), Some(i == 1));
+        }
+        for (page, _) in route.iter().cycle().take(9) {
+            watch.pressed(*page, &obs, &BotAction::Confirm, now);
+        }
+        assert!(!watch.needs_review());
     }
 }

@@ -64,6 +64,16 @@ const FOCUS: &[Case] = &[
     ("user_focus_advice", LEAGUE),
     ("user_focus_i", LEAGUE),
 ];
+// Isolated A -> B -> A pairs. Start each trip with an uncached control
+// so previous trips cannot seed the menu snapshot.
+const RETURN: &[Case] = &[
+    ("user_focus_go", LEAGUE),
+    ("user_focus_points", LEAGUE),
+    ("user_focus_go", LEAGUE),
+    ("weekly/weekly_event_home", &["总活动积分", "前往比赛", "活动设置", "比赛历史"]),
+    ("weekly/wk_difficulty_focus", &["选择赛事等级", "业余", "标准", "职业", "顶尖球员", "传奇"]),
+    ("weekly/weekly_event_home", &["总活动积分", "前往比赛", "活动设置", "比赛历史"]),
+];
 const SETTLE: &[Case] = &[
     ("fulltime_user_1", &["全场", "球员评价", "建议"]),
     ("purchase_flow_8", &["我的联赛物品", "使用物品", "取消"]),
@@ -89,12 +99,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let tier = match args.first().map(String::as_str) {
         Some("tiny") => OcrModelTier::Tiny,
         Some("small") => OcrModelTier::Small,
-        _ => return Err("expected tiny|small [passes] [full|switch|focus|static|settle|all]".into()),
+        _ => return Err("expected tiny|small [passes] [full|switch|focus|static|settle|return|all]".into()),
     };
     let passes: usize = args.get(1).map_or(Ok(3), |s| s.parse())?;
     let mode = args.get(2).map_or("all", String::as_str);
     if !(1..=1000).contains(&passes)
-        || !matches!(mode, "all" | "full" | "switch" | "focus" | "static" | "settle")
+        || !matches!(mode, "all" | "full" | "switch" | "focus" | "static" | "settle" | "return")
     {
         return Err("invalid passes or mode".into());
     }
@@ -114,7 +124,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     println!("tier,mode,fixture,pass,total_us,pre_us,det_us,boxes_us,rec_us,recheck_us,lines,reused,hits,expected,identical,digest");
     let mut failed = false;
-    let matrix: &[(&str, &[Case])] = if mode == "settle" {
+    let matrix: &[(&str, &[Case])] = if mode == "return" {
+        &[("return", RETURN)]
+    } else if mode == "settle" {
         &[("settle_full", SETTLE), ("settle_inc", SETTLE)]
     } else {
         &[
@@ -145,20 +157,42 @@ fn main() -> Result<(), Box<dyn Error>> {
             frames.push((file, labels, pixels, w, h, reference));
         }
         for pass in 0..=passes {
-            for (file, labels, pixels, w, h, reference) in &frames {
+            for (i, (file, labels, pixels, w, h, reference)) in frames.iter().enumerate() {
                 let img = Bgra {
                     data: pixels,
                     w: *w,
                     h: *h,
                     stride: w * 4,
                 };
+                if kind == "return" && i % 3 == 0 {
+                    let _ = vision.recognize_frame(&img, false)?;
+                }
                 if kind == "settle_inc" {
                     let _ = vision.recognize_frame(&img, true)?;
+                }
+                if kind == "return" && pass == 0 && i % 3 == 2 {
+                    // A single changed alpha byte must reject the old packed result.
+                    // Text stays identical; B's detector input differs from A's.
+                    let mut changed = pixels.clone();
+                    changed[3] ^= 1;
+                    let changed_img = Bgra { data: &changed, w: *w, h: *h, stride: w * 4 };
+                    let words = vision.recognize_frame(&changed_img, true)?;
+                    if vision.ocr_timings().unwrap().detect.is_zero() || format!("{words:?}") != *reference {
+                        return Err("changed return frame did not use current evidence".into());
+                    }
+                    let _ = vision.recognize_frame(&img, false)?;
+                    if vision.ocr_timings().unwrap().detect.is_zero() {
+                        return Err("forced read reused menu evidence".into());
+                    }
                 }
                 let start = Instant::now();
                 let words = vision.recognize_frame(&img, kind != "full" && kind != "settle_full")?;
                 let us = start.elapsed().as_micros();
                 let t = vision.ocr_timings().ok_or("missing timings")?;
+                if kind == "return" && pass > 0 && i % 3 == 2
+                    && (!t.detect.is_zero() || t.cached != t.lines || t.lines == 0) {
+                    return Err("exact menu return missed snapshot".into());
+                }
                 let output = format!("{words:?}");
                 let same = output == *reference;
                 let hits = labels

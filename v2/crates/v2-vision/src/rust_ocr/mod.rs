@@ -89,6 +89,14 @@ fn detector_comparison_checks_all_blocks_and_tail() {
     }
 }
 
+// A single packed frame may survive one intervening menu. Its result
+// is independent of the most recent detector tensor and line boxes.
+struct MenuResult {
+    words: Vec<Word>,
+    lines: usize,
+    interrupted: bool,
+}
+
 pub(crate) struct RustOcr {
     pub(super) timings: OcrTimings,
     pool: Option<rayon::ThreadPool>,
@@ -101,13 +109,14 @@ pub(crate) struct RustOcr {
     detector: Session,
     recognizer: Recognition,
     batch_outputs: Vec<Vec<Word>>,
+    line_output: Vec<Word>,
     parallel_recognition: Vec<(Recognition, Vec<f32>)>,
     limit: usize,
     profile: LineProfile,
     det_resize: Resampler,
     menu_detector_input: Vec<f32>,
     menu_idle: u8,
-    menu_words: Option<Vec<Word>>,
+    menu_words: Option<MenuResult>,
     menu_pixels: Vec<u8>,
     menu_layout: Option<(u32, u32)>,
     tensor: Vec<f32>,
@@ -222,6 +231,7 @@ impl RustOcr {
             detector,
             recognizer,
             batch_outputs: Vec::new(),
+            line_output: Vec::new(),
             parallel_recognition,
             limit: limit.max(320) as usize,
             profile: LineProfile::for_tier(tiny),
@@ -282,16 +292,20 @@ impl RustOcr {
         // A full pixel match includes all text crops and their padding. Never
         // reuse a partial or failed result, or a result from a different mode.
         if identical {
-            if let Some(words) = &self.menu_words {
+            if let Some(saved) = &mut self.menu_words {
+                saved.interrupted = false;
                 times.preprocess = start.elapsed();
-                times.lines = self.lines.len();
+                times.lines = saved.lines;
                 times.cached = times.lines;
                 self.menu_layout = previous;
                 self.timings = times;
-                return Ok(words.clone());
+                return Ok(saved.words.clone());
             }
         }
-        self.menu_words = None;
+        // Keep the old snapshot only for a single changed, packed menu.
+        // Forced reads, padded frames and layout changes break the chain.
+        let saved = self.menu_words.take().filter(|s| !s.interrupted
+            && pixels.is_some() && previous == Some(layout));
         let len = 3 * iw * ih;
         // On an exact hit the detector never consumes a tensor. Leave the
         // recognition buffer at its current size until a real miss.
@@ -346,8 +360,9 @@ impl RustOcr {
                 std::mem::swap(&mut self.menu_detector_input, &mut self.tensor);
             }
         }
+        let keep_previous = retain && !unchanged && saved.is_some();
         if retain {
-            if !identical {
+            if !identical && !keep_previous {
                 self.menu_pixels.clear();
                 // Seed a packed snapshot on menu entry, then refresh it only
                 // after detector hits. Dynamic switches should not copy a full
@@ -364,7 +379,6 @@ impl RustOcr {
                     self.menu_pixels = Vec::new();
                 }
             }
-            self.menu_layout = Some(layout);
         }
 
         times.lines = self.lines.len();
@@ -468,9 +482,17 @@ impl RustOcr {
         }
         words.retain(|w| !w.text.trim().is_empty());
         reading_order(&mut words);
-        if retain && !self.menu_pixels.is_empty() && !words.is_empty() && words.len() <= 128
-            && !plan && self.menu_layout == Some(layout) {
-            self.menu_words = Some(words.clone());
+        // Publish only after inference succeeds. If the intervening read fails,
+        // its detector boxes must never pair with the old packed pixels.
+        self.menu_layout = retain.then_some(layout);
+        if keep_previous {
+            self.menu_words = saved.map(|mut result| {
+                result.interrupted = true;
+                result
+            });
+        } else if retain && !self.menu_pixels.is_empty() && !words.is_empty() && words.len() <= 128
+            && !plan {
+            self.menu_words = Some(MenuResult { words: words.clone(), lines: self.lines.len(), interrupted: false });
         }
         times.recognize = recognition_start.elapsed();
         self.timings = times;
@@ -504,8 +526,9 @@ impl RustOcr {
             };
             load().map_err(|err| eprintln!("[OCR] Small 单行复核不可用：{err}")).ok()
         }).as_mut()?;
-        let mut words = Vec::with_capacity(1);
-        review.run(frame, image, &[line], &mut self.tensor, &mut words).ok()?;
+        let words = &mut self.line_output;
+        words.clear();
+        review.run(frame, image, &[line], &mut self.tensor, words).ok()?;
         let word = words.pop().filter(|w| !w.text.trim().is_empty())?;
         self.review_counts.1 = self.review_counts.1.saturating_add(1);
         Some(word)
@@ -516,8 +539,9 @@ impl RustOcr {
         validate_frame(frame, image)?;
         let bounds = TextBox { x0: 0., y0: 0., x1: image.w as f32, y1: image.h as f32 };
         let Some(line) = Line::new(bounds, image, 320, 16) else { return Ok(None) };
-        let mut words = Vec::with_capacity(1);
-        self.recognizer.run_inner(frame, image, &[line], &mut self.tensor, &mut words, true)?;
+        let words = &mut self.line_output;
+        words.clear();
+        self.recognizer.run_inner(frame, image, &[line], &mut self.tensor, words, true)?;
         Ok(words.pop())
     }
 
@@ -532,8 +556,9 @@ impl RustOcr {
         let Some(line) = Line::new(TextBox { x0, y0, x1, y1 }, image, REREAD_MAX_W as usize, 16) else {
             return Ok(None);
         };
-        let mut words = Vec::with_capacity(1);
-        self.recognizer.run(frame, image, &[line], &mut self.tensor, &mut words)?;
+        let words = &mut self.line_output;
+        words.clear();
+        self.recognizer.run(frame, image, &[line], &mut self.tensor, words)?;
         Ok(words.pop().filter(|w| !w.text.trim().is_empty()))
     }
 }

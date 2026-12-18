@@ -154,6 +154,7 @@ pub(super) struct DifficultyReview {
 impl DifficultyReview {
     // Never round a short remaining animation budget up to a full 120 ms poll.
     pub(super) fn poll_ms(&self, now: Instant) -> u64 {
+        if now >= self.until { return 80; }
         self.until.saturating_duration_since(now).as_micros().div_ceil(1000).clamp(1, 120) as u64
     }
 
@@ -176,13 +177,40 @@ impl DifficultyReview {
         use crate::probes::LeagueDifficultyFocus::Row;
         let Some(review) = pending.as_ref() else { return Outcome::Proceed };
         let menu = obs.probes.league_difficulty;
-        if now < review.until && !(fresh && page == PageKind::DifficultyPage && usable(obs)
-            && menu.shows_row(review.row) && menu.focus == Some(Row(review.row))) {
-            return Outcome::Wait;
+        let ready = fresh && page == PageKind::DifficultyPage && usable(obs)
+            && menu.shows_row(review.row) && menu.focus == Some(Row(review.row));
+        if !ready {
+            if now < review.until { return Outcome::Wait; }
+            if page == PageKind::DifficultyPage && !obs.mostly_black && obs.popup_buttons.is_empty() {
+                // One short grace period for delayed input. Never repeat the direction here.
+                if now.duration_since(review.until) < Duration::from_millis(240) { return Outcome::Wait; }
+                *pending = None;
+                return Outcome::Unexpected;
+            }
         }
         *pending = None;
         Outcome::Proceed
     }
+}
+
+#[test]
+fn release_replay_delayed_difficulty_input_waits_for_target_but_has_a_deadline() {
+    use crate::probes::LeagueDifficultyFocus::Row;
+    let now = Instant::now();
+    let mut obs = Observation::default();
+    obs.probes.has_pixels = true;
+    obs.probes.league_difficulty.rows = 6;
+    obs.probes.league_difficulty.focus = Some(Row(1));
+    let mut review = Some(DifficultyReview { row: 2, until: now });
+    let page = PageKind::DifficultyPage;
+    assert_eq!(DifficultyReview::check(&mut review, page, &obs, true, now), Outcome::Wait);
+    assert_eq!(review.as_ref().unwrap().poll_ms(now), 80);
+    obs.probes.league_difficulty.focus = Some(Row(2));
+    assert_eq!(DifficultyReview::check(&mut review, page, &obs, false, now), Outcome::Wait);
+    assert_eq!(DifficultyReview::check(&mut review, page, &obs, true, now), Outcome::Proceed);
+    let mut review = Some(DifficultyReview { row: 1, until: now });
+    assert_eq!(DifficultyReview::check(&mut review, page, &obs, true, now + Duration::from_millis(240)), Outcome::Unexpected);
+    assert!(review.is_none());
 }
 
 #[test]

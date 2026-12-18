@@ -217,6 +217,7 @@ impl BotEngine {
         // 不把旧词块/检测与新像素混用。等当前帧完成推理后，才让场景推进
         // 状态或消费队列（仅在 execute 丢弃按键会让状态机误认为已执行）。
         if obs.evidence_stale && !obs.mostly_black {
+            self.dialog_review.invalidate_frame();
             return BotAction::Wait(if self.steady_observation_skipped {
                 STEADY_IN_MATCH_SKIP_WAIT_MS
             } else {
@@ -233,7 +234,8 @@ impl BotEngine {
             self.clear_liveness();
             // An actual black transition belongs to the capture recovery
             // path; it doesn't consume any ambiguity retries.
-            self.black_streak += 1;
+            self.dialog_review.loading(now);
+            self.black_streak = self.black_streak.saturating_add(1);
             // 契约 4 ParkedBlindWatch：连续 3 帧全黑且每次观察间隔 ≥1s
             // → 置恢复请求（宿主消费后恢复游戏窗口）；200ms 常态节拍下
             // 间隔 <1s，计数恒为 1，不会误触发。
@@ -709,6 +711,10 @@ impl BotEngine {
             }
             input_review::Outcome::Proceed => self.tick_frame(frame_page, fresh_ocr, reread),
             other => {
+                if !fresh_ocr || obs.evidence_stale {
+                    self.wait_watch.force_read = true;
+                    return BotAction::Wait(100);
+                }
                 self.diag_logs.push(match other {
                     input_review::Outcome::Unchanged => "[输入复核] 比赛页连续两帧焦点未移动，按当前画面重新判断",
                     _ => "[输入复核] 比赛页焦点与预期不符，按当前画面重新判断",
