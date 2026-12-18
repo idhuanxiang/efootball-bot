@@ -2223,21 +2223,41 @@ impl WeeklyScenario {
                 std::cmp::Ordering::Equal => BotAction::Confirm.with_wait(650),
             });
         }
+        let has_level_row = obs.contains_joined("赛事等级");
+        if !challenge_settings && (has_level_row || settings.level.is_some())
+            && settings.level.as_ref() != Some(wanted_level)
+        {
+            use crate::probes::WeeklySettingsRow::Difficulty;
+            if obs.evidence_stale || obs.mostly_black {
+                return Some(BotAction::Wait(220));
+            }
+            self.attempts += 1;
+            if self.attempts > 6 || self.level_attempts >= 2 {
+                self.stop_requested = true;
+                self.stop_reason = Some(format!("活动设置未能核验「{wanted_level}」或赛事等级焦点，未继续开赛"));
+                return Some(BotAction::Nothing);
+            }
+            // The setting value and focus are independent evidence. Never
+            // queue a blind top-reset or confirm an unknown focus.
+            if settings.level.is_none() || !obs.probes.has_pixels
+                || obs.probes.unlabelled_popup_button || !obs.popup_buttons.is_empty()
+            {
+                return Some(BotAction::Wait(600));
+            }
+            return Some(match obs.probes.weekly_settings_focus {
+                Some(Difficulty) => {
+                    self.level_attempts += 1;
+                    self.set_phase(WkPhase::LevelDropdown);
+                    BotAction::Confirm.with_wait(450)
+                }
+                Some(_) => BotAction::DpadUp.with_wait(400),
+                None => BotAction::Wait(600),
+            });
+        }
         self.attempts += 1;
         if self.attempts > 6 {
             self.set_phase(WkPhase::LaunchReady);
             return Some(BotAction::Back);
-        }
-        // 赛事等级不对 → 打开下拉选等级（最多改选 2 次）。
-        if let Some(level) = &settings.level {
-            if level != wanted_level && self.level_attempts < 2 {
-                self.level_attempts += 1;
-                self.set_phase(WkPhase::LevelDropdown);
-                // 归位到首行（赛事等级）后 A 展开下拉。
-                self.seq.push_n(BotAction::DpadUp, 9);
-                self.seq.push(BotAction::Confirm);
-                return self.seq.next();
-            }
         }
         // 自动控制强制开，弹性自动控制强制关；先核对布局，再排原有按键。
         let auto_needs_change = settings.auto_control == Some(false);
@@ -2254,7 +2274,6 @@ impl WeeklyScenario {
             return self.seq.next();
         }
         // 有项读不出：保守等待，不盲按（挑战赛设置页没有「赛事等级」行，仅在页面含该词时才强检）。
-        let has_level_row = obs.contains_joined("赛事等级");
         if (has_level_row && settings.level.is_none())
             || settings.auto_control.is_none()
             || settings.flexible_auto_control.is_none()
@@ -2274,7 +2293,25 @@ impl WeeklyScenario {
     /// LevelDropdown 阶段：按配置选等级（下拉内焦点默认在首项，见实现注释）。
     fn handle_level_dropdown(&mut self, obs: &Observation, cfg: &AppConfig) -> Option<BotAction> {
         let wanted = &cfg.weekly.event_level;
-        let options = detect_difficulty_options(obs);
+        if obs.evidence_stale || obs.mostly_black { return Some(BotAction::Wait(220)); }
+        let options = if obs.probes.has_pixels {
+            // A closed dropdown can still show a difficulty name and mention
+            // another one in its help text. Require distinct actual options.
+            let mut rows: Vec<_> = DIFFICULTIES.iter().filter_map(|name| {
+                obs.words.iter().find(|w| cx(w) > 0.51 && norm(&w.text) == *name)
+                    .map(|w| (cy(w), *name))
+            }).collect();
+            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            if !rows.windows(2).any(|row| row[1].0 - row[0].0 >= 0.025) {
+                self.attempts += 1;
+                if self.attempts <= 3 { return Some(BotAction::Wait(300)); }
+                self.set_phase(WkPhase::Settings);
+                return Some(BotAction::Wait(400));
+            }
+            rows.into_iter().map(|(_, name)| name.to_owned()).collect()
+        } else {
+            detect_difficulty_options(obs)
+        };
         if options.is_empty() {
             self.set_phase(WkPhase::Settings);
             return Some(BotAction::Back);
@@ -2835,6 +2872,12 @@ impl Scenario for WeeklyScenario {
     fn ui_ocr_request(&self, obs: &Observation, cfg: &AppConfig) -> Option<crate::ui_ocr::UiOcrRequest> {
         use crate::ui_ocr::UiOcrRequest;
         let page = classify_weekly(obs);
+        if self.phase == WkPhase::Settings && page == WkScreen::EventSettings
+            && obs.probes.weekly_settings_focus == Some(crate::probes::WeeklySettingsRow::Difficulty)
+            && parse_activity_settings(obs).level.is_none()
+        {
+            return UiOcrRequest::weekly_settings_level(obs);
+        }
         if self.phase == WkPhase::ChallengeList
             && page == WkScreen::ChallengeList
             // Only reread once the left-alignment sequence has finished;
@@ -4201,6 +4244,35 @@ mod tests {
         let mut frame = obs(words);
         frame.probes.weekly_difficulty_focus = focus;
         frame
+    }
+
+    #[test]
+    fn already_highlighted_settings_difficulty_opens_once_and_waits_for_real_options() {
+        use crate::probes::WeeklySettingsRow;
+        let mut scenario = WeeklyScenario::new();
+        let mut cfg = AppConfig::default();
+        cfg.weekly.event_level = "传奇".into();
+        scenario.set_phase(WkPhase::Settings);
+        let mut closed = obs(vec![
+            w("活动设置", 0.55, 0.08), w("赛事等级", 0.55, 0.19),
+            w("顶尖球员", 0.55, 0.24), w("传奇难度", 0.23, 0.83),
+            w("自动控制", 0.55, 0.47), w("开", 0.55, 0.52),
+            w("弹性自动控制", 0.55, 0.61), w("关", 0.55, 0.66),
+        ]);
+        closed.probes.has_pixels = true;
+        assert_eq!(scenario.handle_settings(WkScreen::EventSettings, &closed, &cfg), Some(BotAction::Wait(600)));
+        closed.probes.weekly_settings_focus = Some(WeeklySettingsRow::Team);
+        assert_eq!(scenario.handle_settings(WkScreen::EventSettings, &closed, &cfg), Some(BotAction::DpadUp.with_wait(400)));
+        closed.probes.weekly_settings_focus = Some(WeeklySettingsRow::Difficulty);
+        closed.evidence_stale = true;
+        assert_eq!(scenario.handle_settings(WkScreen::EventSettings, &closed, &cfg), Some(BotAction::Wait(220)));
+        closed.evidence_stale = false;
+        assert_eq!(scenario.handle_settings(WkScreen::EventSettings, &closed, &cfg), Some(BotAction::Confirm.with_wait(450)));
+        assert!(scenario.seq.is_empty());
+        assert_eq!(scenario.handle_level_dropdown(&closed, &cfg), Some(BotAction::Wait(300)));
+        let mut dropdown = obs(vec![w("顶尖球员", 0.55, 0.52), w("传奇", 0.55, 0.67)]);
+        dropdown.probes.has_pixels = true;
+        assert_eq!(scenario.handle_level_dropdown(&dropdown, &cfg), Some(BotAction::DpadDown));
     }
 
     #[test]

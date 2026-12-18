@@ -398,7 +398,8 @@ impl BotEngine {
         match verdict {
             ReconnectVerdict::Act | ReconnectVerdict::Pending
                 if !text_evidence && (obs.probes.unlabelled_popup_button
-                    || PopupBrain::is_current_known_notice(obs, self.active_scenario_id() == Some("intl"))) =>
+                    || PopupBrain::is_current_known_notice(obs, self.active_scenario_id() == Some("intl"),
+                        self.active_scenario_id() == Some("intlladder") && page == PageKind::HasConfirm)) =>
             {
                 // Geometry alone must not steal a currently identified dialog.
                 self.reconnect_watch.reset();
@@ -467,7 +468,10 @@ impl BotEngine {
 
         let active = self.active_scenario_id();
         if matches!(active, Some("intl" | "intlladder")) {
-            if let Some(action) = self.popup.arbitrate_foreground_notice(obs, fresh_ocr, active == Some("intl")) {
+            if let Some(action) = self.popup.arbitrate_foreground_notice(
+                obs, fresh_ocr, active == Some("intl"),
+                active == Some("intlladder") && page == PageKind::HasConfirm,
+            ) {
                 self.foreground_notice_confirm_this_tick = action.is_confirm();
                 return action;
             }

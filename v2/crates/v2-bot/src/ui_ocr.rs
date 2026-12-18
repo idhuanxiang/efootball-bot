@@ -16,6 +16,7 @@ pub enum UiOcrRequest {
     Division,
     AiCategory,
     WeeklyFirstChallenge,
+    WeeklySettingsLevel(u16),
     LeagueGo,
 }
 
@@ -62,6 +63,13 @@ impl UiOcrRequest {
             .then_some(Self::LeagueGo)
     }
 
+    pub(crate) fn weekly_settings_level(obs: &Observation) -> Option<Self> {
+        let mut labels = obs.words.iter().filter(|w| normalize_text(&w.text) == "赛事等级"
+            && (0.53..=0.70).contains(&cx(w)) && (0.13..=0.25).contains(&cy(w)));
+        let first = labels.next()?;
+        labels.next().is_none().then_some(Self::WeeklySettingsLevel((cy(first) * 1000.0).round() as u16))
+    }
+
     fn region(self) -> Region {
         let (x0, y0, x1, y1) = match self {
             Self::Hub("我的联赛") => (0.05, 0.30, 0.95, 0.55),
@@ -72,6 +80,10 @@ impl UiOcrRequest {
             Self::Division => (0.06, 0.01, 0.36, 0.22),
             Self::AiCategory => (0.06, 0.30, 0.35, 0.63),
             Self::WeeklyFirstChallenge => (0.070, 0.185, 0.195, 0.375),
+            Self::WeeklySettingsLevel(label) => {
+                let y = f32::from(label) / 1000.0;
+                (0.53, y + 0.018, 0.70, y + 0.09)
+            }
         };
         Region { x0, y0, x1, y1 }
     }
@@ -125,6 +137,12 @@ impl UiOcrRequest {
                 // 只接受完整 01；残字不补成编号，交由焦点兜底。
                 (norm.eq_ignore_ascii_case("o1") || norm == "01")
                     .then(|| "01".to_owned())
+            }
+            Self::WeeklySettingsLevel(label) => {
+                let dy = cy(word) - f32::from(label) / 1000.0;
+                ((0.53..=0.70).contains(&cx(word)) && (0.024..=0.085).contains(&dy)
+                    && (0.85..=1.0).contains(&word.score) && DIFFICULTIES.contains(&norm.as_str()))
+                    .then_some(norm)
             }
             Self::AiCategory => {
                 let text = norm.to_ascii_lowercase();
@@ -193,6 +211,16 @@ pub(crate) fn recover_with_vision(
         if conflict || hit.is_some() {
             return hit;
         }
+    }
+    if matches!(request, UiOcrRequest::WeeklySettingsLevel(_)) {
+        let hit = recover_region(frame, obs, request, request.region(), |crop| {
+            let exact = |w: &Word| w.score >= 0.85
+                && DIFFICULTIES.contains(&normalize_text(&w.text).as_str());
+            let word = vision.recognize_text_line(crop).ok().flatten().filter(exact)
+                .or_else(|| vision.review_tiny_line(crop).filter(exact))?;
+            Some(vec![word])
+        });
+        if hit.is_some() { return hit; }
     }
     recover(frame, obs, request, |crop| {
         if matches!(request, UiOcrRequest::WeeklyFirstChallenge)
