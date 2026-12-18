@@ -388,35 +388,14 @@ fn is_verified_activity_points_award(obs: &Observation) -> bool {
     {
         return false;
     }
-    crate::perception::find_local_label(&obs.words, "获得的活动积分", |w| {
-        (0.35..=0.65).contains(&cx(w)) && (0.46..=0.61).contains(&cy(w))
-    }).is_some_and(|label| label.right - label.left >= 0.10 && ok.center_y - label.center_y >= 0.08)
+    activity_points_receipt_title(obs).is_some_and(|label| ok.center_y - label.center_y >= 0.08)
 }
 
-// Read only the prominent, centered receipt amount, never the underlying
-// event's win points or the small “points remaining” on the receipt.
-fn activity_points_award_amount(obs: &Observation) -> Option<u32> {
-    let mut candidates = obs.words.iter().filter_map(|w| {
-        if !crate::perception::is_finite_word(w)
-            || !(0.42..=0.58).contains(&cx(w)) || !(0.26..=0.45).contains(&cy(w))
-            || !(0.095..=0.25).contains(&w.h) || !(0.035..=0.43).contains(&w.w)
-        {
-            return None;
-        }
-        let text: String = w.text.chars().map(crate::ocr_norm::normalize_char)
-            .filter(|c| !c.is_whitespace()).collect();
-        let mut groups = text.split(',');
-        let first = groups.next()?;
-        let mut digits = first.to_owned();
-        for group in groups {
-            if !(1..=3).contains(&first.len()) || group.len() != 3 { return None; }
-            digits.push_str(group);
-        }
-        ((1..=7).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| digits.parse().ok()).flatten()
-    });
-    let amount = candidates.next()?;
-    candidates.next().is_none().then_some(amount)
+// The title and confirmation control identify the receipt; its score is not evidence.
+fn activity_points_receipt_title(obs: &Observation) -> Option<crate::perception::LocalLabel> {
+    crate::perception::find_local_label(&obs.words, "获得的活动积分", |w| {
+        (0.35..=0.65).contains(&cx(w)) && (0.46..=0.61).contains(&cy(w))
+    }).filter(|label| label.right - label.left >= 0.10)
 }
 
 /// Full-screen notices can place their only confirm button in the footer.
@@ -764,8 +743,8 @@ enum PopupRetryStage {
 struct WeeklyPopupSubmission {
     id: WeeklyPopupId,
     title: Option<u64>,
-    receipt_amount: Option<u32>,
-    receipt_second_a_at: Option<Instant>,
+    receipt_last_a_at: Option<Instant>,
+    receipt_retries: u8,
     // Text/button identity, last A, and whether focus was moved since that A.
     footer_retry: Option<(u64, Instant, bool)>,
     escape_candidate: Option<(u64, bool, Instant)>,
@@ -1306,8 +1285,8 @@ impl WeeklyScenario {
             self.popup_submitted = Some(WeeklyPopupSubmission {
                 id,
                 title: Self::popup_title_fingerprint(obs),
-                receipt_amount: if id.activity_points_award { activity_points_award_amount(obs) } else { None },
-                receipt_second_a_at: None,
+                receipt_last_a_at: None,
+                receipt_retries: 0,
                 escape_candidate: None,
                 escape_used: false,
                 footer_retry: id.footer_notice.then(|| (Self::footer_notice_key(obs), Instant::now(), false)),
@@ -1378,11 +1357,14 @@ impl WeeklyScenario {
     }
 
     fn pending_popup_destination(previous: WeeklyPopupSubmission, wk: WkScreen, ml: MenuScreen, obs: &Observation) -> bool {
-        // Missing OCR of the title/OK does not make the dimmed home a new page
-        // when the same centered receipt amount is still visible.
-        if wk == WkScreen::EventHome && previous.receipt_amount.is_some_and(|a| {
-            activity_points_award_amount(obs) == Some(a)
-        }) {
+        // A dimmed home is not a destination if the receipt title or a
+        // centered confirm control is still visible, even with missing OCR.
+        if previous.id.activity_points_award && wk == WkScreen::EventHome
+            && (activity_points_receipt_title(obs).is_some()
+                || obs.detects.iter().any(|d| d.c == 2 && d.s >= 0.45
+                    && (0.35..=0.65).contains(&(d.x + d.w / 2.0))
+                    && (0.64..=0.86).contains(&(d.y + d.h / 2.0))))
+        {
             return false;
         }
         Self::popup_destination(previous.id, wk, ml, obs)
@@ -1443,6 +1425,27 @@ impl WeeklyScenario {
             return Some(BotAction::Nothing);
         }
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+        // The points receipt owns its own retries before generic recovery.
+        // Keep the original deadline, and never send a direction or B here.
+        if previous.id.activity_points_award {
+            const MAX_RETRIES: u8 = 3;
+            const RETRY_INTERVAL: Duration = Duration::from_secs(2);
+            if previous.receipt_retries >= MAX_RETRIES || !fresh
+                || wk != WkScreen::EntryPopup || !is_verified_activity_points_award(obs)
+            {
+                return Some(wait);
+            }
+            let now = Instant::now();
+            if now.saturating_duration_since(previous.receipt_last_a_at.unwrap_or(previous.since)) < RETRY_INTERVAL {
+                return Some(wait);
+            }
+            previous.receipt_retries += 1;
+            previous.receipt_last_a_at = Some(now);
+            self.logs.push(format!("[周活动] 活动积分弹窗未关闭，核验标题和唯一高亮 OK 后补按 A（{}/{}）",
+                previous.receipt_retries, MAX_RETRIES));
+            self.popup_submitted = Some(previous);
+            return Some(BotAction::Confirm);
+        }
         if previous.escape_used { return Some(wait); }
         let candidate = if wk == WkScreen::None && matches!(ml, MenuScreen::Unknown | MenuScreen::HasConfirm)
             && (Duration::from_secs(2)..Duration::from_secs(6)).contains(&age)
@@ -1470,27 +1473,6 @@ impl WeeklyScenario {
         if previous.escape_candidate.is_some() {
             previous.escape_candidate = None;
             self.popup_submitted = Some(previous);
-        }
-        // Only a positively re-identified receipt can get two extra A presses.
-        // No generic Up/B recovery; keep the original timeout unchanged.
-        if previous.id.activity_points_award {
-            if !fresh || wk != WkScreen::EntryPopup || !is_verified_activity_points_award(obs)
-                || !previous.receipt_amount.is_some_and(|a| activity_points_award_amount(obs) == Some(a))
-            {
-                return Some(wait);
-            }
-            let now = Instant::now();
-            let (stage, receipt_second_a_at, note) = match previous.stage {
-                PopupRetryStage::FirstA if age >= Duration::from_secs(1) =>
-                    (PopupRetryStage::SecondA, Some(now), "[周活动] 同一活动积分弹窗未关闭，核验唯一 OK 后补按 A（第 2 次）"),
-                PopupRetryStage::SecondA if previous.receipt_second_a_at.is_some_and(|t|
-                    now.saturating_duration_since(t) >= Duration::from_secs(1)) =>
-                    (PopupRetryStage::ThirdA, previous.receipt_second_a_at, "[周活动] 同一活动积分弹窗仍未关闭，间隔约 1 秒再按 A（第 3 次，最后一次）"),
-                _ => return Some(wait),
-            };
-            self.popup_submitted = Some(WeeklyPopupSubmission { stage, receipt_second_a_at, ..previous });
-            self.logs.push(note.into());
-            return Some(BotAction::Confirm);
         }
         if previous.id.footer_notice {
             let Some((key, last_a, moved)) = previous.footer_retry else { return Some(wait); };
@@ -3594,7 +3576,7 @@ mod tests {
         assert_eq!(s.step(&receipt, &cfg), BotAction::Wait(220));
         let mut stale = receipt.clone();
         stale.evidence_stale = true;
-        s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(1);
+        s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(2);
         assert_eq!(s.step(&stale, &cfg), BotAction::Wait(220));
         assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
     }
@@ -3776,9 +3758,7 @@ mod tests {
         assert_eq!(s.step(&first, &cfg), BotAction::Confirm);
     }
 
-    #[test]
-    fn same_weekly_points_receipt_stops_after_three_a_presses_and_keeps_the_original_deadline() {
-        let cfg = AppConfig::default();
+    fn weekly_points_receipt() -> Observation {
         let mut receipt = obs(vec![
             w("前往比赛", 0.15, 0.25), w("胜场积分", 0.76, 0.25),
             Word { w: 0.27, h: 0.20, ..w("2030", 0.36, 0.25) },
@@ -3790,27 +3770,32 @@ mod tests {
         receipt.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&receipt);
         assert_eq!(receipt.popup_buttons.len(), 1);
         receipt.popup_buttons[0].luma = 255;
-        assert_eq!(activity_points_award_amount(&receipt), Some(2030));
         assert!(is_verified_activity_points_award(&receipt));
 
+        receipt
+    }
+
+    #[test]
+    fn same_weekly_points_receipt_stops_after_three_retries_and_keeps_the_original_deadline() {
+        let cfg = AppConfig::default();
+        let receipt = weekly_points_receipt();
         let mut s = WeeklyScenario::new();
         assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
         assert_eq!(s.step(&receipt, &cfg), BotAction::Wait(220));
-        let first = Instant::now() - Duration::from_millis(1150);
+        let first = Instant::now() - Duration::from_millis(2100);
         s.popup_submitted.as_mut().unwrap().since = first;
         for case in 0..7 {
             let mut candidate = receipt.clone();
             match case {
-                0 => candidate.words[2].text = "2300".into(),
+                0 => { candidate.words.remove(3); } // missing title
                 1 => candidate.evidence_stale = true,
                 2 => candidate.mostly_black = true,
                 3 => candidate.probes.unlabelled_popup_button = true,
                 4 => candidate.popup_buttons[0].luma = 30,
-                5 => { candidate.words.remove(2); }
+                5 => candidate.popup_buttons.push(candidate.popup_buttons[0].clone()),
                 6 => {
-                    candidate.words.truncate(3);
+                    candidate.words.truncate(4);
                     candidate.popup_buttons.clear();
-                    assert_eq!(classify_weekly(&candidate), WkScreen::EventHome);
                     assert!(!s.ui_transition_reached(&candidate));
                 }
                 _ => unreachable!(),
@@ -3818,38 +3803,51 @@ mod tests {
             assert_eq!(s.step(&candidate, &cfg), BotAction::Wait(220), "case {case}");
         }
         let mut same = receipt.clone();
-        same.words[2].text = "２，０３０".into();
+        same.words[2].text = "２，７１６".into();
         assert_eq!(s.step(&same, &cfg), BotAction::Confirm);
         assert_eq!(s.popup_submitted.unwrap().since, first);
-        // Even if the first A was long ago, the third A waits from the second.
-        s.popup_submitted.as_mut().unwrap().since = Instant::now() - Duration::from_secs(3);
+        for expected in 2..=3 {
+            assert_eq!(s.step(&receipt, &cfg), BotAction::Wait(220));
+            s.popup_submitted.as_mut().unwrap().receipt_last_a_at = Some(Instant::now() - Duration::from_secs(2));
+            assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
+            assert_eq!(s.popup_submitted.unwrap().receipt_retries, expected);
+        }
+        s.popup_submitted.as_mut().unwrap().receipt_last_a_at = Some(Instant::now() - Duration::from_secs(2));
         assert_eq!(s.step(&receipt, &cfg), BotAction::Wait(220));
-        s.popup_submitted.as_mut().unwrap().receipt_second_a_at = Some(Instant::now() - Duration::from_millis(1100));
-        let mut wrong = receipt.clone();
-        wrong.words[2].text = "2300".into();
-        assert_eq!(s.step(&wrong, &cfg), BotAction::Wait(220));
-        assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
-        assert_eq!(s.popup_submitted.unwrap().stage, PopupRetryStage::ThirdA);
-        assert_eq!(s.step(&receipt, &cfg), BotAction::Wait(220));
+        s.popup_submitted.as_mut().unwrap().since = Instant::now() - Duration::from_secs(8);
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+    }
+
+    #[test]
+    fn second_weekly_receipt_retries_on_title_and_ok_without_reading_the_score() {
+        let cfg = AppConfig::default();
+        let receipt = weekly_points_receipt();
         let home = obs(vec![w("前往比赛", 0.15, 0.25), w("胜场积分", 0.76, 0.25)]);
+        let mut second = weekly_points_receipt();
+        let mut words = second.words.clone();
+        words[2].text = "2716".into();
+        second.replace_words(words);
+        let mut no_score = second.clone();
+        let mut words = no_score.words.clone();
+        words.remove(2);
+        no_score.replace_words(words);
+        assert!(is_verified_activity_points_award(&no_score));
+
+        let mut s = WeeklyScenario::new();
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
         assert!(s.ui_transition_reached(&home));
         assert_eq!(s.step(&home, &cfg), BotAction::Wait(800));
         assert!(s.popup_submitted.is_none());
 
-        let mut timeout = WeeklyScenario::new();
-        assert_eq!(timeout.step(&receipt, &cfg), BotAction::Confirm);
-        timeout.popup_submitted.as_mut().unwrap().since = Instant::now() - Duration::from_secs(1);
-        assert_eq!(timeout.step(&receipt, &cfg), BotAction::Confirm);
-        timeout.popup_submitted.as_mut().unwrap().since = Instant::now() - Duration::from_secs(8);
-        assert_eq!(timeout.step(&receipt, &cfg), BotAction::Nothing);
-        assert!(timeout.should_stop());
-
-        let mut cleared = WeeklyScenario::new();
-        assert_eq!(cleared.step(&receipt, &cfg), BotAction::Confirm);
-        cleared.popup_submitted.as_mut().unwrap().since = Instant::now() - Duration::from_secs(1);
-        assert_eq!(cleared.step(&receipt, &cfg), BotAction::Confirm);
-        assert_eq!(cleared.step(&home, &cfg), BotAction::Wait(800));
-        assert!(cleared.popup_submitted.is_none());
+        assert_eq!(s.step(&second, &cfg), BotAction::Confirm);
+        assert_eq!(s.popup_submitted.unwrap().receipt_retries, 0);
+        assert_eq!(s.step(&no_score, &cfg), BotAction::Wait(220));
+        s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(2);
+        assert_eq!(s.step(&no_score, &cfg), BotAction::Confirm);
+        assert_eq!(s.popup_submitted.unwrap().receipt_retries, 1);
+        assert_eq!(s.step(&home, &cfg), BotAction::Wait(800));
+        assert!(s.popup_submitted.is_none());
     }
 
     #[test]
