@@ -175,6 +175,10 @@ pub struct Observation {
     pub detects: Vec<Detect>,
     /// OCR 或 YOLO 来自不同像素帧；保留给诊断，不能用于动作决策。
     pub evidence_stale: bool,
+    /// 本帧 YOLO 单次超时并安全降级（允许结合当前帧 OCR 执行低风险推进，禁止高风险操作）。
+    pub yolo_timed_out: bool,
+    /// 连续慢帧（3~5s）达上限后允许的低风险推进标记，同样禁止高风险操作。
+    pub slow_frame_degraded: bool,
     /// 是否基本全黑。
     pub mostly_black: bool,
     /// 帧宽（像素）。

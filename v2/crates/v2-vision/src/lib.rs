@@ -9,7 +9,7 @@ use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use v2_core::config::{OcrEngineKind, OcrModelTier};
 
 pub use vision_svc::infer::{
-    ep_registration_available, Detect, Ep, ModelPaths, YoloEngine,
+    ep_registration_available, Detect, Ep, ModelPaths, YoloEngine, YoloTimeoutError,
 };
 pub use vision_svc::ocr::Word;
 pub use vision_svc::preproc::Bgra;

@@ -746,6 +746,7 @@ pub struct BotEngine {
     step_faults: faults::StepFaults,
     consecutive_yolo_timeouts: u32,
     consecutive_slow_frames: u32,
+    consecutive_overdue_frames: u32,
     /// 虚拟手柄提交失败计数与重建决策（G32：3 次失败重建，2 次重建失败放弃）。
     pad_rebuild: PadRebuildTracker,
     /// 连续 10 次异常升级时置位（契约 5，宿主消费后写盘）。
@@ -900,6 +901,7 @@ impl BotEngine {
             step_faults: faults::StepFaults::default(),
             consecutive_yolo_timeouts: 0,
             consecutive_slow_frames: 0,
+            consecutive_overdue_frames: 0,
             pad_rebuild: PadRebuildTracker::new(),
             failure_dump_requested: false,
             hard_case: None,
@@ -1191,6 +1193,7 @@ impl BotEngine {
         self.step_faults = faults::StepFaults::default();
         self.consecutive_yolo_timeouts = 0;
         self.consecutive_slow_frames = 0;
+        self.consecutive_overdue_frames = 0;
         self.ocr_stale_failures = 0;
         self.failure_dump_requested = false;
         self.hard_case = None;
@@ -1726,7 +1729,11 @@ impl BotEngine {
         let ObservedFrame { observation: mut obs, fresh_ocr, fresh_yolo } =
             self.observe_with_quality(frame, vision, force_ocr, Some(mostly_black))?;
         if !mostly_black {
-            match evaluate_slow_frame_discard(dequeued_at.elapsed(), &mut self.consecutive_slow_frames) {
+            match evaluate_slow_frame_discard(
+                dequeued_at.elapsed(),
+                &mut self.consecutive_slow_frames,
+                &mut self.consecutive_overdue_frames,
+            ) {
                 SlowFrameVerdict::Normal => {}
                 SlowFrameVerdict::Discard => {
                     obs.evidence_stale = true;
@@ -1739,8 +1746,24 @@ impl BotEngine {
                     ));
                 }
                 SlowFrameVerdict::ProceedAfterLimit => {
+                    obs.slow_frame_degraded = true;
                     self.diag_logs.push(format!(
-                        "[感知] 连续多帧耗时较长（{}ms），保留本帧识别避免原地死等",
+                        "[感知] 连续多帧耗时在 3~5 秒内（{}ms），允许低风险推进",
+                        dequeued_at.elapsed().as_millis()
+                    ));
+                }
+                SlowFrameVerdict::DiscardOverdue => {
+                    obs.evidence_stale = true;
+                    self.last_ocr_at = None;
+                    self.last_detect_frame = None;
+                    self.wait_watch.force_read = true;
+                    let note = if self.consecutive_overdue_frames >= 3 {
+                        "（持续超时，建议切换 Tiny 档或开启桌面流畅优先）"
+                    } else {
+                        ""
+                    };
+                    self.diag_logs.push(format!(
+                        "[感知] 本帧耗时 {}ms 超过 5 秒上限，丢弃过期帧并重新捕获{note}",
                         dequeued_at.elapsed().as_millis()
                     ));
                 }
@@ -2004,24 +2027,39 @@ impl BotEngine {
 }
 
 const MAX_CONSECUTIVE_SLOW_DISCARDS: u32 = 2;
+const SLOW_FRAME_FLOOR: Duration = Duration::from_secs(3);
+const SLOW_FRAME_CEILING: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlowFrameVerdict {
     Normal,
     Discard,
     ProceedAfterLimit,
+    DiscardOverdue,
 }
 
-fn evaluate_slow_frame_discard(elapsed: Duration, consecutive_slow: &mut u32) -> SlowFrameVerdict {
-    if elapsed < Duration::from_secs(3) {
+fn evaluate_slow_frame_discard(
+    elapsed: Duration,
+    consecutive_slow: &mut u32,
+    consecutive_overdue: &mut u32,
+) -> SlowFrameVerdict {
+    if elapsed < SLOW_FRAME_FLOOR {
         *consecutive_slow = 0;
+        *consecutive_overdue = 0;
         SlowFrameVerdict::Normal
-    } else if *consecutive_slow < MAX_CONSECUTIVE_SLOW_DISCARDS {
-        *consecutive_slow += 1;
-        SlowFrameVerdict::Discard
-    } else {
+    } else if elapsed > SLOW_FRAME_CEILING {
         *consecutive_slow = 0;
-        SlowFrameVerdict::ProceedAfterLimit
+        *consecutive_overdue = consecutive_overdue.saturating_add(1);
+        SlowFrameVerdict::DiscardOverdue
+    } else {
+        *consecutive_overdue = 0;
+        if *consecutive_slow < MAX_CONSECUTIVE_SLOW_DISCARDS {
+            *consecutive_slow += 1;
+            SlowFrameVerdict::Discard
+        } else {
+            *consecutive_slow = 0;
+            SlowFrameVerdict::ProceedAfterLimit
+        }
     }
 }
 
@@ -2031,20 +2069,56 @@ mod slow_frame_tests {
     use std::time::Duration;
 
     #[test]
-    fn bounds_consecutive_slow_discards_and_resets_on_fast_frame() {
-        let mut count = 0;
-        let slow = Duration::from_millis(3100);
+    fn bounds_consecutive_slow_discards_and_always_discards_overdue_frames() {
+        let mut slow_count = 0;
+        let mut overdue_count = 0;
+        let slow = Duration::from_millis(3500);
+        let ceiling = Duration::from_secs(5);
+        let overdue_30s = Duration::from_secs(30);
+        let overdue_100s = Duration::from_secs(100);
         let fast = Duration::from_millis(400);
-        assert_eq!(evaluate_slow_frame_discard(slow, &mut count), SlowFrameVerdict::Discard);
-        assert_eq!(count, 1);
-        assert_eq!(evaluate_slow_frame_discard(slow, &mut count), SlowFrameVerdict::Discard);
-        assert_eq!(count, 2);
-        assert_eq!(evaluate_slow_frame_discard(slow, &mut count), SlowFrameVerdict::ProceedAfterLimit);
-        assert_eq!(count, 0);
-        assert_eq!(evaluate_slow_frame_discard(slow, &mut count), SlowFrameVerdict::Discard);
-        assert_eq!(count, 1);
-        assert_eq!(evaluate_slow_frame_discard(fast, &mut count), SlowFrameVerdict::Normal);
-        assert_eq!(count, 0);
+
+        // 3..=5s: 2 discards then 1 low-risk proceed.
+        assert_eq!(
+            evaluate_slow_frame_discard(slow, &mut slow_count, &mut overdue_count),
+            SlowFrameVerdict::Discard
+        );
+        assert_eq!(
+            evaluate_slow_frame_discard(ceiling, &mut slow_count, &mut overdue_count),
+            SlowFrameVerdict::Discard
+        );
+        assert_eq!(
+            evaluate_slow_frame_discard(slow, &mut slow_count, &mut overdue_count),
+            SlowFrameVerdict::ProceedAfterLimit
+        );
+        assert_eq!(slow_count, 0);
+
+        // >5s (e.g. 30s / 100s) is NEVER allowed to proceed, even after consecutive slow frames.
+        assert_eq!(
+            evaluate_slow_frame_discard(slow, &mut slow_count, &mut overdue_count),
+            SlowFrameVerdict::Discard
+        );
+        assert_eq!(
+            evaluate_slow_frame_discard(slow, &mut slow_count, &mut overdue_count),
+            SlowFrameVerdict::Discard
+        );
+        assert_eq!(
+            evaluate_slow_frame_discard(overdue_30s, &mut slow_count, &mut overdue_count),
+            SlowFrameVerdict::DiscardOverdue
+        );
+        assert_eq!(overdue_count, 1);
+        assert_eq!(
+            evaluate_slow_frame_discard(overdue_100s, &mut slow_count, &mut overdue_count),
+            SlowFrameVerdict::DiscardOverdue
+        );
+        assert_eq!(overdue_count, 2);
+
+        // Fast frame resets both counters.
+        assert_eq!(
+            evaluate_slow_frame_discard(fast, &mut slow_count, &mut overdue_count),
+            SlowFrameVerdict::Normal
+        );
+        assert_eq!((slow_count, overdue_count), (0, 0));
     }
 }
 

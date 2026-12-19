@@ -55,6 +55,22 @@ pub struct Detect {
     pub h: f32,
 }
 
+/// Typed timeout error returned when a single YOLO run exceeds its deadline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YoloTimeoutError {
+    pub elapsed_ms: u128,
+    pub reducing_threads: bool,
+}
+
+impl std::fmt::Display for YoloTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let next = if self.reducing_threads { "下次改用 CPU 双线程" } else { "等待新帧" };
+        write!(f, "YOLO 超时 {}ms，已丢弃本帧，{next}", self.elapsed_ms)
+    }
+}
+
+impl std::error::Error for YoloTimeoutError {}
+
 /// YOLO26n 目标检测（end-to-end NMS-free 与常规预测头两种输出都吃）。
 pub struct YoloEngine {
     session: Session,
@@ -147,8 +163,10 @@ pub fn detect(&mut self, img: &Bgra<'_>, score_thresh: f32, iou_thresh: f32) -> 
             drop(result);
             self.chw = chw;
             self.reduce_threads = self.cpu_fallback.is_some();
-            let next = if self.reduce_threads { "下次改用 CPU 双线程" } else { "等待新帧" };
-            return Err(format!("YOLO 超时 {}ms，已丢弃本帧，{next}", t_infer.elapsed().as_millis()).into());
+            return Err(Box::new(YoloTimeoutError {
+                elapsed_ms: t_infer.elapsed().as_millis(),
+                reducing_threads: self.reduce_threads,
+            }));
         }
         let outputs = result?;
         if outputs.len() == 0 {

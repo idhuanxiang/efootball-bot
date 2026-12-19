@@ -3,13 +3,10 @@ use super::*;
 
 pub(super) const MAX_SOFT_YOLO_TIMEOUTS: u32 = 3;
 
-pub(super) fn is_yolo_timeout_error(err: &str) -> bool {
-    err.contains("YOLO 超时")
-}
-
 pub(super) enum DetectionRead {
     Disabled,
     Skipped,
+    TimedOut,
     Cached(Vec<Detect>),
     Fresh(Vec<Detect>),
 }
@@ -67,32 +64,43 @@ impl BotEngine {
         let started = Instant::now();
         let result = vision.detect(&frame.as_bgra(), score_thresh, iou_thresh);
         self.last_yolo_cost = Some(started.elapsed());
+        let read = self.handle_detection_result(frame_key, result)?;
+        if matches!(read, DetectionRead::Fresh(_)) {
+            if let (Some(perf), Some(model)) = (&self.session_performance, &vision.yolo) {
+                perf.yolo_stages([model.last_prep_ms, model.last_infer_ms, model.last_post_ms]);
+            }
+        }
+        Ok(read)
+    }
+
+    pub(super) fn handle_detection_result(
+        &mut self,
+        frame_key: u64,
+        result: Result<Vec<Detect>, Box<dyn std::error::Error>>,
+    ) -> Result<DetectionRead, EngineError> {
         let mut detects = match result {
             Ok(detects) => {
                 self.consecutive_yolo_timeouts = 0;
                 detects
             }
             Err(e) => {
-                let msg = e.to_string();
-                if is_yolo_timeout_error(&msg) && self.consecutive_yolo_timeouts < MAX_SOFT_YOLO_TIMEOUTS {
+                if e.is::<v2_vision::YoloTimeoutError>()
+                    && self.consecutive_yolo_timeouts < MAX_SOFT_YOLO_TIMEOUTS
+                {
                     self.consecutive_yolo_timeouts += 1;
                     self.last_detect_frame = None;
                     self.last_detects.clear();
-                    self.last_ocr_at = None;
                     self.wait_watch.force_read = true;
-                    self.diag_logs.push(format!("[感知] {msg}"));
-                    return Ok(DetectionRead::Skipped);
+                    self.diag_logs.push(format!("[感知] {e}"));
+                    return Ok(DetectionRead::TimedOut);
                 }
-                return Err(EngineError::Inference(format!("YOLO 推理失败：{msg}")));
+                return Err(EngineError::Inference(format!("YOLO 推理失败：{e}")));
             }
         };
         let raw = detects.len();
         detects.retain(valid_box);
         if let Some(perf) = &self.session_performance {
             perf.yolo_rejected(raw - detects.len());
-        }
-        if let (Some(perf), Some(model)) = (&self.session_performance, &vision.yolo) {
-            perf.yolo_stages([model.last_prep_ms, model.last_infer_ms, model.last_post_ms]);
         }
         self.last_detect_frame = Some(frame_key);
         self.last_detects.clone_from(&detects);
@@ -108,11 +116,48 @@ fn valid_box(d: &Detect) -> bool {
 }
 
 #[test]
-fn yolo_timeout_classification_and_soft_budget() {
-    assert!(is_yolo_timeout_error("YOLO 超时 2005ms，已丢弃本帧，下次改用 CPU 双线程"));
-    assert!(is_yolo_timeout_error("YOLO 超时 2010ms，已丢弃本帧，等待新帧"));
-    assert!(!is_yolo_timeout_error("YOLO 会话未返回任何输出"));
+fn yolo_timeout_error_downcasts_without_string_matching() {
+    let err: Box<dyn std::error::Error> = Box::new(v2_vision::YoloTimeoutError {
+        elapsed_ms: 2005,
+        reducing_threads: true,
+    });
+    assert!(err.is::<v2_vision::YoloTimeoutError>());
+    assert!(err.to_string().contains("2005ms"));
+    let other: Box<dyn std::error::Error> = "YOLO 会话未返回任何输出".into();
+    assert!(!other.is::<v2_vision::YoloTimeoutError>());
     assert_eq!(MAX_SOFT_YOLO_TIMEOUTS, 3);
+}
+
+#[test]
+fn four_consecutive_yolo_timeouts_escalate_and_success_resets_budget() {
+    let mut engine = BotEngine::new(AppConfig::default());
+    let timeout = || -> Result<Vec<Detect>, Box<dyn std::error::Error>> {
+        Err(Box::new(v2_vision::YoloTimeoutError {
+            elapsed_ms: 2005,
+            reducing_threads: false,
+        }))
+    };
+
+    // Frame 100 has fresh OCR; first 3 YOLO timeouts return TimedOut without making OCR stale.
+    engine.last_ocr_frame = Some(100);
+    for _ in 0..3 {
+        let read = engine.handle_detection_result(100, timeout()).unwrap();
+        assert!(matches!(read, DetectionRead::TimedOut));
+        assert!(!engine.evidence_is_stale(100, false));
+    }
+    // If OCR is stale (missing/old frame), evidence_is_stale still reports true.
+    assert!(engine.evidence_is_stale(101, false));
+
+    // 4th consecutive timeout escalates to EngineError::Inference.
+    let err = engine.handle_detection_result(100, timeout());
+    assert!(matches!(err, Err(EngineError::Inference(_))));
+
+    // A successful detection resets the soft timeout counter.
+    let ok = engine.handle_detection_result(100, Ok(Vec::new())).unwrap();
+    assert!(matches!(ok, DetectionRead::Fresh(_)));
+    assert_eq!(engine.consecutive_yolo_timeouts, 0);
+    let read_again = engine.handle_detection_result(101, timeout()).unwrap();
+    assert!(matches!(read_again, DetectionRead::TimedOut));
 }
 
 #[test]

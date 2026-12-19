@@ -349,11 +349,12 @@ impl BotEngine {
         }
         let fresh_yolo = matches!(read, DetectionRead::Fresh(_));
         let skipped = matches!(read, DetectionRead::Skipped);
+        let yolo_timed_out = matches!(read, DetectionRead::TimedOut);
         let detects = match read {
             DetectionRead::Fresh(boxes) | DetectionRead::Cached(boxes) => boxes,
-            DetectionRead::Disabled | DetectionRead::Skipped => Vec::new(),
+            DetectionRead::Disabled | DetectionRead::Skipped | DetectionRead::TimedOut => Vec::new(),
         };
-        let evidence_stale = skipped || self.evidence_is_stale(frame_key, detect_enabled);
+        let evidence_stale = skipped || self.evidence_is_stale(frame_key, detect_enabled && !yolo_timed_out);
         let probes = self.static_ocr_pixels.as_ref()
             .filter(|_| exact.is_some() && !evidence_stale && !mostly_black && !ocr_changed)
             .map_or_else(|| compute_screen_probes(frame, &words), |s| s.probes);
@@ -372,6 +373,7 @@ impl BotEngine {
             words,
             detects,
             evidence_stale,
+            yolo_timed_out,
             mostly_black,
             width: frame.w,
             height: frame.h,
@@ -416,6 +418,7 @@ impl BotEngine {
                 && obs.probes.league_points_focus.is_some()
                 && crate::scenarios::classify_menu(&obs) == crate::scenarios::MenuScreen::PointsPage;
             cacheable_menu = (points || matches!(page, PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage))
+                && !obs.yolo_timed_out
                 && !obs.words.is_empty()
                 && !obs.probes.unlabelled_popup_button
                 && !obs.probes.dialog_panel_on_black;

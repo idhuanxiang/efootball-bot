@@ -286,6 +286,13 @@ impl BotEngine {
             && !self.collection_guard
             && matches!(page, PageKind::LeaguePage | PageKind::HasConfirm | PageKind::Unknown | PageKind::ItemList)
             && crate::scenarios::stud::owns_training_menu(obs);
+        if is_high_risk_degraded_blocked(page, obs) {
+            self.diagnostic_reason(
+                "degraded_high_risk_guard",
+                "推理降级期间遇到购买、消耗或删除确认，等待完整识别后再操作。",
+            );
+            return BotAction::Wait(150);
+        }
         if matches!(page, PageKind::PurchaseDialog | PageKind::HasConfirm)
             && super::menu_labels::spend_prompt(&obs.words)
         {
@@ -832,6 +839,22 @@ impl BotEngine {
     }
 }
 
+fn is_high_risk_degraded_blocked(page: PageKind, obs: &Observation) -> bool {
+    if !(obs.yolo_timed_out || obs.slow_frame_degraded) {
+        return false;
+    }
+    use crate::scenarios::stud::{classify_stud, StudScreen};
+    page == PageKind::PurchaseDialog
+        || super::menu_labels::spend_prompt(&obs.words)
+        || matches!(
+            classify_stud(obs),
+            StudScreen::PaymentConfirm | StudScreen::SkillItemSelect | StudScreen::SkillConfirm
+        )
+        || obs.contains_joined("购买")
+        || obs.contains_joined("删除")
+        || obs.contains_joined("解约")
+}
+
 #[cfg(test)]
 mod diagnostic_reason_tests {
     use super::*;
@@ -856,5 +879,56 @@ mod diagnostic_reason_tests {
         let black = Observation { mostly_black: true, ..Default::default() };
         assert!(matches!(engine.tick(&black), BotAction::Wait(_)));
         assert_eq!(engine.last_decision_reason.unwrap().code, "black_frame");
+    }
+
+    #[test]
+    fn degraded_inference_allows_low_risk_popup_but_blocks_purchase_and_delete() {
+        let mut engine = BotEngine::new(AppConfig::default());
+        engine.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+        assert!(engine.set_active("intl"));
+
+        let ordinary_popup = Observation {
+            yolo_timed_out: true,
+            words: vec![
+                crate::Word { text: "提示".into(), x: 0.48, y: 0.25, w: 0.08, h: 0.04, score: 0.98 },
+                crate::Word { text: "OK".into(), x: 0.48, y: 0.85, w: 0.08, h: 0.04, score: 0.98 },
+            ],
+            popup_buttons: vec![crate::popup_brain::PopupButton {
+                label: "ok".into(),
+                is_confirm: true,
+                center_x: 0.50,
+                center_y: 0.87,
+                w: 0.12,
+                h: 0.06,
+                luma: 240,
+                accent: 0.0,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(engine.tick(&ordinary_popup), BotAction::Confirm.with_wait(700));
+        engine.reset_session();
+
+        let spend_popup = Observation {
+            yolo_timed_out: true,
+            words: vec![
+                crate::Word { text: "使用物品".into(), x: 0.46, y: 0.30, w: 0.08, h: 0.04, score: 0.98 },
+                crate::Word { text: "消耗我的联赛积分".into(), x: 0.42, y: 0.45, w: 0.16, h: 0.04, score: 0.98 },
+                crate::Word { text: "确定".into(), x: 0.48, y: 0.85, w: 0.08, h: 0.04, score: 0.98 },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(engine.tick(&spend_popup), BotAction::Wait(150));
+        assert_eq!(engine.last_decision_reason.unwrap().code, "degraded_high_risk_guard");
+
+        let delete_popup = Observation {
+            slow_frame_degraded: true,
+            words: vec![
+                crate::Word { text: "确认删除该球员吗".into(), x: 0.45, y: 0.40, w: 0.20, h: 0.04, score: 0.98 },
+                crate::Word { text: "确定".into(), x: 0.48, y: 0.85, w: 0.08, h: 0.04, score: 0.98 },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(engine.tick(&delete_popup), BotAction::Wait(150));
+        assert_eq!(engine.last_decision_reason.unwrap().code, "degraded_high_risk_guard");
     }
 }
