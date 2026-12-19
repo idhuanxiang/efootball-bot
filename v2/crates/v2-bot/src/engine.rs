@@ -1717,8 +1717,15 @@ impl BotEngine {
             || scenario_force_ocr || foreground_notice_force_ocr || recovery_review || focus_review
             || (self.step_faults.count > 0 && !mostly_black);
         let review_start = vision.small_line_reviews();
-        let ObservedFrame { observation: obs, fresh_ocr, fresh_yolo } =
+        let ObservedFrame { observation: mut obs, fresh_ocr, fresh_yolo } =
             self.observe_with_quality(frame, vision, force_ocr, Some(mostly_black))?;
+        if !mostly_black && dequeued_at.elapsed() >= Duration::from_secs(3) {
+            obs.evidence_stale = true;
+            self.last_ocr_at = None;
+            self.last_detect_frame = None;
+            self.wait_watch.force_read = true;
+            self.diag_logs.push(format!("[感知] 本帧耗时 {}ms，丢弃过期决策并重新取帧", dequeued_at.elapsed().as_millis()));
+        }
         self.observed_live_frame(fresh_ocr, mostly_black);
         let frame_page = FramePage::for_scenario(&obs, self.active_scenario_id());
         let evidence = FrameEvidence::from_observation(

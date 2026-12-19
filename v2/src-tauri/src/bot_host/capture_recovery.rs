@@ -9,12 +9,14 @@ use std::{
 pub(super) fn capture_health(
     tracker: &mut crate::frame_ring::StaleTracker,
     now: Instant,
-    polled: bool,
+    (polled, black): (bool, Option<bool>),
     rebind: bool,
     compat: bool,
     verifying: bool,
 ) -> (bool, bool, Duration) {
-    if !polled && !rebind {
+    // No capture was possible while the worker was running inference.
+    // Start the silence timer at completion only for an actual healthy poll.
+    if !rebind && (!polled || black == Some(false)) {
         tracker.note_frame(now);
     }
     let timeout = tracker.recovery_budget(compat, verifying);
@@ -166,6 +168,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn slow_inference_is_not_stream_loss() {
+        let mut tracker = crate::frame_ring::StaleTracker::new();
+        let start = Instant::now();
+        tracker.note_frame_quality(start, false);
+        let done = start + Duration::from_millis(100_120);
+        assert!(!capture_health(&mut tracker, done, (true, Some(false)), false, false, false).0);
+        assert!(!capture_health(&mut tracker, done + Duration::from_secs(1), (true, None), false, false, false).0);
+        assert!(capture_health(&mut tracker, done + Duration::from_secs(10), (true, None), false, false, false).0);
+    }
+
+    #[test]
     fn stream_loss_takes_priority_over_black_history() {
         let start = Instant::now();
         let mut tracker = crate::frame_ring::StaleTracker::new();
@@ -174,7 +187,7 @@ mod tests {
         }
         let health = |tracker: &mut _, s, polled, rebind| {
             let (lost, black, _) = capture_health(
-                tracker, start + Duration::from_secs(s), polled, rebind, false, false,
+                tracker, start + Duration::from_secs(s), (polled, None), rebind, false, false,
             );
             (lost, black)
         };

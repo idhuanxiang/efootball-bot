@@ -482,13 +482,13 @@ impl TappingCapturer {
         Arc::clone(&self.stale)
     }
 
-    pub fn take_frame_black(&mut self) -> Option<bool> {
-        self.fresh_frame_black.take()
+    pub fn frame_black(&self) -> Option<bool> {
+        self.fresh_frame_black
     }
 
     /// No request during a scheduled break is not a lost capture frame.
-    pub fn take_poll_attempt(&mut self) -> bool {
-        std::mem::take(&mut self.polled)
+    pub fn take_poll_attempt(&mut self) -> (bool, Option<bool>) {
+        (std::mem::take(&mut self.polled), self.fresh_frame_black.take())
     }
 
     /// 后端名（诊断用）。

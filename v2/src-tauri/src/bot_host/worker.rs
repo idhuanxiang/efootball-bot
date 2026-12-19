@@ -313,13 +313,6 @@ use super::worker_pad::{
 fn worker_loop_windows(deps: LoopDeps) {
     use v2_vision::{Capturer, Vision, VisionOptions};
 
-    unsafe {
-        use windows::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-        };
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
-
     let LoopDeps {
         engine,
         state,
@@ -404,6 +397,14 @@ fn worker_loop_windows(deps: LoopDeps) {
             return;
         };
         let cfg = e.config();
+        if cfg.ocr_perf.desktop_smooth_mode {
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+        }
         let models = resolve_models_dir(&cfg.vision_runtime.models_dir, &data_dir);
         let options = VisionOptions {
             det_limit: cfg.ocr_perf.det_limit_side_length.max(0) as u32,
@@ -1171,12 +1172,12 @@ fn worker_loop_windows_tick(
         }
         // 持续收到黑帧不等于捕获正常。短暂过场仍由引擎安全等待；
         // 超时才走同一套重建节流与熔断，避免一直显示运行中。
-        let polled = tick.capturer.take_poll_attempt();
+        let last_poll = tick.capturer.take_poll_attempt();
         // 低帧率设备的加载过场可能持续数秒。只有持续收到黑帧才延长等待，
         // 断流、窗口更换和进程退出仍走各自的恢复路径。
         let (no_frames, mut persistent_black, black_timeout) = tick.stale.lock()
             .map(|mut tracker| capture_recovery::capture_health(
-                &mut tracker, now, polled, tick.rebind_required, compat_mode, verifying_unpark,
+                &mut tracker, now, last_poll, tick.rebind_required, compat_mode, verifying_unpark,
             ))
             .unwrap_or_default();
         if persistent_black && !no_frames && !tick.rebind_required
@@ -1584,7 +1585,7 @@ fn worker_loop_windows_tick(
                     continue;
                 }
                 // G24：停靠盲视看门狗（每拍检查，间隔 ≥1s 才计一次）。
-                let fresh_frame_black = tick.capturer.take_frame_black();
+                let fresh_frame_black = tick.capturer.frame_black();
                 if fresh_frame_black == Some(false) {
                     if verifying_unpark {
                         verifying_unpark = false;

@@ -406,7 +406,7 @@ impl Ep {
 fn builder(ep: Ep, threads: usize) -> Result<ort::session::builder::SessionBuilder, Box<dyn std::error::Error>> {
     let b = Session::builder(env()?)?.with_intra_threads(threads.max(1))?;
     match ep {
-        Ep::Cpu => Ok(b),
+        Ep::Cpu => Ok(b.with_intra_op_spinning(false)?),
         // `error_on_failure()` 是关键：ort 默认把 EP 注册失败静默吞掉
         //（`apply_execution_providers` 里 `error_on_failure=false` 时只走
         // ort 自身 tracing，不返回 Err），会话照常建出、实际跑 CPU，
