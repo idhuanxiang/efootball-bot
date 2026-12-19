@@ -3,7 +3,40 @@
 //! 线程模型：引擎只在捕获线程之外的单线程里跑（主循环收到 ocr/detect 才调用），
 //! 避免多线程同时进同一个 Session（ORT 的 Session 本身可并发，但这边没必要）。
 
-use std::time::Instant;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+use ort::session::RunOptions;
+
+// One timer per session. Each run owns its cancellation token, so a late
+// timeout cannot terminate a subsequent frame.
+struct RunTimer(mpsc::SyncSender<Option<(Instant, Arc<RunOptions>)>>);
+
+impl RunTimer {
+    fn new() -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Option<(Instant, Arc<RunOptions>)>>(2);
+        std::thread::Builder::new().name("yolo-deadline".into()).spawn(move || {
+            let mut active: Option<(Instant, Arc<RunOptions>)> = None;
+            loop {
+                active = match active.take() {
+                    None => match rx.recv() {
+                        Ok(next) => next,
+                        Err(_) => break,
+                    },
+                    Some((deadline, token)) => match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        Ok(next) => next,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let _ = token.terminate();
+                            None
+                        }
+                    },
+                };
+            }
+        })?;
+        Ok(Self(tx))
+    }
+}
 
 use ort::session::Session;
 use ort::value::{Tensor, TensorRef};
@@ -25,6 +58,10 @@ pub struct Detect {
 /// YOLO26n 目标检测（end-to-end NMS-free 与常规预测头两种输出都吃）。
 pub struct YoloEngine {
     session: Session,
+    timer: RunTimer,
+    timeout: Duration,
+    cpu_fallback: Option<String>,
+    reduce_threads: bool,
     /// 建会话实际生效的后端（请求 DML/CUDA 但注册失败回落时为 `Ep::Cpu`，
     /// 见 [`commit_session`]；诊断行用它，不用 `is_available()` 猜）。
     pub effective_ep: Ep,
@@ -54,6 +91,10 @@ impl YoloEngine {
         let (input_w, input_h) = resolve_input_size(&session);
         Ok(YoloEngine {
             session,
+            timer: RunTimer::new()?,
+            timeout: Duration::from_secs(2),
+            cpu_fallback: (effective_ep == Ep::Cpu && threads > 2).then(|| model.to_owned()),
+            reduce_threads: false,
             effective_ep,
             classes,
             input_w,
@@ -77,6 +118,13 @@ impl YoloEngine {
     }
 
 pub fn detect(&mut self, img: &Bgra<'_>, score_thresh: f32, iou_thresh: f32) -> Result<Vec<Detect>, Box<dyn std::error::Error>> {
+        if self.reduce_threads {
+            if let Some(model) = &self.cpu_fallback {
+                self.session = commit_session(Ep::Cpu, 2, model)?.0;
+                self.cpu_fallback = None;
+            }
+            self.reduce_threads = false;
+        }
         let t0 = Instant::now();
         let (iw, ih) = (self.input_w, self.input_h);
         let t_prep = Instant::now();
@@ -89,7 +137,20 @@ pub fn detect(&mut self, img: &Bgra<'_>, score_thresh: f32, iou_thresh: f32) -> 
         let input = TensorRef::<f32>::from_array_view(
             ([1usize, 3, ih as usize, iw as usize], &chw[..]),
         )?;
-        let outputs = self.session.run(ort::inputs![input])?;
+        let token = Arc::new(RunOptions::new()?);
+        let deadline = t_infer + self.timeout;
+        self.timer.0.send(Some((deadline, token.clone()))).map_err(|_| "YOLO 计时线程已退出")?;
+        let result = self.session.run_with_options(ort::inputs![input], &token);
+        let expired = Instant::now() >= deadline;
+        self.timer.0.send(None).map_err(|_| "YOLO 计时线程已退出")?;
+        if expired {
+            drop(result);
+            self.chw = chw;
+            self.reduce_threads = self.cpu_fallback.is_some();
+            let next = if self.reduce_threads { "下次改用 CPU 双线程" } else { "等待新帧" };
+            return Err(format!("YOLO 超时 {}ms，已丢弃本帧，{next}", t_infer.elapsed().as_millis()).into());
+        }
+        let outputs = result?;
         if outputs.len() == 0 {
             return Err("YOLO 会话未返回任何输出".into());
         }
@@ -738,6 +799,39 @@ impl OcrEngine {
 mod tests {
     use super::{decode_yolo_head, ep_registration_available, rec_layout, Ep};
     use crate::preproc::Bgra;
+
+    #[test]
+    fn yolo_timeout_discards_output_and_recovers_on_new_frame() {
+        use std::time::Duration;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let model = root.join("src/EfootballBot/models/yolo/yolo26n.onnx");
+        let mut engine = super::YoloEngine::new(model.to_str().unwrap(), model.with_file_name("classes.txt").to_str(), 8, Ep::Cpu).unwrap();
+        let frame = |file: &str| {
+            let path = root.join("tests/EfootballBot.Tests/TestData/weekly").join(file);
+            crate::imgio::load_png_bgra(path.to_str().unwrap()).unwrap()
+        };
+        let first = frame("weekly_event_home.png");
+        let second = frame("../myleague_gp_reward_popup.png");
+        let detect = |engine: &mut super::YoloEngine, (data, w, h): &(Vec<u8>, u32, u32)| {
+            engine.detect(&Bgra { data, w: *w, h: *h, stride: *w * 4 }, 0.25, 0.45)
+        };
+        let baseline = detect(&mut engine, &second).unwrap();
+        assert!(!baseline.is_empty());
+        engine.timeout = Duration::ZERO;
+        assert!(detect(&mut engine, &first).unwrap_err().to_string().contains("超时"));
+        assert!(engine.reduce_threads);
+        engine.timeout = Duration::from_secs(2);
+        let recovered = detect(&mut engine, &second).unwrap();
+        assert!(engine.cpu_fallback.is_none());
+        assert_eq!(baseline.len(), recovered.len());
+        for (a, b) in baseline.iter().zip(&recovered) {
+            assert_eq!(a.c, b.c);
+            for (x, y) in [(a.x,b.x), (a.y,b.y), (a.w,b.w), (a.h,b.h), (a.s,b.s)] {
+                assert!((x-y).abs() < 0.0001);
+            }
+        }
+        assert!(detect(&mut engine, &first).is_ok());
+    }
 
     #[test]
     fn ep_registration_probe_is_stable_and_cpu_is_always_available() {
