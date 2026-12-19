@@ -418,6 +418,8 @@ impl HomePurchaseEntry {
 #[derive(Default)]
 struct PointsEntry {
     moved: bool,
+    retried_right: bool,
+    stationary_reads: u8,
     quick_check: bool,
     submitted: bool,
     polls: u8,
@@ -446,6 +448,7 @@ impl PointsEntry {
     fn step(&mut self, obs: &Observation) -> Option<BotAction> {
         use crate::probes::LeaguePointsFocus;
         if obs.evidence_stale || obs.mostly_black {
+            self.stationary_reads = 0;
             return Some(BotAction::Wait(220));
         }
         let focus = if obs.probes.has_pixels && !obs.probes.dialog_panel_on_black
@@ -463,7 +466,15 @@ impl PointsEntry {
                     self.polls = 0;
                     return Some(BotAction::DpadRight);
                 }
-                _ => {}
+                Some(LeaguePointsFocus::Loan) if !self.retried_right => {
+                    self.stationary_reads = self.stationary_reads.saturating_add(1);
+                    if self.stationary_reads >= 2 && self.polls >= 3 {
+                        self.retried_right = true;
+                        self.polls = 0;
+                        return Some(BotAction::DpadRight);
+                    }
+                }
+                _ => self.stationary_reads = 0,
             }
         }
         self.polls = self.polls.saturating_add(1);
@@ -550,7 +561,9 @@ impl ItemAim {
                     self.skip_reason = Some(ItemSkipReason::InUse);
                     return ItemStep::Skip;
                 }
-                if Self::has_target_multiplier_text(obs, want) {
+                if (want == 6 && obs.probes.league_item_reread_row == Some(want))
+                    || Self::has_target_multiplier_text(obs, want)
+                {
                     return ItemStep::Confirm;
                 }
             }
@@ -594,12 +607,10 @@ impl ItemAim {
             }
         }
         self.polls = self.polls.saturating_add(1);
-        // After a move toward 4×, a scrolled list can lose the highlight
-        // without losing the item text. Give visual re-acquisition one bounded
-        // extra window, with no input until a row is observed again.
+        // The first frame after entering the list can also lack a readable
+        // focus. Use the same bounded, input-free review as after scrolling.
         if self.polls > 4
             && want == 6
-            && self.last_moved_from.is_some()
             && obs.probes.has_pixels
             && !obs.probes.dialog_panel_on_black
             && !obs.probes.unlabelled_popup_button
@@ -1956,7 +1967,7 @@ impl Scenario for MyLeagueScenario {
         self.seq.wants_launch_ocr() || self.home_label_misses > 0
             || self.seq.wants_main_menu_ocr() || self.difficulty_launch_deadline.is_some()
             || (self.phase == PurchasePhase::GoingItems && self.points_entry.moved
-                && !self.points_entry.submitted && self.points_entry.polls == 0)
+                && !self.points_entry.submitted)
             || self.item_dialog_deadline.is_some()
             || (self.phase == PurchasePhase::Buying && (self.item_aim.last_moved_from.is_some()
                 || self.item_aim.polls > 0))
@@ -2931,6 +2942,30 @@ mod points_entry_tests {
     }
 
     #[test]
+    fn points_entry_retries_once_only_on_fresh_unchanged_focus() {
+        let mut e = PointsEntry::default();
+        assert_eq!(e.step(&frame(Some(Loan))), Some(BotAction::DpadRight));
+        for _ in 0..3 {
+            assert_eq!(e.step(&frame(Some(Loan))), Some(BotAction::Wait(250)));
+        }
+        assert_eq!(e.step(&frame(Some(Loan))), Some(BotAction::DpadRight));
+        for _ in 0..3 {
+            assert_eq!(e.step(&frame(Some(Loan))), Some(BotAction::Wait(250)));
+        }
+        assert_eq!(e.step(&frame(Some(Loan))), None);
+
+        let mut e = PointsEntry::default();
+        assert_eq!(e.step(&frame(Some(Loan))), Some(BotAction::DpadRight));
+        assert_eq!(e.step(&frame(Some(Loan))), Some(BotAction::Wait(250)));
+        let mut stale = frame(Some(Loan));
+        stale.evidence_stale = true;
+        assert_eq!(e.step(&stale), Some(BotAction::Wait(220)));
+        assert_eq!(e.step(&frame(None)), Some(BotAction::Wait(250)));
+        assert_eq!(e.step(&frame(Some(Loan))), Some(BotAction::Wait(250)));
+        assert_eq!(e.step(&frame(Some(Items))), Some(BotAction::Confirm));
+    }
+
+    #[test]
     fn points_entry_proceeds_as_soon_as_the_new_page_is_known() {
         let mut s = MyLeagueScenario::new();
         let mut c = AppConfig::default();
@@ -3197,6 +3232,35 @@ mod points_entry_tests {
         }
         assert_eq!(bounded.step(&row(5), 6), ItemStep::Skip);
         assert_eq!(bounded.skip_reason, Some(ItemSkipReason::BoundaryOrNoMove));
+    }
+
+    #[test]
+    fn four_x_initial_focus_loss_can_recover_on_the_same_page() {
+        use crate::probes::LeagueItemFocus;
+        let mut aim = ItemAim::default();
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+        // Full-frame OCR only read a different row. It must not override a
+        // verified local reread of the uniquely highlighted row.
+        obs.words.push(v2_vision::Word {
+            text: "经验值3x".into(), x: 0.25, y: 0.4, w: 0.15, h: 0.03, score: 0.9,
+        });
+        for _ in 0..5 {
+            assert_eq!(aim.step(&obs, 6), ItemStep::Wait);
+        }
+        assert!(aim.four_x_reacquire_until.is_some());
+        obs.probes.league_item_directional_row = Some(6);
+        assert_eq!(aim.step(&obs, 6), ItemStep::Skip);
+
+        let mut aim = ItemAim::default();
+        obs.probes.league_item_directional_row = None;
+        obs.probes.league_item_focus = Some(LeagueItemFocus { row: 6, in_use: false });
+        assert_eq!(aim.step(&obs, 6), ItemStep::Wait);
+        obs.probes.league_item_reread_row = Some(6);
+        assert_eq!(aim.step(&obs, 6), ItemStep::Confirm);
+        obs.probes.league_item_focus = Some(LeagueItemFocus { row: 6, in_use: true });
+        assert_eq!(aim.step(&obs, 6), ItemStep::Skip);
+        assert_eq!(aim.skip_reason, Some(ItemSkipReason::InUse));
     }
 
     #[test]

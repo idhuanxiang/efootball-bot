@@ -184,6 +184,8 @@ pub struct ScreenProbes {
     pub league_purchase_focus: Option<LeaguePurchaseFocus>,
     /// One uniquely highlighted, semantically identified store row.
     pub league_item_focus: Option<LeagueItemFocus>,
+    /// Focused EXP label and status independently verified by same-frame ROI.
+    pub league_item_reread_row: Option<i32>,
     /// A same-frame white row whose multiplier is known but status is unreadable.
     /// Directional navigation only; never an authorization to confirm.
     pub league_item_directional_row: Option<i32>,
@@ -1334,6 +1336,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         league_points_focus: league_points_focus(&v, words),
         league_purchase_focus: league_purchase_focus(&v, words),
         league_item_focus: league_item_focus(&v, words),
+        league_item_reread_row: None,
         league_item_directional_row: None,
         stud_empty_skill_slot: stud_has_empty_skill_slot_pixels(frame),
         stud_player_actions_panel,

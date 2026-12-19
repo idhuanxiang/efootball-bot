@@ -408,6 +408,7 @@ impl BotEngine {
                 {
                     if let Some(in_use) = in_use {
                         obs.probes.league_item_focus = Some(crate::probes::LeagueItemFocus { row, in_use });
+                        obs.probes.league_item_reread_row = Some(row);
                     } else {
                         obs.probes.league_item_directional_row = Some(row);
                     }
