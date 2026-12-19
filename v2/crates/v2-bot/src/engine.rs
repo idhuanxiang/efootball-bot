@@ -744,6 +744,8 @@ pub struct BotEngine {
     task_completed: bool,
     /// 连续异常次数（G32：指数退避 1s→8s；10 次升级触发 failure-dump 信号）。
     step_faults: faults::StepFaults,
+    consecutive_yolo_timeouts: u32,
+    consecutive_slow_frames: u32,
     /// 虚拟手柄提交失败计数与重建决策（G32：3 次失败重建，2 次重建失败放弃）。
     pad_rebuild: PadRebuildTracker,
     /// 连续 10 次异常升级时置位（契约 5，宿主消费后写盘）。
@@ -896,6 +898,8 @@ impl BotEngine {
             stop_note: None,
             task_completed: false,
             step_faults: faults::StepFaults::default(),
+            consecutive_yolo_timeouts: 0,
+            consecutive_slow_frames: 0,
             pad_rebuild: PadRebuildTracker::new(),
             failure_dump_requested: false,
             hard_case: None,
@@ -1185,6 +1189,8 @@ impl BotEngine {
         self.input_not_responding = false;
         self.stop_note = None;
         self.step_faults = faults::StepFaults::default();
+        self.consecutive_yolo_timeouts = 0;
+        self.consecutive_slow_frames = 0;
         self.ocr_stale_failures = 0;
         self.failure_dump_requested = false;
         self.hard_case = None;
@@ -1719,12 +1725,26 @@ impl BotEngine {
         let review_start = vision.small_line_reviews();
         let ObservedFrame { observation: mut obs, fresh_ocr, fresh_yolo } =
             self.observe_with_quality(frame, vision, force_ocr, Some(mostly_black))?;
-        if !mostly_black && dequeued_at.elapsed() >= Duration::from_secs(3) {
-            obs.evidence_stale = true;
-            self.last_ocr_at = None;
-            self.last_detect_frame = None;
-            self.wait_watch.force_read = true;
-            self.diag_logs.push(format!("[感知] 本帧耗时 {}ms，丢弃过期决策并重新取帧", dequeued_at.elapsed().as_millis()));
+        if !mostly_black {
+            match evaluate_slow_frame_discard(dequeued_at.elapsed(), &mut self.consecutive_slow_frames) {
+                SlowFrameVerdict::Normal => {}
+                SlowFrameVerdict::Discard => {
+                    obs.evidence_stale = true;
+                    self.last_ocr_at = None;
+                    self.last_detect_frame = None;
+                    self.wait_watch.force_read = true;
+                    self.diag_logs.push(format!(
+                        "[感知] 本帧耗时 {}ms，丢弃过期决策并重新取帧",
+                        dequeued_at.elapsed().as_millis()
+                    ));
+                }
+                SlowFrameVerdict::ProceedAfterLimit => {
+                    self.diag_logs.push(format!(
+                        "[感知] 连续多帧耗时较长（{}ms），保留本帧识别避免原地死等",
+                        dequeued_at.elapsed().as_millis()
+                    ));
+                }
+            }
         }
         self.observed_live_frame(fresh_ocr, mostly_black);
         let frame_page = FramePage::for_scenario(&obs, self.active_scenario_id());
@@ -1980,6 +2000,51 @@ impl BotEngine {
             }
         }
         Ok(action)
+    }
+}
+
+const MAX_CONSECUTIVE_SLOW_DISCARDS: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlowFrameVerdict {
+    Normal,
+    Discard,
+    ProceedAfterLimit,
+}
+
+fn evaluate_slow_frame_discard(elapsed: Duration, consecutive_slow: &mut u32) -> SlowFrameVerdict {
+    if elapsed < Duration::from_secs(3) {
+        *consecutive_slow = 0;
+        SlowFrameVerdict::Normal
+    } else if *consecutive_slow < MAX_CONSECUTIVE_SLOW_DISCARDS {
+        *consecutive_slow += 1;
+        SlowFrameVerdict::Discard
+    } else {
+        *consecutive_slow = 0;
+        SlowFrameVerdict::ProceedAfterLimit
+    }
+}
+
+#[cfg(test)]
+mod slow_frame_tests {
+    use super::{evaluate_slow_frame_discard, SlowFrameVerdict};
+    use std::time::Duration;
+
+    #[test]
+    fn bounds_consecutive_slow_discards_and_resets_on_fast_frame() {
+        let mut count = 0;
+        let slow = Duration::from_millis(3100);
+        let fast = Duration::from_millis(400);
+        assert_eq!(evaluate_slow_frame_discard(slow, &mut count), SlowFrameVerdict::Discard);
+        assert_eq!(count, 1);
+        assert_eq!(evaluate_slow_frame_discard(slow, &mut count), SlowFrameVerdict::Discard);
+        assert_eq!(count, 2);
+        assert_eq!(evaluate_slow_frame_discard(slow, &mut count), SlowFrameVerdict::ProceedAfterLimit);
+        assert_eq!(count, 0);
+        assert_eq!(evaluate_slow_frame_discard(slow, &mut count), SlowFrameVerdict::Discard);
+        assert_eq!(count, 1);
+        assert_eq!(evaluate_slow_frame_discard(fast, &mut count), SlowFrameVerdict::Normal);
+        assert_eq!(count, 0);
     }
 }
 

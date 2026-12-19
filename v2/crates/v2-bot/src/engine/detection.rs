@@ -1,6 +1,12 @@
 //! Capture quality and detection scheduling. Never carry boxes across transitions.
 use super::*;
 
+pub(super) const MAX_SOFT_YOLO_TIMEOUTS: u32 = 3;
+
+pub(super) fn is_yolo_timeout_error(err: &str) -> bool {
+    err.contains("YOLO 超时")
+}
+
 pub(super) enum DetectionRead {
     Disabled,
     Skipped,
@@ -21,6 +27,7 @@ impl BotEngine {
         self.static_ocr_pixels = None;
         self.steady_in_match_streak = 0;
         self.pitch_pressure = 0;
+        self.consecutive_yolo_timeouts = 0;
         if self.cfg.yolo.enabled && vision.yolo.is_some() {
             if let Some(perf) = &self.session_performance { perf.yolo_skip(true); }
         }
@@ -60,7 +67,25 @@ impl BotEngine {
         let started = Instant::now();
         let result = vision.detect(&frame.as_bgra(), score_thresh, iou_thresh);
         self.last_yolo_cost = Some(started.elapsed());
-        let mut detects = result.map_err(|e| EngineError::Inference(format!("YOLO 推理失败：{e}")))?;
+        let mut detects = match result {
+            Ok(detects) => {
+                self.consecutive_yolo_timeouts = 0;
+                detects
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if is_yolo_timeout_error(&msg) && self.consecutive_yolo_timeouts < MAX_SOFT_YOLO_TIMEOUTS {
+                    self.consecutive_yolo_timeouts += 1;
+                    self.last_detect_frame = None;
+                    self.last_detects.clear();
+                    self.last_ocr_at = None;
+                    self.wait_watch.force_read = true;
+                    self.diag_logs.push(format!("[感知] {msg}"));
+                    return Ok(DetectionRead::Skipped);
+                }
+                return Err(EngineError::Inference(format!("YOLO 推理失败：{msg}")));
+            }
+        };
         let raw = detects.len();
         detects.retain(valid_box);
         if let Some(perf) = &self.session_performance {
@@ -80,6 +105,14 @@ fn valid_box(d: &Detect) -> bool {
     crate::perception::is_finite_detect(d) && (0..9).contains(&d.c)
         && (0.0..=1.0).contains(&d.s) && d.w > 0.0 && d.h > 0.0
         && d.x < 1.0 && d.y < 1.0 && d.x + d.w > 0.0 && d.y + d.h > 0.0
+}
+
+#[test]
+fn yolo_timeout_classification_and_soft_budget() {
+    assert!(is_yolo_timeout_error("YOLO 超时 2005ms，已丢弃本帧，下次改用 CPU 双线程"));
+    assert!(is_yolo_timeout_error("YOLO 超时 2010ms，已丢弃本帧，等待新帧"));
+    assert!(!is_yolo_timeout_error("YOLO 会话未返回任何输出"));
+    assert_eq!(MAX_SOFT_YOLO_TIMEOUTS, 3);
 }
 
 #[test]
