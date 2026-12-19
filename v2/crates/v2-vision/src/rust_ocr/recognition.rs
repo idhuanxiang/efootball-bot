@@ -118,8 +118,28 @@ pub(super) fn recognize_parallel(
     primary_tensor: &mut Vec<f32>,
     workers: &mut [(Recognition, Vec<f32>)],
     mut ordered: Vec<RecognitionJob<'_>>,
+    direct_batches: bool,
 ) -> Result<(), Box<dyn Error>> {
     ordered.sort_by_key(|(batch, _)| std::cmp::Reverse(batch.len() * batch[0].padded_width));
+    // When each session has one batch, keep the sorted assignment and
+    // disjoint result slots without allocating a job vector per worker.
+    if direct_batches && (2..=4).contains(&ordered.len()) && ordered.len() <= workers.len() + 1 {
+        let mut jobs = ordered.into_iter();
+        let (main, output) = jobs.next().unwrap();
+        let mut results = [const { Ok::<(), String>(()) }; 3];
+        let mut first = Ok(());
+        pool.in_place_scope(|scope| {
+            for (((worker, tensor), (batch, words)), slot) in workers.iter_mut().zip(jobs).zip(&mut results) {
+                scope.spawn(move |_| {
+                    *slot = worker.run(frame, image, batch, tensor, words).map_err(|e| e.to_string());
+                });
+            }
+            first = primary.run(frame, image, main, primary_tensor, output).map_err(|e| e.to_string());
+        });
+        first?;
+        for result in results { result?; }
+        return Ok(());
+    }
     let count = (workers.len() + 1).min(ordered.len());
     let mut lanes: Vec<_> = (0..count).map(|_| (0, Vec::new())).collect();
     for (batch, slot) in ordered {

@@ -28,6 +28,7 @@ function Invoke-ReplaySuite {
 }
 
 $expectedLibReplays = @(
+    'engine::dialog_review::tests::release_replay_missing_heading_keeps_original_retry_budget',
     'engine::dialog_review::tests::release_replay_two_untitled_receipts_require_distinct_verified_buttons',
     'scenarios::my_league::points_entry_tests::release_replay_points_dropout_after_move_never_confirms_twice',
     'scenarios::weekly::tests::release_replay_weekly_reward_conflict_never_retires',

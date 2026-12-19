@@ -253,6 +253,30 @@ unsafe fn argmax_avx2(row: &[f32]) -> (usize, f32) {
 }
 #[cfg(test)]
 mod tests {
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vector_argmax_preserves_ties_nans_and_scalar_tail() {
+        if !std::is_x86_feature_detected!("avx2") { return; }
+        for len in [0, 32, 97, 6625, 18385] {
+            let mut row = vec![f32::NAN; len];
+            assert_eq!(unsafe { argmax_avx2(&row) }, (0, f32::NEG_INFINITY));
+            for (i, v) in row.iter_mut().enumerate() {
+                *v = ((i * 43 + 5) % 1237) as f32 - 1238.0;
+            }
+            assert_eq!(unsafe { argmax_avx2(&row) }, scalar_max(&row, 0, 0, f32::NEG_INFINITY));
+        }
+        for len in 1..=65 {
+            for pos in 0..len {
+                let mut row = vec![f32::NAN; len];
+                row[len - 1] = 0.0;
+                row[pos] = -0.0;
+                let expected = scalar_max(&row, 0, 0, f32::NEG_INFINITY);
+                let actual = unsafe { argmax_avx2(&row) };
+                assert_eq!((actual.0, actual.1.to_bits()), (expected.0, expected.1.to_bits()));
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

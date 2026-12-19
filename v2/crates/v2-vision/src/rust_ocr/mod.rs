@@ -38,6 +38,7 @@ use text::{Components, Decoder, TextBox};
 
 const LINE_HEIGHT: usize = 48;
 struct LineProfile {
+    direct_batches: bool,
     parallel_resize: bool,
     max_width: usize,
     bucket_width: usize,
@@ -47,9 +48,9 @@ struct LineProfile {
 impl LineProfile {
     fn for_tier(tiny: bool) -> Self {
         if tiny {
-            Self { parallel_resize: true, max_width: 320, bucket_width: 48, batch_size: 16 }
+            Self { direct_batches: true, parallel_resize: true, max_width: 320, bucket_width: 48, batch_size: 16 }
         } else {
-            Self { parallel_resize: false, max_width: 640, bucket_width: 32, batch_size: 4 }
+            Self { direct_batches: false, parallel_resize: false, max_width: 640, bucket_width: 32, batch_size: 4 }
         }
     }
 }
@@ -438,7 +439,7 @@ impl RustOcr {
             }
             if let Some(pool) = self.pool.as_ref().filter(|_| pending.len() > 1) {
                 recognize_parallel(pool, frame, image, &mut self.recognizer, &mut self.tensor,
-                    &mut self.parallel_recognition, pending)?;
+                    &mut self.parallel_recognition, pending, self.profile.direct_batches)?;
             } else {
                 for (batch, slot) in pending {
                     self.recognizer.run(frame, image, batch, &mut self.tensor, slot)?;

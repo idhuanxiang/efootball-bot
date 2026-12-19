@@ -196,11 +196,14 @@ impl BotEngine {
             state.refreshed = true;
             self.wait_watch.force_read = true;
         }
-        let wait = BotAction::Wait(350);
+        // Wake early while waiting for a verified footer transition. Keep
+        // the two-second input cooldown even when recognition runs faster.
+        let verifying = state.last_press.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2));
+        let wait = BotAction::Wait(if verifying { VERIFIED_POPUP_RECHECK_MS } else { 350 });
         if !fresh || obs.evidence_stale || protected(obs) || !obs.popup_buttons.is_empty()
             || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
             || obs.probes.dialog_panel_on_black || obs.contains_any(&["取消", "确认", "确定", "退出", "结束比赛"])
-            || state.last_press.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
+            || verifying
         { return Some(wait); }
         let back = || obs.words.iter().any(|w| {
             let x = crate::scenarios::cx(w);
@@ -219,7 +222,7 @@ impl BotEngine {
         self.match_brain.clear_sequence();
         self.scenarios[self.active?].clear_dialog_navigation();
         self.diag_logs.push(format!("[导航] 未知页底栏命中 {action:?}，等待画面变化"));
-        Some(action.with_wait(350))
+        Some(action.with_wait(if next && !state.backed { VERIFIED_POPUP_RECHECK_MS } else { 350 }))
     }
 
     // One crop per dialog. Old coordinates can locate a missing sibling but
@@ -267,8 +270,14 @@ impl BotEngine {
     fn stop_dialog(&mut self, reason: &str) -> BotAction {
         if let Some(n) = &self.dialog_review.current {
             self.diag_logs.push(format!(
-                "[弹窗诊断] 目标={} 双按钮={} 移焦={} 确认={} 黑屏={}ms 已请求重建={} 等待焦点或页面变化",
-                n.label, n.paired, n.moves, n.confirms, n.loading.as_millis(), n.reopened));
+                "[弹窗诊断] 目标={} 双按钮={} 移焦={} 确认={} 累计确认={} 黑屏={}ms 已请求重建={} 最后状态={}",
+                n.label, n.paired, n.moves, n.confirms, n.chain_confirms, n.loading.as_millis(), n.reopened,
+                if n.conflict.is_some() { "弹窗变化待复核" } else if n.missing { "按钮消失待复核" }
+                else if n.weak_read { "按钮文字置信度偏低" } else if n.confirms > 0 { "按键后未确认推进" }
+                else { "等待焦点" }));
+        } else if let Some(u) = &self.dialog_review.unknown {
+            self.diag_logs.push(format!("[导航诊断] 未知页确认={} 已返回={} 已刷新={} 已请求重建={}",
+                u.confirms, u.backed, u.refreshed, u.reopened));
         }
         self.failure_dump_requested = true;
         self.stopped = true;
@@ -448,7 +457,11 @@ impl BotEngine {
                 prior.last_pixels = self.last_ocr_frame;
                 prior.still_since = now;
             }
-            if !prior.refreshed && !self.cfg.dry_run && !self.match_active
+            // An animated overlay at the first refresh can freeze afterwards.
+            let late_freeze = prior.refreshed && !prior.reopened && fresh
+                && prior.last_pixels.is_some() && elapsed >= Duration::from_secs(6)
+                && now.saturating_duration_since(prior.still_since) >= Duration::from_secs(2);
+            if (!prior.refreshed || late_freeze) && !self.cfg.dry_run && !self.match_active
                 && elapsed >= Duration::from_secs(4)
             {
                 prior.refreshed = true;
@@ -502,7 +515,13 @@ impl BotEngine {
         let mut chain_confirms = 0;
         if let Some(prior) = &mut self.dialog_review.current {
             // One missing option never converts a pair to a single confirmation.
-            let changed = prior.label != target.label || prior.title != heading
+            // Losing only the heading is not a new receipt. Leave the original
+            // timeout and retry budget intact for a strongly read single OK.
+            let missing_heading = heading.is_none() && prior.title.is_some()
+                && !prior.paired && prior.last_confirm.is_some() && buttons.len() == 1
+                && target.label == "ok" && label_score(obs, target)
+                    .is_some_and(|s| s.is_finite() && s >= 0.85);
+            let changed = prior.label != target.label || (prior.title != heading && !missing_heading)
                 || (target.center_x - prior.center.0).abs() > 0.06
                 || (target.center_y - prior.center.1).abs() > 0.06;
             if changed {
@@ -656,8 +675,10 @@ mod tests {
         let run = |e: &mut BotEngine, obs: &Observation, secs| {
             e.review_unknown_menu(obs, true, start + Duration::from_secs(secs)).unwrap()
         };
-        assert!(run(&mut e, &o, 0).is_confirm());
-        assert!(!run(&mut e, &o, 1).is_confirm());
+        let first = run(&mut e, &o, 0);
+        assert!(first.is_confirm());
+        assert_eq!(first.wait_ms(), VERIFIED_POPUP_RECHECK_MS);
+        assert_eq!(run(&mut e, &o, 1), BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
         assert!(run(&mut e, &o, 3).is_confirm());
         assert!(!run(&mut e, &o, 6).is_confirm());
         o.words.push(crate::Word { text: "返回".into(), x: 0.05, y: 0.93, w: 0.08, h: 0.03, score: 0.98 });
@@ -798,6 +819,29 @@ mod tests {
     }
 
     #[test]
+    fn release_replay_missing_heading_keeps_original_retry_budget() {
+        let mut engine = BotEngine::new(AppConfig::default());
+        for scenario in crate::scenarios::all_scenarios() { engine.register(scenario); }
+        assert!(engine.set_active("intl"));
+        let now = Instant::now();
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+        obs.popup_buttons.push(PopupButton {
+            label: "ok".into(), is_confirm: true, center_x: 0.5, center_y: 0.65,
+            w: 0.06, h: 0.03, luma: 240, accent: 0.0,
+        });
+        obs.words.push(crate::Word { text: "OK".into(), x: 0.47, y: 0.635, w: 0.06, h: 0.03, score: 0.95 });
+        obs.words.push(crate::Word { text: "活动通知".into(), x: 0.4, y: 0.25, w: 0.2, h: 0.05, score: 0.95 });
+        for (ms, confirm) in [(0, true), (220, false), (2000, true), (2220, false)] {
+            if ms == 220 { obs.words.pop(); }
+            let frame = FramePage::for_scenario(&obs, Some("intl"));
+            let action = engine.review_dialog(&frame, PageKind::HasConfirm, true, now + Duration::from_millis(ms));
+            assert_eq!(action.unwrap().is_confirm(), confirm);
+        }
+        assert_eq!(engine.dialog_review.current.as_ref().unwrap().confirms, 2);
+    }
+
+    #[test]
     fn release_replay_two_untitled_receipts_require_distinct_verified_buttons() {
         let mut engine = BotEngine::new(AppConfig::default());
         for scenario in crate::scenarios::all_scenarios() { engine.register(scenario); }
@@ -882,6 +926,12 @@ mod tests {
             let action = engine.review_dialog(&frame, PageKind::HasConfirm, true, now + Duration::from_secs(4));
             assert!(matches!(action, Some(BotAction::Wait(_))));
             assert_eq!(engine.take_capture_reopen_request(), !changed);
+            if changed {
+                for sec in [6, 7] {
+                    engine.review_dialog(&frame, PageKind::HasConfirm, true, now + Duration::from_secs(sec));
+                    assert_eq!(engine.take_capture_reopen_request(), sec == 6);
+                }
+            }
             assert!(engine.wait_watch.force_read);
         }
     }

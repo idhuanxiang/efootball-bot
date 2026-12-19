@@ -2,6 +2,10 @@ name: v2 OCR soak
 on:
   workflow_dispatch:
     inputs:
+      continuous:
+        description: Run one 24-hour process on a dedicated Windows runner (main only, overrides other options)
+        type: boolean
+        default: false
       endurance:
         description: Run six independent four-hour replays (overrides minutes)
         type: boolean
@@ -37,7 +41,37 @@ permissions:
   contents: read
 
 jobs:
+  continuous:
+    if: github.event_name == 'workflow_dispatch' && inputs.continuous && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Windows, X64, ocr-soak-isolated]
+    timeout-minutes: 1530
+    concurrency: ocr-continuous
+    env:
+      ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+      SOAK_OUT: ocr-continuous-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify resource guard
+        shell: pwsh
+        run: ./tools/test_ocr_resource_guard.ps1
+      - name: Build offline OCR replay
+        shell: pwsh
+        run: cargo build --locked --release --manifest-path v2/Cargo.toml -p v2-vision --example ocr_regression
+      - name: Run a single process for 24 hours
+        shell: pwsh
+        run: ./tools/test_ocr_soak.ps1 -OutputDirectory $env:SOAK_OUT -Seconds 86400
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ env.SOAK_OUT }}
+          path: ${{ env.SOAK_OUT }}/
+          retention-days: 14
+          if-no-files-found: error
+
   replay:
+    if: github.event_name != 'workflow_dispatch' || !inputs.continuous
     strategy:
       fail-fast: true
       max-parallel: 2
