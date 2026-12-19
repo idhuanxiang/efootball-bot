@@ -129,6 +129,8 @@ jobs:
           python -m unittest discover -s tools -p 'test_compare_ocr_matrix.py'
 
       - name: Check YOLO preprocessing parity and box decoding
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
         run: cargo test --locked --manifest-path rust/Cargo.toml -p vision-svc --lib yolo
 
       - name: Test in-process Rust OCR
