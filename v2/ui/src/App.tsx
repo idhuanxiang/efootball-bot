@@ -495,6 +495,7 @@ function StartupUpdateWatcher({ onGoUpdate }: { onGoUpdate: () => void }) {
 }
 
 function Shell() {
+  const [queueTab, setQueueTab] = useState<"accounts" | "tasks">("accounts");
   const [page, setPage] = useState<PageId>("home");
   const [botModule, setBotModule] = useState<string | null>(null);
   const [aboutTab, setAboutTab] = useState<"about" | "tutorial" | "legal">("about");
@@ -627,6 +628,7 @@ function Shell() {
               {page === "bot" && (
                 <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
                   <BotPage
+                    onTasks={() => { setQueueTab("tasks"); setPage("steam-queue"); }}
                     initialModule={botModule}
                     onSelectedChange={setBotModule}
                     onSwapTutorial={() => { setFocusSwapTutorial(true); setAboutTab("tutorial"); setPage("about"); }}
@@ -636,7 +638,7 @@ function Shell() {
               {page === "steam-queue" && (
                 <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
                   <Suspense fallback={<div className="p-5 text-sm">正在打开换号…</div>}>
-                    <SteamQueuePage onGoBot={goBot} />
+                    <SteamQueuePage tab={queueTab} onTab={setQueueTab} onGoBot={goBot} />
                   </Suspense>
                 </ErrorBoundary>
               )}

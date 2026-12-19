@@ -1,18 +1,54 @@
 import { useEffect, useRef, useState } from "react";
+import TaskQueuePanel from "./TaskQueuePanel";
+import { useBotStatus } from "../botStatus";
 import SteamAccountOrderPanel from "./SteamAccountOrderPanel";
 import SteamAccountAvatar from "../components/SteamAccountAvatar";
 import {
   friendlyInvokeError, getSteamQueueConfig, steamQueueAccounts, steamQueueSave,
   steamQueueStatus, steamQueueStop, type AppConfig, type SteamAccountCard, type SteamQueueView,
 } from "../api";
-import { AccentButton, Card, GhostButton, Muted, PageContainer, SectionTitle, Toggle } from "../components/ui";
-import { CORE_TASKS, coreKey, effectiveAccountOrder, moveQueuedAccount, queueProgress } from "../steamQueuePlan";
+import { Card, GhostButton, Muted, PageContainer, SectionTitle, Toggle } from "../components/ui";
+import { effectiveAccountOrder, moveQueuedAccount, queueProgress } from "../steamQueuePlan";
 
 const MIN_QUEUE_ACCOUNTS = 2;
 const ACTIVE = new Set(["preparing", "switching", "running"]);
 const panelBorder = "1px solid var(--border)";
 
-export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => void }) {
+type QueueTab = "accounts" | "tasks";
+
+export default function SteamQueuePage({ tab, onTab, onGoBot }: {
+  tab: QueueTab;
+  onTab: (tab: QueueTab) => void;
+  onGoBot: () => void;
+}) {
+  const { status } = useBotStatus();
+  const running = Boolean(status?.steam_rotation_active);
+  const botBusy = Boolean(status?.running || status?.session_phase === "starting" || status?.stop_pending);
+  return (
+    <div key={tab} className="h-full overflow-x-hidden overflow-y-auto px-4 py-4 sm:px-5" data-testid="steam-queue-page">
+      <PageContainer>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div role="group" aria-label="换号设置" className="inline-flex gap-1 rounded-2xl p-1" style={{ background: "var(--side-left)", border: panelBorder }}>
+            {(["accounts", "tasks"] as const).map((id) => (
+              <button key={id} type="button" aria-pressed={tab === id} onClick={() => onTab(id)}
+                className="rounded-xl px-4 py-2 text-sm font-semibold"
+                style={{ background: tab === id ? "var(--surface-elevated)" : "transparent",
+                  color: tab === id ? "var(--text)" : "var(--text-secondary)",
+                  boxShadow: tab === id ? "inset 0 0 0 1px var(--border)" : undefined }}>
+                {id === "accounts" ? "账号轮换" : "任务顺序"}
+              </button>
+            ))}
+          </div>
+          <GhostButton onClick={() => onGoBot()}>前往挂机</GhostButton>
+        </div>
+        {tab === "accounts" ? <AccountRotation /> :
+          <TaskQueuePanel running={running} botBusy={botBusy} />}
+      </PageContainer>
+    </div>
+  );
+}
+
+function AccountRotation() {
   const [cfg, setCfg] = useState<AppConfig>();
   const [enabled, setEnabled] = useState(false);
   const [accounts, setAccounts] = useState<SteamAccountCard[]>([]);
@@ -44,7 +80,6 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
     }),
     ...accounts.filter((a) => !accountIds.includes(a.id)),
   ];
-  const taskNames = (cfg?.SteamRotationTasks ?? []).map((id) => CORE_TASKS.find((t) => t.key === coreKey(id))?.title).filter(Boolean);
 
   useEffect(() => {
     let gone = false;
@@ -135,6 +170,10 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
 
   const toggleAccount = (id: string, checked: boolean) => {
     if (locked || (checked && !accountsById.get(id)?.remembered)) return;
+    if (enabled && !checked && validSelected.includes(id) && validSelected.length <= MIN_QUEUE_ACCOUNTS) {
+      setError("自动换号至少需要两个账号。要只用当前账号，请先关闭自动换号。");
+      return;
+    }
     setSaveFailed(false);
     setAccountIds((list) => checked ? list.includes(id) ? list : [...list, id] : list.filter((x) => x !== id));
   };
@@ -146,24 +185,22 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
   };
 
   return (
-    <div className="h-full overflow-x-hidden overflow-y-auto px-4 py-4 sm:px-5" data-testid="steam-queue-page">
-      <PageContainer>
+    <>
         <Card>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
-              <SectionTitle>换号</SectionTitle>
-              <Muted>开启后，按账号顺序执行。若「自动切换任务」关闭，每个账号只跑启动页的功能。最后一个号跑完只停止挂机，不关闭软件。</Muted>
+              <SectionTitle>自动换号</SectionTitle>
+              <Muted>{enabled ? "每个账号完成后自动切换，最后一个账号完成后停止挂机。" : "只使用当前登录的账号。选好至少两个账号后即可开启轮换。"}</Muted>
             </div>
             <Toggle label="启用自动换号" checked={enabled} onChange={(value) => void switchEnabled(value)} disabled={busy || saving || !cfg || (!enabled && (!canEnable || saveFailed))} />
           </div>
           <div className="mt-4 flex flex-wrap items-center gap-2">
-            {!active && <AccentButton disabled={locked || saveFailed} onClick={() => onGoBot("prematch")}>设置任务顺序</AccentButton>}
             {active && <GhostButton disabled={busy} onClick={() => void stop()}>停止队列</GhostButton>}
             <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
-              {progress || `已选 ${validSelected.length} 个账号 · ${taskNames.length} 项任务`}
+              {(active && progress) || (saving ? "正在保存…" : enabled ? `已选 ${validSelected.length} 个账号` : "自动换号已关闭")}
             </span>
           </div>
-          <Muted>{!cfg ? "正在读取任务设置…" : !cfg.TaskQueueEnabled ? "任务自动切换已关闭，只执行启动页的功能。" : taskNames.length ? taskNames.join(" → ") : "还没有选择任务。到「挂机 → 赛前快捷设置」设置。"} </Muted>
+          {cfg && <Muted>{cfg.TaskQueueEnabled ? "每个账号按「任务顺序」执行。" : "每个账号只执行启动时选择的任务。"}</Muted>}
           {view?.message && <p className="mt-2 text-sm" role="status" style={{ color: view.phase === "failed" ? "var(--danger)" : partial ? "var(--warn)" : "var(--text-secondary)" }}>{view.message}</p>}
           {error && <p className="mt-2 text-sm" role="alert" style={{ color: "var(--danger)" }}>{error}</p>}
         </Card>
@@ -228,7 +265,6 @@ export default function SteamQueuePage({ onGoBot }: { onGoBot: (id?: string) => 
           onMove={moveAccount}
         />
         {saveFailed && <GhostButton disabled={locked} onClick={() => setSaveFailed(false)}>重试保存账号设置</GhostButton>}
-      </PageContainer>
-    </div>
+    </>
   );
 }

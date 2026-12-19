@@ -58,7 +58,6 @@ import { TextInputModal } from "../components/Modal";
 import QueueGoalDialog, { queueGoalIssue, type QueueGoalIssue } from "../components/QueueGoalDialog";
 import { describeRunStep, formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
-import TaskQueuePanel from "./TaskQueuePanel";
 import { PreMatch } from "../components/PreMatch";
 import { PreviewPanel } from "../components/PreviewPanel";
 import { SideList } from "../components/SideList";
@@ -636,10 +635,12 @@ async function saveModuleConfig(draft: AppConfig, baseline: string | null) {
 }
 
 export default function BotPage({
+  onTasks,
   initialModule,
   onSelectedChange,
   onSwapTutorial,
 }: {
+  onTasks: () => void;
   initialModule?: string | null;
   /** 外壳已渲染全局左导航轨道时置 true，页内不再重复一份模块列表。 */
   /** 上报当前选中的模块，供全局左栏高亮（页内切模块时也要同步）。 */
@@ -1293,11 +1294,15 @@ export default function BotPage({
                   <PreMatch />
                 </div>
               </Card>
-              <TaskQueuePanel
-                settings={config}
-                running={Boolean(status?.steam_rotation_active)}
-                botBusy={Boolean(busy || status?.running || status?.session_phase === "starting" || status?.stop_pending)}
-              />
+              <Card>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <SectionTitle>自动切换任务</SectionTitle>
+                    <Muted>{config?.TaskQueueEnabled ? "已启用，启动后按任务顺序执行。" : "默认只运行启动时选择的任务。"}</Muted>
+                  </div>
+                  <GhostButton onClick={onTasks}>管理任务顺序</GhostButton>
+                </div>
+              </Card>
             </div>
           ) : meta && selectedModule ? (
             <>

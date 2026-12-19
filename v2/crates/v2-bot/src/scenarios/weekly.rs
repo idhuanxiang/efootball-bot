@@ -947,6 +947,7 @@ pub struct WeeklyScenario {
     stop_reason: Option<String>,
     last_screen: MenuScreen,
     last_wk: WkScreen,
+    flow_home_candidate: Option<WkScreen>,
     streak: i32,
     /// 上次 streak 计数的界面内容签名（`crate::match_brain::visual_signature`）。
     last_streak_visual: Option<VisualSignature>,
@@ -1047,6 +1048,7 @@ impl WeeklyScenario {
             stop_reason: None,
             last_screen: MenuScreen::Unknown,
             last_wk: WkScreen::None,
+            flow_home_candidate: None,
             streak: 0,
             last_streak_visual: None,
             stuck_visual: None,
@@ -1197,6 +1199,7 @@ impl WeeklyScenario {
     fn set_phase(&mut self, phase: WkPhase) {
         self.reward = Default::default();
         self.phase = phase;
+        self.flow_home_candidate = None;
         self.dropdown_submitted = false;
         self.attempts = 0;
         self.settings_switch_evidence = None;
@@ -1990,6 +1993,7 @@ impl WeeklyScenario {
         ml: MenuScreen,
         obs: &Observation,
         cfg: &AppConfig,
+        home_verified: bool,
     ) -> Option<BotAction> {
         let wk_handled: Option<BotAction> = match wk {
             WkScreen::EventsList => {
@@ -2016,9 +2020,9 @@ impl WeeklyScenario {
             }
             WkScreen::EventHome | WkScreen::TeamEffortHome => {
                 self.hub_step = 0;
-                if self.streak < 1 {
+                if !home_verified {
                     self.note_decision("weekly_home_unstable", "周活动主页",
-                        "已识别活动主页，正在等待连续画面的页面与文字特征一致。");
+                        "已识别活动主页，正在等待下一帧确认仍是同一种活动主页。");
                     return Some(BotAction::Wait(800));
                 }
                 self.set_phase(WkPhase::AtHome);
@@ -3307,6 +3311,7 @@ impl Scenario for WeeklyScenario {
             self.reward = Default::default();
         }
         if let Some(action) = self.seq.dismiss_startup_overlay(obs) {
+            self.flow_home_candidate = None;
             return action;
         }
         if !obs.evidence_stale && !obs.mostly_black && obs.contains_joined("选择要使用的物品") {
@@ -3315,6 +3320,15 @@ impl Scenario for WeeklyScenario {
             return BotAction::Nothing;
         }
         let raw_wk = frame.weekly_page();
+        // Home identity is established by its page-specific classifier. Poster
+        // animation and unrelated OCR box jitter must not reset confirmation.
+        let home_candidate = (self.phase == WkPhase::Flow
+            && matches!(raw_wk, WkScreen::EventHome | WkScreen::TeamEffortHome)
+            && !obs.evidence_stale && !obs.mostly_black
+            && obs.popup_buttons.is_empty() && !obs.probes.unlabelled_popup_button)
+            .then_some(raw_wk);
+        let previous_home = std::mem::replace(&mut self.flow_home_candidate, home_candidate);
+        let home_verified = home_candidate.is_some() && home_candidate == previous_home;
         if raw_wk != WkScreen::EntryPopup && !obs.evidence_stale && !obs.mostly_black {
             self.home_ok_wait = None;
         }
@@ -3756,7 +3770,7 @@ impl Scenario for WeeklyScenario {
             return BotAction::Back;
         }
         let handled = match self.phase {
-            WkPhase::Flow => self.handle_flow(wk, ml, obs, cfg),
+            WkPhase::Flow => self.handle_flow(wk, ml, obs, cfg, home_verified),
             WkPhase::IntroPopups => self.handle_intro_popups(wk, ml, obs),
             WkPhase::AtHome => self.handle_at_home(wk, obs),
             WkPhase::Settings => self.handle_settings(wk, obs, cfg),
@@ -4669,6 +4683,27 @@ mod tests {
         let mut frame = obs(words);
         frame.probes.weekly_difficulty_focus = focus;
         frame
+    }
+
+    #[test]
+    fn weekly_flow_home_accepts_ocr_box_jitter_but_not_stale_frames() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        let home = obs(vec![
+            w("总活动积分", 0.50, 0.20), w("前往比赛", 0.15, 0.35),
+        ]);
+        assert_eq!(classify_weekly(&home), WkScreen::EventHome);
+        assert_eq!(scenario.step(&home, &cfg), BotAction::Wait(800));
+        let mut changed = home.clone();
+        changed.words[0].x += 0.04;
+        changed.evidence_stale = true;
+        assert!(!scenario.step(&changed, &cfg).is_confirm());
+        assert_eq!(scenario.phase, WkPhase::Flow);
+        changed.evidence_stale = false;
+        assert_eq!(scenario.step(&changed, &cfg), BotAction::Wait(800));
+        assert_eq!(scenario.step(&home, &cfg), BotAction::Wait(600));
+        assert_eq!(scenario.phase, WkPhase::AtHome);
+        assert_eq!(scenario.step(&home, &cfg), BotAction::PressX);
     }
 
     #[test]

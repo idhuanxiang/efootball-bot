@@ -7,7 +7,7 @@ import { CORE_TASKS, coreKey, moveCard, taskSummary, type CoreTask, type QueueTa
 const initialOrder = CORE_TASKS.map(({ key }) => key);
 const panelBorder = "1px solid var(--border)";
 
-export default function TaskQueuePanel({ settings, running, botBusy }: { settings: AppConfig | null; running: boolean; botBusy: boolean }) {
+export default function TaskQueuePanel({ running, botBusy }: { running: boolean; botBusy: boolean }) {
   const [cfg, setCfg] = useState<AppConfig>();
   const [order, setOrder] = useState<CoreTask[]>(initialOrder);
   const [selected, setSelected] = useState<CoreTask[]>([]);
@@ -16,6 +16,7 @@ export default function TaskQueuePanel({ settings, running, botBusy }: { setting
   const [enabled, setEnabled] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [retryPlan, setRetryPlan] = useState(false);
   const [notice, setNotice] = useState("");
   const dragged = useRef<CoreTask | null>(null);
   const savedPlan = useRef("");
@@ -61,8 +62,14 @@ export default function TaskQueuePanel({ settings, running, botBusy }: { setting
     const tasks = JSON.parse(planKey) as QueueTask[];
     savedPlan.current = planKey;
     const pending = steamQueueSave(undefined, undefined, tasks);
-    void pending.catch((e) => {
-      if (savedPlan.current === planKey) savedPlan.current = "";
+    setRetryPlan(false);
+    setNotice("正在保存…");
+    setError("");
+    void pending.then(() => { if (savedPlan.current === planKey) setNotice("已自动保存"); }).catch((e) => {
+      if (savedPlan.current !== planKey) return;
+      savedPlan.current = "";
+      setRetryPlan(true);
+      setNotice("");
       setError(friendlyInvokeError(e));
     });
   }, [cfg, active, planKey]);
@@ -72,6 +79,7 @@ export default function TaskQueuePanel({ settings, running, botBusy }: { setting
     try {
       setView(await steamQueueSave(undefined, undefined, queueTasks));
       savedPlan.current = planKey;
+      setRetryPlan(false);
       setNotice("任务顺序已保存");
     } catch (e) { setError(friendlyInvokeError(e)); }
     finally { setBusy(false); }
@@ -83,24 +91,32 @@ export default function TaskQueuePanel({ settings, running, botBusy }: { setting
     try {
       setView(await steamQueueSave(undefined, undefined, queueTasks, undefined, undefined, next));
       savedPlan.current = planKey;
+      setRetryPlan(false);
       setEnabled(next);
     } catch (e) { setError(friendlyInvokeError(e)); }
     finally { setBusy(false); }
   };
 
   const toggleTask = (key: CoreTask, checked: boolean) => {
+    if (enabled && !checked && selected.length === 1) {
+      setNotice("自动切换至少保留一项任务。要清空列表，请先关闭自动切换。");
+      return;
+    }
     setNotice("");
     setSelected((list) => checked ? list.includes(key) ? list : [...list, key] : list.filter((x) => x !== key));
   };
-  const goals = settings ?? cfg;
+  const goals = cfg;
   return (
         <Card>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <SectionTitle bar={false}><ModuleIcon icon="arrows-right-left" size={18} />自动切换任务</SectionTitle>
-            <Toggle label="启用自动切换任务" checked={enabled} disabled={locked} onChange={(value) => void switchEnabled(value)} />
+            <Toggle label="启用自动切换任务" checked={enabled} disabled={locked || (!enabled && !orderedTasks.length)} onChange={(value) => void switchEnabled(value)} />
           </div>
-          <Muted>开启：点「开始」后，按勾选顺序执行。关闭：在哪个功能页点「开始」，就只跑那个功能。关掉也会保留勾选和排序，不影响「换号」开关。</Muted>
-          <Muted>拖动卡片或用上下箭头排序。具体参数沿用左栏各功能页。</Muted>
+          <Muted>{enabled ? "启动后按下方顺序执行，完成一项自动进入下一项。" : "当前只运行启动时选择的任务。下方顺序会保留，开启后才生效。"}</Muted>
+          <div className="mt-4 flex flex-wrap justify-between gap-2 text-sm">
+            <strong>已选 {orderedTasks.length} 项</strong>
+            <Muted>{orderedTasks.length ? "拖动或用箭头排序，任务目标在挂机页设置。" : "先勾选任务，再开启自动切换。"}</Muted>
+          </div>
           <div className="mt-3 flex flex-col gap-2">
             {order.map((key, idx) => {
               const meta = CORE_TASKS.find((task) => task.key === key)!;
@@ -156,10 +172,10 @@ export default function TaskQueuePanel({ settings, running, botBusy }: { setting
             })}
           </div>
           <div className="mt-3 flex flex-wrap items-center gap-2">
-            <AccentButton disabled={locked} onClick={() => void save()}>保存任务顺序</AccentButton>
+            {retryPlan && error && cfg && <AccentButton disabled={locked} onClick={() => void save()}>重试保存</AccentButton>}
             {active && <Muted>任务队列正在执行，停止后可修改。</Muted>}
             {error && <p role="alert" className="text-sm" style={{ color: "var(--danger)" }}>{error}</p>}
-            {notice && <Muted>{notice}</Muted>}
+            {notice && <span role="status" className="text-sm">{notice}</span>}
           </div>
         </Card>
   );
