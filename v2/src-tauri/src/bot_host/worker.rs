@@ -311,7 +311,7 @@ use super::worker_pad::{
 /// 不降级空转（见该分支注释）。
 #[cfg(target_os = "windows")]
 fn worker_loop_windows(deps: LoopDeps) {
-    use v2_vision::{Capturer, Vision, VisionOptions};
+    use v2_vision::{Capturer, Vision};
 
     let LoopDeps {
         engine,
@@ -407,20 +407,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             }
         }
         let models = resolve_models_dir(&cfg.vision_runtime.models_dir, &data_dir);
-        let options = VisionOptions {
-            det_limit: cfg.ocr_perf.det_limit_side_length.max(0) as u32,
-            line_reread: cfg.ocr_perf.line_reread,
-            max_lines: 12,
-            // W3-B(d)：不再硬编码 true，从 `AppConfig.OcrPerf.PreferInt8`
-            // 取（默认 true，与 C# `RapidV6OcrBackend(preferInt8 = true)` 一致；
-            // 缺失自动回退 fp32，`VisionOptions::default()` 也是 true）。
-            prefer_int8: cfg.ocr_perf.prefer_int8,
-            // P2-3：PP-OCRv6 模型档位跟配置走（Tiny 走 models/v6_tiny/，
-            // 三件套缺失时回退 Small；`..default()` 会永远 Small）。
-            tier: cfg.ocr_tier,
-            low_cpu_impact: cfg.ocr_perf.desktop_smooth_mode,
-            ..VisionOptions::default()
-        };
+        let options = super::calibration::options(cfg);
         let wgc = cfg.capture_mode == v2_core::config::CaptureMode::Wgc;
         (
             models,
@@ -489,7 +476,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     // 旧版首选失败就直接降级，WGC 偶发失败（如窗口最小化）会让整轮挂机空转。
     // 注意：引擎锁与状态锁不嵌套（见文件头注释），先放引擎锁再记日志。
     let mut via_auto = false;
-    let mut capturer: Box<dyn Capturer> = {
+    let capturer: Box<dyn Capturer> = {
         let guard = lock(&engine);
         let Some(e) = guard.as_ref() else {
             return;
@@ -536,18 +523,12 @@ fn worker_loop_windows(deps: LoopDeps) {
     vision_options.yolo_device = yolo_device;
     vision_options.ocr_ep = ocr_provider;
     vision_options.ocr_device = ocr_device;
-    if (yolo_auto || ocr_auto) && !v2_vision::inference_selection::eligible_adapters().is_empty()
-        && !stop.load(Ordering::Acquire)
-    {
-        if let Ok(Some((frame, false))) = capturer.next_frame_with_quality(300) {
-            let (yolo, ocr, summary) = v2_vision::inference_selection::calibrate(
-                &models_dir, &vision_options, &frame, yolo_auto, ocr_auto, &stop,
-            );
-            if yolo_auto { ep = if yolo.is_some() { "dml" } else { "cpu" }.into(); vision_options.yolo_device = yolo; }
-            if ocr_auto { vision_options.ocr_ep = if ocr.is_some() { v2_vision::Ep::Dml } else { v2_vision::Ep::Cpu }; vision_options.ocr_device = ocr; }
-            lock(&state).push_log("info", summary);
+    if yolo_auto || ocr_auto {
+        if let Some((yolo, ocr)) = super::calibration::selected(&models_dir, &vision_options) {
+            if yolo_auto && yolo.is_some() { ep = "dml".into(); vision_options.yolo_device = yolo; }
+            if ocr_auto && ocr.is_some() { vision_options.ocr_ep = v2_vision::Ep::Dml; vision_options.ocr_device = ocr; }
         } else {
-            lock(&state).push_log("info", "[DirectML] 自动测速没有取得可用画面，本次使用 CPU。");
+            lock(&state).push_log("info", "[视觉] 启动测速尚未完成或模型配置已变，本次自动模式使用 CPU。");
         }
     }
     if stop.load(Ordering::Acquire) {

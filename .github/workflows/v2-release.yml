@@ -38,9 +38,12 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '26.15.1'
           cache: npm
           cache-dependency-path: v2/ui/package-lock.json
+
+      - name: Pin npm 12
+        run: npm install --global npm@12.2.3 --no-fund --no-audit
 
       - name: Install frontend deps
         run: npm ci
@@ -125,9 +128,12 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '26.15.1'
           cache: npm
           cache-dependency-path: v2/ui/package-lock.json
+
+      - name: Pin npm 12
+        run: npm install --global npm@12.2.3 --no-fund --no-audit
 
       - name: Install frontend deps
         run: npm ci

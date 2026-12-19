@@ -8,7 +8,11 @@ const MAX_PIXELS: u64 = 64_000_000;
 
 /// 读 PNG → BGRA8（紧密排列）。不支持 16 位/索引色以外的花哨变体，够自检用。
 pub fn load_png_bgra(path: &str) -> io::Result<(Vec<u8>, u32, u32)> {
-    let file = std::fs::File::open(path)?;
+    decode_png_bgra(std::fs::File::open(path)?)
+}
+
+/// Decode a bundled calibration image without a temporary file.
+pub fn decode_png_bgra(file: impl io::Read) -> io::Result<(Vec<u8>, u32, u32)> {
     let mut decoder = png::Decoder::new(file);
     // EXPAND：1/2/4-bit 灰度展开到 8-bit、索引色展开到 RGB、tRNS 展开到 alpha。
     // 不展开时 1-bit 图的 buffer 只有 ceil(w/8)*h 字节，灰度分支按 w*h 读会越界 panic。

@@ -351,7 +351,7 @@ pub fn open_capturer_with_data_dir(
 /// - `prefer_int8`：优先加载 `models/v6/int8/` 下的 int8 量化模型
 ///   （C# `RapidV6OcrBackend(preferInt8 = true)` 同款；CPU 约 2–4x，
 ///   缺失/损坏自动回退 fp32，绝不因量化模型问题启动失败）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VisionOptions {
     /// OCR 检测长边上限（像素）；0 由模型档位决定。
     pub det_limit: u32,
@@ -767,7 +767,7 @@ impl Vision {
             None => "未加载".into(),
         };
         format!("YOLO {} · OCR {}", show(self.yolo_ep, self.yolo.as_ref().and_then(|e| e.adapter_name.as_deref())),
-            show(self.ocr_ep, self.ocr_adapter_name.as_deref()))
+            show(self.ocr_ep, self.ocr_adapter_name.as_deref()) + if self.ocr_ep == Some(Ep::Dml) { " 检测 + CPU 识别" } else { "" })
     }
 
     pub fn ep_diagnostic(&self) -> String {

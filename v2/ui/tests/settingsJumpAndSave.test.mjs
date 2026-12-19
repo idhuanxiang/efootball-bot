@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import ts from "typescript";
+import { transformWithOxc } from "vite";
 
 const source = await readFile(new URL("../src/settingsJumpAndSave.ts", import.meta.url), "utf8");
-const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } });
+const { code: outputText } = await transformWithOxc(source, "fixture.ts");
 const {
   resolveSearchJump,
   scrollBehaviorForMotion,

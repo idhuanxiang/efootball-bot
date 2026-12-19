@@ -17,6 +17,13 @@ pub fn eligible_adapters() -> Vec<super::DmlAdapter> {
     adapters
 }
 
+/// No screen capture or input required during application startup.
+pub fn startup_sample() -> std::io::Result<Frame> {
+    let bytes = include_bytes!("../../../../tests/EfootballBot.Tests/TestData/weekly/weekly_event_home.png");
+    let (bgra, w, h) = vision_svc::imgio::decode_png_bgra(&bytes[..])?;
+    Ok(Frame { bgra, w, h, stride: w * 4, dbg: "startup-calibration".into() })
+}
+
 fn measure<T: Eq>(stop: &AtomicBool, until: Instant, mut run: impl FnMut() -> Option<T>) -> Option<(T, f64)> {
     if stop.load(Ordering::Relaxed) || Instant::now() >= until { return None; }
     let expected = run()?;
@@ -34,8 +41,11 @@ fn measure<T: Eq>(stop: &AtomicBool, until: Instant, mut run: impl FnMut() -> Op
 pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o: bool, stop: &AtomicBool)
     -> (Option<i32>, Option<i32>, String)
 {
+    if !(y || o) || stop.load(Ordering::Relaxed) || eligible_adapters().is_empty() {
+        return (None, None, "[视觉] 未启用测速或没有可用显卡".into());
+    }
     let sample: Bgra<'_> = frame.as_bgra();
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(20);
     let mut options = options.clone();
     options.yolo_device = None;
     options.ocr_device = None;
@@ -44,8 +54,8 @@ pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o:
         return (None, None, "[DirectML] CPU benchmark baseline unavailable".into());
     };
     let yolo = |v: &mut Vision| {
-        let mut classes: Vec<_> = v.detect(&sample, 0.35, 0.45).ok()?.iter().map(|d| d.c).collect();
-        classes.sort_unstable(); Some(classes)
+        let mut classes: Vec<_> = v.detect(&sample, 0.25, 0.45).ok()?.iter().map(|d| (d.c, (d.x * 32.).round() as i32, (d.y * 32.).round() as i32, (d.w * 32.).round() as i32, (d.h * 32.).round() as i32)).collect();
+        classes.sort_unstable(); (!classes.is_empty()).then_some(classes)
     };
     let ocr = |v: &mut Vision| {
         let mut words: Vec<_> = v.recognize_frame(&sample, false).ok()?.into_iter().map(|w| w.text).collect();
@@ -57,8 +67,10 @@ pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o:
     let mut y_best = y_base.as_ref().map(|x| x.1 * 0.9).unwrap_or(0.);
     let mut o_best = o_base.as_ref().map(|x| x.1 * 0.9).unwrap_or(0.);
     let (mut yp, mut op) = (None, None);
-    let mut summary = format!("[DirectML] sample p50 ms: CPU YOLO={:?} OCR={:?}", y_base.as_ref().map(|x| x.1.round()), o_base.as_ref().map(|x| x.1.round()));
-    for a in eligible_adapters().into_iter().take(3) {
+    let display = |ms: Option<f64>| ms.map_or_else(|| "未测".to_owned(), |v| format!("{v:.1}"));
+    let mut summary = format!("[视觉] 启动测速中位耗时(ms) CPU YOLO={} OCR={};",
+        display(y_base.as_ref().map(|x| x.1)), display(o_base.as_ref().map(|x| x.1)));
+    for a in eligible_adapters() {
         if (y_base.is_none() && o_base.is_none()) || stop.load(Ordering::Relaxed) || Instant::now() >= until { break; }
         options.yolo_device = Some(a.index);
         options.ocr_device = Some(a.index);
@@ -83,13 +95,26 @@ pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o:
             }
         }
     }
-    summary.push_str(&format!(" winner YOLO={yp:?} OCR={op:?} (None=CPU)"));
+    let label = |id: Option<i32>| id.map_or_else(|| "CPU".to_owned(), |i| format!("GPU {i}"));
+    if y { summary.push_str(&format!(" YOLO 选择 {}", label(yp))); }
+    if o { summary.push_str(&format!(" OCR 选择 {}", label(op))); }
     (yp, op, summary)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bundled_sample_and_unstable_measurements() {
+        let sample = startup_sample().unwrap();
+        assert_eq!(sample.bgra.len(), (sample.stride * sample.h) as usize);
+        let stop = AtomicBool::new(false);
+        let mut n = 0;
+        assert!(measure(&stop, Instant::now() + Duration::from_secs(1), || { n += 1; Some(n) }).is_none());
+        stop.store(true, Ordering::Relaxed);
+        assert!(measure(&stop, Instant::now() + Duration::from_secs(1), || Some(1)).is_none());
+    }
+
     #[test]
     fn parse_pinned_adapter_independently_of_cpu_or_auto() {
         assert_eq!(parse("dml:2"), (Ep::Dml, Some(2)));

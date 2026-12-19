@@ -204,9 +204,9 @@ export const recognitionRows: RowDef[] = [
   ...(["Ep","OcrEp"] as const).map((key):RowDef=>({
     id: "inference-"+key, section:"画面识别", badge:"下次启动挂机",
     title:key==="Ep"?"YOLO 推理设备":"OCR 推理设备",
-    desc:"可分别选 CPU 或显卡。自动模式仅在同一帧上的结果一致且更快时使用 GPU。初始化失败会回退 CPU。",
+    desc: (key==="Ep" ? "检测比赛画面。" : "DirectML 负责文字检测，CPU 识别文字。") + "自动模式在软件启动时后台测速，结果一致且显卡明显更快时才使用显卡。测速未完成或无可用显卡时使用 CPU。",
     keywords:"DirectML GPU 显卡 推理 CPU", paths:["VisionSidecar."+key],
-    render:(d,p)=><InferenceChoice label={key==="Ep"?"YOLO 推理设备":"OCR 推理设备"} value={d.VisionSidecar?.[key]??(key==="Ep"?"auto":"cpu")}
+    render:(d,p)=><InferenceChoice label={key==="Ep"?"YOLO 推理设备":"OCR 推理设备"} value={d.VisionSidecar?.[key]??"auto"}
       onChange={value=>p(c=>{ c.VisionSidecar={...c.VisionSidecar,[key]:value}; })}/>,
   })),
   // ---- 捕获与识别 F8–F10 ----

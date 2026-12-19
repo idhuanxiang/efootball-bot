@@ -1,10 +1,10 @@
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import assert from "node:assert/strict";
-import ts from "typescript";
+import { transformWithOxc } from "vite";
 
 const src = await readFile(new URL("../src/components/toastEventHistory.ts", import.meta.url), "utf8");
-const { outputText } = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.ESNext } });
+const { code: outputText } = await transformWithOxc(src, "fixture.ts");
 const { collectNewToastEvents } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
 const now = Date.parse("2026-12-17T14:35:00Z");
 const event = (id, age = 0) => ({ ts: new Date(now - age).toISOString(), level: "warn", message: `event ${id}` });

@@ -162,7 +162,7 @@ impl RustOcr {
         ep: vision_svc::infer::Ep,
         device: Option<i32>,
     ) -> Result<Self, Box<dyn Error>> {
-        let session = |threads: usize| -> Result<SessionBuilder, Box<dyn Error>> {
+        let session = |threads: usize, ep: vision_svc::infer::Ep| -> Result<SessionBuilder, Box<dyn Error>> {
             if ep != vision_svc::infer::Ep::Cpu {
                 return vision_svc::infer::provider_builder(ep, threads, device, false);
             }
@@ -180,11 +180,14 @@ impl RustOcr {
         let dict = load_dictionary(dict)?;
         // Share the existing thread budget across independent width groups.
         // Keep a single Tiny session on machines with a small CPU budget.
-        let count = if ep != vision_svc::infer::Ep::Cpu || (tiny && threads < 8) { 1 } else { (threads / 2).clamp(1, 4) };
+        // Dynamic-width line batches are latency-bound on DirectML. Keep GPU detection,
+        // but run recognition in the same bounded CPU pool as the CPU path.
+        let rec_ep = if ep == vision_svc::infer::Ep::Dml { vision_svc::infer::Ep::Cpu } else { ep };
+        let count = if rec_ep != vision_svc::infer::Ep::Cpu || (tiny && threads < 8) { 1 } else { (threads / 2).clamp(1, 4) };
         let rec_threads = (threads / count).max(1);
         let weights = (count > 1).then(PrepackedWeights::new);
         let open_rec = |threads| -> Result<Recognition, Box<dyn Error>> {
-            let mut builder = session(threads)?;
+            let mut builder = session(threads, rec_ep)?;
             if let Some(weights) = &weights {
                 builder = builder.with_prepacked_weights(weights)?;
             }
@@ -195,7 +198,7 @@ impl RustOcr {
                 decoder: Decoder::default(),
             })
         };
-        let detector = session(threads)?.commit_from_file(det)?;
+        let detector = session(threads, ep)?.commit_from_file(det)?;
         let recognizer = open_rec(rec_threads)?;
         let mut parallel_recognition = Vec::with_capacity(count - 1);
         for _ in 1..count {

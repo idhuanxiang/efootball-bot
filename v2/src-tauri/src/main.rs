@@ -379,6 +379,8 @@ fn main() {
             #[cfg(target_os = "windows")]
             let _ = bot_host::setup_ort_dylib();
             #[cfg(target_os = "windows")]
+            host.start_inference_calibration();
+            #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main") {
                 main_window_dpi::install(&window);
                 // Gap-C1：启动时按配置的 `Appearance.World` 选材质

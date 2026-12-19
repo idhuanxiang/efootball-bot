@@ -1196,7 +1196,7 @@ impl Default for VisionRuntimeConfig {
         Self {
             models_dir: String::new(),
             ep: "auto".to_string(),
-            ocr_ep: "cpu".to_string(),
+            ocr_ep: "auto".to_string(),
             extra: Map::new(),
         }
     }
@@ -1876,11 +1876,11 @@ mod tests {
         }"#).unwrap();
         assert_eq!(cfg.vision_runtime.models_dir, "D:/custom-models");
         assert_eq!(cfg.vision_runtime.ep, "cpu");
-        assert_eq!(cfg.vision_runtime.ocr_ep, "cpu");
+        assert_eq!(cfg.vision_runtime.ocr_ep, "auto");
         let saved = cfg.to_json_pretty().unwrap();
         let obj: Value = serde_json::from_str(&saved).unwrap();
         assert_eq!(obj["VisionSidecar"], serde_json::json!({
-            "ModelsDir": "D:/custom-models", "Ep": "cpu", "OcrEp": "cpu",
+            "ModelsDir": "D:/custom-models", "Ep": "cpu", "OcrEp": "auto",
             "FutureOption": {"Value": 7}
         }));
         let reloaded = AppConfig::from_json(&saved).unwrap();

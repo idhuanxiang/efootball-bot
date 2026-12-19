@@ -37,6 +37,8 @@ pub mod net_cmds;
 /// 工作循环（见 `worker.rs`）。
 mod worker;
 #[cfg(target_os = "windows")]
+mod calibration;
+#[cfg(target_os = "windows")]
 mod worker_restart;
 #[cfg(any(windows, test))]
 mod worker_pad;
