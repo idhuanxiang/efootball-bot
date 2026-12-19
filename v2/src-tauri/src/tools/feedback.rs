@@ -508,7 +508,7 @@ impl Snapshot {
         }).collect::<Vec<_>>();
         let inference_label = match status.inference_backend_active {
             Some(backend) => {
-                let mut parts = vec![backend.to_string()];
+                let mut parts = vec![status.inference_device_summary.as_deref().unwrap_or(backend).to_string()];
                 if let Some(t) = status.inference_threads_active {
                     parts.push(format!("{t} 线程"));
                 }
@@ -562,6 +562,8 @@ impl Snapshot {
             "parking_mode":self.parking_mode,"desktop_smooth_mode":self.desktop_smooth_mode,
             "inference_backend":status.inference_backend_active,"inference_threads":status.inference_threads_active,
             "inference_fallback_cpu":status.inference_fallback_cpu,
+            "inference_devices":status.inference_device_summary,
+            "yolo_inference_ms":status.yolo_inference_ms,"ocr_inference_ms":status.ocr_inference_ms,
             "memory_mb": mem.map(|(cur, peak)| json!({"working_set": cur, "peak": peak})),
             "match_id":status.match_id,"config_pending":status.config_pending,"stop_reason":status.stop_reason,
             "events":events

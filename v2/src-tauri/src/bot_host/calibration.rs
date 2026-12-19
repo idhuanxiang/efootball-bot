@@ -1,57 +1,255 @@
-use super::{lock, resolve_models_dir, BotHost};
-use std::{path::PathBuf, sync::{OnceLock, atomic::AtomicBool}};
+//! Keep benchmark inputs independent of any manually pinned provider. Only
+//! measured winners may replace an automatic CPU default, never a manual choice.
+use super::{lock, resolve_models_dir, BotEngine, BotHost, HostState};
+use std::path::{Path, PathBuf};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock};
 use v2_core::AppConfig;
-use v2_vision::{VisionOptions, inference_selection};
+use v2_vision::{inference_selection, Ep, Vision, VisionOptions};
 
-struct Selection {
+type Winners = [Option<i32>; 2];
+
+#[derive(Clone, PartialEq)]
+struct Request {
     models: PathBuf,
     options: VisionOptions,
-    yolo: Option<i32>,
-    ocr: Option<i32>,
+    auto: [bool; 2],
 }
 
-static SELECTED: OnceLock<Selection> = OnceLock::new();
+pub(super) struct Benchmark {
+    request: Request,
+    result: OnceLock<Winners>,
+    cancel: AtomicBool,
+}
 
-pub(super) fn options(cfg: &AppConfig) -> VisionOptions {
-    VisionOptions {
-        det_limit: cfg.ocr_perf.det_limit_side_length.max(0) as u32,
-        line_reread: cfg.ocr_perf.line_reread,
-        max_lines: 12,
-        prefer_int8: cfg.ocr_perf.prefer_int8,
-        tier: cfg.ocr_tier,
-        low_cpu_impact: cfg.ocr_perf.desktop_smooth_mode,
-        ..VisionOptions::default()
+impl Benchmark {
+    fn run(&self) -> (Winners, String) {
+        if inference_selection::eligible_adapters().is_empty()
+            || !v2_vision::ep_registration_available(Ep::Dml)
+        {
+            return ([None; 2], "[视觉] 没有可用的 DirectML 设备，自动模式使用 CPU".into());
+        }
+        let frame = match inference_selection::startup_sample() {
+            Ok(frame) => frame,
+            Err(e) => return ([None; 2], format!("[视觉] 测速样本读取失败，使用 CPU：{e}")),
+        };
+        let r = &self.request;
+        let (y, o, message) = inference_selection::calibrate(
+            &r.models, &r.options, &frame, r.auto[0], r.auto[1], &self.cancel,
+        );
+        ([y, o], message)
     }
 }
 
-pub(super) fn selected(models: &std::path::Path, options: &VisionOptions) -> Option<(Option<i32>, Option<i32>)> {
-    let s = SELECTED.get()?;
-    (s.models == models && s.options == *options).then_some((s.yolo, s.ocr))
+pub(super) struct Plan {
+    request: Request,
+    manual: [(Ep, Option<i32>); 2],
+    pending: Option<Arc<Benchmark>>,
+    winners: Winners,
+}
+
+impl Plan {
+    pub fn new(cfg: &AppConfig, data_dir: &Path) -> Self {
+        let runtime = &cfg.vision_runtime;
+        let choices = [runtime.ep.as_str(), runtime.ocr_ep.as_str()];
+        let options = VisionOptions {
+            det_limit: cfg.ocr_perf.det_limit_side_length.max(0) as u32,
+            line_reread: cfg.ocr_perf.line_reread,
+            max_lines: 12,
+            prefer_int8: cfg.ocr_perf.prefer_int8,
+            tier: cfg.ocr_tier,
+            low_cpu_impact: cfg.ocr_perf.desktop_smooth_mode,
+            ..VisionOptions::default()
+        };
+        Self {
+            request: Request {
+                models: resolve_models_dir(&runtime.models_dir, data_dir),
+                options,
+                auto: choices.map(|s| !cfg.load_failed && s.eq_ignore_ascii_case("auto")),
+            },
+            manual: choices.map(inference_selection::parse),
+            pending: None,
+            winners: [None; 2],
+        }
+    }
+
+    /// Reuse one result per host and configuration. A changed tier/model, or
+    /// switching from a pinned provider to auto, needs a fresh comparison.
+    pub fn prepare(&mut self, state: &Arc<Mutex<HostState>>, allow_start: bool) {
+        if !self.request.auto.contains(&true) { return; }
+        let job = {
+            let mut st = lock(state);
+            if let Some(current) = &st.calibration {
+                if current.request == self.request {
+                    self.pending = Some(Arc::clone(current));
+                    return;
+                }
+                if !allow_start { return; }
+                current.cancel.store(true, Ordering::Release);
+            } else if !allow_start {
+                return;
+            }
+            let job = Arc::new(Benchmark {
+                request: self.request.clone(), result: OnceLock::new(), cancel: AtomicBool::new(false),
+            });
+            st.calibration = Some(Arc::clone(&job));
+            job
+        };
+        self.pending = Some(Arc::clone(&job));
+        let host = Arc::clone(state);
+        let spawn = std::thread::Builder::new().name("vision-calibration".into()).spawn(move || {
+            // Never contend for the accelerator with a superseded benchmark.
+            static SERIAL: Mutex<()> = Mutex::new(());
+            let _permit = lock(&SERIAL);
+            if job.cancel.load(Ordering::Acquire) { return; }
+            let (winners, message) = job.run();
+            let mut st = lock(&host);
+            if !job.cancel.load(Ordering::Acquire) {
+                let _ = job.result.set(winners);
+                st.push_log("info", message);
+            }
+        });
+        if let Err(e) = spawn {
+            if let Some(job) = self.pending.take() { let _ = job.result.set([None; 2]); }
+            lock(state).push_log("warn", format!("[视觉] 后台测速未启动，使用 CPU：{e}"));
+        }
+    }
+
+    /// Consume a completed benchmark once, at startup or between actions.
+    pub fn poll(&mut self) -> bool {
+        let Some(job) = &self.pending else { return false };
+        let Some(&winners) = job.result.get() else { return false };
+        self.pending = None;
+        self.winners = winners;
+        self.winners.iter().any(Option::is_some)
+    }
+
+    pub fn pending(&self) -> bool { self.pending.is_some() }
+
+    pub fn tier(&self) -> v2_core::config::OcrModelTier { self.request.options.tier }
+
+    pub fn auto_gpu(&self) -> [bool; 2] {
+        [0, 1].map(|i| self.request.auto[i] && self.winners[i].is_some())
+    }
+
+    fn providers(&self, cpu: [bool; 2]) -> (Ep, VisionOptions) {
+        let [yolo, ocr] = [0, 1].map(|i| {
+            if !self.request.auto[i] { return self.manual[i]; }
+            match self.winners[i] {
+                Some(id) if !cpu[i] => (Ep::Dml, Some(id)),
+                _ => (Ep::Cpu, None),
+            }
+        });
+        let mut opts = self.request.options.clone();
+        opts.yolo_device = yolo.1;
+        (opts.ocr_ep, opts.ocr_device) = ocr;
+        (yolo.0, opts)
+    }
+
+    pub fn load(&self, cpu: [bool; 2]) -> Result<Vision, String> {
+        let (ep, opts) = self.providers(cpu);
+        BotEngine::load_vision_with_options(&self.request.models, ep.name(), opts)
+            .map_err(|err| err.to_string())
+    }
 }
 
 impl BotHost {
     pub(crate) fn start_inference_calibration(&self) {
-        let cfg = self.load_config();
-        let y = cfg.vision_runtime.ep.eq_ignore_ascii_case("auto");
-        let o = cfg.vision_runtime.ocr_ep.eq_ignore_ascii_case("auto");
-        if cfg.load_failed || !(y || o) { return; }
-        let models = resolve_models_dir(&cfg.vision_runtime.models_dir, &self.data_dir);
-        let options = options(&cfg);
-        let state = self.state.clone();
-        let spawn = std::thread::Builder::new().name("vision-calibration".into()).spawn(move || {
-            let (yolo, ocr, message) = if inference_selection::eligible_adapters().is_empty() || !v2_vision::ep_registration_available(v2_vision::Ep::Dml) {
-                (None, None, "[视觉] 没有可用的 DirectML 设备，自动模式使用 CPU".to_owned())
-            } else {
-                match inference_selection::startup_sample() {
-                    Ok(frame) => inference_selection::calibrate(&models, &options, &frame, y, o, &AtomicBool::new(false)),
-                    Err(e) => (None, None, format!("[视觉] 测速样本读取失败，使用 CPU：{e}")),
-                }
-            };
-            let _ = SELECTED.set(Selection { models, options, yolo, ocr });
-            lock(&state).push_log("info", message);
+        Plan::new(&self.load_config(), &self.data_dir).prepare(&self.state, true);
+    }
+}
+
+
+/// Publish a coherent snapshot only after installing a session. Old inference
+/// timings do not belong to a new device, even if it uses the same provider.
+pub(super) fn publish(state: &mut HostState, vision: &Vision, adaptive_cpu: [bool; 2]) {
+    state.ocr_tier_active = Some(match vision.ocr_tier() {
+        v2_core::config::OcrModelTier::Tiny => "Tiny",
+        v2_core::config::OcrModelTier::Small => "Small",
+        _ => "未知",
+    });
+    state.inference_backend_active = Some(match (vision.yolo_ep, vision.ocr_ep) {
+        (Some(y), Some(o)) if y != o => "混合",
+        (None, Some(Ep::Dml)) => "DirectML",
+        (None, Some(Ep::Cuda)) => "CUDA",
+        _ => vision.effective_backend_label(),
+    });
+    let mut label = vision.device_summary();
+    if adaptive_cpu.contains(&true) { label.push_str("（运行中自动降级）"); }
+    state.inference_device_summary = Some(label);
+    state.inference_threads_active = Some(vision.inference_threads_active());
+    state.inference_fallback_cpu = vision.fell_back_to_cpu();
+    state.yolo_inference_ms = None;
+    state.ocr_inference_ms = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(yolo: &str, ocr: &str) -> Plan {
+        let mut cfg = AppConfig::default();
+        cfg.vision_runtime.ep = yolo.into();
+        cfg.vision_runtime.ocr_ep = ocr.into();
+        Plan::new(&cfg, Path::new("."))
+    }
+
+    fn prime(p: &Plan, result: Option<Winners>) -> Arc<Mutex<HostState>> {
+        let mut state = HostState::default();
+        let job = Arc::new(Benchmark {
+            request: p.request.clone(), result: OnceLock::new(), cancel: AtomicBool::new(false),
         });
-        if let Err(e) = spawn {
-            lock(&self.state).push_log("warn", format!("[视觉] 后台测速未启动，使用 CPU：{e}"));
+        if let Some(value) = result { job.result.set(value).unwrap(); }
+        state.calibration = Some(job);
+        Arc::new(Mutex::new(state))
+    }
+
+    #[test]
+    fn startup_selection_does_not_depend_on_other_pinned_device() {
+        for (y, o, expected) in [
+            ("auto", "auto", (Ep::Dml, Some(1), Ep::Dml, Some(2))),
+            ("dml:3", "auto", (Ep::Dml, Some(3), Ep::Dml, Some(2))),
+            ("auto", "dml:4", (Ep::Dml, Some(1), Ep::Dml, Some(4))),
+            ("auto", "dml", (Ep::Dml, Some(1), Ep::Dml, None)),
+            ("cpu", "auto", (Ep::Cpu, None, Ep::Dml, Some(2))),
+            ("auto", "cpu", (Ep::Dml, Some(1), Ep::Cpu, None)),
+        ] {
+            let mut p = plan(y, o);
+            let winners = [0, 1].map(|i| p.request.auto[i].then_some(1 + i as i32));
+            p.prepare(&prime(&p, Some(winners)), false);
+            assert!(p.poll(), "{y} {o}");
+            let (ep, opts) = p.providers([false; 2]);
+            assert_eq!((ep, opts.yolo_device, opts.ocr_ep, opts.ocr_device), expected);
+            let (ep, opts) = p.providers([true; 2]);
+            assert_eq!((ep, opts.yolo_device), inference_selection::parse(y));
+            assert_eq!((opts.ocr_ep, opts.ocr_device), inference_selection::parse(o));
         }
+    }
+
+    #[test]
+    fn late_result_is_consumed_once_and_changed_options_do_not_reuse_it() {
+        let mut p = plan("auto", "auto");
+        let state = prime(&p, None);
+        p.prepare(&state, false);
+        assert!(!p.poll());
+        assert!(p.pending());
+        assert_eq!(p.providers([false; 2]).0, Ep::Cpu);
+        lock(&state).calibration.as_ref().unwrap().result.set([Some(1), None]).unwrap();
+        assert!(p.poll());
+        assert_eq!(p.auto_gpu(), [true, false]);
+        assert!(!p.poll());
+        let mut other = plan("auto", "auto");
+        other.request.options.tier = v2_core::config::OcrModelTier::Small;
+        other.prepare(&state, false);
+        assert!(!other.pending());
+        assert!(!other.poll());
+        assert_eq!(other.providers([false; 2]).0, Ep::Cpu);
+        let mut changed = plan("auto", "auto");
+        changed.request.models.push("different");
+        changed.prepare(&state, false);
+        assert!(!changed.pending());
+        let mut manual = plan("dml:2", "cpu");
+        manual.prepare(&state, true);
+        assert!(!manual.pending());
+        assert_eq!(manual.providers([true; 2]).1.yolo_device, Some(2));
     }
 }

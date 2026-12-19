@@ -1328,6 +1328,9 @@ fn capture_storage_returns_on_inference_failure_and_after_capture_stop() {
         } else {
             assert!(matches!(res, Err(EngineError::Inference(_))));
         }
+        let samples = engine.take_inference_samples();
+        assert_eq!(samples[1].map(|s| s.failed), (!stop_on_capture).then_some(true));
+        assert_eq!(engine.take_inference_samples(), [None, None]);
         assert_eq!(capture.released, vec![pixels]);
     }
 }

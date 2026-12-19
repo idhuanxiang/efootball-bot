@@ -271,7 +271,9 @@ impl BotEngine {
                 && !popup_or_transition && cue.is_none() && self.ocr_stale_failures == 0
                 && supports_incremental_ocr(self.last_page);
             let result = vision.recognize_frame(&frame.as_bgra(), incremental);
-            self.last_ocr_cost = Some(started.elapsed());
+            let elapsed = started.elapsed();
+            self.pending_samples[1] = Some(InferenceSample { elapsed, failed: result.is_err() });
+            self.last_ocr_cost = Some(elapsed);
             if self.perf_trace_sink.is_some() && result.is_ok() && self.last_ocr_cost.is_some_and(|d| d >= Duration::from_secs(1)) {
                 if let Some(t) = vision.ocr_timings() {
                     self.emit_perf_trace(&format!("[OCR 慢帧] 预处理 {}ms 检测 {}ms 检测框 {}ms 识别 {}ms 复核 {}ms 复用 {}/{}",

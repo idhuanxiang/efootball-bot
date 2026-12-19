@@ -60,6 +60,8 @@ pub(super) fn latest_recent_issue(logs: &VecDeque<LogEntry>) -> Option<LogEntry>
 /// 后台线程之外的宿主状态（`state` 锁内）。
 /// `pub(crate)`：`LanControl` 的 `state` 字段需要它（LAN 线程共用同一套自由函数）。
 pub(crate) struct HostState {
+    #[cfg(windows)]
+    pub(super) calibration: Option<Arc<calibration::Benchmark>>,
     pub(super) resume_checkpoint: Option<checkpoint::Checkpoint>,
     pub(super) resume_account: Option<u32>,
     pub(super) worker: Option<JoinHandle<()>>,
@@ -206,6 +208,8 @@ pub(super) enum WorkerActivity {
 impl Default for HostState {
     fn default() -> Self {
         Self {
+            #[cfg(windows)]
+            calibration: None,
             resume_checkpoint: None,
             resume_account: None,
             worker: None,

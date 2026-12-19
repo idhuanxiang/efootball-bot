@@ -78,6 +78,9 @@ impl BotEngine {
         frame_key: u64,
         result: Result<Vec<Detect>, Box<dyn std::error::Error>>,
     ) -> Result<DetectionRead, EngineError> {
+        self.pending_samples[0] = self.last_yolo_cost.map(|elapsed| InferenceSample {
+            elapsed, failed: result.is_err(),
+        });
         let mut detects = match result {
             Ok(detects) => {
                 self.consecutive_yolo_timeouts = 0;
@@ -149,8 +152,13 @@ fn four_consecutive_yolo_timeouts_escalate_and_success_resets_budget() {
     assert!(engine.evidence_is_stale(101, false));
 
     // 4th consecutive timeout escalates to EngineError::Inference.
+    engine.last_yolo_cost = Some(Duration::from_secs(2));
     let err = engine.handle_detection_result(100, timeout());
     assert!(matches!(err, Err(EngineError::Inference(_))));
+    assert_eq!(engine.take_inference_samples(), [
+        Some(InferenceSample { elapsed: Duration::from_secs(2), failed: true }), None,
+    ]);
+    assert_eq!(engine.take_inference_samples(), [None, None]);
 
     // A successful detection resets the soft timeout counter.
     let ok = engine.handle_detection_result(100, Ok(Vec::new())).unwrap();

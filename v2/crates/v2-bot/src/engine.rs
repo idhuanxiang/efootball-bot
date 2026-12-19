@@ -109,6 +109,14 @@ impl Drop for ClearPhase {
     fn drop(&mut self) { self.0.mark(EnginePhase::Idle); }
 }
 
+/// One actual full-frame call, including failures that return before a decision.
+/// Cached frames and CPU-only line reviews do not count as new GPU samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InferenceSample {
+    pub elapsed: Duration,
+    pub failed: bool,
+}
+
 /// 引擎错误：调用方按种类处理，绝不 panic。
 #[derive(Debug)]
 pub enum EngineError {
@@ -776,7 +784,7 @@ pub struct BotEngine {
     menu_repairs: Vec<(&'static str, &'static str)>,
     runtime_stale_since: Option<Instant>,
     runtime_stale_reported: bool,
-    pending_costs: [Option<Duration>; 2],
+    pending_samples: [Option<InferenceSample>; 2],
     last_ocr_cost: Option<Duration>,
     last_full_ocr_cost: Option<Duration>,
     last_roi_ocr_cost: Option<Duration>,
@@ -924,7 +932,7 @@ impl BotEngine {
             menu_repairs: Vec::new(),
             runtime_stale_since: None,
             runtime_stale_reported: false,
-            pending_costs: [None; 2],
+            pending_samples: [None; 2],
             last_ocr_cost: None,
             last_full_ocr_cost: None,
             last_roi_ocr_cost: None,
@@ -1628,6 +1636,7 @@ impl BotEngine {
         pad: &mut dyn PadSink,
         sample: Option<impl FnOnce(TrainingFrame)>,
     ) -> Result<BotAction, EngineError> {
+        self.pending_samples = [None; 2];
         if self.step_interrupted() {
             pad.publish(&PadState::neutral());
             pad.heartbeat(now_ms());
@@ -1935,7 +1944,6 @@ impl BotEngine {
             Some(Self::enrich_fragment_ocr(base, frame, words))
         };
         self.last_decision_reason = None;
-        self.pending_costs = [self.last_yolo_cost, self.last_ocr_cost];
         let action = self.reviewed_decision(&frame_page, fresh_ocr, &mut reread);
         let requested_input = !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap);
         if let Some(cost) = fragment_cost { self.add_roi_ocr_cost(cost); }
@@ -2169,7 +2177,12 @@ impl BotEngine {
         self.capture_rebound();
     }
 
+    /// YOLO, then OCR. Each sample belongs to this step and is consumed once.
+    pub fn take_inference_samples(&mut self) -> [Option<InferenceSample>; 2] {
+        std::mem::take(&mut self.pending_samples)
+    }
+
     pub fn take_inference_costs(&mut self) -> [Option<Duration>; 2] {
-        std::mem::take(&mut self.pending_costs)
+        self.take_inference_samples().map(|sample| sample.map(|s| s.elapsed))
     }
 }

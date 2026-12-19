@@ -385,10 +385,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     // 视觉选项一并从 `AppConfig.ocr_perf` 取（C12 接线）；手柄后端与接管开关
     // 也在这里一次读出（W3-B(b)(c)(d)）。
     let (
-        models_dir,
-        mut ep,
-        ocr_choice,
-        mut vision_options,
+        mut plan,
         _cfg_wgc,
         pad_backend,
         hide_physical,
@@ -406,19 +403,15 @@ fn worker_loop_windows(deps: LoopDeps) {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
         }
-        let models = resolve_models_dir(&cfg.vision_runtime.models_dir, &data_dir);
-        let options = super::calibration::options(cfg);
         let wgc = cfg.capture_mode == v2_core::config::CaptureMode::Wgc;
         (
-            models,
-            cfg.vision_runtime.ep.clone(),
-            cfg.vision_runtime.ocr_ep.clone(),
-            options,
+            super::calibration::Plan::new(cfg, &data_dir),
             wgc,
             cfg.pad.backend,
             cfg.hid_hide.hide_physical_gamepad,
         )
     };
+    plan.prepare(&state, collection.is_none());
     let hwnd = if let Some(hwnd) = crate::tools::find_game_window() {
         hwnd.0 as isize
     } else {
@@ -515,36 +508,18 @@ fn worker_loop_windows(deps: LoopDeps) {
             capturer.backend_name()
         ),
     );
-    let yolo_auto = ep.eq_ignore_ascii_case("auto");
-    let ocr_auto = ocr_choice.eq_ignore_ascii_case("auto");
-    let (yolo_provider, yolo_device) = v2_vision::inference_selection::parse(&ep);
-    let (ocr_provider, ocr_device) = v2_vision::inference_selection::parse(&ocr_choice);
-    ep = yolo_provider.name().to_owned();
-    vision_options.yolo_device = yolo_device;
-    vision_options.ocr_ep = ocr_provider;
-    vision_options.ocr_device = ocr_device;
-    if yolo_auto || ocr_auto {
-        if let Some((yolo, ocr)) = super::calibration::selected(&models_dir, &vision_options) {
-            if yolo_auto && yolo.is_some() { ep = "dml".into(); vision_options.yolo_device = yolo; }
-            if ocr_auto && ocr.is_some() { vision_options.ocr_ep = v2_vision::Ep::Dml; vision_options.ocr_device = ocr; }
-        } else {
-            lock(&state).push_log("info", "[视觉] 启动测速尚未完成或模型配置已变，本次自动模式使用 CPU。");
-        }
-    }
     if stop.load(Ordering::Acquire) {
         finish_worker(&state, &stop, StopReason::UserStop);
         return;
     }
-    let requested_tier = vision_options.tier;
-    let mut vision: Vision = match BotEngine::load_vision_with_options(
-        &models_dir,
-        &ep,
-        vision_options.clone(),
-    ) {
+    plan.poll();
+    if plan.pending() && collection.is_none() {
+        lock(&state).push_log("info", "[视觉] 正在测速，自动模式先使用 CPU，待操作间隙应用结果。");
+    }
+    let requested_tier = plan.tier();
+    let mut vision: Vision = match plan.load([false; 2]) {
         Ok(v) => v,
-        Err(err) => {
-            return worker_loop_degraded(deps_for_degraded(), err.to_string());
-        }
+        Err(err) => return worker_loop_degraded(deps_for_degraded(), err),
     };
     if collection.is_some() && vision.yolo.is_none() {
         return worker_loop_degraded(deps_for_degraded(), "全流程采集缺少 YOLO，无法产出同帧标注。".into());
@@ -882,15 +857,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         let mut st = lock(&state);
         st.worker_activity = WorkerActivity::Running;
         st.capture_active = Some(tick_state.capturer.backend_name());
-        st.ocr_tier_active = Some(match vision.ocr_tier() {
-            v2_core::config::OcrModelTier::Tiny => "Tiny",
-            v2_core::config::OcrModelTier::Small => "Small",
-            _ => "未知",
-        });
-        st.inference_backend_active = Some(vision.effective_backend_label());
-        st.inference_device_summary = Some(vision.device_summary());
-        st.inference_threads_active = Some(vision.inference_threads_active());
-        st.inference_fallback_cpu = vision.fell_back_to_cpu();
+        super::calibration::publish(&mut st, &vision, [false; 2]);
     }
     let (engine_stopped, reason) = worker_loop_windows_tick(
         &engine,
@@ -899,14 +866,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         &mut tick_state,
         &mut vision,
         &mut pad,
-        [yolo_auto && ep == "dml", ocr_auto && vision_options.ocr_ep == v2_vision::Ep::Dml],
-        |cpu| {
-            let mut opts = vision_options.clone();
-            if cpu[0] { opts.yolo_device = None; }
-            if cpu[1] { opts.ocr_ep = v2_vision::Ep::Cpu; opts.ocr_device = None; }
-            BotEngine::load_vision_with_options(&models_dir, if cpu[0] { "cpu" } else { &ep }, opts)
-                .map_err(|err| err.to_string())
-        },
+        plan,
     );
     let stats_saved = cleanup_before_terminal_io(
         || {
@@ -1082,8 +1042,7 @@ fn worker_loop_windows_tick(
     // `WorkerPad::proxy_seen`（`PadSink` trait 里没有这个方法，pad.rs 不在本组可改范围）。
     // 传给引擎 `run_step` 时仍按 `&mut dyn PadSink` 走（自动强转）。
     pad: &mut WorkerPad,
-    auto_gpu: [bool; 2],
-    reload_vision: impl Fn([bool; 2]) -> Result<v2_vision::Vision, String>,
+    mut plan: super::calibration::Plan,
 ) -> (bool, StopReason) {
     let mut adaptive = super::adaptive::Adaptive::default();
     let mut engine_stopped = false;
@@ -1381,10 +1340,19 @@ fn worker_loop_windows_tick(
                 } else {
                     e.run_step_with_sample(&mut tick.capturer, vision, pad, collect)
                 };
-                let costs = e.take_inference_costs();
-                if tick.collection.is_none() && step.is_ok() && !e.is_stopped() {
-                    let idle = matches!(&step, Ok(v2_bot::BotAction::Wait(_)));
-                    change = adaptive.observe(Instant::now(), costs, auto_gpu, idle);
+                let samples = e.take_inference_samples();
+                if tick.collection.is_none() && !e.is_stopped() && !e.is_paused() {
+                    let idle = step.as_ref().is_ok_and(|action| matches!(action.inner(), v2_bot::BotAction::Wait(_) | v2_bot::BotAction::Nothing));
+                    let failed = matches!(&step, Err(v2_bot::engine::EngineError::Inference(_)));
+                    if idle && plan.poll() {
+                        change = Some(([false; 2], "启动测速已完成".to_owned()));
+                    } else {
+                        let actual = [vision.yolo_ep, vision.ocr_ep];
+                        let auto = plan.auto_gpu();
+                        let enabled = [0, 1].map(|i| auto[i] &&
+                            (adaptive.cpu[i] || actual[i] == Some(v2_vision::Ep::Dml)));
+                        change = adaptive.observe(Instant::now(), samples, enabled, idle || failed);
+                    }
                 }
                 let (action_desc, error_desc) = match step {
                     Ok(action) => (Some(format!("{action:?}")), None),
@@ -1570,32 +1538,53 @@ fn worker_loop_windows_tick(
                         lock(state).push_log("warn", "[识别恢复] 连续推理失败，已释放输入并尝试重载模型");
                         adaptive.cpu
                     };
-                    let next = reload_vision(target);
+                    let next = plan.load(target);
                     if stop.load(Ordering::Acquire)
                         || tick.collection.as_ref().is_some_and(|run| run.is_cancelled()) {
                         break StopReason::UserStop;
                     }
-                    if !next.as_ref().is_ok_and(|v| v.has_ocr() && (vision.yolo.is_none() || v.yolo.is_some())) {
-                        if change.is_some() { adaptive.disabled = true; }
-                        if reload_requested { if let Some(e) = lock(engine).as_mut() { e.vision_reload_failed(); } }
-                    }
+                    let next = next.and_then(|candidate| {
+                        if !candidate.has_ocr() || (vision.yolo.is_some() && candidate.yolo.is_none()) {
+                            return Err("重载后缺少必要模型".to_owned());
+                        }
+                        if change.is_some() {
+                            let before = [vision.yolo_ep, vision.ocr_ep];
+                            let after = [candidate.yolo_ep, candidate.ocr_ep];
+                            for i in 0..2 {
+                                let expected = if plan.auto_gpu()[i] && !target[i] {
+                                    Some(v2_vision::Ep::Dml)
+                                } else if target[i] {
+                                    Some(v2_vision::Ep::Cpu)
+                                } else {
+                                    before[i]
+                                };
+                                if after[i] != expected && after[i] != before[i]
+                                    || (target[i] != adaptive.cpu[i] && after[i] != expected)
+                                {
+                                    return Err(format!("目标设备未生效，{}", candidate.ep_diagnostic()));
+                                }
+                            }
+                        }
+                        Ok(candidate)
+                    });
+                    adaptive.finish(Instant::now(), target, next.is_ok());
                     match next {
-                        Ok(mut replacement) if replacement.has_ocr()
-                            && (vision.yolo.is_none() || replacement.yolo.is_some()) => {
+                        Ok(mut replacement) => {
                             replacement.set_stop_flag(Arc::clone(stop));
-                            adaptive.cpu = target;
                             *vision = replacement;
                             if let Some(e) = lock(engine).as_mut() { e.vision_reloaded(vision.ep_diagnostic()); }
                             {
                                 let mut st = lock(state);
-                                st.inference_backend_active = Some(vision.effective_backend_label());
-                                st.inference_device_summary = Some(vision.device_summary());
-                                st.inference_fallback_cpu = vision.fell_back_to_cpu() || target.contains(&true);
+                                super::calibration::publish(&mut st, vision, adaptive.cpu);
                                 st.push_log("info", format!("[识别恢复] 模型已重载，等待新画面验证。{}", vision.ep_diagnostic()));
                             }
                         }
-                        Ok(_) => lock(state).push_log("warn", "重载后缺少必要模型，保留原会话并继续有限重试"),
-                        Err(err) => lock(state).push_log("warn", format!("视觉模型重载失败，保留原会话：{err}")),
+                        Err(err) => {
+                            if reload_requested {
+                                if let Some(e) = lock(engine).as_mut() { e.vision_reload_failed(); }
+                            }
+                            lock(state).push_log("warn", format!("视觉模型重载失败，保留原会话：{err}"));
+                        }
                     }
                 }
                 // G32：虚拟手柄提交失败计数与重建（3 次失败重建，
