@@ -296,7 +296,7 @@ impl BotEngine {
                     let words = Self::filter_titlebar_words(Self::correct_words(words));
                     let mut words = Self::filter_perf_osd(words);
                     super::menu_labels::repair_menu_labels(&mut words, &mut self.menu_repairs);
-                    if !steady_match && !popup_or_transition {
+                    if !steady_match && (!popup_or_transition || self.stale_watch.overdue(3000)) {
                         if let Some(cost) = super::menu_labels::review_weak_label(
                             frame, &mut words, vision, &mut self.menu_repairs,
                         ) {

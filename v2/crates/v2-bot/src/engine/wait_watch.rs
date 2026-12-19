@@ -206,3 +206,39 @@ mod tests {
         }
     }
 }
+
+#[derive(Default)]
+pub(super) struct StaleWatch {
+    start: Option<Instant>,
+    stage: usize,
+}
+
+impl StaleWatch {
+    pub(super) fn overdue(&self, ms: u64) -> bool {
+        self.start.is_some_and(|t| t.elapsed() >= Duration::from_millis(ms))
+    }
+
+    pub(super) fn update(&mut self, stale: bool, now: Instant) -> usize {
+        if !stale {
+            *self = Self::default();
+            return 0;
+        }
+        let age = now.saturating_duration_since(*self.start.get_or_insert(now));
+        let stage = [500, 1000, 3000, 5000, 10000, 20000]
+            .iter().take_while(|&&ms| age >= Duration::from_millis(ms)).count();
+        if stage <= self.stage { return 0; }
+        self.stage = stage;
+        stage
+    }
+}
+
+#[test]
+fn stale_windows_are_bounded_and_reset_on_live_or_intentionally_skipped_frames() {
+    let mut watch = StaleWatch::default();
+    let now = Instant::now();
+    for (ms, expected) in [(0,0),(499,0),(500,1),(900,0),(1000,2),(3000,3),(5000,4),(10000,5),(11000,0),(20000,6)] {
+        assert_eq!(watch.update(true, now + Duration::from_millis(ms)), expected);
+    }
+    assert_eq!(watch.update(false, now + Duration::from_secs(21)), 0);
+    assert_eq!(watch.update(true, now + Duration::from_secs(22)), 0);
+}

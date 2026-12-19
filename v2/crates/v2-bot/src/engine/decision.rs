@@ -50,7 +50,13 @@ impl BotEngine {
             self.confirm_watch = None;
             return None;
         }
-        Some(BotAction::Wait(policy.recheck_ms().min(remaining.as_millis() as u64 + 1)))
+        // Reobserve a changing destination sooner, preserving the original input deadline.
+        let interval = if obs.evidence_stale && !obs.mostly_black && !self.cfg.timing.compat_mode {
+            policy.recheck_ms().min(CUTSCENE_RECHECK_MS)
+        } else {
+            policy.recheck_ms()
+        };
+        Some(BotAction::Wait(interval.min(remaining.as_millis() as u64 + 1)))
     }
 
     pub(super) fn confirmed_match_destination(page: PageKind, obs: &Observation, fresh_ocr: bool) -> bool {

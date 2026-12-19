@@ -899,8 +899,14 @@ fn worker_loop_windows(deps: LoopDeps) {
         &mut tick_state,
         &mut vision,
         &mut pad,
-        || BotEngine::load_vision_with_options(&models_dir, &ep, vision_options.clone())
-            .map_err(|err| err.to_string()),
+        [yolo_auto && ep == "dml", ocr_auto && vision_options.ocr_ep == v2_vision::Ep::Dml],
+        |cpu| {
+            let mut opts = vision_options.clone();
+            if cpu[0] { opts.yolo_device = None; }
+            if cpu[1] { opts.ocr_ep = v2_vision::Ep::Cpu; opts.ocr_device = None; }
+            BotEngine::load_vision_with_options(&models_dir, if cpu[0] { "cpu" } else { &ep }, opts)
+                .map_err(|err| err.to_string())
+        },
     );
     let stats_saved = cleanup_before_terminal_io(
         || {
@@ -1076,8 +1082,10 @@ fn worker_loop_windows_tick(
     // `WorkerPad::proxy_seen`（`PadSink` trait 里没有这个方法，pad.rs 不在本组可改范围）。
     // 传给引擎 `run_step` 时仍按 `&mut dyn PadSink` 走（自动强转）。
     pad: &mut WorkerPad,
-    reload_vision: impl Fn() -> Result<v2_vision::Vision, String>,
+    auto_gpu: [bool; 2],
+    reload_vision: impl Fn([bool; 2]) -> Result<v2_vision::Vision, String>,
 ) -> (bool, StopReason) {
+    let mut adaptive = super::adaptive::Adaptive::default();
     let mut engine_stopped = false;
     let mut recorder = checkpoint::Recorder::new(tick.collection.is_none() && lock(state).rotation_owner.is_none());
     let mut last_step_errored = false;
@@ -1330,6 +1338,7 @@ fn worker_loop_windows_tick(
         let mut steam_blocked = false;
         let mut checkpoint_update = None;
         let mut capture_pending = false;
+        let mut change = None;
         let mut reload_requested = false;
         let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut sample = None;
@@ -1372,6 +1381,11 @@ fn worker_loop_windows_tick(
                 } else {
                     e.run_step_with_sample(&mut tick.capturer, vision, pad, collect)
                 };
+                let costs = e.take_inference_costs();
+                if tick.collection.is_none() && step.is_ok() && !e.is_stopped() {
+                    let idle = matches!(&step, Ok(v2_bot::BotAction::Wait(_)));
+                    change = adaptive.observe(Instant::now(), costs, auto_gpu, idle);
+                }
                 let (action_desc, error_desc) = match step {
                     Ok(action) => (Some(format!("{action:?}")), None),
                     Err(err) => (None, Some(err.to_string())),
@@ -1546,29 +1560,37 @@ fn worker_loop_windows_tick(
                     engine_stopped = true;
                     break StopReason::EngineStop;
                 }
-                if reload_requested && !stop.load(Ordering::Acquire) {
+                if (reload_requested || change.is_some()) && !stop.load(Ordering::Acquire) {
                     // No held input or engine/state lock while ORT constructs new sessions.
                     pad.publish(&v2_input::PadState::neutral());
-                    lock(state).push_log("warn", "[识别恢复] 连续推理失败，已释放输入并尝试重载模型");
-                    let next = reload_vision();
+                    let target = if let Some((target, reason)) = &change {
+                        lock(state).push_log("info", format!("[自动调度] 尝试切换{reason}"));
+                        *target
+                    } else {
+                        lock(state).push_log("warn", "[识别恢复] 连续推理失败，已释放输入并尝试重载模型");
+                        adaptive.cpu
+                    };
+                    let next = reload_vision(target);
                     if stop.load(Ordering::Acquire)
                         || tick.collection.as_ref().is_some_and(|run| run.is_cancelled()) {
                         break StopReason::UserStop;
                     }
                     if !next.as_ref().is_ok_and(|v| v.has_ocr() && (vision.yolo.is_none() || v.yolo.is_some())) {
-                        if let Some(e) = lock(engine).as_mut() { e.vision_reload_failed(); }
+                        if change.is_some() { adaptive.disabled = true; }
+                        if reload_requested { if let Some(e) = lock(engine).as_mut() { e.vision_reload_failed(); } }
                     }
                     match next {
                         Ok(mut replacement) if replacement.has_ocr()
                             && (vision.yolo.is_none() || replacement.yolo.is_some()) => {
                             replacement.set_stop_flag(Arc::clone(stop));
+                            adaptive.cpu = target;
                             *vision = replacement;
-                            if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
+                            if let Some(e) = lock(engine).as_mut() { e.vision_reloaded(vision.ep_diagnostic()); }
                             {
                                 let mut st = lock(state);
                                 st.inference_backend_active = Some(vision.effective_backend_label());
                                 st.inference_device_summary = Some(vision.device_summary());
-                                st.inference_fallback_cpu = vision.fell_back_to_cpu();
+                                st.inference_fallback_cpu = vision.fell_back_to_cpu() || target.contains(&true);
                                 st.push_log("info", format!("[识别恢复] 模型已重载，等待新画面验证。{}", vision.ep_diagnostic()));
                             }
                         }

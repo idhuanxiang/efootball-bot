@@ -729,6 +729,7 @@ pub struct BotEngine {
     /// 上次满级提示计数的时刻（60s 节流用）。
     last_maxed_at: Option<Instant>,
     progress: progress::Progress,
+    stale_watch: wait_watch::StaleWatch,
     wait_watch: wait_watch::WaitWatch,
     loop_watch: loop_watch::LoopWatch,
     field_review: field_review::FieldReview,
@@ -775,6 +776,7 @@ pub struct BotEngine {
     menu_repairs: Vec<(&'static str, &'static str)>,
     runtime_stale_since: Option<Instant>,
     runtime_stale_reported: bool,
+    pending_costs: [Option<Duration>; 2],
     last_ocr_cost: Option<Duration>,
     last_full_ocr_cost: Option<Duration>,
     last_roi_ocr_cost: Option<Duration>,
@@ -892,6 +894,7 @@ impl BotEngine {
             maxed_count: 0,
             last_maxed_at: None,
             progress: progress::Progress::default(),
+            stale_watch: Default::default(),
             wait_watch: Default::default(),
             loop_watch: Default::default(),
             field_review: field_review::FieldReview::default(),
@@ -921,6 +924,7 @@ impl BotEngine {
             menu_repairs: Vec::new(),
             runtime_stale_since: None,
             runtime_stale_reported: false,
+            pending_costs: [None; 2],
             last_ocr_cost: None,
             last_full_ocr_cost: None,
             last_roi_ocr_cost: None,
@@ -1090,6 +1094,7 @@ impl BotEngine {
         self.page_transition.difficulty_review = None;
         self.field_review = field_review::FieldReview::default();
         self.progress = progress::Progress::default();
+        self.stale_watch = Default::default();
         self.wait_watch = Default::default();
         self.loop_watch = Default::default();
     }
@@ -1182,6 +1187,7 @@ impl BotEngine {
         self.idle_tap_next_interval_ms = 0;
         self.title_grace.reset();
         self.progress = progress::Progress::default();
+        self.stale_watch = Default::default();
         self.wait_watch = Default::default();
         self.loop_watch = Default::default();
         self.steady_in_match_streak = 0;
@@ -1722,7 +1728,7 @@ impl BotEngine {
             && !mostly_black;
         let foreground_notice_force_ocr = self.foreground_notice_ocr_due(mostly_black, Instant::now());
         let recovery_review = !self.paused && !self.collection_guard && !mostly_black
-            && (std::mem::take(&mut self.wait_watch.force_read) || self.progress.needs_confirmation() || self.progress.review_due(Instant::now()));
+            && (self.stale_watch.overdue(500) || std::mem::take(&mut self.wait_watch.force_read) || self.progress.needs_confirmation() || self.progress.review_due(Instant::now()));
         let focus_review = (self.page_transition.focus_review.is_some()
             || self.page_transition.difficulty_review.is_some()) && !mostly_black;
         let force_ocr = (!self.paused && !mostly_black && self.dialog_review.needs_read())
@@ -1771,6 +1777,34 @@ impl BotEngine {
                     ));
                 }
             }
+        }
+        let stale = obs.evidence_stale && !mostly_black && !self.steady_observation_skipped
+            && !self.paused && !self.collection_guard && !self.cfg.dry_run;
+        let stage = self.stale_watch.update(stale, Instant::now());
+        if stage > 0 {
+            let reason = match stage {
+                1 => "强制重读当前帧",
+                2 => {
+                    self.static_ocr_pixels = None;
+                    self.last_ocr_frame = None;
+                    self.last_ocr_at = None;
+                    "清除菜单缓存"
+                }
+                3 => "复核当前画面弱标签",
+                4 => "等待新证据后再推进",
+                5 => {
+                    self.progress.reopen_pending = true;
+                    "请求重建捕获"
+                }
+                _ => {
+                    self.failure_dump_requested = true;
+                    self.stopped = true;
+                    self.task_completed = false;
+                    self.stop_note = Some("画面连续 20 秒与识别结果不一致，已停止并请求保存诊断".into());
+                    "恢复超时"
+                }
+            };
+            self.diag_logs.push(format!("[识别过期] {reason}"));
         }
         self.observed_live_frame(fresh_ocr, mostly_black);
         let frame_page = FramePage::for_scenario(&obs, self.active_scenario_id());
@@ -1901,6 +1935,7 @@ impl BotEngine {
             Some(Self::enrich_fragment_ocr(base, frame, words))
         };
         self.last_decision_reason = None;
+        self.pending_costs = [self.last_yolo_cost, self.last_ocr_cost];
         let action = self.reviewed_decision(&frame_page, fresh_ocr, &mut reread);
         let requested_input = !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap);
         if let Some(cost) = fragment_cost { self.add_roi_ocr_cost(cost); }
@@ -2127,3 +2162,14 @@ mod slow_frame_tests {
 
 #[cfg(test)]
 mod tests;
+
+impl BotEngine {
+    pub fn vision_reloaded(&mut self, info: String) {
+        if let Some(perf) = &self.session_performance { perf.update_provider(info); }
+        self.capture_rebound();
+    }
+
+    pub fn take_inference_costs(&mut self) -> [Option<Duration>; 2] {
+        std::mem::take(&mut self.pending_costs)
+    }
+}

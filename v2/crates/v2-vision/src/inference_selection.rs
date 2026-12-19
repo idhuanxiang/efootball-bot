@@ -1,5 +1,5 @@
-//! Compare both engines on one in-memory frame before enabling automatic input.
-use super::{Bgra, Ep, Frame, Vision, VisionOptions};
+//! Compare both engines across two in-memory scenes before enabling automatic input.
+use super::{ Ep, Frame, Vision, VisionOptions};
 use std::{path::Path, sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
 
 pub fn parse(s: &str) -> (Ep, Option<i32>) {
@@ -20,7 +20,11 @@ pub fn eligible_adapters() -> Vec<super::DmlAdapter> {
 /// No screen capture or input required during application startup.
 pub fn startup_sample() -> std::io::Result<Frame> {
     let bytes = include_bytes!("../../../../tests/EfootballBot.Tests/TestData/weekly/weekly_event_home.png");
-    let (bgra, w, h) = vision_svc::imgio::decode_png_bgra(&bytes[..])?;
+    decode_sample(bytes)
+}
+
+fn decode_sample(bytes: &[u8]) -> std::io::Result<Frame> {
+    let (bgra, w, h) = vision_svc::imgio::decode_png_bgra(bytes)?;
     Ok(Frame { bgra, w, h, stride: w * 4, dbg: "startup-calibration".into() })
 }
 
@@ -44,7 +48,10 @@ pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o:
     if !(y || o) || stop.load(Ordering::Relaxed) || eligible_adapters().is_empty() {
         return (None, None, "[视觉] 未启用测速或没有可用显卡".into());
     }
-    let sample: Bgra<'_> = frame.as_bgra();
+    let Ok(list) = decode_sample(include_bytes!("../../../../tests/EfootballBot.Tests/TestData/weekly/weekly_events_list.png")) else {
+        return (None, None, "[视觉] 活动列表测速样本无法解码".into());
+    };
+    let samples = [frame.as_bgra(), list.as_bgra()];
     let until = Instant::now() + Duration::from_secs(20);
     let mut options = options.clone();
     options.yolo_device = None;
@@ -53,22 +60,22 @@ pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o:
     let Ok(mut cpu) = Vision::from_models_dir(dir, Ep::Cpu, options.clone()) else {
         return (None, None, "[DirectML] CPU benchmark baseline unavailable".into());
     };
-    let yolo = |v: &mut Vision| {
-        let mut classes: Vec<_> = v.detect(&sample, 0.25, 0.45).ok()?.iter().map(|d| (d.c, (d.x * 32.).round() as i32, (d.y * 32.).round() as i32, (d.w * 32.).round() as i32, (d.h * 32.).round() as i32)).collect();
+    let yolo = |v: &mut Vision| samples.iter().map(|sample| {
+        let mut classes: Vec<_> = v.detect(sample, 0.25, 0.45).ok()?.iter().map(|d| (d.c, (d.x * 32.).round() as i32, (d.y * 32.).round() as i32, (d.w * 32.).round() as i32, (d.h * 32.).round() as i32)).collect();
         classes.sort_unstable(); (!classes.is_empty()).then_some(classes)
-    };
-    let ocr = |v: &mut Vision| {
-        let mut words: Vec<_> = v.recognize_frame(&sample, false).ok()?.into_iter().map(|w| w.text).collect();
+    }).collect::<Option<Vec<_>>>();
+    let ocr = |v: &mut Vision| samples.iter().map(|sample| {
+        let mut words: Vec<_> = v.recognize_frame(sample, false).ok()?.into_iter().map(|w| w.text).collect();
         words.sort(); (!words.is_empty()).then_some(words)
-    };
+    }).collect::<Option<Vec<_>>>();
     let y_base = y.then(|| measure(stop, until, || yolo(&mut cpu))).flatten();
     let o_base = o.then(|| measure(stop, until, || ocr(&mut cpu))).flatten();
     drop(cpu);
     let mut y_best = y_base.as_ref().map(|x| x.1 * 0.9).unwrap_or(0.);
     let mut o_best = o_base.as_ref().map(|x| x.1 * 0.9).unwrap_or(0.);
     let (mut yp, mut op) = (None, None);
-    let display = |ms: Option<f64>| ms.map_or_else(|| "未测".to_owned(), |v| format!("{v:.1}"));
-    let mut summary = format!("[视觉] 启动测速中位耗时(ms) CPU YOLO={} OCR={};",
+    let display = |ms: Option<f64>| ms.map_or_else(|| "未测".to_owned(), |v| format!("{:.1}", v / samples.len() as f64));
+    let mut summary = format!("[视觉] 双场景测速每帧中位耗时(ms) CPU YOLO={} OCR={};",
         display(y_base.as_ref().map(|x| x.1)), display(o_base.as_ref().map(|x| x.1)));
     for a in eligible_adapters() {
         if (y_base.is_none() && o_base.is_none()) || stop.load(Ordering::Relaxed) || Instant::now() >= until { break; }
@@ -81,7 +88,7 @@ pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o:
         if let Some((expected, _)) = &y_base {
             if gpu.yolo_ep == Some(Ep::Dml) {
                 if let Some((got, ms)) = measure(stop, until, || yolo(&mut gpu)) {
-                    summary.push_str(&format!(" {} YOLO={ms:.0};", a.name));
+                    summary.push_str(&format!(" {} YOLO={:.1};", a.name, ms / samples.len() as f64));
                     if got == *expected && ms < y_best { y_best = ms; yp = Some(a.index); }
                 }
             }
@@ -89,7 +96,7 @@ pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o:
         if let Some((expected, _)) = &o_base {
             if gpu.ocr_ep == Some(Ep::Dml) {
                 if let Some((got, ms)) = measure(stop, until, || ocr(&mut gpu)) {
-                    summary.push_str(&format!(" {} OCR={ms:.0};", a.name));
+                    summary.push_str(&format!(" {} OCR={:.1};", a.name, ms / samples.len() as f64));
                     if got == *expected && ms < o_best { o_best = ms; op = Some(a.index); }
                 }
             }

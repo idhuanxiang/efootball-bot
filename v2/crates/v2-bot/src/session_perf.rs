@@ -90,6 +90,7 @@ pub struct SessionPerformance {
     yolo_black: AtomicU64,
     started_at: Instant,
     provider: OnceLock<String>,
+    latest_provider: std::sync::Mutex<Option<String>>,
     elapsed_ms: AtomicU64,
     requests: AtomicU64,
     delivered: AtomicU64,
@@ -111,7 +112,7 @@ impl Default for SessionPerformance {
             capture_window: Window::default(), ocr_window: Window::default(), yolo_window: Window::default(),
             native_to_pad: Latency::default(),
             dequeue_to_pad: Latency::default(),
-            native_readbacks: Arc::default(), started_at: Instant::now(), provider: OnceLock::new(),
+            native_readbacks: Arc::default(), started_at: Instant::now(), provider: OnceLock::new(), latest_provider: Default::default(),
             elapsed_ms: AtomicU64::new(0), requests: AtomicU64::new(0),
             delivered: AtomicU64::new(0), observed: AtomicU64::new(0),
             capture_max_us: AtomicU64::new(0), ocr_max_us: AtomicU64::new(0),
@@ -131,6 +132,10 @@ impl Default for SessionPerformance {
 }
 
 impl SessionPerformance {
+    pub(crate) fn update_provider(&self, info: String) {
+        *self.latest_provider.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+    }
+
     pub(crate) fn set_provider_once(&self, info: impl FnOnce() -> String) {
         self.provider.get_or_init(info);
     }
@@ -233,7 +238,7 @@ impl SessionPerformance {
         };
         Some(format!(
             "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计，平均 {:.2} fps）\n取到的帧：{}\n完成识别流程的帧：{}（稳态跳过推理：{} 帧）\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n{trend_line}\n取帧等待 {}\nOCR {}\nYOLO {}\n{detector}\n原生帧到手柄提交：{}\n取帧返回到手柄提交：{}\n按每次动作最后一次非中立提交计，不代表游戏已响应。\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
-            self.provider.get().map(String::as_str).unwrap_or("推理后端：未采到"),
+            self.latest_provider.lock().unwrap_or_else(|e| e.into_inner()).as_deref().or_else(|| self.provider.get().map(String::as_str)).unwrap_or("推理后端：未采到"),
             elapsed_ms as f64 / 1000.0, requests,
             readbacks, fps, self.delivered.load(Relaxed),
             self.observed.load(Relaxed), steady_skips, peak(requests, &self.capture_max_us),

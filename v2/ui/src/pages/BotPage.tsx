@@ -1457,7 +1457,8 @@ export default function BotPage({
 
               {selected === "stud" ? (
                 <div
-                  className="flex gap-1.5"
+                  className="inline-flex w-fit gap-1 rounded-2xl p-1"
+                  style={{ background: "var(--side-left)", border: "1px solid var(--border)" }}
                   role="tablist"
                   aria-label="种马页签"
                 >
@@ -1473,23 +1474,14 @@ export default function BotPage({
                           lastUserPickRef.current = Date.now();
                           setStudTab(t);
                         }}
-                        className="bot-tab px-4 py-1.5 text-[13px] font-medium"
+                        className="rounded-xl px-4 py-2 text-sm font-semibold"
                         style={{
-                          background: active ? "var(--selection)" : "transparent",
-                          color: active
-                            ? "var(--text-primary)"
-                            : "var(--text-secondary)",
-                          fontWeight: active ? 600 : 500,
+                          background: active ? "var(--surface-elevated)" : "transparent",
+                          color: active ? "var(--text)" : "var(--text-secondary)",
+                          boxShadow: active ? "inset 0 0 0 1px var(--border)" : undefined,
                         }}
                       >
                         {t === "buy" ? "购买" : "培训"}
-                        {active ? (
-                          <span
-                            aria-hidden="true"
-                            className="absolute bottom-0.5 left-1/2 h-[2px] w-5 -translate-x-1/2 rounded-full"
-                            style={{ background: "var(--accent)" }}
-                          />
-                        ) : null}
                       </button>
                     );
                   })}

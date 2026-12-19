@@ -38,6 +38,8 @@ pub mod net_cmds;
 mod worker;
 #[cfg(target_os = "windows")]
 mod calibration;
+#[cfg(any(windows, test))]
+mod adaptive;
 #[cfg(target_os = "windows")]
 mod worker_restart;
 #[cfg(any(windows, test))]
