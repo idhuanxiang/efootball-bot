@@ -373,11 +373,26 @@ pub(crate) fn is_pause_without_skip(obs: &Observation) -> bool {
 
 // The dimmed event home can still expose "赛事等级奖励", which the
 // shared match flow treats as a foreign menu. Prefer a real foreground OK.
+// A delayed setup notice can overlay the right-hand player contract reward.
+// Keep contract protection for the foreground, split OCR and every other page.
+fn setup_over_contract_reward(obs: &Observation) -> bool {
+    matches!(obs.popup_buttons.as_slice(), [b] if b.label == "ok" && b.is_confirm)
+        && !has_match_tab_row(obs)
+        && obs.contains_joined("前往比赛")
+        && obs.words.iter().any(|w| (0.35..=0.65).contains(&cx(w))
+            && (0.28..=0.46).contains(&cy(w))
+            && crate::ocr_norm::normalize_text(&w.text) == "设置专用比赛计划")
+        && obs.normalized_joined().matches("合约").count() == 1
+        && obs.words.iter().any(|w| w.x >= 0.74 && cy(w) >= 0.60
+            && word_contains(w, "合约"))
+}
+
 fn home_notice(obs: &Observation) -> bool {
     if !obs.probes.has_pixels || obs.mostly_black || obs.evidence_stale
         || obs.probes.pitch_like || is_team_confirm_popup(obs)
         || obs.contains_any(&["购买", "付款", "兑换", "消耗", "使用物品", "删除", "覆盖",
-            "退出比赛", "放弃", "换人", "合约", "对阵玩家合作赛活动", "执行训练课", "重试", "解约", "出售", "重置"])
+            "退出比赛", "放弃", "换人", "对阵玩家合作赛活动", "执行训练课", "重试", "解约", "出售", "重置"])
+        || (obs.contains_joined("合约") && !setup_over_contract_reward(obs))
     { return false; }
     let [ok] = obs.popup_buttons.as_slice() else { return false };
     ok.is_confirm && matches!(ok.label.as_str(), "ok" | "确认" | "确定" | "確定" | "继续" | "下一步" | "完成")
@@ -3924,6 +3939,37 @@ mod tests {
         let danger = notice("确认购买物品", "确认");
         for _ in 0..4 { assert!(!s.step(&danger, &cfg).is_confirm()); }
         assert!(!s.should_stop());
+    }
+
+    #[test]
+    fn release_replay_weekly_delayed_setup_over_contract_reward() {
+        for reward in ["球品合约×]", "球员合约 ×1"] {
+            let make = |extra: Vec<Word>| {
+                let mut words = vec![
+                    w("赛事等级奖励", 0.53, 0.20), w("前往比赛", 0.1, 0.23),
+                    Word { w: 0.23, ..w("设置专用比赛计划", 0.38, 0.36) },
+                    Word { w: 0.03, ..w("OK", 0.48, 0.58) },
+                    w(reward, 0.78, 0.65), w("返回", 0.08, 0.94),
+                ];
+                words.extend(extra);
+                let mut modal = obs(words);
+                modal.probes.has_pixels = true;
+                modal.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&modal);
+                modal.popup_buttons[0].luma = 145;
+                modal.popup_buttons[0].accent = 0.78;
+                modal
+            };
+            let modal = make(vec![]);
+            let mut scenario = WeeklyScenario::new();
+            scenario.set_phase(WkPhase::AtHome);
+            assert_eq!(scenario.step(&modal, &AppConfig::default()), BotAction::Confirm);
+            for text in ["购买", "签订合约", "消耗", "取消"] {
+                assert!(!verified_home_notice(&make(vec![w(text, 0.45, 0.46)])));
+            }
+            for tab in ["对阵AI", "对阵玩家"] {
+                assert!(!home_notice(&make(vec![w(tab, 0.15, 0.06)])));
+            }
+        }
     }
 
     #[test]
