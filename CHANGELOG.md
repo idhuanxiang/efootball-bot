@@ -6,6 +6,11 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v3.4.0
+
+- 我的联赛和 AI 排位复用周活动卡片列表识别，不再把卡片上的「继续」当作弹窗确认。正常导航与真实弹窗确认不变。
+- Windows 便携版按资源包版本使用独立运行库目录，升级时不覆盖旧进程占用的 DirectML / ONNX Runtime 文件。
+
 ## v3.3.9
 
 - Windows 正式包包含微软 DirectML 推理运行库。YOLO 和 GoRustOcr 可各自选择 CPU、显卡或自动测速。

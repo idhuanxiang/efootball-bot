@@ -4,8 +4,8 @@
 //! （`models/v6/*`、`models/v6_tiny/*`、`models/yolo/*`、`onnxruntime.dll`、
 //! `vigem_client.dll`、`xinput1_3.dll`、`xinput1_4.dll`、`ViGEmBusSetup.exe`、
 //! `CHANGELOG.md`）打进 `embedded_resources.zip`。
-//! 首次启动时按内嵌 SHA-256 校验解出到 exe 同级目录（不可写时自动回退到
-//! `%LOCALAPPDATA%\efootball-bot\resources`），后续同版本启动秒级跳过。
+//! Extract each resource bundle under an independent cache directory.
+//! A newer executable never overwrites runtime files mapped by an older one.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -54,39 +54,66 @@ pub fn ensure_extracted() -> Result<Option<PathBuf>, String> {
 }
 
 #[cfg_attr(not(feature = "embed-resources"), allow(dead_code))]
-fn fallback_resources_dir() -> PathBuf {
+fn bundle_cache_root() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         if !local.trim().is_empty() {
-            return PathBuf::from(local).join("efootball-bot").join("resources");
+            return PathBuf::from(local).join("efootball-bot").join("bundles");
         }
     }
-    std::env::temp_dir().join("efootball-bot").join("resources")
+    std::env::temp_dir().join("efootball-bot").join("bundles")
 }
 
 #[cfg_attr(not(feature = "embed-resources"), allow(dead_code))]
 fn ensure_extracted_from_bytes(zip_bytes: &[u8], expected_sha: &str) -> Result<PathBuf, String> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let target = install_bundle(&bundle_cache_root(), zip_bytes, expected_sha)?;
+    register_dll_search_dir(&target);
+    Ok(target)
+}
+
+/// Publish a complete resource set at once; a previous process can keep its own DLLs mapped.
+fn install_bundle(root: &Path, zip_bytes: &[u8], expected_sha: &str) -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
     let expected = expected_sha.trim();
-
-    if let Some(ref dir) = exe_dir {
-        if is_bundle_intact(dir, expected) {
-            return Ok(dir.clone());
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid embedded bundle identifier".into());
+    }
+    let target = root.join(expected);
+    if is_bundle_intact(&target, expected) {
+        return Ok(target);
+    }
+    std::fs::create_dir_all(root).map_err(|e| format!("Cannot create bundle cache: {e}"))?;
+    let stage = loop {
+        let nonce = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+        let p = root.join(format!(".stage-{expected}-{}-{nonce}", std::process::id()));
+        match std::fs::create_dir(&p) {
+            Ok(()) => break p,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot stage embedded bundle: {e}")),
         }
-        if extract_zip_to(zip_bytes, dir, expected).is_ok() {
-            return Ok(dir.clone());
+    };
+    if let Err(e) = extract_zip_to(zip_bytes, &stage, expected) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e);
+    }
+    if !is_bundle_intact(&stage, expected) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err("Embedded bundle is missing required runtime files".into());
+    }
+    match std::fs::rename(&stage, &target) {
+        Ok(()) => Ok(target),
+        Err(_) if is_bundle_intact(&target, expected) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            Ok(target)
+        }
+        // Do not replace a broken, locked directory. Use this verified, private copy.
+        Err(_) if target.is_dir() => Ok(stage),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            Err(format!("Cannot publish embedded bundle: {e}"))
         }
     }
-
-    let fb = fallback_resources_dir();
-    if is_bundle_intact(&fb, expected) {
-        register_dll_search_dir(&fb);
-        return Ok(fb);
-    }
-    extract_zip_to(zip_bytes, &fb, expected)?;
-    register_dll_search_dir(&fb);
-    Ok(fb)
 }
 
 #[cfg(target_os = "windows")]
@@ -229,6 +256,36 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("extra/test.txt")).unwrap(), b"hello");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn new_bundle_leaves_previous_runtime_in_place() {
+        let root = std::env::temp_dir().join(format!("v2-bundle-isolation-{}", std::process::id()));
+        let old_hash = "1".repeat(64);
+        let new_hash = "2".repeat(64);
+        let files = |data: &'static [u8]| {
+            SENTINELS.iter().map(|s| (*s, data)).collect::<Vec<_>>()
+        };
+        let old = install_bundle(&root, &build_test_zip(&files(b"old")), &old_hash).unwrap();
+        let old_dll = old.join("onnxruntime.dll");
+        let locked = {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                opts.share_mode(1);
+            }
+            opts.open(&old_dll).unwrap()
+        };
+        let new_zip = build_test_zip(&files(b"new"));
+        let new = install_bundle(&root, &new_zip, &new_hash).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(std::fs::read(&old_dll).unwrap(), b"old");
+        assert_eq!(std::fs::read(new.join("onnxruntime.dll")).unwrap(), b"new");
+        assert_eq!(install_bundle(&root, &new_zip, &new_hash).unwrap(), new);
+        drop(locked);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

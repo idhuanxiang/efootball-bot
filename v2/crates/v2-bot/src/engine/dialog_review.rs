@@ -363,6 +363,15 @@ impl BotEngine {
             return None;
         }
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
+        // A focused event card's Continue is navigation, not a foreground notice.
+        // Use the same list/overlay distinction as Weekly, before the late-result
+        // exception below can treat a residual card footer as a confirmation.
+        if matches!(active, "intl" | "intlladder")
+            && frame.scenario.weekly_page() == crate::scenarios::weekly::WkScreen::EventsList
+        {
+            self.dialog_review.current = None;
+            return None;
+        }
         // A dimmed menu can outrank HasConfirm. Only a centered, titled
         // foreground control may preempt it. Scenario-owned dialogs still win.
         let centered = obs.popup_buttons.iter().any(|button| ordinary(button)
@@ -686,6 +695,42 @@ mod tests {
             assert!(e.review_campaign(&results, PageKind::HasConfirm, true, Instant::now()).is_none());
             assert!(e.review_campaign(&track, PageKind::DifficultyPage, true, Instant::now()).is_none());
             assert!(e.dialog_review.campaign.is_none());
+        }
+    }
+
+    #[test]
+    fn weekly_card_continue_is_not_a_dialog_in_league_or_ai_ladder() {
+        use crate::probes::WeeklyListFocus;
+        use crate::scenarios::weekly::WkScreen;
+
+        let mut list = Observation::default();
+        list.probes.has_pixels = true;
+        list.probes.weekly_list_focus = WeeklyListFocus::AiCard;
+        list.probes.weekly_card_green_checks = [true, true, true, false];
+        let word = |label: &str, x, y| crate::Word {
+            text: label.into(), x, y, w: 0.045, h: 0.029, score: 1.0,
+        };
+        list.replace_words(vec![
+            word("对阵AI", 0.37, 0.06),
+            word("对阵玩家", 0.57, 0.06),
+            word("巡回活动", 0.46, 0.26),
+            word("继续", 0.472, 0.781),
+            word("返回", 0.10, 0.90),
+        ]);
+        list.popup_buttons.push(PopupButton {
+            label: "继续".into(), is_confirm: true, center_x: 0.494, center_y: 0.796,
+            w: 0.045, h: 0.029, luma: 41, accent: 0.02,
+        });
+        for mode in ["intl", "intlladder"] {
+            let mut engine = BotEngine::new(AppConfig::default());
+            for scenario in crate::scenarios::all_scenarios() { engine.register(scenario); }
+            assert!(engine.set_active(mode));
+            let frame = FramePage::for_scenario(&list, Some(mode));
+            assert_eq!(frame.scenario.weekly_page(), WkScreen::EventsList);
+            for page in [PageKind::Unknown, PageKind::HasConfirm] {
+                assert!(engine.review_dialog(&frame, page, true, Instant::now()).is_none(), "{mode}");
+            }
+            assert!(!engine.tick(&list).is_confirm(), "{mode}");
         }
     }
 
