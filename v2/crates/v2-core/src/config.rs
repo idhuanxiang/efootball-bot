@@ -1876,10 +1876,12 @@ mod tests {
         }"#).unwrap();
         assert_eq!(cfg.vision_runtime.models_dir, "D:/custom-models");
         assert_eq!(cfg.vision_runtime.ep, "cpu");
+        assert_eq!(cfg.vision_runtime.ocr_ep, "cpu");
         let saved = cfg.to_json_pretty().unwrap();
         let obj: Value = serde_json::from_str(&saved).unwrap();
         assert_eq!(obj["VisionSidecar"], serde_json::json!({
-            "ModelsDir": "D:/custom-models", "Ep": "cpu", "FutureOption": {"Value": 7}
+            "ModelsDir": "D:/custom-models", "Ep": "cpu", "OcrEp": "cpu",
+            "FutureOption": {"Value": 7}
         }));
         let reloaded = AppConfig::from_json(&saved).unwrap();
         assert_eq!(reloaded.vision_runtime, cfg.vision_runtime);
@@ -1887,6 +1889,19 @@ mod tests {
         assert_eq!(AppConfig::from_json(r#"{"VisionSidecar": null}"#).unwrap().vision_runtime,
                    VisionRuntimeConfig::default());
     }
+
+    #[test]
+    fn vision_runtime_round_trip_keeps_yolo_and_ocr_providers_independent() {
+        let cfg = AppConfig::from_json(r#"{
+            "VisionSidecar": {"Ep": "cpu", "OcrEp": "directml"}
+        }"#).unwrap();
+        assert_eq!(cfg.vision_runtime.ep, "cpu");
+        assert_eq!(cfg.vision_runtime.ocr_ep, "directml");
+        let saved = cfg.to_json_pretty().unwrap();
+        let reloaded = AppConfig::from_json(&saved).unwrap();
+        assert_eq!(reloaded.vision_runtime, cfg.vision_runtime);
+    }
+
 
     #[test]
     fn daily_stats_migration_preserves_independent_writes() {
