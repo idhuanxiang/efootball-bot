@@ -386,8 +386,9 @@ fn worker_loop_windows(deps: LoopDeps) {
     // 也在这里一次读出（W3-B(b)(c)(d)）。
     let (
         models_dir,
-        ep,
-        vision_options,
+        mut ep,
+        ocr_choice,
+        mut vision_options,
         _cfg_wgc,
         pad_backend,
         hide_physical,
@@ -424,6 +425,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         (
             models,
             cfg.vision_runtime.ep.clone(),
+            cfg.vision_runtime.ocr_ep.clone(),
             options,
             wgc,
             cfg.pad.backend,
@@ -487,7 +489,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     // 旧版首选失败就直接降级，WGC 偶发失败（如窗口最小化）会让整轮挂机空转。
     // 注意：引擎锁与状态锁不嵌套（见文件头注释），先放引擎锁再记日志。
     let mut via_auto = false;
-    let capturer: Box<dyn Capturer> = {
+    let mut capturer: Box<dyn Capturer> = {
         let guard = lock(&engine);
         let Some(e) = guard.as_ref() else {
             return;
@@ -526,6 +528,32 @@ fn worker_loop_windows(deps: LoopDeps) {
             capturer.backend_name()
         ),
     );
+    let yolo_auto = ep.eq_ignore_ascii_case("auto");
+    let ocr_auto = ocr_choice.eq_ignore_ascii_case("auto");
+    let (yolo_provider, yolo_device) = v2_vision::inference_selection::parse(&ep);
+    let (ocr_provider, ocr_device) = v2_vision::inference_selection::parse(&ocr_choice);
+    ep = yolo_provider.name().to_owned();
+    vision_options.yolo_device = yolo_device;
+    vision_options.ocr_ep = ocr_provider;
+    vision_options.ocr_device = ocr_device;
+    if (yolo_auto || ocr_auto) && !v2_vision::inference_selection::eligible_adapters().is_empty()
+        && !stop.load(Ordering::Acquire)
+    {
+        if let Ok(Some((frame, false))) = capturer.next_frame_with_quality(300) {
+            let (yolo, ocr, summary) = v2_vision::inference_selection::calibrate(
+                &models_dir, &vision_options, &frame, yolo_auto, ocr_auto, &stop,
+            );
+            if yolo_auto { ep = if yolo.is_some() { "dml" } else { "cpu" }.into(); vision_options.yolo_device = yolo; }
+            if ocr_auto { vision_options.ocr_ep = if ocr.is_some() { v2_vision::Ep::Dml } else { v2_vision::Ep::Cpu }; vision_options.ocr_device = ocr; }
+            lock(&state).push_log("info", summary);
+        } else {
+            lock(&state).push_log("info", "[DirectML] 自动测速没有取得可用画面，本次使用 CPU。");
+        }
+    }
+    if stop.load(Ordering::Acquire) {
+        finish_worker(&state, &stop, StopReason::UserStop);
+        return;
+    }
     let requested_tier = vision_options.tier;
     let mut vision: Vision = match BotEngine::load_vision_with_options(
         &models_dir,
@@ -879,6 +907,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             _ => "未知",
         });
         st.inference_backend_active = Some(vision.effective_backend_label());
+        st.inference_device_summary = Some(vision.device_summary());
         st.inference_threads_active = Some(vision.inference_threads_active());
         st.inference_fallback_cpu = vision.fell_back_to_cpu();
     }
@@ -1410,6 +1439,8 @@ fn worker_loop_windows_tick(
             let had_error = error_desc.is_some();
             {
                 let mut st = lock(state);
+                st.yolo_inference_ms = vision.yolo.as_ref().map(|e| e.last_infer_ms).filter(|ms| *ms > 0.);
+                st.ocr_inference_ms = vision.ocr_timings().map(|t| (t.detect + t.recognize).as_secs_f64() * 1000.).filter(|ms| *ms > 0.);
                 if let Some(action) = action_desc {
                     // 动作序列日志：PerfTrace 每 60s 才一条，出问题时日志里只剩
                     // 一串“挂机中”什么也看不出——用户实机“依旧不行”时无法判断
@@ -1552,7 +1583,13 @@ fn worker_loop_windows_tick(
                             replacement.set_stop_flag(Arc::clone(stop));
                             *vision = replacement;
                             if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
-                            lock(state).push_log("info", format!("[识别恢复] 模型已重载，等待新画面验证。{}", vision.ep_diagnostic()));
+                            {
+                                let mut st = lock(state);
+                                st.inference_backend_active = Some(vision.effective_backend_label());
+                                st.inference_device_summary = Some(vision.device_summary());
+                                st.inference_fallback_cpu = vision.fell_back_to_cpu();
+                                st.push_log("info", format!("[识别恢复] 模型已重载，等待新画面验证。{}", vision.ep_diagnostic()));
+                            }
                         }
                         Ok(_) => lock(state).push_log("warn", "重载后缺少必要模型，保留原会话并继续有限重试"),
                         Err(err) => lock(state).push_log("warn", format!("视觉模型重载失败，保留原会话：{err}")),

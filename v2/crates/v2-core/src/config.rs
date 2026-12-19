@@ -1174,6 +1174,7 @@ pub struct VisionRuntimeConfig {
     pub models_dir: String,
     /// 进程内推理执行后端，如 auto / cpu / dml / cuda。
     pub ep: String,
+    pub ocr_ep: String,
     /// 保留真正未知的字段，不再回写独立侧车的过时字段。
     #[serde(flatten, deserialize_with = "read_vision_runtime_extra")]
     pub extra: Map<String, Value>,
@@ -1195,6 +1196,7 @@ impl Default for VisionRuntimeConfig {
         Self {
             models_dir: String::new(),
             ep: "auto".to_string(),
+            ocr_ep: "cpu".to_string(),
             extra: Map::new(),
         }
     }

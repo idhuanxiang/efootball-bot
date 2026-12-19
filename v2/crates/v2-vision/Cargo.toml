@@ -9,7 +9,7 @@ rayon = "1.12"
 # 通过 Rust 库复用 YOLO、捕获和图像类型。
 vision-svc = { path = "../../../rust/vision-svc" }
 # OCR 检测和识别会话与 YOLO 共用 ONNX Runtime。
-ort = { version = "2.0.0-rc.15", features = ["load-dynamic", "directml", "cuda"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["api-24", "load-dynamic", "directml", "cuda", "ndarray", "tracing"] }
 jpeg-decoder = "0.3"
 v2-core = { path = "../v2-core" }
 

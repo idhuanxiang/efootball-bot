@@ -81,6 +81,8 @@ pub struct YoloEngine {
     /// 建会话实际生效的后端（请求 DML/CUDA 但注册失败回落时为 `Ep::Cpu`，
     /// 见 [`commit_session`]；诊断行用它，不用 `is_available()` 猜）。
     pub effective_ep: Ep,
+    pub adapter_name: Option<String>,
+    pub fallback_reason: Option<String>,
     #[allow(dead_code)]
     pub classes: Vec<String>,
     input_w: u32,
@@ -99,7 +101,12 @@ pub struct YoloEngine {
 
 impl YoloEngine {
     pub fn new(model: &str, classes_txt: Option<&str>, threads: usize, ep: Ep) -> Result<YoloEngine, Box<dyn std::error::Error>> {
-        let (session, effective_ep) = commit_session(ep, threads, model)?;
+        Self::new_on_adapter(model, classes_txt, threads, ep, None)
+    }
+
+    pub fn new_on_adapter(model: &str, classes_txt: Option<&str>, threads: usize, ep: Ep, device: Option<i32>) -> Result<Self, Box<dyn std::error::Error>> {
+        let (session, effective_ep, fallback_reason) = open_session(ep, threads, std::path::Path::new(model), device, false)?;
+        let adapter_name = (effective_ep == Ep::Dml).then(|| device.and_then(|id| dml_adapters().into_iter().find(|a| a.index == id)).map(|a| a.name)).flatten();
         let classes = match classes_txt.and_then(|p| std::fs::read_to_string(p).ok()) {
             Some(t) => t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
             None => Vec::new(),
@@ -112,6 +119,8 @@ impl YoloEngine {
             cpu_fallback: (effective_ep == Ep::Cpu && threads > 2).then(|| model.to_owned()),
             reduce_threads: false,
             effective_ep,
+            adapter_name,
+            fallback_reason,
             classes,
             input_w,
             input_h,
@@ -482,100 +491,101 @@ impl Ep {
     }
 }
 
-fn builder(ep: Ep, threads: usize) -> Result<ort::session::builder::SessionBuilder, Box<dyn std::error::Error>> {
-    let b = Session::builder(env()?)?.with_intra_threads(threads.max(1))?;
-    match ep {
-        Ep::Cpu => Ok(b.with_intra_op_spinning(false)?),
-        // `error_on_failure()` 是关键：ort 默认把 EP 注册失败静默吞掉
-        //（`apply_execution_providers` 里 `error_on_failure=false` 时只走
-        // ort 自身 tracing，不返回 Err），会话照常建出、实际跑 CPU，
-        // 调用方完全看不出来。显式要求注册失败返回 Err，`commit_session`
-        // 的回落分支才能真的触发并打日志；不加它时那个分支对“EP 注册
-        // 失败”这一种失败是死代码（只对 `commit_from_file` 失败有效）。
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DmlAdapter {
+    pub index: i32,
+    pub name: String,
+    pub kind: &'static str,
+}
+
+#[cfg(windows)]
+pub fn dml_adapters() -> Vec<DmlAdapter> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    let Ok(factory): windows::core::Result<IDXGIFactory1> = (unsafe { CreateDXGIFactory1() }) else { return Vec::new() };
+    (0..32u32).map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok().map(|a| (index, a)))
+        .filter_map(|(index, a)| {
+            let d = unsafe { a.GetDesc1() }.ok()?;
+            let end = d.Description.iter().position(|x| *x == 0).unwrap_or(d.Description.len());
+            let name = String::from_utf16_lossy(&d.Description[..end]);
+            let n = name.to_ascii_lowercase();
+            let kind = if d.Flags & 2 != 0 { "software" }
+                else if ["virtual", "gameviewer", "remote", "indirect", "mirror"].iter().any(|v| n.contains(v)) { "virtual" }
+                else if d.DedicatedVideoMemory >= 1024 * 1024 * 1024 { "dedicated" }
+                else { "shared" };
+            Some(DmlAdapter { index: index as i32, name, kind })
+        }).collect()
+}
+
+#[cfg(not(windows))]
+pub fn dml_adapters() -> Vec<DmlAdapter> { Vec::new() }
+
+fn io_stage(stage: &str, error: impl std::fmt::Display) -> Box<dyn std::error::Error> {
+    format!("{stage}: {error}").into()
+}
+
+pub fn provider_builder(ep: Ep, threads: usize, device: Option<i32>, spin: bool)
+    -> Result<ort::session::builder::SessionBuilder, Box<dyn std::error::Error>>
+{
+    let env = env().map_err(|e| io_stage("runtime", e))?;
+    let b = Session::builder(env).map_err(|e| io_stage("session options", e))?
+        .with_intra_threads(threads.max(1)).map_err(|e| io_stage("threads", e))?;
+    let b = match ep {
+        Ep::Cpu => b.with_intra_op_spinning(spin).map_err(|e| io_stage("CPU options", e))?,
         Ep::Dml => {
-            Ok(b.with_execution_providers([ort::ep::DirectML::default()
-                .build()
-                .error_on_failure()])?)
+            let mut dml = ort::ep::DirectML::default();
+            if let Some(device) = device { dml = dml.with_device_id(device); }
+            b.with_parallel_execution(false).map_err(|e| io_stage("DML sequential", e))?
+                .with_memory_pattern(false).map_err(|e| io_stage("DML memory", e))?
+                .with_execution_providers([dml.build().error_on_failure()])
+                .map_err(|e| io_stage("DML registration", e))?
         }
-        Ep::Cuda => {
-            Ok(b.with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])?)
-        }
-    }
-}
-
-/// EP 注册可用性探针：对一个不建模的空 `SessionBuilder` 做一次真实的
-/// EP 注册（`error_on_failure`，与 [`builder`] 同口径），注册成功才算
-/// 可用。结果进程内缓存一次（`OnceLock`），不每帧建会话。
-///
-/// 为什么不用 `ort::ep::DirectML::is_available()`：它只调 ORT C API
-/// `GetAvailableProviders` 查编译进来的 EP 名单（ort 2.0.0-rc.15
-/// `src/ep/mod.rs::is_ep_available`，按名比对 `"DmlExecutionProvider"`），
-/// 其文档原话是“只表示编译进了该 EP，不保证本会话能用”
-///（“does not always mean the execution provider is *usable* for a
-/// specific session”，并建议手动注册、按返回的错误判断）。实测反例见
-/// 复验报告 §4：真机上它报 `DirectML 可用=false`，同一份
-/// `onnxruntime.dll` 却能建出 DML 会话且 YOLO 98→42ms、OCR 548→423ms。
-/// 本探针问的是注册本身，与真实建会话走同一条路。
-pub fn ep_registration_available(ep: Ep) -> bool {
-    match ep {
-        Ep::Cpu => true,
-        Ep::Dml => ep_probe().0,
-        Ep::Cuda => ep_probe().1,
-    }
-}
-
-static EP_PROBE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-
-fn ep_probe() -> (bool, bool) {
-    *EP_PROBE.get_or_init(|| {
-        let probe = |ep: Ep| -> bool {
-            let Ok(env) = env() else {
-                return false;
-            };
-            let Ok(b) = Session::builder(env) else {
-                return false;
-            };
-            let Ok(b) = b.with_intra_threads(1) else {
-                return false;
-            };
-            let dispatch = match ep {
-                Ep::Dml => ort::ep::DirectML::default().build().error_on_failure(),
-                Ep::Cuda => ort::ep::CUDA::default().build().error_on_failure(),
-                Ep::Cpu => return true,
-            };
-            b.with_execution_providers([dispatch]).is_ok()
-        };
-        (probe(Ep::Dml), probe(Ep::Cuda))
-    })
-}
-
-/// 建会话：DML/CUDA 不可用（缺对应 EP 动态库 / 驱动不支持）时回落 CPU。
-/// 注册 EP 与建会话两个失败点都要兜住，否则 GUI 一旦传 `--ep dml` 整个推理就不可用。
-/// 返回 `(会话, 实际生效的后端)`：回落时第二项为 `Ep::Cpu`，调用方据此
-/// 写诊断行，不再用 `is_available()` 猜。
-fn commit_session(
-    ep: Ep,
-    threads: usize,
-    path: &str,
-) -> Result<(Session, Ep), Box<dyn std::error::Error>> {
-    let first = match builder(ep, threads) {
-        Ok(mut b) => b
-            .commit_from_file(path)
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>),
-        Err(e) => Err(e),
+        Ep::Cuda => b.with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])
+            .map_err(|e| io_stage("CUDA registration", e))?,
     };
-    match first {
-        Ok(s) => Ok((s, ep)),
-        Err(e) if ep == Ep::Dml => {
-            eprintln!("[vision] DirectML 初始化失败（{e}），回落 CPU: {path}");
-            Ok((builder(Ep::Cpu, threads)?.commit_from_file(path)?, Ep::Cpu))
-        }
-        Err(e) if ep == Ep::Cuda => {
-            eprintln!("[vision] CUDA EP 初始化失败（{e}），回落 CPU: {path}");
-            Ok((builder(Ep::Cpu, threads)?.commit_from_file(path)?, Ep::Cpu))
+    Ok(b)
+}
+
+// Retest registration on demand; never cache a transient adapter failure.
+pub fn ep_registration_available(ep: Ep) -> bool {
+    ep == Ep::Cpu || provider_builder(ep, 1, None, false).is_ok()
+}
+
+pub fn open_session_exact(ep: Ep, threads: usize, path: &std::path::Path, device: Option<i32>, spin: bool)
+    -> Result<Session, Box<dyn std::error::Error>>
+{
+    provider_builder(ep, threads, device, spin)?.commit_from_file(path)
+        .map_err(|e| io_stage("model session", e))
+}
+
+pub fn diagnostic_error(err: &dyn std::error::Error, paths: &[&std::path::Path]) -> String {
+    let mut message = err.to_string();
+    for p in paths {
+        let full = p.to_string_lossy();
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        message = message.replace(full.as_ref(), name.as_ref());
+        message = message.replace(&full.replace('\\', "/"), name.as_ref());
+    }
+    message.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(480).collect()
+}
+
+fn open_session(ep: Ep, threads: usize, path: &std::path::Path, device: Option<i32>, spin: bool)
+    -> Result<(Session, Ep, Option<String>), Box<dyn std::error::Error>>
+{
+    match open_session_exact(ep, threads, path, device, spin) {
+        Ok(session) => Ok((session, ep, None)),
+        Err(e) if ep != Ep::Cpu => {
+            let reason = diagnostic_error(e.as_ref(), &[path]);
+            Ok((open_session_exact(Ep::Cpu, threads, path, None, spin)?, Ep::Cpu, Some(reason)))
         }
         Err(e) => Err(e),
     }
+}
+
+fn commit_session(ep: Ep, threads: usize, path: &str) -> Result<(Session, Ep), Box<dyn std::error::Error>> {
+    let (session, actual, reason) = open_session(ep, threads, std::path::Path::new(path), None, false)?;
+    if let Some(reason) = reason { eprintln!("[vision] {} fallback to CPU: {}", ep.name(), reason); }
+    Ok((session, actual))
 }
 
 pub struct OcrEngine {

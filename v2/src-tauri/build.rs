@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 /// 不走构建入口。
 #[cfg(not(test))]
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(bundled_directml)");
     stage_resources();
     if std::env::var_os("CARGO_FEATURE_EMBED_RESOURCES").is_some() {
         let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -90,6 +91,15 @@ const REQUIRED_RESOURCES: &[(&str, &str)] = &[
     ("tools/xinput-proxy/xinput1_4.dll", "xinput1_4.dll"),
     ("assets/ViGEmBusSetup.exe", "ViGEmBusSetup.exe"),
 ];
+const DML_RESOURCES: &[(&str, &str)] = &[
+    ("v2/vendor/dml-release/onnxruntime.dll", "onnxruntime.dll"),
+    ("v2/vendor/dml-release/DirectML.dll", "DirectML.dll"),
+    ("v2/vendor/dml-release/onnxruntime_providers_shared.dll", "onnxruntime_providers_shared.dll"),
+    ("v2/vendor/dml-release/ONNXRuntime-LICENSE.txt", "ONNXRuntime-LICENSE.txt"),
+    ("v2/vendor/dml-release/ONNXRuntime-ThirdPartyNotices.txt", "ONNXRuntime-ThirdPartyNotices.txt"),
+    ("v2/vendor/dml-release/DirectML-LICENSE.txt", "DirectML-LICENSE.txt"),
+    ("v2/vendor/dml-release/DirectML-ThirdPartyNotices.txt", "DirectML-ThirdPartyNotices.txt"),
+];
 const INT8_RESOURCES: &[(&str, &str)] = &[
     ("src/EfootballBot/models/v6/int8/PP-OCRv6_det_small_int8.onnx", "models/v6/int8/PP-OCRv6_det_small_int8.onnx"),
     ("src/EfootballBot/models/v6/int8/PP-OCRv6_rec_small_int8.onnx", "models/v6/int8/PP-OCRv6_rec_small_int8.onnx"),
@@ -153,7 +163,13 @@ fn stage_release_resources(repo: &Path, stage: &Path) -> Result<(), String> {
     if INT8_RESOURCES.iter().any(|(src, _)| std::fs::symlink_metadata(repo.join(src)).is_ok()) {
         mapping.extend_from_slice(INT8_RESOURCES);
     }
-    for (src, _) in REQUIRED_RESOURCES.iter().chain(INT8_RESOURCES) {
+    println!("cargo:rerun-if-env-changed=EFOOTBALL_BUNDLE_DML");
+    if std::env::var_os("EFOOTBALL_BUNDLE_DML").is_some() {
+        mapping.retain(|(_, dst)| *dst != "onnxruntime.dll");
+        mapping.extend_from_slice(DML_RESOURCES);
+        println!("cargo:rustc-cfg=bundled_directml");
+    }
+    for (src, _) in REQUIRED_RESOURCES.iter().chain(INT8_RESOURCES).chain(DML_RESOURCES) {
         println!("cargo:rerun-if-changed={}", repo.join(src).display());
     }
     let changelog = repo.join("CHANGELOG.md");

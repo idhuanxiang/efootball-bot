@@ -1,6 +1,6 @@
 use super::*;
 
-/// 普通活动仅在主页右栏主奖绿勾与下个奖励 < 500 GP 同帧成立时完成。
+/// 普通活动仅在主页右栏主奖绿勾与下个奖励恰好 100 GP 同帧成立时完成。
 #[must_use]
 pub fn is_main_reward_done(obs: &Observation) -> bool {
     candidate(obs).is_some()
@@ -42,11 +42,7 @@ fn candidate(obs: &Observation) -> Option<(u16, f32)> {
 fn gp(text: &str) -> Option<u16> {
     let compact: String = text.chars().map(crate::ocr_norm::normalize_char)
         .filter(|c| !c.is_whitespace()).map(|c| c.to_ascii_uppercase()).collect();
-    let digits = compact.strip_suffix("GP")?;
-    if digits.len() > 3 || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok().filter(|&n| n < 500)
+    (compact == "100GP").then_some(100)
 }
 
 #[derive(Default)]

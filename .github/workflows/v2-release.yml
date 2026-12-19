@@ -175,6 +175,19 @@ jobs:
         working-directory: tools/xinput-proxy
         run: ./tests/run-selftest.ps1 -HarnessExe ./pad-proxy-ci-selftest.exe
 
+      - name: Stage official DirectML runtime
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force v2/vendor/dml-release | Out-Null
+          ./tools/stage-directml.ps1 -Vendor v2/vendor/dml-release
+          Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_BUNDLE_DML=1"
+
+      - name: Smoke-test packaged runtime on CPU
+        shell: pwsh
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\dml-release\onnxruntime.dll
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-vision --test offline_samples
+
       - name: Build v2 release binary
         shell: pwsh
         run: |
@@ -182,6 +195,7 @@ jobs:
           if ($tag -like 'v2.*' -or $tag -like 'v3.*') {
             $appVer = $tag.TrimStart('v')
             $env:EFOOTBALL_APP_VERSION = $appVer
+            $env:TAURI_CONFIG = @{ version = $appVer } | ConvertTo-Json -Compress
             if ($env:GITHUB_ENV) {
               Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_APP_VERSION=$appVer"
             }
@@ -210,7 +224,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $overridePath = Join-Path $env:RUNNER_TEMP 'efootball-tauri-ci.json'
-          @{ build = @{ beforeBuildCommand = $null }; version = $env:EFOOTBALL_APP_VERSION } | ConvertTo-Json -Depth 4 | Set-Content -Path $overridePath -Encoding utf8
+          $cfg = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json -AsHashtable
+          foreach ($asset in @("DirectML.dll","onnxruntime_providers_shared.dll","ONNXRuntime-LICENSE.txt","ONNXRuntime-ThirdPartyNotices.txt","DirectML-LICENSE.txt","DirectML-ThirdPartyNotices.txt")) {
+            $cfg.bundle.resources["resources/$asset"] = $asset
+          }
+          @{ build = @{ beforeBuildCommand = $null }; bundle = @{ resources = $cfg.bundle.resources }; version = $env:EFOOTBALL_APP_VERSION } | ConvertTo-Json -Depth 8 | Set-Content -Path $overridePath -Encoding utf8
           & ./ui/node_modules/.bin/tauri.cmd build --bundles nsis --config $overridePath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installers = @(Get-ChildItem -Path 'target/release/bundle/nsis' -Filter '*-setup.exe' -File -ErrorAction SilentlyContinue)

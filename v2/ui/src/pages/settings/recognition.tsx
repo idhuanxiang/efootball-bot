@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import {
   friendlyInvokeError,
+  inferenceAdapters,
+  type DmlAdapter,
   type LexiconOverrideStatus,
   lexiconOverridesStatus,
   openLexiconOverrides,
@@ -27,6 +29,7 @@ const OCR_INTERVAL_NOTES = [
 const SETTING_LABELS: Record<string, string> = {
   capture_mode: "捕获方式",
   ocr_tier: "OCR 档位",
+  vision_runtime: "推理后端",
   ocr_perf: "OCR 性能选项",
   notify: "订阅通知",
   pad_backend: "手柄后端",
@@ -48,10 +51,17 @@ export function SettingsApplyStatus() {
       )}
       <span>暂停／停止 {status.hotkey_active ?? "关闭"}</span>
       {status.resume_hotkey_active && <span> · 继续 {status.resume_hotkey_active}</span>}
+      {status.inference_device_summary && (
+        <span className="block">
+          {status.inference_device_summary}
+          {status.yolo_inference_ms != null ? " · YOLO 最近推理 " + status.yolo_inference_ms.toFixed(1) + " ms" : ""}
+          {status.ocr_inference_ms != null ? " · OCR 最近推理 " + status.ocr_inference_ms.toFixed(1) + " ms" : ""}
+        </span>
+      )}
       {status.config_pending ? <span> · 等待后台应用设置</span> : null}
       {status.inference_fallback_cpu && (
         <span className="block" style={{ color: "var(--warn)" }}>
-          DirectML 不可用，已回退 CPU 推理；若感觉桌面或鼠标卡顿，建议在「设置 → 捕获与识别」开启「桌面流畅优先」
+          有推理引擎初始化失败，已回退 CPU；若感觉桌面或鼠标卡顿，建议在「设置 → 捕获与识别」开启「桌面流畅优先」
         </span>
       )}
       {status.config_applied?.error ? <span className="block" style={{ color: "var(--warn)" }}>{status.config_applied.error}</span> : null}
@@ -180,7 +190,25 @@ function LexiconOverridesControl({
   );
 }
 
+function InferenceChoice({value,onChange,label}:{value:string;onChange:(v:string)=>void;label:string}) {
+  const [adapters,setAdapters]=useState<DmlAdapter[]>([]);
+  useEffect(() => { let active=true; void inferenceAdapters().then((v)=>{ if(active) setAdapters(v); }).catch(()=>{}); return ()=>{active=false;}; }, []);
+  const options=[{value:"auto",label:"自动测速选择"},{value:"cpu",label:"CPU"},
+    {value:"dml",label:"DirectML（系统选显卡）"},
+    ...adapters.map(a=>({value:"dml:"+a.index,label:a.index+" · "+a.name+" ("+(a.kind==="dedicated"?"独显类":"共享显存")+")"}))];
+  if (!options.find(o=>o.value===value)) options.push({value,label:value==="cuda"?"CUDA":value+"（当前未检测到）"});
+  return <Dropdown width={290} value={value} onChange={onChange} ariaLabel={label} options={options}/>;
+}
+
 export const recognitionRows: RowDef[] = [
+  ...(["Ep","OcrEp"] as const).map((key):RowDef=>({
+    id: "inference-"+key, section:"画面识别", badge:"下次启动挂机",
+    title:key==="Ep"?"YOLO 推理设备":"OCR 推理设备",
+    desc:"可分别选 CPU 或显卡。自动模式仅在同一帧上的结果一致且更快时使用 GPU。初始化失败会回退 CPU。",
+    keywords:"DirectML GPU 显卡 推理 CPU", paths:["VisionSidecar."+key],
+    render:(d,p)=><InferenceChoice label={key==="Ep"?"YOLO 推理设备":"OCR 推理设备"} value={d.VisionSidecar?.[key]??(key==="Ep"?"auto":"cpu")}
+      onChange={value=>p(c=>{ c.VisionSidecar={...c.VisionSidecar,[key]:value}; })}/>,
+  })),
   // ---- 捕获与识别 F8–F10 ----
   {
     id: "capture",

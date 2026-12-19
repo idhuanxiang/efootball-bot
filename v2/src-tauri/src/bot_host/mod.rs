@@ -275,6 +275,9 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         capture_active: st.capture_active,
         ocr_tier_active: st.ocr_tier_active,
         inference_backend_active: st.inference_backend_active,
+        inference_device_summary: st.inference_device_summary.clone(),
+        yolo_inference_ms: st.yolo_inference_ms,
+        ocr_inference_ms: st.ocr_inference_ms,
         inference_threads_active: st.inference_threads_active,
         inference_fallback_cpu: st.inference_fallback_cpu,
         stopped: st.rotation_owner.is_none()
@@ -557,6 +560,9 @@ fn stop_inner_with_timeout(
     st.config_pending = false;
     st.pending_scenario = None;
     st.inference_backend_active = None;
+    st.inference_device_summary = None;
+    st.yolo_inference_ms = None;
+    st.ocr_inference_ms = None;
     st.inference_threads_active = None;
     st.inference_fallback_cpu = false;
     st.pause_signal.store(false, Ordering::Release);
@@ -1535,6 +1541,9 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
     st.config_pending = false;
     st.pending_scenario = None;
     st.inference_backend_active = None;
+    st.inference_device_summary = None;
+    st.yolo_inference_ms = None;
+    st.ocr_inference_ms = None;
     st.inference_threads_active = None;
     st.inference_fallback_cpu = false;
     st.pause_signal.store(false, Ordering::Release);

@@ -23,6 +23,10 @@ const SENTINELS: &[&str] = &[
     "models/v6/PP-OCRv6_det_small.onnx",
     "models/v6_tiny/PP-OCRv6_det_tiny.onnx",
     "onnxruntime.dll",
+    #[cfg(bundled_directml)]
+    "DirectML.dll",
+    #[cfg(bundled_directml)]
+    "onnxruntime_providers_shared.dll",
     "vigem_client.dll",
     "xinput1_3.dll",
     "xinput1_4.dll",

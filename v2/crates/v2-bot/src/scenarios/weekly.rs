@@ -5363,16 +5363,21 @@ mod tests {
     }
 
     #[test]
-    fn event_home_retires_only_for_a_fresh_main_check_and_small_right_side_gp() {
+    fn event_home_retires_only_for_a_fresh_main_check_and_exact_right_side_100_gp() {
         let cfg = AppConfig::default();
         for (reward, width, green, completed) in [
-            ("100 GP", 0.049, true, true), ("４９９ ＧＰ", 0.049, true, true),
+            ("100 GP", 0.049, true, true), ("１００ ＧＰ", 0.049, true, true),
+            ("99 GP", 0.049, true, false), ("101 GP", 0.049, true, false),
+            ("２００ ＧＰ", 0.049, true, false), ("４９９ ＧＰ", 0.049, true, false),
+            ("100 点积分", 0.049, true, false),
             ("500 GP", 0.049, true, false), ("10,000 GP", 0.070, true, false),
             ("100 GP", 0.070, true, false), ("1,000 GP", 0.049, true, false),
             ("随机位置代币×1", 0.095, true, false), ("随机技巧代币×1", 0.095, true, false),
             ("100 GP", 0.049, false, false),
         ] {
             let mut o = event_reward_home(reward, width, green);
+            o.words[2].text = if completed { "距离下个奖励还差760点积分" }
+                else { "距离下个奖励还差100点积分" }.into();
             if !completed {
                 o.words.push(w("获得的主要奖励", 0.67, 0.59));
                 o.words.push(Word { w: 0.049, ..w("100 GP", 0.73, 0.66) });

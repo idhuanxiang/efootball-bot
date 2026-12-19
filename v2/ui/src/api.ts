@@ -66,6 +66,9 @@ export interface BotStatus {
   capture_active?: string | null;
   ocr_tier_active?: string | null;
   inference_backend_active?: string | null;
+  inference_device_summary?: string | null;
+  yolo_inference_ms?: number | null;
+  ocr_inference_ms?: number | null;
   inference_threads_active?: number | null;
   inference_fallback_cpu?: boolean;
   config_applied?: {
@@ -477,9 +480,13 @@ export interface LearningConfig {
   [key: string]: unknown;
 }
 
+export interface DmlAdapter { index: number; name: string; kind: string }
+export function inferenceAdapters() { return call<DmlAdapter[]>("inference_adapters"); }
+
 export interface VisionRuntimeConfig {
   ModelsDir?: string;
   Ep?: string;
+  OcrEp?: string;
   [key: string]: unknown;
 }
 

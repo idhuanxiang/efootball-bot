@@ -284,3 +284,8 @@ mod tests {
         assert_eq!(utf16le_bytes(""), vec![0, 0]);
     }
 }
+
+#[tauri::command]
+pub fn inference_adapters() -> Vec<v2_vision::DmlAdapter> {
+    v2_vision::inference_selection::eligible_adapters()
+}

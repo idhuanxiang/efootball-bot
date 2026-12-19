@@ -476,6 +476,7 @@ fn main() {
             tools::open_url,
             tools::rescue_game_window,
             app_version::get_app_version,
+            gpu::inference_adapters,
             tools::updates::check_update,
             tools::updates::startup_update_check,
             tools::updates::apply_update,

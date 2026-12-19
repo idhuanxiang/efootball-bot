@@ -1555,6 +1555,9 @@ impl BotEngine {
         if self.cfg.ocr_tier != cfg.ocr_tier {
             report.needs_restart.push("ocr_tier".to_string());
         }
+        if self.cfg.vision_runtime != cfg.vision_runtime {
+            report.needs_restart.push("vision_runtime".to_string());
+        }
         if self.cfg.ocr_perf != cfg.ocr_perf {
             report.needs_restart.push("ocr_perf".to_string());
         }

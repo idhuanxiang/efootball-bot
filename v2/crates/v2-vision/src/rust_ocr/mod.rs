@@ -159,8 +159,13 @@ impl RustOcr {
         threads: usize,
         tiny: bool,
         intra_op_spinning: bool,
+        ep: vision_svc::infer::Ep,
+        device: Option<i32>,
     ) -> Result<Self, Box<dyn Error>> {
         let session = |threads: usize| -> Result<SessionBuilder, Box<dyn Error>> {
+            if ep != vision_svc::infer::Ep::Cpu {
+                return vision_svc::infer::provider_builder(ep, threads, device, false);
+            }
             let builder = Session::builder(env)?
                 .with_intra_threads(threads.max(1))?
                 .with_intra_op_spinning(intra_op_spinning)?;
@@ -175,7 +180,7 @@ impl RustOcr {
         let dict = load_dictionary(dict)?;
         // Share the existing thread budget across independent width groups.
         // Keep a single Tiny session on machines with a small CPU budget.
-        let count = if tiny && threads < 8 { 1 } else { (threads / 2).clamp(1, 4) };
+        let count = if ep != vision_svc::infer::Ep::Cpu || (tiny && threads < 8) { 1 } else { (threads / 2).clamp(1, 4) };
         let rec_threads = (threads / count).max(1);
         let weights = (count > 1).then(PrepackedWeights::new);
         let open_rec = |threads| -> Result<Recognition, Box<dyn Error>> {

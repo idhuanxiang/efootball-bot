@@ -9,11 +9,12 @@ use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use v2_core::config::{OcrEngineKind, OcrModelTier};
 
 pub use vision_svc::infer::{
-    ep_registration_available, Detect, Ep, ModelPaths, YoloEngine, YoloTimeoutError,
+    dml_adapters, ep_registration_available, Detect, DmlAdapter, Ep, ModelPaths, YoloEngine, YoloTimeoutError,
 };
 pub use vision_svc::ocr::Word;
 pub use vision_svc::preproc::Bgra;
 
+pub mod inference_selection;
 mod rust_ocr;
 pub use rust_ocr::OcrTimings;
 mod weekly_text;
@@ -364,6 +365,9 @@ pub struct VisionOptions {
     pub tier: OcrModelTier,
     /// 桌面流畅优先（低占用模式）：限制 CPU 推理线程上限并关闭 ONNX 忙等自旋。
     pub low_cpu_impact: bool,
+    pub yolo_device: Option<i32>,
+    pub ocr_ep: Ep,
+    pub ocr_device: Option<i32>,
 
 }
 
@@ -376,6 +380,9 @@ impl Default for VisionOptions {
             prefer_int8: true,
             tier: OcrModelTier::Tiny,
             low_cpu_impact: false,
+            yolo_device: None,
+            ocr_ep: Ep::Cpu,
+            ocr_device: None,
         }
     }
 }
@@ -453,6 +460,9 @@ pub struct Vision {
     pub ocr_int8: bool,
     /// 请求的推理后端（[`from_models_dir`] 的 `ep` 参数原值）。
     pub requested_ep: Ep,
+    pub requested_ocr_ep: Ep,
+    pub ocr_fallback_reason: Option<String>,
+    pub ocr_adapter_name: Option<String>,
     /// 建会话实际生效的后端（引擎缺失时为 `None`；请求 DML/CUDA 但注册
     /// 失败回落时为 `Some(Ep::Cpu)`，见 vision-svc `commit_session`）。
     pub yolo_ep: Option<Ep>,
@@ -490,9 +500,11 @@ fn load_ocr_with_int8_ladder(
     prefer_int8: bool,
     tier: OcrModelTier,
     intra_op_spinning: bool,
-) -> (Option<rust_ocr::RustOcr>, bool) {
+    ep: Ep,
+    device: Option<i32>,
+) -> (Option<rust_ocr::RustOcr>, bool, Ep, Option<String>) {
     if !Path::new(&paths.det).exists() || !Path::new(&paths.rec).exists() {
-        return (None, false);
+        return (None, false, Ep::Cpu, None);
     }
     let (int8_det, int8_rec, det_int8, rec_int8) =
         select_ocr_model_paths(dir, tier, prefer_int8);
@@ -521,7 +533,10 @@ fn load_ocr_with_int8_ladder(
     ];
     attempts.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
     let mut last_err = String::new();
-    for (det, rec, int8, grade) in attempts {
+    let mut fallback = None;
+    let backends = if ep == Ep::Cpu { vec![Ep::Cpu] } else { vec![ep, Ep::Cpu] };
+    for backend in backends {
+    for (det, rec, int8, grade) in &attempts {
         let result = vision_svc::infer::env().and_then(|env| {
             rust_ocr::RustOcr::new(
                 env,
@@ -532,17 +547,19 @@ fn load_ocr_with_int8_ladder(
                 threads,
                 tier == OcrModelTier::Tiny,
                 intra_op_spinning,
+                backend,
+                device,
             )
         });
         match result {
             Ok(engine) => {
-                if int8 {
+                if *int8 {
                     eprintln!("[v2-vision] OCR 已加载（{grade} int8 量化模型）");
                 }
-                return (Some(engine), int8);
+                return (Some(engine), *int8, backend, fallback);
             }
             Err(e) => {
-                last_err = e.to_string();
+                last_err = vision_svc::infer::diagnostic_error(e.as_ref(), &[Path::new(det), Path::new(rec), Path::new(&paths.dict)]);
                 eprintln!(
                     "[v2-vision] OCR 模型加载失败（det={} rec={}），降级重试：{last_err}",
                     Path::new(&det)
@@ -558,7 +575,9 @@ fn load_ocr_with_int8_ladder(
         }
     }
     eprintln!("[v2-vision] OCR {tier:?} 的模型组合均加载失败（{last_err}）");
-    (None, false)
+    if backend != Ep::Cpu { fallback = Some(last_err.clone()); }
+    }
+    (None, false, Ep::Cpu, fallback)
 }
 
 // Runtime tier policy: successful Tiny never pays for a Small check or session.
@@ -652,7 +671,7 @@ impl Vision {
         // 用 OpenMP 时 `with_intra_threads` 可能不起作用（见 ort 文档），
         // 线程数只是尽力而为，Windows 上的主杠杆仍是 EP（DML）。
         let yolo = match &paths.yolo {
-            Some(model) => match YoloEngine::new(model, paths.classes.as_deref(), threads, ep) {
+            Some(model) => match YoloEngine::new_on_adapter(model, paths.classes.as_deref(), threads, ep, options.yolo_device) {
                 Ok(engine) => Some(engine.without_output_diagnostics()),
                 Err(e) => {
                     eprintln!("[v2-vision] YOLO 模型加载失败（{e}），YOLO 降级为不可用");
@@ -684,23 +703,26 @@ impl Vision {
                 } else {
                     &paths
                 };
-                let (engine, int8) = load_ocr_with_int8_ladder(
+                let (engine, int8, actual, fallback) = load_ocr_with_int8_ladder(
                     selected, &dir, det_limit_for(tier), threads, options.prefer_int8, tier,
-                    !options.low_cpu_impact,
+                    !options.low_cpu_impact, options.ocr_ep, options.ocr_device,
                 );
-                engine.map(|engine| (engine, int8))
+                engine.map(|engine| (engine, int8, actual, fallback))
             },
         );
         if ocr_tier != options.tier {
             eprintln!("[v2-vision] Tiny 未能启动，已启用本地 PP-OCRv6 Small");
         }
-        let (ocr, ocr_int8) = loaded.map_or((None, false), |(engine, int8)| (Some(engine), int8));
+        let (ocr, ocr_int8, ocr_actual, ocr_fallback_reason) = loaded.map_or((None, false, Ep::Cpu, None), |(engine, int8, actual, fallback)| (Some(engine), int8, actual, fallback));
         let det_limit = det_limit_for(ocr_tier);
         if yolo.is_none() && ocr.is_none() {
             return Err("YOLO 与 OCR 模型均未加载（模型缺失、损坏或推理库不可用）".into());
         }
         let yolo_ep = yolo.as_ref().map(|engine| engine.effective_ep);
-        let ocr_ep = ocr.as_ref().map(|_| Ep::Cpu);
+        let ocr_ep = ocr.as_ref().map(|_| ocr_actual);
+        let ocr_adapter_name = if ocr_ep == Some(Ep::Dml) {
+            options.ocr_device.and_then(|id| vision_svc::infer::dml_adapters().into_iter().find(|a| a.index == id)).map(|a| a.name)
+        } else { None };
         let mut diagnostic = ep_diagnostic_line(ep, yolo_ep, ocr_ep, det_limit, threads, ocr_int8);
         if options.low_cpu_impact {
             diagnostic.push_str(" smooth=true");
@@ -711,6 +733,9 @@ impl Vision {
             ocr,
             ocr_int8,
             requested_ep: ep,
+            requested_ocr_ep: options.ocr_ep,
+            ocr_fallback_reason,
+            ocr_adapter_name,
             yolo_ep,
             ocr_ep,
             det_limit,
@@ -734,15 +759,33 @@ impl Vision {
     /// bot_host 在 Vision 装配成功后调它并 `push_log`，使这一行同时进
     /// 文件日志与 UI 日志页（旧版只进 stdout，真机不挂调试器看不到）。
     #[must_use]
+    pub fn device_summary(&self) -> String {
+        let show = |ep: Option<Ep>, name: Option<&str>| match ep {
+            Some(Ep::Dml) => format!("DirectML / {}", name.unwrap_or("系统自动选择")),
+            Some(Ep::Cuda) => "CUDA".into(),
+            Some(Ep::Cpu) => "CPU".into(),
+            None => "未加载".into(),
+        };
+        format!("YOLO {} · OCR {}", show(self.yolo_ep, self.yolo.as_ref().and_then(|e| e.adapter_name.as_deref())),
+            show(self.ocr_ep, self.ocr_adapter_name.as_deref()))
+    }
+
     pub fn ep_diagnostic(&self) -> String {
-        ep_diagnostic_line(
+        let mut line = ep_diagnostic_line(
             self.requested_ep,
             self.yolo_ep,
             self.ocr_ep,
             self.det_limit,
             self.threads,
             self.ocr_int8,
-        )
+        );
+        if let Some(yolo) = &self.yolo {
+            if let Some(name) = &yolo.adapter_name { line.push_str(&format!(" YOLO GPU={name}")); }
+            if let Some(reason) = &yolo.fallback_reason { line.push_str(&format!(" YOLO fallback={reason}")); }
+        }
+        if let Some(name) = &self.ocr_adapter_name { line.push_str(&format!(" OCR GPU={name}")); }
+        if let Some(reason) = &self.ocr_fallback_reason { line.push_str(&format!(" OCR fallback={reason}")); }
+        line
     }
 
     #[must_use]
@@ -761,7 +804,8 @@ impl Vision {
 
     #[must_use]
     pub fn fell_back_to_cpu(&self) -> bool {
-        self.requested_ep != Ep::Cpu && self.yolo_ep != Some(self.requested_ep)
+        (self.requested_ep != Ep::Cpu && self.yolo_ep == Some(Ep::Cpu))
+            || (self.requested_ocr_ep != Ep::Cpu && self.ocr_ep == Some(Ep::Cpu))
     }
 
     /// 是否已成功加载 OCR 引擎。
@@ -771,7 +815,7 @@ impl Vision {
     }
 
     pub fn ocr_engine_line(&self) -> String {
-        let state = if self.ocr.is_some() { "GoRustOcr（进程内 CPU）" } else { "GoRustOcr（未加载）" };
+        let state = self.ocr_ep.map_or_else(|| "GoRustOcr（未加载）".to_owned(), |ep| format!("GoRustOcr（进程内 {}）", ep.name()));
         format!("[v2-vision] OCR 引擎：{state}")
     }
 
