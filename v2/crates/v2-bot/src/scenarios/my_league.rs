@@ -413,75 +413,8 @@ impl HomePurchaseEntry {
     }
 }
 
-/// Locate both cards on one frame. No blind re-anchoring, and at most
-/// one confirmed entry request per visit.
-#[derive(Default)]
-struct PointsEntry {
-    moved: bool,
-    retried_right: bool,
-    stationary_reads: u8,
-    quick_check: bool,
-    submitted: bool,
-    polls: u8,
-}
-
-impl PointsEntry {
-    fn new(cfg: &AppConfig) -> Self {
-        Self {
-            quick_check: !cfg.timing.compat_mode
-                && cfg.timing.menu_input_pace == v2_core::config::MenuInputPace::Smooth,
-            ..Default::default()
-        }
-    }
-
-    // After a verified move, sample early once. Return that time to the
-    // last poll so an unchanged page keeps the same total timeout.
-    fn poll_ms(&self, limit: u8) -> u64 {
-        if !self.quick_check || !(self.moved || self.submitted) { return 250; }
-        match self.polls {
-            1 => 120,
-            n if n == limit => 380,
-            _ => 250,
-        }
-    }
-
-    fn step(&mut self, obs: &Observation) -> Option<BotAction> {
-        use crate::probes::LeaguePointsFocus;
-        if obs.evidence_stale || obs.mostly_black {
-            self.stationary_reads = 0;
-            return Some(BotAction::Wait(220));
-        }
-        let focus = if obs.probes.has_pixels && !obs.probes.dialog_panel_on_black
-            && !obs.probes.unlabelled_popup_button
-        { obs.probes.league_points_focus } else { None };
-        if !self.submitted {
-            match focus {
-                Some(LeaguePointsFocus::Items) => {
-                    self.submitted = true;
-                    self.polls = 0;
-                    return Some(BotAction::Confirm);
-                }
-                Some(LeaguePointsFocus::Loan) if !self.moved => {
-                    self.moved = true;
-                    self.polls = 0;
-                    return Some(BotAction::DpadRight);
-                }
-                Some(LeaguePointsFocus::Loan) if !self.retried_right => {
-                    self.stationary_reads = self.stationary_reads.saturating_add(1);
-                    if self.stationary_reads >= 2 && self.polls >= 3 {
-                        self.retried_right = true;
-                        self.polls = 0;
-                        return Some(BotAction::DpadRight);
-                    }
-                }
-                _ => self.stationary_reads = 0,
-            }
-        }
-        self.polls = self.polls.saturating_add(1);
-        let limit = if self.submitted { 4 } else { 3 };
-        (self.polls <= limit).then_some(BotAction::Wait(self.poll_ms(limit)))
-    }
-}
+mod points_entry;
+use points_entry::PointsEntry;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum ItemSkipReason {
@@ -1225,7 +1158,10 @@ impl MyLeagueScenario {
                     return None;
                 }
                 if let Some(action) = self.points_entry.step(obs) { return Some(action); }
-                self.logs.push("[我的联赛] 未确认物品入口或进页结果，跳过本场道具购买".into());
+                let reason = if self.points_entry.submitted { "确认后未见物品列表" }
+                    else if self.points_entry.moved { "右移后未确认物品高亮" }
+                    else { "未识别到积分页焦点" };
+                self.logs.push(format!("[我的联赛] {reason}，跳过本场道具购买"));
                 self.phase = PurchasePhase::Returning;
                 self.purchase_satisfied = true;
                 self.nav_attempts = 0;
@@ -2975,6 +2911,15 @@ mod points_entry_tests {
         let obs = frame(Some(Items));
         assert_eq!(s.handle_purchase(MenuScreen::PointsPage, &obs, &c), Some(BotAction::Confirm));
         assert_eq!(s.phase, PurchasePhase::GoingItems);
+    }
+
+    #[test]
+    fn release_replay_points_dropout_after_move_never_confirms_twice() {
+        let mut e = PointsEntry::default();
+        assert_eq!(e.step(&frame(Some(Loan))), Some(BotAction::DpadRight));
+        for _ in 0..4 { assert!(matches!(e.step(&frame(None)), Some(BotAction::Wait(_)))); }
+        assert_eq!(e.step(&frame(Some(Items))), Some(BotAction::Confirm));
+        for _ in 0..6 { assert_ne!(e.step(&frame(Some(Items))), Some(BotAction::Confirm)); }
     }
 
     #[test]

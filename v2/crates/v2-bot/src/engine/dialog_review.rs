@@ -52,6 +52,7 @@ struct Notice {
     last_confirm: Option<Instant>,
     moves: u8,
     confirms: u8,
+    chain_confirms: u8,
     conflict: Option<String>,
     refreshed: bool,
     reopened: bool,
@@ -498,6 +499,7 @@ impl BotEngine {
             return Some(wait);
         }
         let heading = title(obs, target);
+        let mut chain_confirms = 0;
         if let Some(prior) = &mut self.dialog_review.current {
             // One missing option never converts a pair to a single confirmation.
             let changed = prior.label != target.label || prior.title != heading
@@ -505,14 +507,28 @@ impl BotEngine {
                 || (target.center_y - prior.center.1).abs() > 0.06;
             if changed {
                 prior.weak_read = false;
-                let Some(new) = heading.as_ref().filter(|t| Some(*t) != prior.title.as_ref()) else {
+                // Consecutive receipts can share a title or lose it during the
+                // transition. Require a different button location AND two
+                // matching reads before starting a new single-button budget.
+                let moved_ok = prior.last_confirm.is_some() && !prior.paired
+                    && buttons.len() == 1 && target.label == "ok"
+                    && (target.center_y - prior.center.1).abs() > 0.12
+                    && label_score(obs, target).is_some_and(|s| s.is_finite() && s >= 0.85);
+                let new = if let Some(title) = heading.as_ref().filter(|t| Some(*t) != prior.title.as_ref()) {
+                    title.clone()
+                } else if moved_ok {
+                    format!("ok@{:.0}", target.center_y * 20.0)
+                } else {
+                    prior.conflict = None;
                     return Some(wait);
                 };
                 if prior.paired && buttons.len() == 1 && prior.last_confirm.is_none() { return Some(wait); }
-                if prior.conflict.as_ref() != Some(new) {
-                    prior.conflict = Some(new.clone());
+                if prior.conflict.as_ref() != Some(&new) {
+                    prior.conflict = Some(new);
+                    self.wait_watch.force_read = true;
                     return Some(wait);
                 }
+                chain_confirms = prior.chain_confirms;
                 self.dialog_review.current = None;
             } else {
                 prior.conflict = None;
@@ -524,7 +540,7 @@ impl BotEngine {
             paired: buttons.len() > 1, cancel: other.cloned(), since: now, last_move: None, last_confirm: None,
             blackout: None, loading: Duration::ZERO, missing: false, weak_read: false,
             last_pixels: self.last_ocr_frame, still_since: now, reopened: false,
-            moves: 0, confirms: 0, conflict: None, refreshed: false,
+            moves: 0, confirms: 0, chain_confirms, conflict: None, refreshed: false,
         });
         if !prior.paired && buttons.len() > 1 { prior.cancel = other.cloned(); prior.paired = true; }
         let score = label_score(obs, target);
@@ -542,6 +558,11 @@ impl BotEngine {
         let action = PopupBrain::ordinary_choice(obs, buttons, prior.paired);
         if action.is_confirm() {
             self.scenarios[self.active?].clear_dialog_navigation();
+            // Changing titles or alternating button positions cannot reset the chain.
+            if prior.chain_confirms >= 8 {
+                return Some(self.stop_dialog("连续确认 8 次仍未离开弹窗，已停止并保留诊断"));
+            }
+            prior.chain_confirms += 1;
             prior.confirms += 1;
             prior.last_confirm = Some(now);
             self.popup.clear_regular_dialog();
@@ -774,6 +795,36 @@ mod tests {
             obs.replace_words(words);
             if mode == "intl" { assert_eq!(run(&mut e, &obs, true, 660), None); }
         }
+    }
+
+    #[test]
+    fn release_replay_two_untitled_receipts_require_distinct_verified_buttons() {
+        let mut engine = BotEngine::new(AppConfig::default());
+        for scenario in crate::scenarios::all_scenarios() { engine.register(scenario); }
+        assert!(engine.set_active("intl"));
+        let now = Instant::now();
+        let mut run = |y: f32, ms| {
+            let mut obs = Observation::default();
+            obs.probes.has_pixels = true;
+            obs.words.push(crate::Word { text: "OK".into(), x: 0.47, y: y - 0.015, w: 0.06, h: 0.03, score: 0.95 });
+            obs.popup_buttons.push(PopupButton {
+                label: "ok".into(), is_confirm: true, center_x: 0.5, center_y: y,
+                w: 0.06, h: 0.03, luma: 240, accent: 0.0,
+            });
+            let frame = FramePage::for_scenario(&obs, Some("intl"));
+            engine.review_dialog(&frame, PageKind::HasConfirm, true, now + Duration::from_millis(ms)).unwrap()
+        };
+        assert!(run(0.65, 0).is_confirm());
+        assert!(!run(0.65, 220).is_confirm());
+        assert!(!run(0.91, 440).is_confirm());
+        assert!(run(0.91, 660).is_confirm());
+        assert!(!run(0.91, 880).is_confirm());
+        for i in 0..7 {
+            let y = if i % 2 == 0 { 0.65 } else { 0.91 };
+            assert!(!run(y, 1100 + i * 440).is_confirm());
+            assert_eq!(run(y, 1320 + i * 440).is_confirm(), i < 6);
+        }
+        assert!(engine.is_stopped() && engine.failure_dump_requested);
     }
 
     #[test]

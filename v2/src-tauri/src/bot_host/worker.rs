@@ -1543,30 +1543,9 @@ fn worker_loop_windows_tick(
                         || tick.collection.as_ref().is_some_and(|run| run.is_cancelled()) {
                         break StopReason::UserStop;
                     }
-                    let next = next.and_then(|candidate| {
-                        if !candidate.has_ocr() || (vision.yolo.is_some() && candidate.yolo.is_none()) {
-                            return Err("重载后缺少必要模型".to_owned());
-                        }
-                        if change.is_some() {
-                            let before = [vision.yolo_ep, vision.ocr_ep];
-                            let after = [candidate.yolo_ep, candidate.ocr_ep];
-                            for i in 0..2 {
-                                let expected = if plan.auto_gpu()[i] && !target[i] {
-                                    Some(v2_vision::Ep::Dml)
-                                } else if target[i] {
-                                    Some(v2_vision::Ep::Cpu)
-                                } else {
-                                    before[i]
-                                };
-                                if after[i] != expected && after[i] != before[i]
-                                    || (target[i] != adaptive.cpu[i] && after[i] != expected)
-                                {
-                                    return Err(format!("目标设备未生效，{}", candidate.ep_diagnostic()));
-                                }
-                            }
-                        }
-                        Ok(candidate)
-                    });
+                    let next = next.and_then(|candidate| plan.validate_replacement(
+                        vision, candidate, change.is_some(), target, adaptive.cpu,
+                    ));
                     adaptive.finish(Instant::now(), target, next.is_ok());
                     match next {
                         Ok(mut replacement) => {

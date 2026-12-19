@@ -41,7 +41,7 @@ pub(super) struct Resampler {
     rows: Vec<Sample>,
     row_layout: Option<(usize, usize)>,
     // Cache geometry only. Pixels and the output tensor are refreshed on every call.
-    column_layout: Option<(usize, usize, usize, bool)>,
+    column_layout: Option<(usize, usize, bool)>,
     padding: [f32; 3],
     lut: [[f32; 256]; 3],
     #[cfg(target_arch = "x86_64")]
@@ -114,14 +114,15 @@ impl Resampler {
         let vectorize = self.avx2 && img.stride <= i32::MAX as u32;
         #[cfg(not(target_arch = "x86_64"))]
         let vectorize = false;
-        let column_layout = (crop.x, crop.w, w, vectorize);
+        // Index from each crop origin so translated equal-size lines reuse the same SIMD map.
+        let column_layout = (crop.w, w, vectorize);
         if self.column_layout != Some(column_layout) {
             let sx = crop.w as f32 / w as f32;
             self.columns.clear();
             self.columns.extend((0..w).map(|x| {
                 let mut s = sample(x, sx, crop.w);
-                s.left = (crop.x + s.left) * 4;
-                s.right = (crop.x + s.right) * 4;
+                s.left *= 4;
+                s.right *= 4;
                 s
             }));
             #[cfg(target_arch = "x86_64")]
@@ -141,8 +142,8 @@ impl Resampler {
         let render = |offset: usize, red: &mut [f32], green: &mut [f32], blue: &mut [f32]| {
             for y in 0..red.len() / pitch {
                 let s = self.rows[offset + y];
-                let top = &img.data[(crop.y + s.left) * stride..];
-                let bottom = &img.data[(crop.y + s.right) * stride..];
+                let top = &img.data[(crop.y + s.left) * stride + crop.x * 4..];
+                let bottom = &img.data[(crop.y + s.right) * stride + crop.x * 4..];
                 let row = y * pitch;
                 #[cfg(target_arch = "x86_64")]
                 let start = if vectorize {

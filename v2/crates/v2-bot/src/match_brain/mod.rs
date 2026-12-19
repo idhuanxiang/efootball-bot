@@ -668,7 +668,7 @@ impl MatchBrain {
         if lines
             .iter()
             .any(|l| l.center_y < 0.2 && l.text.contains("我的联赛积分"))
-            && contains_text("租借球员")
+            && (contains_text("租借球员") || probes.league_points_focus.is_some())
         {
             return PageKind::PointsPage;
         }

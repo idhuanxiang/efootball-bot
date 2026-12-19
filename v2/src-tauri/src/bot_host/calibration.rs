@@ -145,6 +145,38 @@ impl Plan {
         (yolo.0, opts)
     }
 
+    fn accepts_devices(
+        &self, before: [Option<Ep>; 2], after: [Option<Ep>; 2],
+        target: [bool; 2], previous: [bool; 2],
+    ) -> bool {
+        let auto = self.auto_gpu();
+        // No change to the fallback mask means the startup benchmark just finished.
+        let startup = target == previous;
+        (0..2).all(|i| {
+            if !auto[i] || (!startup && target[i] == previous[i]) {
+                return before[i] == after[i];
+            }
+            after[i] == Some(if target[i] { Ep::Cpu } else { Ep::Dml })
+        })
+    }
+
+    pub fn validate_replacement(
+        &self, vision: &Vision, candidate: Vision, switching: bool,
+        target: [bool; 2], previous: [bool; 2],
+    ) -> Result<Vision, String> {
+        if !candidate.has_ocr() || (vision.yolo.is_some() && candidate.yolo.is_none()) {
+            return Err("重载后缺少必要模型".to_owned());
+        }
+        if switching {
+            let before = [vision.yolo_ep, vision.ocr_ep];
+            let after = [candidate.yolo_ep, candidate.ocr_ep];
+            if !self.accepts_devices(before, after, target, previous) {
+                return Err(format!("目标设备未生效，{}", candidate.ep_diagnostic()));
+            }
+        }
+        Ok(candidate)
+    }
+
     pub fn load(&self, cpu: [bool; 2]) -> Result<Vision, String> {
         let (ep, opts) = self.providers(cpu);
         BotEngine::load_vision_with_options(&self.request.models, ep.name(), opts)
@@ -223,6 +255,22 @@ mod tests {
             assert_eq!((ep, opts.yolo_device), inference_selection::parse(y));
             assert_eq!((opts.ocr_ep, opts.ocr_device), inference_selection::parse(o));
         }
+    }
+
+    #[test]
+    fn failed_or_partial_switch_cannot_replace_a_working_session() {
+        let mut p = plan("auto", "auto");
+        p.winners = [Some(1), Some(2)];
+        let cpu = Some(Ep::Cpu);
+        let gpu = Some(Ep::Dml);
+        let none = [false; 2];
+        assert!(!p.accepts_devices([cpu; 2], [cpu, gpu], none, none));
+        assert!(p.accepts_devices([cpu; 2], [gpu; 2], none, none));
+        let yolo_cpu = [true, false];
+        assert!(!p.accepts_devices([gpu; 2], [cpu; 2], yolo_cpu, none));
+        assert!(p.accepts_devices([gpu; 2], [cpu, gpu], yolo_cpu, none));
+        assert!(!p.accepts_devices([cpu, gpu], [cpu, gpu], none, yolo_cpu));
+        assert!(p.accepts_devices([cpu, gpu], [gpu; 2], none, yolo_cpu));
     }
 
     #[test]

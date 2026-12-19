@@ -366,6 +366,12 @@ impl FrameEvidence {
 
 // Diagnostic focus only. Never use a direction-only row to authorize a purchase.
 fn navigation_focus(page: PageKind, obs: &Observation) -> Option<usize> {
+    if page == PageKind::PointsPage {
+        return obs.probes.league_points_focus.map(|f| match f {
+            crate::probes::LeaguePointsFocus::Loan => 0,
+            crate::probes::LeaguePointsFocus::Items => 1,
+        });
+    }
     if page == PageKind::ItemList {
         return obs.probes.league_item_focus.map(|item| item.row)
             .or(obs.probes.league_item_directional_row)
@@ -2006,6 +2012,10 @@ impl BotEngine {
                 })),
                 "focus": navigation_focus(self.last_page, &obs), "evidence": evidence,
                 "ocr_tier": model, "ocr_words": obs.words.len(), "menu_labels": labels,
+                "league_points_focus": obs.probes.league_points_focus.map(|f| format!("{f:?}")),
+                "item_reread_row": obs.probes.league_item_reread_row,
+                "popup_buttons": obs.popup_buttons.len(),
+                "popup_focus_unknown": obs.probes.unlabelled_popup_button,
                 "menu_repairs": self.menu_repairs,
                 "small_line_attempts": reviews.0.saturating_sub(review_start.0),
                 "small_line_nonempty": reviews.1.saturating_sub(review_start.1),

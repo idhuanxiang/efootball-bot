@@ -127,6 +127,8 @@ pub fn rgb_to_chw_f32_norm(rgb: &[u8], w: u32, h: u32, mean: [f32; 3], std: [f32
 pub(crate) struct YoloPreprocess {
     x: Vec<(u32, u32, f32)>,
     x_shape: (u32, u32),
+    y: Vec<(u32, u32, f32)>,
+    y_shape: (u32, u32),
     #[cfg(target_arch = "x86_64")]
     blocks: Vec<SampleBlock>,
 }
@@ -167,7 +169,12 @@ impl YoloPreprocess {
             }
             self.x_shape = (src.w, nw);
         }
-        let sy = src.h as f32 / nh as f32;
+        if self.y_shape != (src.h, nh) {
+            let sy = src.h as f32 / nh as f32;
+            self.y.clear();
+            self.y.extend((0..nh).map(|y| axis_sample(y, sy, src.h)));
+            self.y_shape = (src.h, nh);
+        }
         let width = out_w as usize;
         let (r, rest) = out.split_at_mut(n);
         let (g, b) = rest.split_at_mut(n);
@@ -176,7 +183,7 @@ impl YoloPreprocess {
             c[(oy + nh) as usize * width..].fill(pad);
         }
         for y in 0..nh {
-            let (y0, y1, wy) = axis_sample(y, sy, src.h);
+            let (y0, y1, wy) = self.y[y as usize];
             let line0 = y0 as usize * src.stride as usize;
             let line1 = y1 as usize * src.stride as usize;
             let start = (oy + y) as usize * width;

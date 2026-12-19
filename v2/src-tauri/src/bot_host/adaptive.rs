@@ -47,7 +47,8 @@ impl Window {
         let change = if cpu {
             tail < limit && self.retry.is_some_and(|t| now >= t)
         } else {
-            median >= limit
+            // Five severe stalls in twenty real calls can hide behind a fast median.
+            median >= limit || sorted[15] >= limit * 3
         };
         change.then(|| format!("P50={median}ms P95={tail}ms"))
     }
@@ -146,6 +147,22 @@ mod tests {
             assert!(a.observe(now, [failed, failed], [true; 2], true).is_none());
         }
         assert_eq!(a.observe(now, [failed, failed], [true; 2], true).unwrap().0, [false, true]);
+    }
+
+    #[test]
+    fn frequent_tail_stalls_trigger_only_the_affected_auto_engine() {
+        let now = Instant::now();
+        for spikes in [1, 4, 5] {
+            let mut a = Adaptive::default();
+            let mut change = None;
+            for n in 0..20 {
+                let cost = |ms| Some(InferenceSample {
+                    elapsed: Duration::from_millis(ms), failed: false,
+                });
+                change = a.observe(now, [cost(if n < spikes { 400 } else { 5 }), cost(35)], [true; 2], true);
+            }
+            assert_eq!(change.map(|c| c.0), (spikes == 5).then_some([true, false]));
+        }
     }
 
     #[test]

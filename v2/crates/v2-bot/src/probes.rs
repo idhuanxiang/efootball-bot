@@ -1000,23 +1000,31 @@ fn league_points_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeaguePointsF
     }
     let tile = |label: &str| {
         let mut hits = words.iter().filter(|w| (0.27..=0.64).contains(&cy(w))
-            && (0.08..=0.84).contains(&cx(w)) && w.text.trim() == label);
-        let only = hits.next()?;
+            && (0.08..=0.84).contains(&cx(w))
+            && w.text.chars().filter(|c| !c.is_whitespace()).eq(label.chars()));
+        let only = hits.next();
         hits.next().is_none().then_some(only)
     };
+    // Always require the actual item label. If only the rental caption
+    // dropped out, sample the opposite card in the standard two-card layout.
+    let items = tile("我的联赛物品")??;
     let loan = tile("租借球员")?;
-    let items = tile("我的联赛物品")?;
-    if (cy(loan) - cy(items)).abs() > 0.052
-        || !(0.17..=0.49).contains(&(cx(items) - cx(loan)))
-    {
+    let (lx, ly) = match loan {
+        Some(w) => (cx(w), cy(w)),
+        None if (0.43..=0.55).contains(&cx(items)) && (0.33..=0.52).contains(&cy(items)) => {
+            (cx(items) - 0.31, cy(items))
+        }
+        None => return None,
+    };
+    if (ly - cy(items)).abs() > 0.052 || !(0.17..=0.49).contains(&(cx(items) - lx)) {
         return None;
     }
-    let fill = |w: &Word| {
+    let fill = |x0: f64, y0: f64| {
         let mut white = 0;
         let mut gray = 0;
         for dy in [0.105, 0.147, 0.189] {
             for dx in [-0.034, 0.0, 0.034] {
-                let (x, y) = (cx(w) + dx, cy(w) + dy);
+                let (x, y) = (x0 + dx, y0 + dy);
                 let (b, g, r) = v.px((x * v.w as f64) as usize, (y * v.h as f64) as usize);
                 let hi = b.max(g).max(r);
                 let lo = b.min(g).min(r);
@@ -1026,7 +1034,13 @@ fn league_points_focus(v: &BgraView<'_>, words: &[Word]) -> Option<LeaguePointsF
         }
         (white >= 8, gray >= 8)
     };
-    match (fill(loan), fill(items)) {
+    let cards = (fill(lx, ly), fill(cx(items), cy(items)));
+    // With a missing rental caption, also require both card bodies to
+    // extend to the right of the label. A white button alone is insufficient.
+    if loan.is_none() && cards != (fill(lx + 0.075, ly), fill(cx(items) + 0.075, cy(items))) {
+        return None;
+    }
+    match cards {
         ((true, false), (false, true)) => Some(LeaguePointsFocus::Loan),
         ((false, true), (true, false)) => Some(LeaguePointsFocus::Items),
         _ => None,
@@ -3087,7 +3101,16 @@ mod tests {
             paint_rect(&mut f,0.07,0.35,0.27,0.88,48,48,48);
             paint_rect(&mut f,0.38,0.67,0.27,0.88,250,250,250);
             assert_eq!(league_points_focus(&BgraView::from_frame(&f).unwrap(),&words),Some(Items));
-            assert_eq!(league_points_focus(&BgraView::from_frame(&f).unwrap(),&words[1..]),None);
+            let view = BgraView::from_frame(&f).unwrap();
+            assert_eq!(league_points_focus(&view,&words[1..]),None);
+            let partial = [words[0].clone(), w("我的联赛 物品",0.40,0.42)];
+            assert_eq!(league_points_focus(&view, &partial),Some(Items));
+            assert_eq!(league_points_focus(&view, &words[..2]), None);
+            let duplicate = [words[0].clone(), words[1].clone(), words[1].clone(), words[2].clone()];
+            assert_eq!(league_points_focus(&view, &duplicate), None);
+            let mut narrow = solid_frame(width,height,48,48,48);
+            paint_rect(&mut narrow,0.41,0.51,0.52,0.67,250,250,250);
+            assert_eq!(league_points_focus(&BgraView::from_frame(&narrow).unwrap(), &partial), None);
             paint_rect(&mut f,0.07,0.35,0.27,0.88,245,245,245);
             assert_eq!(league_points_focus(&BgraView::from_frame(&f).unwrap(),&words),None);
         }

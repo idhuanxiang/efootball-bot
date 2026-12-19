@@ -539,7 +539,7 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     // 联赛主页可能同时出现「兑换积分」入口、积分余额和带
     // 「租借球员」的挑战描述。优先识别真实的主页结构，而非关键词碰撞。
     if (obs.contains_joined("兑换积分") || obs.contains_joined("我的联赛积分"))
-        && obs.contains_joined("租借球员")
+        && (obs.contains_joined("租借球员") || obs.probes.league_points_focus.is_some())
     {
         let league_home = !obs.probes.pitch_like
             && obs.contains_any(&["前往比赛", "下个赛季"])

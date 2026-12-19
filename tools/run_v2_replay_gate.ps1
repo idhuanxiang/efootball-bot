@@ -28,6 +28,8 @@ function Invoke-ReplaySuite {
 }
 
 $expectedLibReplays = @(
+    'engine::dialog_review::tests::release_replay_two_untitled_receipts_require_distinct_verified_buttons',
+    'scenarios::my_league::points_entry_tests::release_replay_points_dropout_after_move_never_confirms_twice',
     'scenarios::weekly::tests::release_replay_weekly_reward_conflict_never_retires',
     'engine::visual_policy::tests::release_replay_priority_and_pressure_never_delay_review',
     'scenarios::my_league::points_entry_tests::release_replay_item_aim_interrupted_scroll_does_not_retry_on_weak_evidence',
