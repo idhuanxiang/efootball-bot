@@ -1262,6 +1262,8 @@ pub struct AppConfig {
     pub close_game_when_done: bool,
     /// 设置面板：结束行为——达标停机后电源动作（"" | "sleep" | "shutdown"）。
     pub power_action_when_done: String,
+    /// 设置面板：挂机期间阻止系统自动休眠（允许正常息屏；停机或触发达标睡眠时自动释放）。
+    pub prevent_sleep: bool,
     /// 设置面板：结束行为——结束后最小化到托盘（H3/C 组托盘项；默认关）。
     pub minimize_to_tray_on_done: bool,
     /// 右侧实时画面的刷新间隔（毫秒）。50ms ≈ 20fps。
@@ -1381,6 +1383,7 @@ impl Default for AppConfig {
             auto_close_when_done: false,
             close_game_when_done: false,
             power_action_when_done: String::new(),
+            prevent_sleep: false,
             minimize_to_tray_on_done: false,
             preview_interval_ms: 50,
             preview_interval_migrated: false,
@@ -2632,5 +2635,13 @@ mod tests {
             daily_stats_path(&data_dir(exe, "")),
             PathBuf::from("/opt/bot/data/daily-stats-v2.json")
         );
+    }
+
+    #[test]
+    fn prevent_sleep_defaults_false_and_roundtrips() {
+        let cfg = AppConfig::default();
+        assert!(!cfg.prevent_sleep);
+        let parsed: AppConfig = serde_json::from_str(r#"{"PreventSleep": true}"#).unwrap();
+        assert!(parsed.prevent_sleep);
     }
 }

@@ -1038,6 +1038,63 @@ use super::worker_pad::handle_pad_rebuild;
 
 
 
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct SleepInhibitor {
+    active: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl SleepInhibitor {
+    fn set_enabled(&mut self, enabled: bool, state: &Arc<Mutex<HostState>>) {
+        if self.active == enabled {
+            return;
+        }
+        use windows::Win32::System::Power::{
+            SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+        };
+        let flags = if enabled {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        // SAFETY: pure thread execution state flag call with no pointers or lifetimes.
+        let prev = unsafe { SetThreadExecutionState(flags) };
+        if prev.0 == 0 {
+            lock(state).push_log(
+                "warn",
+                if enabled {
+                    "启用挂机防休眠失败（SetThreadExecutionState 返回 0）"
+                } else {
+                    "释放挂机防休眠失败（SetThreadExecutionState 返回 0）"
+                },
+            );
+            return;
+        }
+        self.active = enabled;
+        lock(state).push_log(
+            "info",
+            if enabled {
+                "已启用挂机防休眠（阻止系统自动休眠，允许正常息屏）"
+            } else {
+                "已释放挂机防休眠，恢复系统休眠策略"
+            },
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for SleepInhibitor {
+    fn drop(&mut self) {
+        if self.active {
+            use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS};
+            // SAFETY: restore default thread execution state on worker exit/panic.
+            unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+            self.active = false;
+        }
+    }
+}
+
 /// Windows 真机循环的每拍部分（`worker_loop_windows` 的循环体抽出，
 /// 以便调用方在循环结束后统一做 `panic_release`）。
 /// 返回 `true` 表示引擎自停（`is_stopped`），调用方据此判断 AutoCloseWhenDone。
@@ -1066,11 +1123,14 @@ fn worker_loop_windows_tick(
             && !cfg.background_parking.enabled)
     });
     let mut verifying_unpark = false;
+    let mut sleep_inhibitor = SleepInhibitor::default();
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
     let mut last_heartbeat = Instant::now();
     let sampling_origin = last_heartbeat;
     let mut next_memory_sample = 0;
     let reason = loop {
+        let prevent_sleep = lock(engine).as_ref().is_some_and(|e| e.config().prevent_sleep);
+        sleep_inhibitor.set_enabled(prevent_sleep, state);
         let elapsed = sampling_origin.elapsed().as_secs();
         if elapsed >= next_memory_sample {
             next_memory_sample = elapsed + 300;

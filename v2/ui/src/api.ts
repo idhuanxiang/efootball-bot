@@ -533,6 +533,7 @@ export interface AppConfig {
   AutoCloseWhenDone?: boolean;
   CloseGameWhenDone?: boolean;
   PowerActionWhenDone?: string;
+  PreventSleep?: boolean;
   MinimizeToTrayOnDone?: boolean;
   FileLogEnabled?: boolean;
   MaxLogFiles?: number;

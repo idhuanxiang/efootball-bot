@@ -9,7 +9,6 @@ import {
 } from "../api";
 import type { BotModule, BotStatus } from "../api";
 import { useBotStatus } from "../botStatus";
-import { formatRunBarAction } from "../actionLabels";
 
 /**
  * A4 全局 RunBar：运行中常驻、任何页面可见可控。
@@ -91,7 +90,6 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
           return `${h}:${m}:${ss}`;
         })();
 
-  const action = formatRunBarAction(status.last_action);
   const activeName =
     modules.find((m) => m.id === status.active_scenario)?.display_name ??
     status.active_scenario ??
@@ -161,15 +159,6 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
       >
         {status.matches_done} 场
       </span>
-      {action ? (
-        <span
-          className="runbar-detail min-w-0 truncate text-xs"
-          style={{ color: "var(--text-secondary)" }}
-          title={`操作动作：${action}`}
-        >
-          {action}
-        </span>
-      ) : null}
       {elapsedText ? (
         <span
           className="runbar-detail hidden shrink-0 text-sm tabular-nums lg:inline"

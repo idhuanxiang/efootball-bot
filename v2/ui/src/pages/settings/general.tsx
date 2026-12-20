@@ -259,6 +259,21 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     ),
   },
   {
+    id: "prevent-sleep",
+    section: "作息安排",
+    title: "挂机期间防止电脑休眠",
+    desc: "挂机运行期间阻止系统自动休眠（不影响正常息屏）。停止挂机、退出助手或触发「完成后进入睡眠」时自动恢复。",
+    keywords: "休眠 睡眠 防休眠 电源 通宵 sleep awake",
+    paths: ["PreventSleep"],
+    render: (d, p) => (
+      <Toggle
+        label="挂机期间防止电脑休眠"
+        checked={d.PreventSleep ?? false}
+        onChange={(v) => p((c) => { c.PreventSleep = v; })}
+      />
+    ),
+  },
+  {
     id: "virtual-display-park",
     section: "窗口与后台",
     title: "虚拟显示器后台",

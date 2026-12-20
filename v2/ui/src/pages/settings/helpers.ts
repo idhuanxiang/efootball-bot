@@ -201,6 +201,7 @@ export const ROW_TAB: Record<string, SettingsTabId> = {
   "tap-hold": "pad",
   "tap-gap": "pad",
   schedule: "tasks",
+  "prevent-sleep": "tasks",
   "auto-close": "tasks",
   "minimize-tray": "tasks",
   "close-game-done": "tasks",
