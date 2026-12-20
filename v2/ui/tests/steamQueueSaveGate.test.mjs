@@ -35,6 +35,10 @@ test("an unrelated successful save does not hide a failed ordering change", asyn
 test("only settings for active queues can block a start; an unsaved switch always blocks", () => {
   const tasks = new Set(["tasks"]);
   const accounts = new Set(["accounts", "manualOrder"]);
+  const policy = new Set(["queueFailurePolicy"]);
+  assert.equal(hasBlockingQueueSaveFailure(policy, true, false), true);
+  assert.equal(hasBlockingQueueSaveFailure(policy, false, true), true);
+  assert.equal(hasBlockingQueueSaveFailure(policy, false, false), false);
   assert.equal(hasBlockingQueueSaveFailure(tasks, true, false), false);
   assert.equal(hasBlockingQueueSaveFailure(tasks, false, true), true);
   assert.equal(hasBlockingQueueSaveFailure(accounts, false, true), false);

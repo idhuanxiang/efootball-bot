@@ -2808,6 +2808,22 @@ mod league_difficulty_route_tests {
     }
 
     #[test]
+    fn release_replay_key_difficulty_rechecks_missing_superstar_without_legend() {
+        let mut cfg = AppConfig::default();
+        cfg.my_league.key_match_difficulty = "超级球星".into();
+        let mut s = MyLeagueScenario::new();
+        s.next_match_is_key = true;
+        let partial = menu(Some(Focus::Row(4)), Some(3), 0b0011100);
+        assert!(!s.handle_difficulty(&partial, &cfg).is_confirm());
+        let corrected = menu(Some(Focus::Row(4)), Some(3), 0b0111100);
+        assert_eq!(s.handle_difficulty(&corrected, &cfg).inner(), &BotAction::DpadDown);
+        let selected = menu(Some(Focus::Row(5)), Some(5), 0b0111100);
+        assert_eq!(s.handle_difficulty(&selected, &cfg).inner(), &BotAction::DpadDown);
+        let confirm = menu(Some(Focus::Confirm), Some(5), 0b0111100);
+        assert!(s.handle_difficulty(&confirm, &cfg).is_confirm());
+    }
+
+    #[test]
     fn release_replay_key_difficulty_uses_visible_names_and_checks_footer() {
         for rows in 1u8..128 {
             for wanted in 0u8..7 {

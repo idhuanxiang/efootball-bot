@@ -812,6 +812,7 @@ pub struct BotEngine {
     teaching: TeachingController,
     /// 连续平稳处于 InMatch + 球场绿的拍数（≥4 拍跳过 YOLO 并将 OCR 降频至 4s）。
     pitch_pressure: u8,
+    inference_pressure: bool,
     steady_in_match_streak: u32,
     /// This frame intentionally did not enter inference or decision; do not
     /// report routine low-load ticks as a stalled OCR or YOLO backend.
@@ -954,6 +955,7 @@ impl BotEngine {
             last_league_at: None,
             teaching,
             pitch_pressure: 0,
+            inference_pressure: false,
             steady_in_match_streak: 0,
             steady_observation_skipped: false,
             diag_logs: Vec::new(),

@@ -3,11 +3,32 @@ use super::{lock, run_blocking, BotHost};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, State};
-use v2_core::config::AppConfig;
+use v2_core::config::{AppConfig, QueueFailurePolicy};
+
+#[cfg(any(windows, test))]
+fn recover(policy: QueueFailurePolicy, task: &str, verified: bool, retries: u8) -> QueueFailurePolicy {
+    if !verified || !matches!(task, "intl" | "intlweekly" | "intlladder")
+        || (policy == QueueFailurePolicy::Retry && retries >= 3) {
+        return QueueFailurePolicy::Stop;
+    }
+    policy
+}
 
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct QueueView {
     pub resume_count: usize,
+    pub skipped_tasks: Vec<String>,
+    pub skipped_task_count: usize,
+    pub task_seconds: std::collections::BTreeMap<String, u64>,
+    pub retry_count: u8,
+    #[serde(skip)]
+    pub(crate) started: Option<std::time::Instant>,
+    #[serde(skip)]
+    pub(crate) seed: (u32, u32),
+    #[serde(skip)]
+    pub(crate) recoverable: bool,
+    #[serde(skip)]
+    pub(crate) at_home: bool,
     pub phase: &'static str,
     pub message: String,
     pub account_id: Option<String>,
@@ -69,6 +90,9 @@ pub(crate) async fn steam_queue_avatar(id: String) -> Result<Option<String>, Str
 #[tauri::command]
 pub(crate) fn steam_queue_status(host: State<'_, BotHost>, include_resume: Option<bool>) -> QueueView {
     let mut view = lock(&host.state).rotation_view.clone();
+    if let (Some(start), Some(task)) = (view.started, &view.task_id) {
+        view.task_seconds.insert(task.clone(), start.elapsed().as_secs());
+    }
     if include_resume == Some(true) {
         view.resume_count = super::queue_progress::Progress::offered(&host.data_dir);
     }
@@ -83,9 +107,13 @@ pub(crate) async fn steam_queue_save(
     tasks: Option<Vec<String>>,
     manual_order: Option<bool>,
     task_queue_enabled: Option<bool>,
+    queue_failure_policy: Option<QueueFailurePolicy>,
 ) -> Result<QueueView, String> {
     run_blocking(app, move |host| {
         let mut patch = serde_json::json!({});
+        if let Some(value) = queue_failure_policy {
+            patch["QueueFailurePolicy"] = serde_json::json!(value);
+        }
         if let Some(value) = task_queue_enabled {
             patch["TaskQueueEnabled"] = serde_json::json!(value);
         }
@@ -188,11 +216,16 @@ fn set_account(view: &mut QueueView, account_id: &str) {
     view.account_id = Some(account_id.to_owned());
     view.task_id = None;
     view.completed_tasks.clear();
+    view.skipped_tasks.clear();
+    view.task_seconds.clear();
+    view.retry_count = 0;
 }
 
 #[cfg(any(windows, test))]
 fn completion_title(view: &QueueView) -> &'static str {
-    if view.skipped_accounts.is_empty() {
+    if view.skipped_task_count > 0 {
+        "■ 队列部分完成，有任务被跳过"
+    } else if view.skipped_accounts.is_empty() {
         "■ 队列/换号已完成"
     } else if view.completed_accounts.is_empty() {
         "■ 队列已结束，所有账号均已跳过"
@@ -363,7 +396,21 @@ mod runner {
                 )
             };
             let mut saved = super::super::queue_progress::Progress::new(&cfg, &ids, &tasks);
-            if resume { saved.restore(&self.data_dir, tasks.len())?; }
+            if resume {
+                saved.restore(&self.data_dir, tasks.len())?;
+                // Reject a damaged partial checkpoint before changing accounts or closing a game.
+                for &id in &ids {
+                    let (played, key) = saved.partial(&ids, id);
+                    if played == 0 { continue; }
+                    let limit = tasks.get(saved.completed(&ids, id))
+                        .and_then(|task| super::super::find_module(task))
+                        .and_then(|m| m.resume_limits(&cfg));
+                    if !limit.is_some_and(|(games, keys)| (games <= 0 || played < games as u32)
+                        && (keys <= 0 || key < keys as u32)) {
+                        return Err("场次断点与任务目标不符，未启动队列".into());
+                    }
+                }
+            }
             let canonical_ids: Vec<String> = ids.iter().map(|id| steam::steam_id64(*id)).collect();
             let token = Arc::new(AtomicBool::new(false));
             let (app, view) = {
@@ -408,6 +455,7 @@ mod runner {
                             &canonical_ids,
                             &tasks,
                             switch_accounts,
+                            &cfg,
                             saved,
                             &token,
                         )
@@ -422,6 +470,9 @@ mod runner {
                             .as_ref()
                             .is_some_and(|x| Arc::ptr_eq(x, &token))
                         {
+                            if let (Some(start), Some(task)) = (st.rotation_view.started.take(), st.rotation_view.task_id.clone()) {
+                                st.rotation_view.task_seconds.insert(task, start.elapsed().as_secs());
+                            }
                             st.rotation_owner = None;
                             st.rotation_game_account = None;
                             let (phase, message) = if token.load(Ordering::Acquire) {
@@ -435,6 +486,10 @@ mod runner {
                                 )
                             } else {
                                 match result {
+                                    Ok(()) if st.rotation_view.skipped_task_count > 0 => (
+                                        "complete", format!("队列结束，完整完成 {} 个账号，跳过 {} 项任务、{} 个账号",
+                                            st.rotation_view.completed_accounts.len(), st.rotation_view.skipped_task_count,
+                                            st.rotation_view.skipped_accounts.len())),
                                     Ok(()) if !switch_accounts => {
                                         ("complete", "当前账号的任务已全部完成，挂机已停止".into())
                                     }
@@ -505,6 +560,7 @@ mod runner {
             labels: &[String],
             tasks: &[String],
             switch_accounts: bool,
+            cfg: &AppConfig,
             mut saved: super::super::queue_progress::Progress,
             cancel: &Arc<AtomicBool>,
         ) -> Result<(), String> {
@@ -514,8 +570,10 @@ mod runner {
                     return Ok(());
                 }
                 let completed = saved.completed(ids, target);
+                let skipped = saved.skipped(ids, target);
+                lock(&self.state).rotation_view.skipped_task_count += skipped.count_ones() as usize;
                 if completed == tasks.len() {
-                    lock(&self.state).rotation_view.completed_accounts.push(labels[idx].clone());
+                    if skipped == 0 { lock(&self.state).rotation_view.completed_accounts.push(labels[idx].clone()); }
                     continue;
                 }
                 // A known unusable entry can be skipped before closing anything.
@@ -536,9 +594,12 @@ mod runner {
                 {
                     let mut st = lock(&self.state);
                     set_account(&mut st.rotation_view, &labels[idx]);
-                    st.rotation_view.completed_tasks.extend_from_slice(&tasks[..completed]);
+                    for (n, id) in tasks[..completed].iter().enumerate() {
+                        if skipped & (1 << n) != 0 { st.rotation_view.skipped_tasks.push(id.clone()); }
+                        else { st.rotation_view.completed_tasks.push(id.clone()); }
+                    }
                     if completed > 0 {
-                        st.push_log("info", format!("[队列续跑] 已跳过本账号完成的 {completed} 项任务"));
+                        st.push_log("info", format!("[队列续跑] 本账号已处理 {completed} 项，从下一项继续"));
                     }
                 }
                 let mut game_ready = false;
@@ -574,27 +635,9 @@ mod runner {
                     if cancel.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    lock(&self.state).rotation_view.task_id = Some(task.clone());
-                    if switch_accounts && initially_logged_in == Some(target) && idx == 0 {
-                        self.queue_message("preparing", "先处理当前已登录的账号：复用已打开的游戏");
-                        steam::prepare_current_game(target, cancel)?;
-                    } else if !game_ready || task_idx > completed {
-                        self.queue_message(
-                            "preparing",
-                            if task_idx > 0 {
-                                "上一项已完成，正常重开游戏以从干净页面启动下一项"
-                            } else {
-                                "正在核对 Steam 账号并重新启动游戏"
-                            },
-                        );
-                        steam::prepare_game(target, cancel)?;
-                    }
-                    if steam::active_user()? != Some(target) {
-                        return Err("账号核对失败，未启动下一项任务".into());
-                    }
-                    if cancel.load(Ordering::Acquire) {
-                        return Ok(());
-                    }
+                    let mut retries = 0;
+                    let started = std::time::Instant::now();
+                    let limits = super::super::find_module(task).and_then(|m| m.resume_limits(cfg));
                     let title =
                         super::super::find_module(task).map_or(task.as_str(), |m| m.display_name);
                     let account = if switch_accounts {
@@ -612,50 +655,111 @@ mod runner {
                         task_idx + 1,
                         tasks.len()
                     );
-                    self.queue_message("running", &progress);
-                    lock(&self.state).rotation_game_account = Some(target);
-                    self.start_impl(task, None, Some(cancel), false)?;
-                    loop {
+                    let skipped_task = 'attempt: loop {
+                        if cancel.load(Ordering::Acquire) { return Ok(()); }
+                        let seed = saved.partial(ids, target);
+                        {
+                            let mut st = lock(&self.state);
+                            let v = &mut st.rotation_view;
+                            v.task_id = Some(task.clone());
+                            v.started = Some(started);
+                            v.retry_count = retries;
+                            v.seed = seed;
+                            v.recoverable = false;
+                        }
+                        let home = task_idx > completed && retries == 0 && lock(&self.state).rotation_view.at_home;
+                        if home {
+                            self.queue_message("preparing", "已回到主菜单，核对账号后定位下一项");
+                            steam::prepare_current_game(target, cancel)?;
+                        } else if retries > 0 || task_idx > completed || seed.0 > 0 {
+                            self.queue_message("preparing", if retries > 0 {
+                                "重新启动游戏并定位任务"
+                            } else if seed.0 > 0 { "恢复已结算场次，重新启动游戏以避免重复结算" }
+                            else { "上一项已结束，重新启动游戏并从主菜单定位" });
+                            steam::prepare_game(target, cancel)?;
+                        } else if initially_logged_in == Some(target) && idx == 0 {
+                            self.queue_message("preparing", "核对当前账号并复用已打开的游戏");
+                            steam::prepare_current_game(target, cancel)?;
+                        } else if !game_ready {
+                            self.queue_message("preparing", "核对 Steam 账号并启动游戏");
+                            steam::prepare_game(target, cancel)?;
+                        }
+                        if steam::active_user()? != Some(target) {
+                            return Err("账号核对失败，未启动下一项任务".into());
+                        }
                         if cancel.load(Ordering::Acquire) {
                             return Ok(());
                         }
-                        {
-                            let mut st = lock(&self.state);
-                            if cancel.load(Ordering::Acquire) {
-                                return Ok(());
+                        self.queue_message("running", &progress);
+                        lock(&self.state).rotation_game_account = Some(target);
+                        self.start_impl(task, None, Some(cancel), false)?;
+                        loop {
+                            // Keep disk writes and Steam queries outside the state lock.
+                            let (matches, finished, completed_ok) = {
+                                let st = lock(&self.state);
+                                let terminal = !st.worker_live() && !st.starting && !st.stopping;
+                                ((st.matches_done, st.key_matches), terminal, terminal && st.rotation_completed && st.last_error.is_none())
+                            };
+                            if let Some((games, key)) = limits {
+                                let reached = (games > 0 && matches.0 >= games as u32)
+                                    || (key > 0 && matches.1 >= key as u32);
+                                if !reached && matches != saved.partial(ids, target) {
+                                    if steam::active_user().ok().flatten() != Some(target) {
+                                        self.stop();
+                                        return Err("账号变化，未写入场次断点".into());
+                                    }
+                                    if let Err(e) = saved.save_matches(&self.data_dir, ids, target, matches) {
+                                        self.stop();
+                                        return Err(format!("写入场次断点失败：{e}"));
+                                    }
+                                }
                             }
-                            if !st.worker_live() && !st.starting && !st.stopping {
+                            if cancel.load(Ordering::Acquire) && !completed_ok { return Ok(()); }
+                            if finished {
+                                let mut st = lock(&self.state);
                                 if st.running {
                                     st.running = false;
                                     return Err(format!("{title} 后台提前退出，未记为完成"));
                                 }
-                                if !st.rotation_completed || st.last_error.is_some() {
-                                    let reason = st.last_error.as_ref().or(st.stop_reason.as_ref());
-                                    return Err(format!(
-                                        "{title} 未正常完成{}",
-                                        reason.map(|r| format!("：{r}")).unwrap_or_default()
-                                    ));
+                                if st.rotation_completed && st.last_error.is_none() { break 'attempt false; }
+                                let reason = st.last_error.as_ref().or(st.stop_reason.as_ref()).cloned().unwrap_or_default();
+                                let allowed = st.rotation_view.recoverable && st.last_error.is_none();
+                                match recover(cfg.queue_failure_policy, task, allowed, retries) {
+                                    QueueFailurePolicy::Stop => return Err(format!("{title} 未正常完成：{reason}")),
+                                    QueueFailurePolicy::Skip => {
+                                        st.push_log("warn", format!("[任务接力] 跳过 {progress}：{reason}"));
+                                        break 'attempt true;
+                                    }
+                                    QueueFailurePolicy::Retry => {
+                                        retries += 1;
+                                        st.push_log("warn", format!("[任务接力] 重试 {retries}/3 · {progress}：{reason}"));
+                                        drop(st);
+                                        self.notify.session_stop();
+                                        if steam::active_user()? != Some(target) { return Err("账号变化，取消重试".into()); }
+                                        continue 'attempt;
+                                    }
                                 }
-                                task_finished(&mut st.rotation_view, task);
-                                let (done, total) = (
-                                    st.rotation_view.completed_tasks.len(),
-                                    st.rotation_view.total_tasks,
-                                );
-                                st.push_log(
-                                    "info",
-                                    format!("[任务接力] {progress}已完成（{done}/{total}）"),
-                                );
-                                break;
                             }
+                            thread::sleep(Duration::from_millis(250));
                         }
-                        thread::sleep(Duration::from_millis(250));
-                    }
+                    };
                     self.notify.session_stop();
                     if steam::active_user()? != Some(target) {
                         return Err("完成时账号已变化，未更新队列断点".into());
                     }
-                    saved.record(&self.data_dir, ids, target, task_idx + 1)
+                    saved.record(&self.data_dir, ids, target, task_idx + 1, skipped_task)
                         .map_err(|e| format!("写入队列进度失败，已停止，{e}"))?;
+                    let mut st = lock(&self.state);
+                    let view = &mut st.rotation_view;
+                    view.started = None;
+                    view.task_seconds.insert(task.clone(), started.elapsed().as_secs());
+                    if skipped_task {
+                        view.skipped_tasks.push(task.clone());
+                        view.skipped_task_count += 1;
+                    } else {
+                        task_finished(view, task);
+                        st.push_log("info", format!("[任务接力] {progress}已完成"));
+                    }
                 }
             }
             super::super::queue_progress::Progress::clear(&self.data_dir)?;
@@ -667,6 +771,28 @@ mod runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_recovery_requires_explicit_safe_failure_and_caps_retries() {
+        use QueueFailurePolicy::*;
+        assert_eq!(AppConfig::default().queue_failure_policy, Stop);
+        let cfg = AppConfig::from_json(r#"{"QueueFailurePolicy":"retry"}"#).unwrap();
+        assert_eq!(cfg.queue_failure_policy, Retry);
+        assert!(AppConfig::from_json(r#"{"QueueFailurePolicy":"unknown"}"#).is_err());
+        for policy in [Stop, Retry, Skip] {
+            assert_eq!(recover(policy, "intlweekly", false, 0), Stop);
+            assert_eq!(recover(policy, "intlstudbuy", true, 0), Stop);
+            assert_eq!(recover(policy, "intlstudtrain", true, 0), Stop);
+            assert_eq!(recover(policy, "intl", true, 2), policy);
+        }
+        assert_eq!(recover(Retry, "intlladder", true, 3), Stop);
+        let mut v = QueueView { total_tasks: 2, skipped_task_count: 1, ..Default::default() };
+        set_account(&mut v, "A");
+        v.skipped_tasks.push("intl".into());
+        task_finished(&mut v, "intlweekly");
+        assert!(v.completed_accounts.is_empty());
+        assert!(completion_title(&v).contains("部分"));
+    }
 
     #[test]
     fn terminal_title_distinguishes_skips_from_success() {

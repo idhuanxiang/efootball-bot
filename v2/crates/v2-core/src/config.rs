@@ -1330,6 +1330,7 @@ pub struct AppConfig {
     pub steam_rotation_enabled: bool,
     /// When enabled, starts use the configured task order instead of the active page.
     pub task_queue_enabled: bool,
+    pub queue_failure_policy: QueueFailurePolicy,
     pub steam_rotation_manual_order: bool,
     pub steam_rotation_accounts: String,
     pub steam_rotation_tasks: Vec<String>,
@@ -1349,6 +1350,15 @@ pub struct AppConfig {
     /// 未知字段，往返保留（见模块文档）。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QueueFailurePolicy {
+    #[default]
+    Stop,
+    Retry,
+    Skip,
 }
 
 impl Default for AppConfig {
@@ -1400,6 +1410,7 @@ impl Default for AppConfig {
             dry_run: false,
             steam_rotation_enabled: false,
             task_queue_enabled: false,
+            queue_failure_policy: QueueFailurePolicy::Stop,
             steam_rotation_manual_order: true,
             steam_rotation_accounts: String::new(),
             steam_rotation_tasks: Vec::new(),

@@ -934,9 +934,14 @@ fn worker_loop_windows(deps: LoopDeps) {
     // 停靠已还原（Parker::drop），通知已推，退出应用。
     let completed = engine_stopped && stats_saved && !stop.load(Ordering::Acquire)
         && lock(&engine).as_ref().is_some_and(|engine| engine.task_completed() && !engine.config().dry_run);
+    let (navigation_stall, at_home) = lock(&engine).as_ref().map_or((false, false), |e|
+        (e.queue_navigation_stalled(), !e.match_active() && e.last_page_kind() == v2_bot::match_brain::PageKind::MainMenu));
     {
         let mut st = lock(&state);
         st.rotation_completed = completed;
+        st.rotation_view.at_home = completed && at_home;
+        st.rotation_view.recoverable = engine_stopped && stats_saved && !stop.load(Ordering::Acquire)
+            && navigation_stall;
         // The rotation supervisor owns the transition. No process exit or tray
         // hide until the user can see any switch/login failure.
         if st.rotation_owner.is_some() {
@@ -1045,6 +1050,7 @@ fn worker_loop_windows_tick(
     mut plan: super::calibration::Plan,
 ) -> (bool, StopReason) {
     let mut adaptive = super::adaptive::Adaptive::default();
+    let mut load = super::adaptive::Load::default();
     let mut engine_stopped = false;
     let mut recorder = checkpoint::Recorder::new(tick.collection.is_none() && lock(state).rotation_owner.is_none());
     let mut last_step_errored = false;
@@ -1294,6 +1300,7 @@ fn worker_loop_windows_tick(
             thread::sleep(TICK_INTERVAL);
             continue;
         }
+        let constrained = tick.collection.is_none() && load.sample(Instant::now());
         let mut steam_blocked = false;
         let mut checkpoint_update = None;
         let mut capture_pending = false;
@@ -1307,6 +1314,7 @@ fn worker_loop_windows_tick(
                 let mut guard = lock(engine);
                 let e = guard.as_mut()?;
                 apply_pending_controls(e, state);
+                e.set_inference_pressure(constrained);
                 lock(&tick.ring).configure_history(e.config().learning.diagnostic_replay);
                 // G-教学：每拍同步游戏窗口是否前台（录制门）。
                 e.set_teaching_foreground(is_game_foreground(tick.hwnd));
@@ -1348,6 +1356,13 @@ fn worker_loop_windows_tick(
                         change = Some(([false; 2], "启动测速已完成".to_owned()));
                     } else {
                         let actual = [vision.yolo_ep, vision.ocr_ep];
+                        for (i, sample) in samples.iter().enumerate() {
+                            if actual[i] == Some(v2_vision::Ep::Dml) {
+                                if let Some(s) = sample.as_ref().filter(|s| !s.failed) {
+                                    load.record_gpu(Instant::now(), i, s.elapsed);
+                                }
+                            }
+                        }
                         let auto = plan.auto_gpu();
                         let enabled = [0, 1].map(|i| auto[i] &&
                             (adaptive.cpu[i] || actual[i] == Some(v2_vision::Ep::Dml)));
@@ -1383,7 +1398,9 @@ fn worker_loop_windows_tick(
                 reload_requested = e.take_vision_reload_request();
                 compat_mode = e.config().timing.compat_mode;
                 let park_restore = e.take_park_restore_request();
-                let dump = e.take_failure_dump_request();
+                let requested = e.take_failure_dump_request();
+                let dump = requested || (stopped && !e.task_completed() && !e.finish_current_match_stopped()
+                    && !stop.load(Ordering::Acquire) && lock(state).rotation_owner.is_some());
                 // 停机原因（用户可读）。只在真的停机那一拍取一次，
                 // 由下面写进运行日志与 `stop_reason` 字段。
                 let stop_note = if stopped { e.take_stop_note() } else { None };

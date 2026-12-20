@@ -1,6 +1,69 @@
 use std::time::{Duration, Instant};
 use v2_bot::engine::InferenceSample;
 
+/// Sample at most once per two seconds. A transient spike or missing counters
+/// cannot slow down navigation. DirectML pressure uses actual inference latency.
+#[derive(Default)]
+pub(super) struct Load {
+    last: Option<Instant>,
+    cpu: Option<(u64, u64)>,
+    hot: u8,
+    dml: [u8; 2],
+    observed: [Option<Instant>; 2],
+}
+
+impl Load {
+    #[cfg(windows)]
+    pub(super) fn sample(&mut self, now: Instant) -> bool {
+        if self.last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2)) {
+            self.last = Some(now);
+            use windows::Win32::{Foundation::FILETIME, System::Threading::GetSystemTimes};
+            let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+            let ticks = |v: FILETIME| (u64::from(v.dwHighDateTime) << 32) | u64::from(v.dwLowDateTime);
+            // SAFETY: the API writes three non-overlapping stack values synchronously.
+            let ok = unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.is_ok();
+            self.record_cpu(ok.then(|| (ticks(idle), ticks(kernel) + ticks(user))));
+        }
+        self.busy(now)
+    }
+
+    fn record_cpu(&mut self, values: Option<(u64, u64)>) {
+        let high = self.cpu.zip(values).is_some_and(|((idle, total), (i, t))|
+            i >= idle && t > total && (i - idle) <= (t - total) / 10);
+        self.cpu = values;
+        self.hot = if high { (self.hot + 1).min(2) } else { 0 };
+    }
+
+    pub(super) fn record_gpu(&mut self, now: Instant, index: usize, elapsed: Duration) {
+        let consecutive = self.observed[index].is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(12));
+        self.observed[index] = Some(now);
+        self.dml[index] = if elapsed < Duration::from_millis(100) { 0 }
+            else if consecutive { (self.dml[index] + 1).min(2) } else { 1 };
+    }
+
+    fn busy(&self, now: Instant) -> bool {
+        self.hot >= 2 || (0..2).any(|i| self.dml[i] >= 2
+            && self.observed[i].is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(12)))
+    }
+}
+
+#[test]
+fn load_pressure_needs_two_samples_and_expires() {
+    let mut load = Load::default();
+    let now = Instant::now();
+    load.record_cpu(Some((0, 0)));
+    load.record_cpu(Some((8, 100)));
+    assert!(!load.busy(now));
+    load.record_cpu(Some((15, 200)));
+    assert!(load.busy(now));
+    load.record_cpu(None);
+    for i in [0, 1] { load.record_gpu(now, i, Duration::from_millis(120)); }
+    assert!(!load.busy(now));
+    load.record_gpu(now, 1, Duration::from_millis(130));
+    assert!(load.busy(now));
+    assert!(!load.busy(now + Duration::from_secs(12)));
+}
+
 #[derive(Default)]
 struct Window {
     ms: [u64; 20],

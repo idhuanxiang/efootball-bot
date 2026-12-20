@@ -1375,7 +1375,7 @@ export default function BotPage({
                 )}
                 {!running && queued && resumeCount > 0 && (
                   <div className="run-resume text-sm">
-                    <span>上次队列已完成 {resumeCount} 项。继续时会核对账号和设置，未完成的任务从头开始。</span>
+                    <span>上次队列有 {resumeCount} 项进度。继续时核对账号和设置，恢复已记录的场次，跳过已处理的任务。</span>
                     <GhostButton disabled={busy !== null || !!status?.steam_rotation_active} onClick={() => requestStart(true)}>继续队列</GhostButton>
                   </div>
                 )}

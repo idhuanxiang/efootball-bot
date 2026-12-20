@@ -1,6 +1,10 @@
 use super::*;
 
 impl BotEngine {
+    pub fn set_inference_pressure(&mut self, constrained: bool) {
+        self.inference_pressure = constrained;
+    }
+
     // ---- 运行外壳：捕获 + 推理 + 决策 + 执行 ----
 
     /// 按配置的捕获后端打开捕获器。Linux 上返回
@@ -172,7 +176,8 @@ impl BotEngine {
             self.steady_in_match_streak = 0;
             self.pitch_pressure = 0;
         }
-        let interval = policy.interval(base_interval, self.pitch_pressure);
+        let pressure = if self.inference_pressure { self.pitch_pressure.max(2) } else { self.pitch_pressure };
+        let interval = policy.interval(base_interval, pressure);
         let periodic = self.last_ocr_at.is_none_or(|t| t.elapsed().as_millis() >= interval);
         // IdleTap can actually press A. Refresh before a due tap instead of
         // allowing an old screenshot to authorize input, even on a green pitch.

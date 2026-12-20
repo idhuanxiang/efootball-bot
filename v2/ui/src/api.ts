@@ -552,6 +552,7 @@ export interface AppConfig {
   SteamRotationAccounts?: string;
   SteamRotationTasks?: string[];
   TaskQueueEnabled?: boolean;
+  QueueFailurePolicy?: "stop" | "retry" | "skip";
   AiLadder?: AiLadderConfig;
   StudTraining?: StudTrainingConfig;
   Audio?: AudioConfig;
@@ -1276,6 +1277,10 @@ export interface SteamAccountCard {
 }
 export interface SteamQueueView {
   resume_count?: number;
+  skipped_tasks?: string[];
+  skipped_task_count?: number;
+  task_seconds?: Record<string, number>;
+  retry_count?: number;
   account_order?: string[];
   phase: "" | "preparing" | "switching" | "running" | "complete" | "failed" | "stopped";
   message: string;
@@ -1293,8 +1298,9 @@ export const steamQueueAvatar = (id: string) => call<string | null>("steam_queue
 export const steamQueueStatus = () => call<SteamQueueView>("steam_queue_status");
 export const queueResumeCount = async () => (await call<SteamQueueView>("steam_queue_status", { includeResume: true })).resume_count ?? 0;
 export const steamQueueSave = (enabled?: boolean, accounts?: string[], tasks?: string[], manualOrder?: boolean,
-  expected?: { ids: string[]; manual: boolean }, taskQueueEnabled?: boolean) => {
-  const args = { enabled, accounts, tasks, manualOrder, taskQueueEnabled };
+  expected?: { ids: string[]; manual: boolean }, taskQueueEnabled?: boolean,
+  queueFailurePolicy?: AppConfig["QueueFailurePolicy"]) => {
+  const args = { enabled, accounts, tasks, manualOrder, taskQueueEnabled, queueFailurePolicy };
   const fields = (Object.keys(args) as (keyof typeof args)[]).filter((key) => args[key] !== undefined);
   return steamQueueSaveGate.write(fields, async () => {
     if (expected) {

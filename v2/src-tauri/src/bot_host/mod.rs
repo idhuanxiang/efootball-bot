@@ -1330,6 +1330,7 @@ impl BotHost {
         if lock(&self.state).rotation_owner.is_some() && (
             cfg.steam_rotation_accounts != old.steam_rotation_accounts
             || cfg.task_queue_enabled != old.task_queue_enabled
+            || cfg.queue_failure_policy != old.queue_failure_policy
             || cfg.steam_rotation_tasks != old.steam_rotation_tasks
             || cfg.steam_rotation_manual_order != old.steam_rotation_manual_order
             || cfg.weekly != old.weekly || cfg.my_league != old.my_league

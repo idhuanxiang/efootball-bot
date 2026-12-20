@@ -25,6 +25,7 @@ struct FailureDump {
     logs: Vec<(String, String, String)>,
     navigation: Vec<v2_bot::engine::NavigationEvent>,
     last_error: Option<String>,
+    queue: Option<serde_json::Value>,
 }
 
 struct PostRoll {
@@ -109,14 +110,24 @@ impl DiagnosticWriter {
             });
             (buffer.latest.clone(), buffer.history(), replay)
         }).unwrap_or_default();
-        let (logs, last_error, navigation) = {
+        let (logs, last_error, navigation, queue) = {
             let st = lock(state);
             let logs = st
                 .logs
                 .iter()
                 .map(|l| (l.ts.clone(), l.level.clone(), l.message.clone()))
                 .collect();
-            (logs, st.last_error.clone(), st.navigation.iter().cloned().collect())
+            let queue = st.rotation_owner.as_ref().map(|_| serde_json::json!({
+                "task": st.rotation_view.task_id,
+                "retries": st.rotation_view.retry_count,
+                "completed_tasks": st.rotation_view.completed_tasks,
+                "skipped_tasks": st.rotation_view.skipped_tasks,
+                "matches": st.matches_done,
+                "key_matches": st.key_matches,
+                "last_action": st.last_action,
+                "stop_reason": st.stop_reason,
+            }));
+            (logs, st.last_error.clone(), st.navigation.iter().cloned().collect(), queue)
         };
         self.submit(
             Job::Dump(FailureDump {
@@ -127,6 +138,7 @@ impl DiagnosticWriter {
                 logs,
                 navigation,
                 last_error,
+                queue,
             }),
             state,
         );
@@ -208,6 +220,7 @@ impl FailureDump {
         let status = serde_json::json!({
             "at": self.at.format("%Y-%m-%d %H:%M:%S").to_string(),
             "last_error": self.last_error,
+            "queue": self.queue,
         });
         let logs = self
             .logs
@@ -283,6 +296,7 @@ mod tests {
             logs: vec![("time".into(), "warn".into(), message.into())],
             navigation: Vec::new(),
             last_error: Some(message.into()),
+            queue: None,
         }
     }
 
@@ -323,7 +337,14 @@ mod tests {
             false,
             std::time::SystemTime::now(),
         )));
-        lock(&state).last_error = Some("发起时的错误".into());
+        {
+            let mut st = lock(&state);
+            st.last_error = Some("发起时的错误".into());
+            st.rotation_owner = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            st.rotation_view.task_id = Some("intl".into());
+            st.rotation_view.account_id = Some("private-account".into());
+            st.rotation_view.retry_count = 2;
+        }
         writer.dump(&ring, &state);
         lock(&state).last_error = Some("下一轮错误".into());
         wait_for_log(&state, "异常转储已保存：");
@@ -336,6 +357,10 @@ mod tests {
             .path();
         let status = fs::read_to_string(dump.join("status.json")).unwrap();
         assert!(status.contains("发起时的错误") && !status.contains("下一轮错误"));
+        let parsed: serde_json::Value = serde_json::from_str(&status).unwrap();
+        assert_eq!(parsed["queue"]["task"], "intl");
+        assert_eq!(parsed["queue"]["retries"], 2);
+        assert!(!status.contains("private-account"));
         assert_eq!(
             &fs::read(dump.join("frame.png")).unwrap()[..8],
             b"\x89PNG\r\n\x1a\n"

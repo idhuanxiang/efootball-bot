@@ -30,6 +30,8 @@ function Invoke-ReplaySuite {
 $expectedLibReplays = @(
     'scenarios::my_league::league_difficulty_route_tests::release_replay_key_difficulty_uses_visible_names_and_checks_footer',
     'engine::dialog_review::tests::release_replay_missing_heading_keeps_original_retry_budget',
+    'engine::dialog_review::tests::release_replay_late_title_does_not_reset_ok_cooldown',
+    'scenarios::my_league::league_difficulty_route_tests::release_replay_key_difficulty_rechecks_missing_superstar_without_legend',
     'engine::dialog_review::tests::release_replay_two_untitled_receipts_require_distinct_verified_buttons',
     'scenarios::my_league::points_entry_tests::release_replay_points_dropout_after_move_never_confirms_twice',
     'scenarios::weekly::tests::release_replay_weekly_reward_conflict_never_retires',

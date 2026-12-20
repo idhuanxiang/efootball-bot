@@ -218,6 +218,21 @@ impl BotHost {
                 return Err("断点与当前任务不匹配".into());
             }
         }
+        #[cfg(windows)]
+        let seed = {
+            let st = lock(&self.state);
+            st.rotation_owner.as_ref().map(|_| st.rotation_view.seed).unwrap_or_default()
+        };
+        #[cfg(windows)]
+        if seed != (0, 0) {
+            let limits = find_module(scenario_id).and_then(|m| m.resume_limits(engine.config()));
+            if !limits.is_some_and(|(games, key)| (games <= 0 || seed.0 < games as u32)
+                && (key <= 0 || seed.1 < key as u32))
+                || !engine.restore_completed_matches(seed.0, seed.1) {
+                return Err("队列断点与当前场次目标不符，已停止".into());
+            }
+            self.log("info", format!("[队列续跑] 恢复 {} 场，其中关键比赛 {} 场", seed.0, seed.1));
+        }
         // G12: restore pending totals across sessions, not a stale disk copy.
         // No filesystem writes on the engine thread.
         if run.is_none() {

@@ -5,6 +5,7 @@ use crate::popup_brain::PopupButton;
 
 #[derive(Default)]
 pub(super) struct DialogReview {
+    recoverable_stop: bool,
     current: Option<Notice>,
     submenu: Option<(&'static str, Instant, u8)>,
     unknown: Option<UnknownPage>,
@@ -160,7 +161,10 @@ impl BotEngine {
         let count = match self.dialog_review.submenu {
             Some((prev, last, count)) if prev == menu => {
                 if now.saturating_duration_since(last) < Duration::from_secs(2) { return Some(wait); }
-                if count >= 3 { return Some(self.stop_dialog("子菜单连续返回后仍未离开，已停止按键")); }
+                if count >= 3 {
+                    self.dialog_review.recoverable_stop = !obs.mostly_black && !protected(obs);
+                    return Some(self.stop_dialog("子菜单连续返回后仍未离开，已停止按键"));
+                }
                 count
             }
             _ => 0,
@@ -185,6 +189,10 @@ impl BotEngine {
         let state = self.dialog_review.unknown.get_or_insert_with(Default::default);
         let age = now.saturating_duration_since(*state.since.get_or_insert(now));
         if age >= Duration::from_secs(30) {
+            self.dialog_review.recoverable_stop = fresh && !obs.evidence_stale && next
+                && state.confirms > 0 && !protected(obs) && obs.popup_buttons.is_empty()
+                && !obs.probes.dialog_panel_on_black && !obs.probes.unlabelled_popup_button
+                && !obs.probes.weekly_footer_unlabelled_button && !obs.contains_any(&["取消", "退出", "确认", "确定"]);
             return Some(self.stop_dialog("未知页面持续 30 秒未推进，已请求保存诊断信息"));
         }
         if age >= Duration::from_secs(20) && !state.reopened && !self.cfg.dry_run {
@@ -265,6 +273,11 @@ impl BotEngine {
                 self.diag_logs.push("[弹窗复核] Small 已在当前画面补读取消键".into());
             }
         }
+    }
+
+    /// Supervisor may restart the game only after a verified navigation stall.
+    pub fn queue_navigation_stalled(&self) -> bool {
+        self.stopped && !self.match_active() && self.dialog_review.recoverable_stop
     }
 
     fn stop_dialog(&mut self, reason: &str) -> BotAction {
@@ -350,6 +363,7 @@ impl BotEngine {
             Some((previous, at, n)) if previous == kind => {
                 if now.saturating_duration_since(at) < Duration::from_secs(2) { return Some(wait); }
                 if n >= 3 {
+                    self.dialog_review.recoverable_stop = !obs.contains_any(&["购买", "消耗", "付款", "取消", "删除"]);
                     return Some(self.stop_dialog(&format!("{}三次确认后仍未离开，已停止按键", kind.label())));
                 }
                 n
@@ -451,6 +465,11 @@ impl BotEngine {
                 return None;
             }
             if elapsed >= Duration::from_secs(8) {
+                self.dialog_review.recoverable_stop = fresh && !obs.evidence_stale && !obs.mostly_black
+                    && !prior.paired && prior.confirms > 0 && !obs.contains_joined("取消")
+                    && !obs.probes.unlabelled_popup_button && !obs.probes.weekly_footer_unlabelled_button
+                    && matches!(buttons.as_slice(), [only] if ordinary(only) && only.label == "ok"
+                        && label_score(obs, only).is_some_and(|s| s.is_finite() && s >= 0.85));
                 return Some(self.stop_dialog("弹窗 8 秒内未确认推进，已停止继续按键"));
             }
             if fresh && prior.last_pixels != self.last_ocr_frame {
@@ -521,6 +540,13 @@ impl BotEngine {
                 && !prior.paired && prior.last_confirm.is_some() && buttons.len() == 1
                 && target.label == "ok" && label_score(obs, target)
                     .is_some_and(|s| s.is_finite() && s >= 0.85);
+            // A late heading on the same OK is not a new receipt.
+            if prior.title.is_none() && heading.is_some() && !prior.paired && buttons.len() == 1
+                && target.label == "ok" && prior.label == target.label
+                && (target.center_x - prior.center.0).abs() <= 0.06
+                && (target.center_y - prior.center.1).abs() <= 0.06 {
+                prior.title = heading.clone();
+            }
             let changed = prior.label != target.label || (prior.title != heading && !missing_heading)
                 || (target.center_x - prior.center.0).abs() > 0.06
                 || (target.center_y - prior.center.1).abs() > 0.06;
@@ -689,6 +715,7 @@ mod tests {
         assert!(matches!(run(&mut e, &o, 24), BotAction::Wait(_)));
         assert!(!e.take_capture_reopen_request());
         assert_eq!(run(&mut e, &o, 30), BotAction::Nothing);
+        assert!(e.queue_navigation_stalled());
         assert!(e.is_stopped() && e.failure_dump_requested);
     }
 
@@ -816,6 +843,28 @@ mod tests {
             obs.replace_words(words);
             if mode == "intl" { assert_eq!(run(&mut e, &obs, true, 660), None); }
         }
+    }
+
+    #[test]
+    fn release_replay_late_title_does_not_reset_ok_cooldown() {
+        let mut e = BotEngine::new(AppConfig::default());
+        for scenario in crate::scenarios::all_scenarios() { e.register(scenario); }
+        assert!(e.set_active("intl"));
+        let now = Instant::now();
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+        obs.popup_buttons.push(PopupButton {
+            label: "ok".into(), is_confirm: true, center_x: 0.5, center_y: 0.65,
+            w: 0.06, h: 0.03, luma: 240, accent: 0.0,
+        });
+        obs.words.push(crate::Word { text: "OK".into(), x: 0.47, y: 0.635, w: 0.06, h: 0.03, score: 0.95 });
+        for (ms, confirm) in [(0, true), (220, false), (440, false), (2000, true), (8100, false)] {
+            if ms == 220 { obs.words.push(crate::Word { text: "活动通知".into(), x: 0.4, y: 0.25, w: 0.2, h: 0.05, score: 0.95 }); }
+            let frame = FramePage::for_scenario(&obs, Some("intl"));
+            let action = e.review_dialog(&frame, PageKind::HasConfirm, true, now + Duration::from_millis(ms));
+            assert_eq!(action.unwrap().is_confirm(), confirm);
+        }
+        assert!(e.queue_navigation_stalled());
     }
 
     #[test]
@@ -960,5 +1009,6 @@ mod tests {
         assert!(!engine.take_capture_reopen_request());
         assert_eq!(run(&mut engine, 8), BotAction::Nothing);
         assert!(engine.is_stopped() && engine.failure_dump_requested);
+        assert!(!engine.queue_navigation_stalled());
     }
 }

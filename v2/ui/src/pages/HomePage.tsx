@@ -10,6 +10,7 @@ import {
   checkUpdate,
   friendlyInvokeError,
   getSteamQueueConfig,
+  queueResumeCount,
   getDailyStats,
   launchGame,
   listSwitchableModules,
@@ -261,8 +262,17 @@ export default function HomePage({
     "";
 
 
+  const [hasQueueProgress, setHasQueueProgress] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    setHasQueueProgress(false);
+    if ((taskPlan || rotationEnabled) && !bot?.running && !bot?.steam_rotation_active) {
+      void queueResumeCount().then(n => { if (alive) setHasQueueProgress(n > 0); }).catch(() => {});
+    }
+    return () => { alive = false; };
+  }, [taskPlan, rotationEnabled, bot?.running, bot?.steam_rotation_active]);
   const resume = bot?.resume_offer;
-  const onContinue = async (restore = false) => {
+  const onContinue = async (restore = false, resumeQueue = false) => {
     if (actionBusy) return;
     setActionBusy(true);
     setActionMsg(null);
@@ -271,7 +281,7 @@ export default function HomePage({
       modules.find((m) => m.id === target)?.display_name ?? "我的联赛";
     try {
       markTransition("starting");
-      const s = await botStart(target, restore);
+      const s = await botStart(target, restore, resumeQueue);
       updateStatus(s);
       setActionMsg(s.steam_rotation_active ? (rotationEnabled ? "已启动自动换号" : "当前账号已开始执行任务队列") : `已继续「${targetName}」`);
     } catch (err) {
@@ -496,6 +506,12 @@ export default function HomePage({
             ) : (
               <>
                 <SectionTitle bar={false}>快速开始</SectionTitle>
+                {hasQueueProgress && !botVisible && (
+                  <div className="my-2 flex flex-wrap items-center gap-2">
+                    <GhostButton disabled={actionBusy} onClick={() => void onContinue(false, true)}>继续队列</GhostButton>
+                    <Muted>检测到上次进度。重新开始会清除断点。</Muted>
+                  </div>
+                )}
                 {resume && !botVisible && !rotationEnabled && !taskPlan && (
                   <div className="my-2 flex flex-wrap items-center gap-2">
                     <Muted>
@@ -521,6 +537,7 @@ export default function HomePage({
                   >
                     {actionBusy
                       ? "执行中…"
+                      : hasQueueProgress ? "重新开始队列"
                       : rotationEnabled ? "▶ 开始自动换号"
                       : taskPlan ? "▶ 开始任务队列"
                       : stats?.last_mode
