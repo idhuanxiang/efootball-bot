@@ -571,7 +571,6 @@ static BOOL BotOwns(DWORD idx, PadSharedV1* snap)
     if (snap->magic != PAD_SHM_MAGIC || snap->version != PAD_SHM_VERSION) return FALSE;
     if (snap->structSize != (uint32_t)sizeof(PadSharedV1)) return FALSE;
     if (!(snap->flags & PAD_FLAG_ACTIVE)) return FALSE;
-    if (snap->flags & PAD_FLAG_PANIC) return FALSE;
     if (!(snap->targetMask & g_targetBit)) return FALSE;
     if (snap->heartbeatMs <= 0) return FALSE;
     ULONGLONG now = GetTickCount64();
