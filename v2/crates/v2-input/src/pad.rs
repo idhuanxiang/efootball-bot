@@ -116,6 +116,11 @@ pub mod off {
     pub const PROXY_FLAGS: usize = 68;
     /// `reserved[0]`：手动总闸世代号（`PadPanicGate.Panic` 每次拉闸 +1）。
     pub const CONTROL_EPOCH: usize = 72;
+    /// `reserved[1..=4]`：v3.6.4 分类遥测（ABI v1 大小仍为 104 字节，向后兼容）。
+    pub const PROXY_STATE_CALLS: usize = 76;
+    pub const PROXY_QUERY_CALLS: usize = 80;
+    pub const PROXY_SET_STATE_CALLS: usize = 84;
+    pub const PROXY_LAST_SERVED_SEQ: usize = 88;
     pub const RESERVED: usize = 72;
 }
 
@@ -323,10 +328,16 @@ impl<'a> PadWriter<'a> {
             write_u32(base, off::WRITER_PID, writer_pid);
             write_u32(base, off::FLAGS, 0);
             write_u32(base, off::TARGET_MASK, 0);
+            write_i64(base, off::HEARTBEAT_MS, 0);
+            std::ptr::write_bytes(base.add(off::PAYLOAD.start), 0, off::PAYLOAD.len());
             write_i64(base, off::PROXY_SEEN_MS, 0);
             write_u32(base, off::PROXY_PID, 0);
             write_u32(base, off::PROXY_CALLS, 0);
             write_u32(base, off::PROXY_FLAGS, 0);
+            write_u32(base, off::PROXY_STATE_CALLS, 0);
+            write_u32(base, off::PROXY_QUERY_CALLS, 0);
+            write_u32(base, off::PROXY_SET_STATE_CALLS, 0);
+            write_u32(base, off::PROXY_LAST_SERVED_SEQ, 0);
             let existing = read_i64(base, off::SEQ);
             self.seq = if existing % 2 == 0 {
                 existing
@@ -424,6 +435,8 @@ impl<'a> PadWriter<'a> {
             write_u32(base, off::FLAGS, FLAG_ACTIVE | FLAG_READY);
             fence(Ordering::SeqCst);
         }
+        #[cfg(windows)]
+        self.heartbeat(crate::shm::tick_ms());
         self.publish(state);
     }
 
@@ -453,6 +466,10 @@ impl<'a> PadWriter<'a> {
                 seen_at_ms: (seen > 0).then_some(seen as u64),
                 pid: read_u32(base, off::PROXY_PID),
                 calls: read_u32(base, off::PROXY_CALLS),
+                state_calls: read_u32(base, off::PROXY_STATE_CALLS),
+                query_calls: read_u32(base, off::PROXY_QUERY_CALLS),
+                set_state_calls: read_u32(base, off::PROXY_SET_STATE_CALLS),
+                last_served_seq: read_u32(base, off::PROXY_LAST_SERVED_SEQ),
             }
         }
     }
@@ -464,6 +481,10 @@ pub struct ProxyReply {
     pub seen_at_ms: Option<u64>,
     pub pid: u32,
     pub calls: u32,
+    pub state_calls: u32,
+    pub query_calls: u32,
+    pub set_state_calls: u32,
+    pub last_served_seq: u32,
 }
 
 impl ProxyReply {
@@ -547,7 +568,11 @@ impl PadSharedV1 {
     #[must_use]
     pub fn heartbeat_fresh(&self, now_ms: u64, timeout_ms: u64) -> bool {
         let hb = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!(self.heartbeat_ms)) };
-        hb > 0 && (now_ms as i64).saturating_sub(hb) <= timeout_ms as i64
+        if hb <= 0 {
+            return false;
+        }
+        let hb_u = hb as u64;
+        now_ms >= hb_u && (now_ms - hb_u) <= timeout_ms
     }
 
     /// 快照里的 12 字节手柄状态。
@@ -798,5 +823,50 @@ mod tests {
         assert!(matches!(PadWriter::new(&mut small), Err(103)));
         let big = [0u8; 105];
         assert!(matches!(PadReader::new(&big), Err(105)));
+    }
+
+    #[test]
+    fn heartbeat_fresh_rejects_future_timestamp() {
+        let mut buf = fresh_buffer();
+        {
+            let mut w = PadWriter::new(&mut buf).unwrap();
+            w.init(1);
+            w.set_active(true, false);
+            w.heartbeat(5_000);
+        }
+        let r = PadReader::new(&buf).unwrap();
+        let snap = r.read_snapshot().unwrap();
+        assert!(!snap.heartbeat_fresh(4_999, 1_500));
+        assert!(snap.heartbeat_fresh(5_000, 1_500));
+        assert!(snap.heartbeat_fresh(6_500, 1_500));
+        assert!(!snap.heartbeat_fresh(6_501, 1_500));
+    }
+
+    #[test]
+    fn init_clears_stale_payload_and_panic_release_clears_active() {
+        let mut buf = fresh_buffer();
+        // Simulate stale non-neutral payload + typed counters left by a crash.
+        buf[off::PAYLOAD.start..off::PAYLOAD.end].fill(0xAA);
+        buf[off::PROXY_STATE_CALLS..off::PROXY_STATE_CALLS + 4].copy_from_slice(&42u32.to_le_bytes());
+        buf[off::PROXY_QUERY_CALLS..off::PROXY_QUERY_CALLS + 4].copy_from_slice(&9u32.to_le_bytes());
+        buf[off::PROXY_SET_STATE_CALLS..off::PROXY_SET_STATE_CALLS + 4].copy_from_slice(&3u32.to_le_bytes());
+        buf[off::PROXY_LAST_SERVED_SEQ..off::PROXY_LAST_SERVED_SEQ + 4].copy_from_slice(&88u32.to_le_bytes());
+        {
+            let mut w = PadWriter::new(&mut buf).unwrap();
+            w.init(8);
+            let reply = w.proxy_reply();
+            assert_eq!(reply.state_calls, 0);
+            assert_eq!(reply.query_calls, 0);
+            assert_eq!(reply.set_state_calls, 0);
+            assert_eq!(reply.last_served_seq, 0);
+            w.set_active(true, false);
+            w.publish(&PadState::neutral().with_button(buttons::A));
+            w.panic_release();
+        }
+        let flags_after = u32::from_le_bytes(buf[off::FLAGS..off::FLAGS + 4].try_into().unwrap());
+        assert_eq!(flags_after & FLAG_ACTIVE, 0);
+        assert_ne!(flags_after & FLAG_PANIC, 0);
+        let r = PadReader::new(&buf).unwrap();
+        assert_eq!(r.read_snapshot().unwrap().state(), PadState::neutral());
     }
 }

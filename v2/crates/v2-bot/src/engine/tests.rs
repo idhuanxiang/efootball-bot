@@ -2509,10 +2509,10 @@ fn dangerous_generic_popup_rejects_centered_destructive_word_and_ignores_edge() 
     assert!(!engine.tick(&single_ok).is_confirm());
 
     // 3) Predicate detects centered destructive words and ignores edge words.
-    assert!(super::decision::is_dangerous_generic_popup(&obs));
+    assert!(super::popup_safety::is_sensitive_generic_popup(&obs));
     let mut edge = Observation::default();
     edge.words = vec![
         Word { text: "解约".into(), x: 0.02, y: 0.02, w: 0.06, h: 0.03, score: 0.99 },
     ];
-    assert!(!super::decision::is_dangerous_generic_popup(&edge));
+    assert!(!super::popup_safety::is_sensitive_generic_popup(&edge));
 }

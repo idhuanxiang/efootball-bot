@@ -12,7 +12,7 @@ pub(super) struct Progress {
     pub(super) since: Option<Instant>,
     pub(super) actions: u32,
     visual: Option<(u32, u32, u32, Option<usize>)>,
-    changed: bool,
+    pub(super) changed: bool,
     motion_at: Option<Instant>,
     hold_input: bool,
     pub(super) last_warning: Option<Instant>,

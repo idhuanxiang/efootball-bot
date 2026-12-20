@@ -50,6 +50,7 @@ mod dto;
 mod proxy_probe;
 mod lexicon_io;
 mod host_state;
+mod power_action;
 
 pub use dto::*;
 pub(crate) use host_state::HostState;
@@ -672,8 +673,18 @@ pub(crate) fn ctl_resume(ctrl: &LanControl) -> BotStatus {
 }
 
 pub(crate) fn ctl_stop(ctrl: &LanControl) -> BotStatus {
-    if let Some(run) = lock(&ctrl.state).collection.as_ref().filter(|r| r.is_running()) {
-        run.cancel();
+    {
+        let mut st = lock(&ctrl.state);
+        if let Some(run) = st.collection.as_ref().filter(|r| r.is_running()) {
+            run.cancel();
+        }
+        let cancelled = st.power_ctrl.cancel();
+        let had_pending = st.pending_power_action.take().is_some() || cancelled.is_some();
+        st.pending_power_remaining_secs = None;
+        if had_pending {
+            st.stop.store(true, Ordering::Release);
+            st.push_log("info", "局域网停止已取消待执行的自动关机/睡眠倒计时");
+        }
     }
     stop_inner(&ctrl.state, &ctrl.notify)
 }
@@ -1138,7 +1149,8 @@ impl BotHost {
         {
             let mut st = lock(&self.state);
             st.stop.store(true, Ordering::Release);
-            let had_pending = st.pending_power_action.take().is_some();
+            let cancelled = st.power_ctrl.cancel();
+            let had_pending = st.pending_power_action.take().is_some() || cancelled.is_some();
             st.pending_power_remaining_secs = None;
             if had_pending {
                 st.push_log("info", "用户已取消待执行的自动关机/睡眠倒计时");
@@ -1149,6 +1161,10 @@ impl BotHost {
 
     pub(crate) fn navigation_history(&self) -> Vec<NavigationEvent> {
         lock(&self.state).navigation.iter().cloned().collect()
+    }
+
+    pub(crate) fn diagnostic_telemetry(&self) -> serde_json::Value {
+        lock(&self.state).diagnostic_telemetry.to_json()
     }
 
     /// LAN 服务用的控制句柄（`LanControl` 只带 Arc，不带 `&BotHost`；

@@ -126,6 +126,8 @@ pub(crate) struct HostState {
     pub(super) stopping: bool,
     pub(super) pending_power_action: Option<&'static str>,
     pub(super) pending_power_remaining_secs: Option<u64>,
+    pub(super) power_ctrl: super::power_action::PowerActionController,
+    pub(super) diagnostic_telemetry: DiagnosticTelemetry,
     pub(super) updating: bool,
     pub(super) collection: Option<Arc<collection::Collector>>,
     pub(super) rotation_owner: Option<Arc<AtomicBool>>,
@@ -197,6 +199,99 @@ impl BotEventEmitter {
     }
 }
 
+/// v3.6.4 结构化诊断遥测（全部有界环形缓冲，零阻塞）。
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub(crate) struct DiagnosticTelemetry {
+    pub(crate) pad_health: PadHealthSnapshot,
+    pub(crate) recent_inputs: VecDeque<InputTimelineEntry>,
+    pub(crate) recovery_counts: HashMap<String, RecoveryCounter>,
+    pub(crate) recovery_events: VecDeque<RecoveryEventEntry>,
+    pub(crate) last_popup: Option<PopupTelemetry>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub(crate) struct PadHealthSnapshot {
+    pub(crate) backend: String,
+    pub(crate) proxy_loaded: Option<bool>,
+    pub(crate) proxy_seen_age_ms: Option<u64>,
+    pub(crate) proxy_fresh: Option<bool>,
+    pub(crate) state_calls: u32,
+    pub(crate) query_calls: u32,
+    pub(crate) set_state_calls: u32,
+    pub(crate) last_served_seq: u32,
+    pub(crate) submit_failures: u32,
+    pub(crate) rebuild_attempts: u32,
+    pub(crate) rebuild_ok: u32,
+    pub(crate) rebuild_failed: u32,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub(crate) struct InputTimelineEntry {
+    pub(crate) at_ms: i64,
+    pub(crate) action: String,
+    pub(crate) submitted: bool,
+    pub(crate) game_read: Option<bool>,
+    pub(crate) page_before: String,
+    pub(crate) page_after: String,
+    pub(crate) fault_cause: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub(crate) struct RecoveryCounter {
+    pub(crate) attempted: u32,
+    pub(crate) succeeded: u32,
+    pub(crate) failed: u32,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub(crate) struct RecoveryEventEntry {
+    pub(crate) at_ms: i64,
+    pub(crate) kind: String,
+    pub(crate) outcome: String,
+    pub(crate) detail: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub(crate) struct PopupTelemetry {
+    pub(crate) kind: String,
+    pub(crate) basis: String,
+    pub(crate) blocked_reason: Option<String>,
+}
+
+impl DiagnosticTelemetry {
+    const MAX_RING: usize = 64;
+
+    pub(crate) fn record_input(&mut self, entry: InputTimelineEntry) {
+        if self.recent_inputs.len() >= Self::MAX_RING {
+            self.recent_inputs.pop_front();
+        }
+        self.recent_inputs.push_back(entry);
+    }
+
+    pub(crate) fn record_recovery(&mut self, kind: &str, ok: bool, detail: impl Into<String>) {
+        let counter = self.recovery_counts.entry(kind.to_string()).or_default();
+        counter.attempted = counter.attempted.saturating_add(1);
+        if ok {
+            counter.succeeded = counter.succeeded.saturating_add(1);
+        } else {
+            counter.failed = counter.failed.saturating_add(1);
+        }
+        if self.recovery_events.len() >= Self::MAX_RING {
+            self.recovery_events.pop_front();
+        }
+        self.recovery_events.push_back(RecoveryEventEntry {
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            kind: kind.to_string(),
+            outcome: if ok { "ok".to_string() } else { "failed".to_string() },
+            detail: detail.into(),
+        });
+    }
+
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum WorkerActivity {
     Waiting,
@@ -259,6 +354,8 @@ impl Default for HostState {
             stopping: false,
             pending_power_action: None,
             pending_power_remaining_secs: None,
+            power_ctrl: super::power_action::PowerActionController::default(),
+            diagnostic_telemetry: DiagnosticTelemetry::default(),
             updating: false,
             collection: None,
             rotation_owner: None,

@@ -578,7 +578,7 @@ impl BotEngine {
         }
 
         // YOLO 可能漏掉弹窗，仅凭明确的按钮组合接管。
-        if pre_scenario_popup && !is_dangerous_generic_popup(obs) {
+        if pre_scenario_popup && !popup_safety::is_sensitive_generic_popup(obs) {
             let buttons = PopupBrain::button_candidates(obs);
             let single_ok = buttons.len() == 1 && buttons[0].label.eq_ignore_ascii_case("ok");
             let confirm_cancel = buttons.iter().any(|b| b.is_confirm)
@@ -662,14 +662,26 @@ impl BotEngine {
             && !crate::match_brain::is_difficulty_choice(obs)
             && !crate::match_brain::is_game_settings_dialog(obs)
         {
-            if is_dangerous_generic_popup(obs) {
+            if let popup_safety::PopupSafety::SensitiveBlocked(hit) =
+                popup_safety::classify_generic_popup(obs)
+            {
                 if !fresh_ocr || obs.evidence_stale {
+                    self.last_popup_basis = Some(fault_diag::PopupDecisionInfo {
+                        kind: "has_confirm_fallback",
+                        basis: hit,
+                        blocked_reason: Some(format!("帧未刷新，暂缓处理敏感词「{hit}」")),
+                    });
                     return BotAction::Wait(150);
                 }
                 self.popup.clear_regular_dialog();
+                self.last_popup_basis = Some(fault_diag::PopupDecisionInfo {
+                    kind: "has_confirm_fallback",
+                    basis: hit,
+                    blocked_reason: Some(format!("命中敏感词「{hit}」，拒绝自动确认并返回")),
+                });
                 self.diagnostic_reason(
                     "dangerous_popup_guard",
-                    "通用弹窗命中敏感词（解约/出售/删除/重置/放弃/消耗），拒绝确认并返回。",
+                    "通用弹窗命中敏感词（解约/出售/删除/重置/放弃/支付/金币/消耗/购买/兑换），拒绝确认并返回。",
                 );
                 return BotAction::Back.with_wait(1200);
             }
@@ -698,7 +710,62 @@ impl BotEngine {
         }
         // observe_page above can change login/match context; get checks it.
         let current_page = frame_page.get(&self.match_brain);
+        let stud_owned = self.active_scenario_id().is_some_and(|id| id.starts_with("intlstud"));
+        let approved_league_purchase = current_page == PageKind::PurchaseDialog
+            && super::menu_labels::spend_prompt(&obs.words)
+            && self.active.is_some_and(|i| {
+                super::menu_labels::dialog_price(&obs.words)
+                    .is_some_and(|price| self.scenarios[i].accepts_item_charge(price, &self.cfg))
+            });
+        let sensitive_fallback = (!stud_owned
+            && !approved_league_purchase
+            && matches!(current_page, PageKind::HasConfirm | PageKind::PurchaseDialog | PageKind::Unknown)
+            && !PopupBrain::is_replace_dialog(obs)
+            && !PopupBrain::is_league_points_award(obs))
+            .then(|| match popup_safety::classify_generic_popup(obs) {
+                popup_safety::PopupSafety::SensitiveBlocked(hit) => Some(hit),
+                _ => None,
+            })
+            .flatten();
+        if let Some(hit) = sensitive_fallback {
+            if matches!(current_page, PageKind::HasConfirm | PageKind::PurchaseDialog) {
+                if !fresh_ocr || obs.evidence_stale {
+                    return BotAction::Wait(150);
+                }
+                self.popup.clear_regular_dialog();
+                self.match_brain.clear_sequence();
+                self.last_popup_basis = Some(fault_diag::PopupDecisionInfo {
+                    kind: "match_brain_guard",
+                    basis: hit,
+                    blocked_reason: Some(format!("阻止兜底确认：命中敏感词「{hit}」")),
+                });
+                self.diagnostic_reason(
+                    "dangerous_popup_guard",
+                    "兜底流程命中敏感词，拒绝自动确认并返回。",
+                );
+                return BotAction::Back.with_wait(1200);
+            }
+        }
         let match_action = self.match_brain.decide_classified(obs, &obs.probes, current_page);
+        if let Some(hit) = sensitive_fallback {
+            if match_action.is_confirm() {
+                if !fresh_ocr || obs.evidence_stale {
+                    return BotAction::Wait(150);
+                }
+                self.popup.clear_regular_dialog();
+                self.match_brain.clear_sequence();
+                self.last_popup_basis = Some(fault_diag::PopupDecisionInfo {
+                    kind: "match_brain_guard",
+                    basis: hit,
+                    blocked_reason: Some(format!("阻止未知页兜底确认：命中敏感词「{hit}」")),
+                });
+                self.diagnostic_reason(
+                    "dangerous_popup_guard",
+                    "未知页兜底确认命中敏感词，拒绝确认并返回。",
+                );
+                return BotAction::Back.with_wait(1200);
+            }
+        }
         if match_action != BotAction::Nothing {
             // MatchBrain 在暂停菜单回了 Back = 本场确认无法跳过，记到场景上（B4）。
             // G03：Back 可能包在 `WaitAfter` 里，用 `is_back()` 递归判。
@@ -868,20 +935,6 @@ impl BotEngine {
             }
         }
     }
-}
-
-pub(super) fn is_dangerous_generic_popup(obs: &Observation) -> bool {
-    const WORDS: &[&str] = &[
-        "解约", "出售", "删除", "重置", "退出比赛", "离开比赛", "放弃", "使用GP", "兑换",
-    ];
-    obs.words.iter().any(|w| {
-        let cx = w.x + w.w * 0.5;
-        let cy = w.y + w.h * 0.5;
-        (0.18..=0.82).contains(&cx)
-            && (0.15..=0.80).contains(&cy)
-            && WORDS.iter().any(|needle| w.text.contains(needle))
-            && !w.text.contains("兑换积分")
-    })
 }
 
 fn is_high_risk_degraded_blocked(page: PageKind, obs: &Observation) -> bool {

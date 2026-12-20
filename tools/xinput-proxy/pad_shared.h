@@ -24,7 +24,14 @@
 #define PAD_TARGET_ALL    0xFFFFFFFFu
 
 /* 心跳超时（ms）：超过即视为 Worker 已死，代理立刻退回透传（fail-safe） */
-#define PAD_HEARTBEAT_TIMEOUT_MS 1500
+#define PAD_HEARTBEAT_TIMEOUT_MS     1500
+#define PAD_HEARTBEAT_TIMEOUT_MIN_MS 250
+#define PAD_HEARTBEAT_TIMEOUT_MAX_MS 10000
+
+/* 代理调用分类（用于区分真实输入读取、设备查询与震动，避免健康状态误报） */
+#define PROXY_CALL_STATE     1
+#define PROXY_CALL_QUERY     2
+#define PROXY_CALL_VIBRATION 3
 
 #pragma pack(push, 1)
 typedef struct PadSharedV1 {
@@ -38,7 +45,7 @@ typedef struct PadSharedV1 {
     uint32_t flags;              /* PAD_FLAG_* */
     uint32_t targetMask;         /* PAD_TARGET_* */
 
-    /* 以下 16 字节为一次原子快照（seqlock 保护） */
+    /* 以下 12 字节为一次原子快照（seqlock 保护） */
     uint16_t buttons;        /* XINPUT_GAMEPAD_* 位掩码 */
     uint8_t  leftTrigger;    /* 0..255 */
     uint8_t  rightTrigger;
@@ -53,6 +60,11 @@ typedef struct PadSharedV1 {
     volatile LONG proxyCalls;
     uint32_t proxyFlags;     /* bit0=本进程已加载并接管 */
 
+    /* reserved[0]: 手动总闸世代号（CONTROL_EPOCH）；
+     * reserved[1]: XInputGetState(Ex) 实际输入读取次数；
+     * reserved[2]: 设备查询（Caps/Battery/Keystroke/AudioIds）次数；
+     * reserved[3]: XInputSetState 震动调用次数；
+     * reserved[4]: 最近一次喂给游戏的快照 seq 低 32 位。 */
     uint32_t reserved[8];
 } PadSharedV1;
 #pragma pack(pop)

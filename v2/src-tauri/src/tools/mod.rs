@@ -2760,6 +2760,9 @@ fn report_dir(host: &BotHost, stem: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// 反馈/诊断 ZIP 总体积上限（12 MB）：优先保留文本与 JSON 证据，超限时跳过多余旧截图/旧日志。
+const MAX_FEEDBACK_ZIP_BYTES: u64 = 12 * 1024 * 1024;
+
 /// 将报告文件流式写入 ZIP，返回归档的文件数。
 fn zip_files(files: &[PathBuf], out: &Path) -> Result<usize, String> {
     if files.is_empty() {
@@ -2770,14 +2773,28 @@ fn zip_files(files: &[PathBuf], out: &Path) -> Result<usize, String> {
         let mut archive = zip::ZipWriter::new(output);
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
-        for path in files {
+        // 优先打包小文件（文字/JSON），再打包截图，确保核心证据不因体积上限被裁剪。
+        let mut ordered: Vec<&PathBuf> = files.iter().collect();
+        ordered.sort_by_key(|p| {
+            let is_png = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
+            (is_png, p.metadata().map(|m| m.len()).unwrap_or(0))
+        });
+        let mut added = 0usize;
+        let mut total_raw = 0u64;
+        for path in ordered {
             let name = path.file_name().ok_or("诊断文件缺少文件名")?.to_string_lossy();
+            let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+            if added > 0 && total_raw.saturating_add(size) > MAX_FEEDBACK_ZIP_BYTES {
+                continue;
+            }
             let mut file = fs::File::open(path).map_err(|e| format!("读取 {name} 失败：{e}"))?;
             archive.start_file(name.as_ref(), options).map_err(|e| e.to_string())?;
-            std::io::copy(&mut file, &mut archive).map_err(|e| e.to_string())?;
+            let copied = std::io::copy(&mut file, &mut archive).map_err(|e| e.to_string())?;
+            total_raw = total_raw.saturating_add(copied);
+            added += 1;
         }
         archive.finish().map_err(|e| e.to_string())?;
-        Ok(files.len())
+        Ok(added)
     })();
     if result.is_err() {
         let _ = fs::remove_file(out);

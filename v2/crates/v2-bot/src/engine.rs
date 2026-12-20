@@ -215,6 +215,8 @@ mod dialog_review;
 mod queue_return;
 mod field_review;
 mod static_menu;
+pub mod fault_diag;
+pub(crate) mod popup_safety;
 #[cfg(test)]
 use progress::stall_observation;
 
@@ -826,6 +828,10 @@ pub struct BotEngine {
     page_history: VecDeque<(PageKind, Instant)>,
     /// 上次跨页循环告警时刻（30s 节流）。
     last_loop_diag_at: Option<Instant>,
+    last_pad_submit_failed_at: Option<Instant>,
+    last_proxy_read_advanced: Option<bool>,
+    last_fault_cause: Option<fault_diag::FaultCause>,
+    last_popup_basis: Option<fault_diag::PopupDecisionInfo>,
 }
 
 impl BotEngine {
@@ -966,6 +972,10 @@ impl BotEngine {
             diag_logs: Vec::new(),
             page_history: VecDeque::with_capacity(12),
             last_loop_diag_at: None,
+            last_pad_submit_failed_at: None,
+            last_proxy_read_advanced: None,
+            last_fault_cause: None,
+            last_popup_basis: None,
         }
     }
 
@@ -1157,6 +1167,50 @@ impl BotEngine {
     }
 
     /// 是否处于暂停状态。
+    /// 记录最近一次手柄提交与代理读取推进状态（仅写内存字段，零阻塞）。
+    pub fn note_pad_delivery(&mut self, submitted: bool, proxy_read_advanced: Option<bool>) {
+        if !submitted {
+            self.last_pad_submit_failed_at = Some(Instant::now());
+        } else {
+            self.last_pad_submit_failed_at = None;
+        }
+        self.last_proxy_read_advanced = proxy_read_advanced;
+    }
+
+    #[must_use]
+    pub fn last_fault_cause(&self) -> Option<fault_diag::FaultCause> {
+        self.last_fault_cause
+    }
+
+    #[must_use]
+    pub fn last_popup_basis(&self) -> Option<&fault_diag::PopupDecisionInfo> {
+        self.last_popup_basis.as_ref()
+    }
+
+    /// 按当前运行状态计算 6 类导航/输入故障根因（懒计算，不拖慢正常导航）。
+    #[must_use]
+    pub fn diagnose_current_fault(&self, obs: &Observation) -> fault_diag::FaultCause {
+        let submit_failed = self
+            .last_pad_submit_failed_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+        let post_input_frame_seen = self.confirmed_after_release.is_some();
+        fault_diag::classify_fault(fault_diag::FaultInputs {
+            loading_or_black: obs.mostly_black || self.black_streak > 0,
+            evidence_stale: obs.evidence_stale,
+            in_motion: false,
+            submit_failed,
+            actions_sent: self.progress.actions,
+            post_input_frame_seen,
+            proxy_read_advanced: self.last_proxy_read_advanced,
+            visual_changed: self.progress.changed,
+            loop_detected: self.last_loop_diag_at.is_some_and(|t| t.elapsed() < Duration::from_secs(15)),
+            page_misclassified: self
+                .last_decision_reason
+                .as_ref()
+                .is_some_and(|r| r.code == "page_misclassified" || r.code == "unknown_menu_review"),
+        })
+    }
+
     #[must_use]
     pub fn is_paused(&self) -> bool {
         self.paused
@@ -1217,6 +1271,10 @@ impl BotEngine {
         self.diag_logs.clear();
         self.page_history.clear();
         self.last_loop_diag_at = None;
+        self.last_pad_submit_failed_at = None;
+        self.last_proxy_read_advanced = None;
+        self.last_fault_cause = None;
+        self.last_popup_basis = None;
         self.input_not_responding = false;
         self.stop_note = None;
         self.step_faults = faults::StepFaults::default();

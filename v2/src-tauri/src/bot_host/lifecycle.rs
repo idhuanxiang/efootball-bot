@@ -87,6 +87,9 @@ impl BotHost {
             st.capture_active = None;
             st.ocr_tier_active = None;
             st.pending_scenario = None;
+            st.power_ctrl.cancel();
+            st.pending_power_action = None;
+            st.pending_power_remaining_secs = None;
             st.starting = true;
             st.stop = Arc::new(AtomicBool::new(false));
             Arc::clone(&st.stop)
@@ -561,7 +564,8 @@ impl BotHost {
     pub(super) fn stop_game_session(&self) -> BotStatus {
         {
             let mut st = lock(&self.state);
-            let had_pending = st.pending_power_action.take().is_some();
+            let cancelled = st.power_ctrl.cancel();
+            let had_pending = st.pending_power_action.take().is_some() || cancelled.is_some();
             st.pending_power_remaining_secs = None;
             if had_pending {
                 st.stop.store(true, Ordering::Release);

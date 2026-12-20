@@ -140,7 +140,7 @@ impl DialogReview {
 
 pub(super) fn protected(obs: &Observation) -> bool {
     obs.probes.pitch_like || obs.contains_any(&[
-        "付款", "购买", "覆盖", "消耗", "兑换", "使用物品", "使用的物品", "删除",
+        "付款", "支付", "购买", "金币", "覆盖", "消耗", "消耗GP", "兑换", "使用物品", "使用的物品", "删除",
         "退出比赛", "放弃", "换人", "合约", "重新开始", "使用GP", "重试",
         "执行训练课", "选择要使用的物品", "解约", "出售", "重置", "离开比赛",
     ]) || crate::match_brain::is_difficulty_choice(obs)

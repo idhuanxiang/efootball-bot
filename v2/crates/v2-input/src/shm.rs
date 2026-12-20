@@ -96,6 +96,12 @@ fn from_handle(handle: HANDLE, name: &str) -> io::Result<Self> {
 
 impl Drop for PadSharedMapping {
     fn drop(&mut self) {
+        if !self.base.is_null() {
+            let mut w = self.writer();
+            if w.is_owned(std::process::id()) {
+                w.panic_release();
+            }
+        }
         unsafe {
             let _ = UnmapViewOfFile(self.view);
             let _ = CloseHandle(self.handle);

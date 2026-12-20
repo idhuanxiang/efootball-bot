@@ -6,6 +6,14 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v3.6.4
+
+- **手柄代理与可靠性升级**：共享内存 `reserved[1..=4]`（保持 ABI v1 104 字节向后兼容）区分实际输入读取 `XInputGetState(Ex)`、设备查询与震动调用，并回写最近消费的快照序号；钳制 `HeartbeatTimeoutMs` 到 `250..=10000ms` 并校验 `structSize`；前后端统一拒绝未来时间戳；`BotIsActiveNow()` 检查 `PAD_FLAG_PANIC`；`PadWriter::init()` 清零残留载荷与遥测、`reclaim()` 刷新心跳、`PadSharedMapping::drop` 自动全松手；代理热路径先校验共享内存再做调用方栈回溯并增加 16 槽位调用方缓存；宿主机支持检测系统睡眠唤醒时钟跳变并安排重检。
+- **公共弹窗安全统一**：新增 `engine/popup_safety.rs` 统一敏感操作判断（含「消耗 GP / 是否支付金币 / 重置兑换积分 / 兑换积分后删除记录」等归一化与跨框拼接检测），移除「含安全词豁免整张弹窗」逻辑，覆盖 `pre_scenario_popup`、`HasConfirm` 兜底与 `MatchBrain` 兜底确认路径；保留积分到账、4× 9,000 积分购买、2×/3× 覆盖 4×、周活动多枚「继续」、关键比赛与种马培训等全部既有业务路径。
+- **导航与输入异常 6 类根因诊断**：新增 `engine/fault_diag.rs` 区分页面识别错误、决策未发出按键、输入提交失败、游戏未读取输入、输入后页面未变化、加载/动画中，懒计算零正常路径开销。
+- **生命周期与电源动作状态机**：新增跨平台 `PowerActionController` 单调令牌与 `Condvar` 立即唤醒机制，统一接线 `cancel_power_action`、`stop_game_session`、局域网 `ctl_stop` 与新会话 `start_impl`，消除调度/取消/双定时器/启动失败残留竞态。
+- **诊断反馈包与界面展示**：新增 `DiagnosticTelemetry`（手柄健康、最近输入时间线、恢复计数与事件环、弹窗依据与拦截原因）写入 `timeline.json`，`zip_files()` 增加 12 MB 总包上限并优先保留文本/JSON 核心证据；首页「当前任务进度」卡片中在画面状态右侧补充最近动作显示，避免顶栏胶囊跳动同时随时可见。
+
 ## v3.6.3
 
 - 修复启动挂机途中直接关闭软件时 `game_muted_by_bot` 尚未登记、导致游戏静音无法即时恢复的问题；`bot_stop` 现在也会同步取消待执行的关机/睡眠倒计时，并在倒计时退出前刷盘日志、线程创建失败时不再静默跳过自动退出。

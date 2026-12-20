@@ -83,6 +83,7 @@ pub(super) struct Snapshot {
     performance: Option<String>,
     parking_mode: &'static str,
     desktop_smooth_mode: bool,
+    diagnostic_telemetry: serde_json::Value,
 }
 
 // A task may return after switching scenarios. Never attribute an earlier
@@ -139,6 +140,7 @@ impl Snapshot {
             performance: host.performance_summary(),
             parking_mode,
             desktop_smooth_mode: cfg.ocr_perf.desktop_smooth_mode,
+            diagnostic_telemetry: host.diagnostic_telemetry(),
         }
     }
 
@@ -588,6 +590,7 @@ impl Snapshot {
             "inference_devices":status.inference_device_summary,
             "yolo_inference_ms":status.yolo_inference_ms,"ocr_inference_ms":status.ocr_inference_ms,
             "memory_mb": mem.map(|(cur, peak)| json!({"working_set": cur, "peak": peak})),
+            "diagnostic_telemetry": &self.diagnostic_telemetry,
             "match_id":status.match_id,"config_pending":status.config_pending,"stop_reason":status.stop_reason,
             "events":events
         }));

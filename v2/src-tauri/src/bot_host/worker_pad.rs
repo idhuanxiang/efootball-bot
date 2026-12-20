@@ -45,7 +45,15 @@ mod proxy_heartbeat_sampling_tests {
         let (reply, checked_at) = sample_proxy_reply(
             || {
                 time.set(101);
-                ProxyReply { seen_at_ms: Some(101), pid: 21528, calls: 103 }
+                ProxyReply {
+                    seen_at_ms: Some(101),
+                    pid: 21528,
+                    calls: 103,
+                    state_calls: 100,
+                    query_calls: 2,
+                    set_state_calls: 1,
+                    last_served_seq: 12,
+                }
             },
             || time.get(),
         );
@@ -273,7 +281,14 @@ pub(super) fn proxy_diagnostic(
         _ => "时间戳无效".to_string(),
     };
     let game = game_pid.map_or_else(|| "未知".to_string(), |pid| pid.to_string());
-    format!("DLL={module} · 游戏PID={game} · 回报PID={} · 距上次回报={age} · 读取次数={}", reply.pid, reply.calls)
+    format!(
+        "DLL={module} · 游戏PID={game} · 回报PID={} · 距上次回报={age} · 输入读取={} · 查询={} · 震动={} · 已读序号={}",
+        reply.pid,
+        reply.state_calls,
+        reply.query_calls,
+        reply.set_state_calls,
+        reply.last_served_seq
+    )
 }
 
 /// G32：每拍的手柄提交失败处理（C# 提交失败分支 `:929` 的宿主侧）。
@@ -325,6 +340,23 @@ pub(super) fn handle_pad_rebuild(
             } else {
                 (None, None, false)
             };
+            {
+                let mut st = lock(state);
+                let ph = &mut st.diagnostic_telemetry.pad_health;
+                ph.backend = "XInputProxy".to_string();
+                if loaded.is_some() {
+                    ph.proxy_loaded = loaded;
+                }
+                ph.proxy_seen_age_ms = reply.age_ms(now_ms);
+                ph.proxy_fresh = Some(fresh);
+                ph.state_calls = reply.state_calls;
+                ph.query_calls = reply.query_calls;
+                ph.set_state_calls = reply.set_state_calls;
+                ph.last_served_seq = reply.last_served_seq;
+            }
+            if let Some(e) = lock(engine).as_mut() {
+                e.note_pad_delivery(failures == 0, Some(fresh));
+            }
             let verdict = v2_bot::pad_rebuild::classify_proxy_seen(fresh, loaded, deployed_after_start);
             // 游戏启动早于代理投放：运行中的进程永远不会加载新 DLL，
             // 立即失败并明说完全退出游戏重开，不进重建循环。
@@ -347,6 +379,7 @@ pub(super) fn handle_pad_rebuild(
                     .map(|e| e.note_pad_rebuilt(ok))
                     .unwrap_or(PadRebuildAction::None);
                 let detail = proxy_diagnostic(reply, now_ms, game_pid, loaded);
+                lock(state).diagnostic_telemetry.record_recovery("pad_rebuild", ok, &detail);
                 let response = if reply.observed_after(marker, now_ms) {
                     if game_pid == Some(reply.pid) {
                         "收到当前游戏进程的新回报"

@@ -1126,9 +1126,25 @@ fn worker_loop_windows_tick(
     let mut sleep_inhibitor = SleepInhibitor::default();
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
     let mut last_heartbeat = Instant::now();
+    let mut last_tick_wall = std::time::SystemTime::now();
     let sampling_origin = last_heartbeat;
     let mut next_memory_sample = 0;
     let reason = loop {
+        let wall_now = std::time::SystemTime::now();
+        if let Ok(gap) = wall_now.duration_since(last_tick_wall) {
+            if gap >= Duration::from_secs(10) {
+                pad.heartbeat(v2_input::shm::tick_ms());
+                tick.proxy_seen_next_check = Some(Instant::now());
+                lock(state).push_log(
+                    "info",
+                    format!(
+                        "[手柄] 检测到系统唤醒或时钟跳变（间隔 {}s），已刷新心跳并安排重检代理回报",
+                        gap.as_secs()
+                    ),
+                );
+            }
+        }
+        last_tick_wall = wall_now;
         let prevent_sleep = lock(engine).as_ref().is_some_and(|e| e.config().prevent_sleep);
         sleep_inhibitor.set_enabled(prevent_sleep, state);
         let elapsed = sampling_origin.elapsed().as_secs();

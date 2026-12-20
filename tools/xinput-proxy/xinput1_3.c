@@ -102,6 +102,13 @@ static BOOL         g_callerScope = TRUE;
 static ULONGLONG    g_lastScopeLog;
 static ULONGLONG    g_lastShmRetry;
 static volatile LONG g_shmRetryBusy;
+static volatile LONG g_lastExternalOverwriteWarn;
+typedef struct CallerCacheEntry {
+    void* addr;
+    LONG  inside; /* 1=inside game dir, 0=outside, -1=empty */
+} CallerCacheEntry;
+static CallerCacheEntry g_callerCache[16];
+static SRWLOCK          g_callerCacheLock = SRWLOCK_INIT;
 static const char   g_proxyVersionMarker[] = "EFOOTBALL_BOT_PROXY_V2";
 typedef USHORT (WINAPI *PFN_RTL_CAPTURE)(ULONG FramesToSkip, ULONG FramesToCapture, PVOID* BackTrace, PULONG BackTraceHash);
 static PFN_RTL_CAPTURE g_capture;
@@ -189,12 +196,14 @@ static BOOL BotIsActiveNow(void)
     PadSharedV1 snap;
     if (!ReadSnapshot(&snap)) return FALSE;
     if (snap.magic != PAD_SHM_MAGIC || snap.version != PAD_SHM_VERSION) return FALSE;
+    if (snap.structSize != (uint32_t)sizeof(PadSharedV1)) return FALSE;
     if (!(snap.flags & PAD_FLAG_ACTIVE)) return FALSE;
+    if (snap.flags & PAD_FLAG_PANIC) return FALSE;
     if (!(snap.targetMask & g_targetBit)) return FALSE;
     if (snap.heartbeatMs <= 0) return FALSE;
     ULONGLONG now = GetTickCount64();
-    if (now > (ULONGLONG)snap.heartbeatMs &&
-        (now - (ULONGLONG)snap.heartbeatMs) > g_heartbeatTimeout) return FALSE;
+    ULONGLONG hb = (ULONGLONG)snap.heartbeatMs;
+    if (hb > now || (now - hb) > g_heartbeatTimeout) return FALSE;
     return TRUE;
 }
 
@@ -236,9 +245,15 @@ static void SyncCounterHook(void)
                 }
             } else {
                 g_ownHookActive = FALSE;
+                if (InterlockedCompareExchange(&g_lastExternalOverwriteWarn, 1, 0) == 0) {
+                    LogW(L"反 hook(v2)：检测到 XInputGetState 跳转到外部模块 (%p)，已放弃还原", target);
+                }
             }
         } else {
             g_ownHookActive = FALSE;
+            if (InterlockedCompareExchange(&g_lastExternalOverwriteWarn, 1, 0) == 0) {
+                LogW(L"反 hook(v2)：检测到 XInputGetState 入口被外部改写，已放弃还原");
+            }
         }
     }
     LeaveCriticalSection(&g_hookCs);
@@ -331,8 +346,23 @@ static void LoadIni(void)
     g_proxyEnabled = GetPrivateProfileIntW(L"proxy", L"Enable", 1, g_iniPath) != 0;
     g_counterHook = GetPrivateProfileIntW(L"proxy", L"CounterHook", 1, g_iniPath) != 0;
     g_callerScope = GetPrivateProfileIntW(L"proxy", L"CallerScope", 1, g_iniPath) != 0;
-    g_heartbeatTimeout = (ULONGLONG)GetPrivateProfileIntW(L"proxy", L"HeartbeatTimeoutMs",
-                                                         PAD_HEARTBEAT_TIMEOUT_MS, g_iniPath);
+    INT rawTimeout = (INT)GetPrivateProfileIntW(L"proxy", L"HeartbeatTimeoutMs",
+                                                PAD_HEARTBEAT_TIMEOUT_MS, g_iniPath);
+    if (rawTimeout <= 0) {
+        g_heartbeatTimeout = PAD_HEARTBEAT_TIMEOUT_MS;
+        LogW(L"xinput_proxy.ini 的 HeartbeatTimeoutMs=%d 无效，已回退默认 %dms",
+             rawTimeout, PAD_HEARTBEAT_TIMEOUT_MS);
+    } else if (rawTimeout < PAD_HEARTBEAT_TIMEOUT_MIN_MS) {
+        g_heartbeatTimeout = PAD_HEARTBEAT_TIMEOUT_MIN_MS;
+        LogW(L"xinput_proxy.ini 的 HeartbeatTimeoutMs=%d 过小，已钳制为 %dms",
+             rawTimeout, PAD_HEARTBEAT_TIMEOUT_MIN_MS);
+    } else if (rawTimeout > PAD_HEARTBEAT_TIMEOUT_MAX_MS) {
+        g_heartbeatTimeout = PAD_HEARTBEAT_TIMEOUT_MAX_MS;
+        LogW(L"xinput_proxy.ini 的 HeartbeatTimeoutMs=%d 过大，已钳制为 %dms",
+             rawTimeout, PAD_HEARTBEAT_TIMEOUT_MAX_MS);
+    } else {
+        g_heartbeatTimeout = (ULONGLONG)rawTimeout;
+    }
 }
 
 static BOOL ProcessIsTarget(void)
@@ -380,6 +410,10 @@ static void InitOnce(void)
         return;
     }
 
+    for (int i = 0; i < 16; i++) {
+        g_callerCache[i].addr = NULL;
+        g_callerCache[i].inside = -1;
+    }
     if (!g_logCsReady) {
         InitializeCriticalSection(&g_logCs);
         InterlockedExchange(&g_logCsReady, 1);
@@ -437,9 +471,10 @@ static void InitOnce(void)
     }
     if (g_proxyEnabled) OpenShared();
 
-    LogW(L"代理(%ls/%hs)已加载：Enable=%d 进程=%ls 白名单=%d 目标位=0x%X 共享内存=%p 真身=%p(%ls)",
+    LogW(L"代理(%ls/%hs)已加载：Enable=%d 进程=%ls 白名单=%d 目标位=0x%X 心跳超时=%llums 共享内存=%p 真身=%p(%ls)",
          selfName, g_proxyVersionMarker, g_proxyEnabled, g_whitelisted ? L"命中" : L"非目标",
-         g_whitelisted, g_targetBit, g_shm, real, loadedRealName[0] ? loadedRealName : L"无");
+         g_whitelisted, g_targetBit, (unsigned long long)g_heartbeatTimeout, g_shm, real,
+         loadedRealName[0] ? loadedRealName : L"无");
 
     if (g_proxyEnabled && g_whitelisted) {
         HMODULE pinned = NULL;
@@ -467,20 +502,34 @@ static BOOL CallerIsGameModule(void)
     void* frames[16];
     USHORT n = g_capture(1, 16, frames, NULL);
     for (USHORT i = 0; i < n; i++) {
+        void* addr = frames[i];
+        size_t slot = (((uintptr_t)addr) >> 4) & 15u;
+        AcquireSRWLockShared(&g_callerCacheLock);
+        void* cachedAddr = g_callerCache[slot].addr;
+        LONG cachedInside = g_callerCache[slot].inside;
+        ReleaseSRWLockShared(&g_callerCacheLock);
+        if (cachedAddr == addr && (cachedInside == 0 || cachedInside == 1)) {
+            return cachedInside == 1;
+        }
         HMODULE m = NULL;
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                (LPCWSTR)frames[i], &m) || !m) continue;
+                                (LPCWSTR)addr, &m) || !m) continue;
         if (m == g_selfModule) continue;   /* 跳过本代理自己的导出/过滤函数 */
 
         WCHAR path[MAX_PATH];
         if (!GetModuleFileNameW(m, path, MAX_PATH)) return FALSE;
         size_t d = wcslen(g_dllDir);
         BOOL inside = _wcsnicmp(path, g_dllDir, d) == 0 && (path[d] == L'\\' || path[d] == 0);
+        AcquireSRWLockExclusive(&g_callerCacheLock);
+        g_callerCache[slot].addr = addr;
+        g_callerCache[slot].inside = inside ? 1 : 0;
+        ReleaseSRWLockExclusive(&g_callerCacheLock);
 
         ULONGLONG now = GetTickCount64();
-        if (!inside && now - g_lastScopeLog > 5000) {
-            g_lastScopeLog = now;
+        ULONGLONG prev = (ULONGLONG)InterlockedCompareExchange64((volatile LONG64*)&g_lastScopeLog, 0, 0);
+        if (!inside && now > prev && (now - prev) > 5000 &&
+            InterlockedCompareExchange64((volatile LONG64*)&g_lastScopeLog, (LONG64)now, (LONG64)prev) == (LONG64)prev) {
             LogW(L"非游戏模块的 XInput 调用已透传（不喂合成状态）：%ls", path);
         }
         return inside;
@@ -493,8 +542,9 @@ static BOOL ReadSnapshot(PadSharedV1* out)
 {
     if (!g_shm) {
         ULONGLONG now = GetTickCount64();
-        if (now - g_lastShmRetry > 1000 && InterlockedCompareExchange(&g_shmRetryBusy, 1, 0) == 0) {
-            g_lastShmRetry = now;
+        ULONGLONG prev = (ULONGLONG)InterlockedCompareExchange64((volatile LONG64*)&g_lastShmRetry, 0, 0);
+        if (now >= prev && (now - prev) > 1000 && InterlockedCompareExchange(&g_shmRetryBusy, 1, 0) == 0) {
+            InterlockedExchange64((volatile LONG64*)&g_lastShmRetry, (LONG64)now);
             OpenShared();
             InterlockedExchange(&g_shmRetryBusy, 0);
         }
@@ -515,32 +565,42 @@ static BOOL ReadSnapshot(PadSharedV1* out)
 static BOOL BotOwns(DWORD idx, PadSharedV1* snap)
 {
     if (!g_proxyEnabled || !g_whitelisted || idx != 0) return FALSE;
-    if (!CallerIsGameModule()) return FALSE;   /* Steam overlay 等非游戏模块一律透传 */
     if (InterlockedCompareExchange(&g_userEnabled, 1, 1) == 0) return FALSE; /* XInputEnable(FALSE) 期间透传 */
+    /* 先校验共享内存与活跃状态，再做调用方栈回溯，避免未挂机时高频栈回溯开销 */
     if (!ReadSnapshot(snap)) return FALSE;
     if (snap->magic != PAD_SHM_MAGIC || snap->version != PAD_SHM_VERSION) return FALSE;
+    if (snap->structSize != (uint32_t)sizeof(PadSharedV1)) return FALSE;
     if (!(snap->flags & PAD_FLAG_ACTIVE)) return FALSE;
+    if (snap->flags & PAD_FLAG_PANIC) return FALSE;
     if (!(snap->targetMask & g_targetBit)) return FALSE;
     if (snap->heartbeatMs <= 0) return FALSE;
     ULONGLONG now = GetTickCount64();
-    if (now > (ULONGLONG)snap->heartbeatMs &&
-        (now - (ULONGLONG)snap->heartbeatMs) > g_heartbeatTimeout) return FALSE; /* Worker 已死 → 透传 */
+    ULONGLONG hb = (ULONGLONG)snap->heartbeatMs;
+    if (hb > now || (now - hb) > g_heartbeatTimeout) return FALSE; /* 未来时间戳或 Worker 已死 → 透传 */
+    if (!CallerIsGameModule()) return FALSE;   /* Steam overlay 等非游戏模块一律透传 */
     return TRUE;
 }
 
-/* Record consumption, not DLL load or a pass-through. Preserve the v1
- * ABI and publish the timestamp last so host diagnostics see the fields
- * for a reply before the timestamp marking it as new. */
-static void NoteProxyUse(void)
+/* Record consumption by call kind, preserving ABI v1 (size=104).
+ * Only actual XInputGetState(Ex) reads update proxySeenMs and proxyCalls. */
+static void NoteProxyUse(int kind, LONG64 snapSeq)
 {
-    InterlockedIncrement(&g_syntheticCalls);
     PadSharedV1* mapping = g_shm;
     if (!mapping) return;
     mapping->proxyPid = GetCurrentProcessId();
-    InterlockedIncrement(&mapping->proxyCalls);
     InterlockedOr((volatile LONG*)&mapping->proxyFlags, 1);
-    MemoryBarrier();
-    mapping->proxySeenMs = (LONG64)GetTickCount64();
+    if (kind == PROXY_CALL_STATE) {
+        InterlockedIncrement(&g_syntheticCalls);
+        InterlockedIncrement(&mapping->proxyCalls);
+        InterlockedIncrement((volatile LONG*)&mapping->reserved[1]);
+        mapping->reserved[4] = (uint32_t)(snapSeq & 0xFFFFFFFFLL);
+        MemoryBarrier();
+        mapping->proxySeenMs = (LONG64)GetTickCount64();
+    } else if (kind == PROXY_CALL_QUERY) {
+        InterlockedIncrement((volatile LONG*)&mapping->reserved[2]);
+    } else if (kind == PROXY_CALL_VIBRATION) {
+        InterlockedIncrement((volatile LONG*)&mapping->reserved[3]);
+    }
 }
 
 static DWORD WINAPI FilterGetStateCore(DWORD idx, XINPUT_STATE* st, BOOL isEx)
@@ -558,7 +618,7 @@ static DWORD WINAPI FilterGetStateCore(DWORD idx, XINPUT_STATE* st, BOOL isEx)
             st->Gamepad.sThumbRX       = snap.thumbRX;
             st->Gamepad.sThumbRY       = snap.thumbRY;
         }
-        NoteProxyUse();
+        NoteProxyUse(PROXY_CALL_STATE, snap.seq);
         return ERROR_SUCCESS;
     }
     if (isEx && g_real.GetStateEx) return g_real.GetStateEx(idx, st);
@@ -591,7 +651,7 @@ DWORD WINAPI XInputSetState(DWORD idx, XINPUT_VIBRATION* vib)
 {
     InitOnce();
     PadSharedV1 snap;
-    if (BotOwns(idx, &snap)) { NoteProxyUse(); return ERROR_SUCCESS; } /* 震动不落到真实手柄 */
+    if (BotOwns(idx, &snap)) { NoteProxyUse(PROXY_CALL_VIBRATION, snap.seq); return ERROR_SUCCESS; } /* 震动不落到真实手柄 */
     return g_real.SetState ? g_real.SetState(idx, vib) : ERROR_DEVICE_NOT_CONNECTED;
 }
 
@@ -613,7 +673,7 @@ DWORD WINAPI XInputGetCapabilities(DWORD idx, DWORD flags, XINPUT_CAPABILITIES* 
         caps->Gamepad.sThumbRY       = (SHORT)0xFFC0;
         caps->Vibration.wLeftMotorSpeed  = 0xFF;
         caps->Vibration.wRightMotorSpeed = 0xFF;
-        NoteProxyUse();
+        NoteProxyUse(PROXY_CALL_QUERY, snap.seq);
         return ERROR_SUCCESS;
     }
     return g_real.GetCaps ? g_real.GetCaps(idx, flags, caps) : ERROR_DEVICE_NOT_CONNECTED;
@@ -633,7 +693,7 @@ DWORD WINAPI XInputGetBatteryInformation(DWORD idx, BYTE devType, XINPUT_BATTERY
     if (b && BotOwns(idx, &snap)) {
         b->BatteryType  = BATTERY_TYPE_WIRED;
         b->BatteryLevel = BATTERY_LEVEL_FULL;
-        NoteProxyUse();
+        NoteProxyUse(PROXY_CALL_QUERY, snap.seq);
         return ERROR_SUCCESS;
     }
     return g_real.GetBattery ? g_real.GetBattery(idx, devType, b) : ERROR_DEVICE_NOT_CONNECTED;
@@ -643,7 +703,7 @@ DWORD WINAPI XInputGetKeystroke(DWORD idx, DWORD reserved, XINPUT_KEYSTROKE* ks)
 {
     InitOnce();
     PadSharedV1 snap;
-    if (BotOwns(idx, &snap)) { NoteProxyUse(); return XI_ERROR_EMPTY; }
+    if (BotOwns(idx, &snap)) { NoteProxyUse(PROXY_CALL_QUERY, snap.seq); return XI_ERROR_EMPTY; }
     return g_real.GetKeystroke ? g_real.GetKeystroke(idx, reserved, ks) : ERROR_DEVICE_NOT_CONNECTED;
 }
 
@@ -669,7 +729,7 @@ DWORD WINAPI XInputGetAudioDeviceIds(DWORD idx, WCHAR* render, UINT* renderCount
     if (BotOwns(idx, &snap)) {
         if (render && renderCount) *renderCount = 0;
         if (capture && captureCount) *captureCount = 0;
-        NoteProxyUse();
+        NoteProxyUse(PROXY_CALL_QUERY, snap.seq);
         return ERROR_SUCCESS;
     }
     return g_real.GetAudioIds ? g_real.GetAudioIds(idx, render, renderCount, capture, captureCount) : XI_ERROR_DEVICE_NOT_CONNECTED;
