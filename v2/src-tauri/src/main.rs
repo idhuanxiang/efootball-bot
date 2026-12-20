@@ -91,33 +91,126 @@ fn ping() -> String {
 /// 2026-12-05 之前只读 `world`：主题对话框里切 Acrylic/Mica 存进配置
 /// 却完全没效果（`Backdrop` 只在 set_config 里当变化触发条件）。
 /// 失败静默：窗口保持旧材质，不挡保存/启动。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackdropStrategy {
+    None,
+    /// Windows 11 22H2+ (Build >= 22621) native `DWMWA_SYSTEMBACKDROP_TYPE` value
+    /// (`2 = DWMSBT_MAINWINDOW` Mica, `3 = DWMSBT_TRANSIENTWINDOW` Acrylic).
+    Win11SystemBackdrop(i32),
+    LegacyMica,
+    LegacyAcrylic,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn choose_backdrop_strategy(
+    build: Option<u32>,
+    world: &str,
+    backdrop: &str,
+) -> BackdropStrategy {
+    let glass = world.eq_ignore_ascii_case("Glass");
+    let want = backdrop.trim().to_ascii_lowercase();
+    if want == "none" {
+        return BackdropStrategy::None;
+    }
+    let use_mica = match want.as_str() {
+        "mica" | "tabbed" => !glass,
+        "acrylic" => false,
+        _ => !glass,
+    };
+    match build {
+        Some(b) if b >= 22621 => BackdropStrategy::Win11SystemBackdrop(if use_mica { 2 } else { 3 }),
+        Some(b) if b >= 22000 => {
+            if use_mica {
+                BackdropStrategy::LegacyMica
+            } else {
+                BackdropStrategy::LegacyAcrylic
+            }
+        }
+        // Windows 10: `SetWindowCompositionAttribute` Acrylic causes severe drag lag
+        // on many GPUs; only enable it if the user explicitly picked "acrylic".
+        Some(_) => {
+            if want == "acrylic" {
+                BackdropStrategy::LegacyAcrylic
+            } else {
+                BackdropStrategy::None
+            }
+        }
+        None => {
+            if use_mica {
+                BackdropStrategy::LegacyMica
+            } else {
+                BackdropStrategy::LegacyAcrylic
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn set_win11_system_backdrop(window: &tauri::WebviewWindow, backdrop_type: i32) -> Result<(), String> {
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWM_SYSTEMBACKDROP_TYPE,
+    };
+    let hwnd = window.hwnd().map_err(|e| format!("取窗口句柄失败：{e}"))?;
+    if backdrop_type != 1 {
+        let dark: i32 = 1;
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+    }
+    let value = DWM_SYSTEMBACKDROP_TYPE(backdrop_type);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&value as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        )
+        .map_err(|e| format!("DwmSetWindowAttribute 失败：{e}"))
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn apply_appearance_vibrancy(
     window: &tauri::WebviewWindow,
     world: &str,
     backdrop: &str,
 ) {
-    let glass = world.eq_ignore_ascii_case("Glass");
-    let want = backdrop.trim().to_ascii_lowercase();
-    // `none`：用户明确要“不要底纹”，两种都清掉（C# `RemoveBackdrop` 同款）。
-    if want == "none" {
-        let _ = window_vibrancy::clear_acrylic(window);
-        let _ = window_vibrancy::clear_mica(window);
-        return;
-    }
-    // 世界优先：Glass ↔ Acrylic、Fluent ↔ Mica；未指定（空/auto）时按世界取默认。
-    let use_mica = match want.as_str() {
-        "mica" | "tabbed" => !glass,
-        "acrylic" => false,
-        // 空 / auto / 未知值：跟世界走。
-        _ => !glass,
-    };
-    if use_mica {
-        if window_vibrancy::apply_mica(window, Some(true)).is_err() {
+    let build = bot_host::windows_build_number();
+    match choose_backdrop_strategy(build, world, backdrop) {
+        BackdropStrategy::None => {
+            let _ = window_vibrancy::clear_acrylic(window);
+            let _ = window_vibrancy::clear_mica(window);
+            if build.is_some_and(|b| b >= 22621) {
+                let _ = set_win11_system_backdrop(window, 1); // DWMSBT_NONE
+            }
+        }
+        BackdropStrategy::Win11SystemBackdrop(val) => {
+            let _ = window_vibrancy::clear_acrylic(window);
+            let _ = window_vibrancy::clear_mica(window);
+            if set_win11_system_backdrop(window, val).is_err() {
+                if val == 2 {
+                    if window_vibrancy::apply_mica(window, Some(true)).is_err() {
+                        let _ = window_vibrancy::apply_acrylic(window, None);
+                    }
+                } else {
+                    let _ = window_vibrancy::apply_acrylic(window, None);
+                }
+            }
+        }
+        BackdropStrategy::LegacyMica => {
+            if window_vibrancy::apply_mica(window, Some(true)).is_err() {
+                let _ = window_vibrancy::apply_acrylic(window, None);
+            }
+        }
+        BackdropStrategy::LegacyAcrylic => {
             let _ = window_vibrancy::apply_acrylic(window, None);
         }
-    } else {
-        let _ = window_vibrancy::apply_acrylic(window, None);
     }
 }
 
@@ -521,4 +614,61 @@ fn main() {
         std::process::exit(1);
     }
     file_log::write("info", "启动阶段：Tauri 应用正常退出");
+}
+
+#[cfg(test)]
+mod backdrop_tests {
+    use super::{choose_backdrop_strategy, BackdropStrategy};
+
+    #[test]
+    fn win11_22h2_uses_native_system_backdrop() {
+        assert_eq!(
+            choose_backdrop_strategy(Some(22621), "Glass", "auto"),
+            BackdropStrategy::Win11SystemBackdrop(3)
+        );
+        assert_eq!(
+            choose_backdrop_strategy(Some(26300), "Glass", ""),
+            BackdropStrategy::Win11SystemBackdrop(3)
+        );
+        assert_eq!(
+            choose_backdrop_strategy(Some(26300), "Fluent", "auto"),
+            BackdropStrategy::Win11SystemBackdrop(2)
+        );
+        assert_eq!(
+            choose_backdrop_strategy(Some(26300), "Fluent", "mica"),
+            BackdropStrategy::Win11SystemBackdrop(2)
+        );
+        assert_eq!(
+            choose_backdrop_strategy(Some(26300), "Glass", "none"),
+            BackdropStrategy::None
+        );
+    }
+
+    #[test]
+    fn win10_skips_legacy_acrylic_unless_explicitly_selected() {
+        assert_eq!(
+            choose_backdrop_strategy(Some(19045), "Glass", "auto"),
+            BackdropStrategy::None
+        );
+        assert_eq!(
+            choose_backdrop_strategy(Some(19045), "Fluent", "auto"),
+            BackdropStrategy::None
+        );
+        assert_eq!(
+            choose_backdrop_strategy(Some(19045), "Glass", "acrylic"),
+            BackdropStrategy::LegacyAcrylic
+        );
+    }
+
+    #[test]
+    fn win11_21h2_uses_legacy_vibrancy() {
+        assert_eq!(
+            choose_backdrop_strategy(Some(22000), "Glass", "auto"),
+            BackdropStrategy::LegacyAcrylic
+        );
+        assert_eq!(
+            choose_backdrop_strategy(Some(22000), "Fluent", "auto"),
+            BackdropStrategy::LegacyMica
+        );
+    }
 }

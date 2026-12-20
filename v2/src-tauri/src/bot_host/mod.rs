@@ -71,7 +71,7 @@ use lexicon_io::LEXICON_SYNC_URLS;
 use lexicon_io::merge_config_fields;
 pub(crate) use paths::{base64_encode, resolve_data_dir};
 #[cfg(target_os = "windows")]
-pub(crate) use paths::{resolve_models_dir, setup_ort_dylib};
+pub(crate) use paths::{resolve_models_dir, setup_ort_dylib, windows_build_number};
 use paths::{local_utc_offset_secs, os_version_string, panic_payload, weekday_label};
 #[cfg(target_os = "windows")]
 use paths::{set_preview_error, sleep_or_stop};

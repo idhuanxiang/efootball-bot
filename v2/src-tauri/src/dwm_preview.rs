@@ -111,12 +111,37 @@ fn set_visible(window: &str, visible: bool) {
 #[cfg(not(target_os = "windows"))]
 fn set_visible(_window: &str, _visible: bool) {}
 
-/// 注册或更新缩略图，返回一句给前端显示的状态。
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DwmSyncInfo {
+    pub message: String,
+    pub source_width: i32,
+    pub source_height: i32,
+}
+
+#[cfg(target_os = "windows")]
+fn source_size(thumb: isize, src: isize) -> Option<(i32, i32)> {
+    unsafe {
+        let mut c = RECT::default();
+        if GetClientRect(HWND(src as _), &mut c).is_ok() {
+            let sw = c.right - c.left;
+            let sh = c.bottom - c.top;
+            if sw > 0 && sh > 0 {
+                return Some((sw, sh));
+            }
+        }
+        DwmQueryThumbnailSourceSize(thumb)
+            .ok()
+            .filter(|s| s.cx > 0 && s.cy > 0)
+            .map(|s| (s.cx, s.cy))
+    }
+}
+
+/// 注册或更新缩略图，返回状态与源客户区尺寸。
 ///
 /// 同一窗口、同一游戏句柄时只更新目标矩形（DwmUpdateThumbnailProperties 很便宜，
 /// 每 300ms 调一次没有开销）；窗口句柄变了（游戏重启）或游戏窗口已销毁时重新注册。
 #[cfg(target_os = "windows")]
-fn sync(window: &str, dest: isize, rect: DwmRect) -> Result<String, String> {
+fn sync(window: &str, dest: isize, rect: DwmRect) -> Result<DwmSyncInfo, String> {
     if dest == 0 || rect.w < 8 || rect.h < 8 {
         return Err("预览区域不可见".to_string());
     }
@@ -125,8 +150,12 @@ fn sync(window: &str, dest: isize, rect: DwmRect) -> Result<String, String> {
     let reuse = lock_state().get(window).filter(|a| a.dest == dest).map(|a| (a.thumb, a.src));
     let reuse = reuse.filter(|&(_, src)| unsafe { IsWindow(Some(HWND(src as _))) }.as_bool());
     if let Some((thumb, src)) = reuse {
-        update(thumb, src, rect)?;
-        return Ok("DWM 零拷贝缩略图".to_string());
+        let (sw, sh) = update(thumb, src, rect)?;
+        return Ok(DwmSyncInfo {
+            message: "DWM 零拷贝缩略图".to_string(),
+            source_width: sw,
+            source_height: sh,
+        });
     }
 
     detach(window);
@@ -134,14 +163,15 @@ fn sync(window: &str, dest: isize, rect: DwmRect) -> Result<String, String> {
     let src = crate::tools::find_game_window()
         .ok_or_else(|| "未找到游戏窗口（DWM 缩略图需要游戏在运行）".to_string())?;
     let src_hwnd = src.0 as isize;
-    unsafe {
+    let (sw, sh) = unsafe {
         let thumb = DwmRegisterThumbnail(HWND(dest as _), src)
             .map_err(|e| format!("DwmRegisterThumbnail 失败（{e}）"))?;
         let mut props = DWM_THUMBNAIL_PROPERTIES::default();
         props.dwFlags =
             DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY | DWM_TNP_OPACITY;
         // letterbox：只按源客户区等比缩放并居中（C# 版 UpdatePlacement 同口径）。
-        props.rcDestination = dest_rect(thumb, src_hwnd, rect);
+        let size = source_size(thumb, src_hwnd);
+        props.rcDestination = dest_rect(size, rect);
         props.opacity = 255;
         props.fVisible = true.into();
         // 关键：只取客户区。置 false 时 DWM 会把窗口边框/标题栏和外围阴影一起搬过来，
@@ -153,21 +183,28 @@ fn sync(window: &str, dest: isize, rect: DwmRect) -> Result<String, String> {
         }
         let previous = lock_state().replace(window, Attached { dest, src: src_hwnd, thumb });
         drop(previous);
-    }
-    Ok("DWM 零拷贝缩略图".to_string())
+        size.unwrap_or((0, 0))
+    };
+    Ok(DwmSyncInfo {
+        message: "DWM 零拷贝缩略图".to_string(),
+        source_width: sw,
+        source_height: sh,
+    })
 }
 
 #[cfg(target_os = "windows")]
-fn update(thumb: isize, src: isize, rect: DwmRect) -> Result<(), String> {
+fn update(thumb: isize, src: isize, rect: DwmRect) -> Result<(i32, i32), String> {
+    let size = source_size(thumb, src);
     unsafe {
         let mut props = DWM_THUMBNAIL_PROPERTIES::default();
         props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY;
-        props.rcDestination = dest_rect(thumb, src, rect);
+        props.rcDestination = dest_rect(size, rect);
         props.fVisible = true.into();
         props.fSourceClientAreaOnly = true.into();
         DwmUpdateThumbnailProperties(thumb, &props)
-            .map_err(|e| format!("更新缩略图位置失败（{e}）"))
+            .map_err(|e| format!("更新缩略图位置失败（{e}）"))?;
     }
+    Ok(size.unwrap_or((0, 0)))
 }
 
 /// 缩略图的目标矩形（目标窗口客户区物理像素）。
@@ -176,22 +213,12 @@ fn update(thumb: isize, src: isize, rect: DwmRect) -> Result<(), String> {
 /// 取源客户区宽高，按 `min(缩放比)` 等比缩到目标框内并居中（letterbox）。
 /// 这样窗口化运行、预览框比画面更扁/更高时，画面不会被压扁或拉宽。
 #[cfg(target_os = "windows")]
-fn dest_rect(thumb: isize, src: isize, rect: DwmRect) -> RECT {
+fn dest_rect(size: Option<(i32, i32)>, rect: DwmRect) -> RECT {
     let mut r = RECT {
         left: rect.x,
         top: rect.y,
         right: rect.x + rect.w,
         bottom: rect.y + rect.h,
-    };
-    let size = unsafe {
-        let mut c = RECT::default();
-        if GetClientRect(HWND(src as _), &mut c).is_ok() {
-            Some((c.right - c.left, c.bottom - c.top))
-        } else {
-            DwmQueryThumbnailSourceSize(thumb)
-                .ok()
-                .map(|s| (s.cx, s.cy))
-        }
     };
     if let Some((sw, sh)) = size {
         if sw > 0 && sh > 0 {
@@ -243,7 +270,7 @@ pub async fn preview_dwm_sync(
     y: i32,
     w: i32,
     h: i32,
-) -> Result<String, String> {
+) -> Result<DwmSyncInfo, String> {
     let label = window.label().to_owned();
     let dest = window
         .hwnd()
@@ -262,7 +289,7 @@ pub async fn preview_dwm_sync(
     y: i32,
     w: i32,
     h: i32,
-) -> Result<String, String> {
+) -> Result<DwmSyncInfo, String> {
     let _ = (window, x, y, w, h);
     Err("DWM 预览仅支持 Windows".to_string())
 }

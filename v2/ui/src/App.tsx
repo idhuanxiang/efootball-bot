@@ -164,7 +164,7 @@ function TitleBar({
     window.dispatchEvent(new CustomEvent("dwm-window-drag", { detail: true }));
     void (async () => {
       try {
-        await previewDwmSetVisible(false).catch(() => {});
+        void previewDwmSetVisible(false).catch(() => {});
         await getCurrentWindow().startDragging();
       } catch {
         /* 浏览器预览或窗口权限缺失时静默忽略 */

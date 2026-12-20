@@ -40,6 +40,7 @@ mod native {
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     };
+    use std::time::{Duration, Instant};
     use tauri::{Manager, PhysicalPosition, PhysicalSize, Runtime, WebviewWindow, WindowEvent};
 
     #[derive(PartialEq)]
@@ -53,6 +54,8 @@ mod native {
     #[derive(Default)]
     struct State {
         scheduled: AtomicBool,
+        move_timer_active: AtomicBool,
+        move_deadline: Mutex<Option<Instant>>,
         previous: Mutex<Option<MonitorBasis>>,
     }
 
@@ -60,17 +63,59 @@ mod native {
         let state = Arc::new(State::default());
         let w = window.clone();
         let event_state = state.clone();
-        window.on_window_event(move |event| {
-            if matches!(
-                event,
-                WindowEvent::Moved(_)
-                    | WindowEvent::ScaleFactorChanged { .. }
-                    | WindowEvent::Resized(_)
-            ) {
+        window.on_window_event(move |event| match event {
+            WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Resized(_) => {
+                if let Ok(mut deadline) = event_state.move_deadline.lock() {
+                    *deadline = None;
+                }
                 schedule(&w, &event_state);
             }
+            WindowEvent::Moved(_) => {
+                schedule_moved(&w, &event_state);
+            }
+            _ => {}
         });
         schedule(window, &state);
+    }
+
+    fn schedule_moved<R: Runtime>(window: &WebviewWindow<R>, state: &Arc<State>) {
+        if let Ok(mut deadline) = state.move_deadline.lock() {
+            *deadline = Some(Instant::now() + Duration::from_millis(180));
+        }
+        if state.move_timer_active.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let w = window.clone();
+        let pending = state.clone();
+        if std::thread::Builder::new()
+            .name("main-dpi-debounce".into())
+            .spawn(move || {
+                loop {
+                    let wait = match pending.move_deadline.lock() {
+                        Ok(mut guard) => match *guard {
+                            Some(target) => {
+                                let now = Instant::now();
+                                if target > now {
+                                    target - now
+                                } else {
+                                    *guard = None;
+                                    break;
+                                }
+                            }
+                            None => break,
+                        },
+                        Err(_) => break,
+                    };
+                    std::thread::sleep(wait);
+                }
+                pending.move_timer_active.store(false, Ordering::Release);
+                schedule(&w, &pending);
+            })
+            .is_err()
+        {
+            state.move_timer_active.store(false, Ordering::Release);
+            schedule(window, state);
+        }
     }
 
     fn schedule<R: Runtime>(window: &WebviewWindow<R>, state: &Arc<State>) {

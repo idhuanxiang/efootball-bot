@@ -79,6 +79,7 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   const [dwmState, setDwmState] = useState<"probing" | "on" | "fail">("probing");
   const [dwmMsg, setDwmMsg] = useState<string | null>(null);
+  const [sourceAspect, setSourceAspect] = useState<number>(16 / 9);
   const boxRef = useRef<HTMLDivElement | null>(null);
 
   const useDwm = dwmState === "on";
@@ -234,8 +235,7 @@ export const PreviewPanel = memo(function PreviewPanel({
           return;
         }
         const dpr = window.devicePixelRatio || 1;
-        // 12px 圆角 + DWM 硬边矩形：内缩 2px 让四角落在背景色上（与 C# 同口径）。
-        const inset = 2;
+        const inset = 0;
         const x = Math.round(r.left * dpr) + inset;
         const y = Math.round(r.top * dpr) + inset;
         const w = Math.round(r.width * dpr) - inset * 2;
@@ -247,11 +247,15 @@ export const PreviewPanel = memo(function PreviewPanel({
         await dwmLane(async () => {
           if (cancelled || dragging || hiddenByClip || key !== lastKey) return;
           try {
-            const msg = await previewDwmSync(x, y, w, h);
+            const info = await previewDwmSync(x, y, w, h);
             if (!cancelled && !dragging && !hiddenByClip && key === lastKey) {
+              if (info.source_width > 0 && info.source_height > 0) {
+                const ratio = Math.min(4, Math.max(0.5, info.source_width / info.source_height));
+                setSourceAspect((prev) => (Math.abs(ratio - prev) > 0.01 ? ratio : prev));
+              }
               frameReader.invalidate();
               setDwmState("on");
-              setDwmMsg(msg);
+              setDwmMsg(info.message);
             }
           } catch (err) {
             if (!cancelled && !dragging && !hiddenByClip && key === lastKey) {
@@ -429,15 +433,13 @@ export const PreviewPanel = memo(function PreviewPanel({
   const screen = (
     <div
       ref={boxRef}
-      className="relative flex w-full items-center justify-center overflow-hidden rounded-xl"
+      className="relative mx-auto flex w-full items-center justify-center overflow-hidden rounded-xl"
       style={{
-        // C 版右栏预览框是固定 Height=176：宽度变化时只改横向裁切/留边，
-        // 高度不跟着窗口或栏宽无限长（画面用 object-contain 保证完整）。
-        height: bare ? 176 : undefined,
-        aspectRatio: bare ? undefined : "16 / 9",
-        // DWM 生效时铺纯黑：缩略图按比例居中，四周留出的就是黑边（视频感），
-        // 不再透出卡片底色。
-        background: dwmState === "on" ? "#000" : "var(--side-left)",
+        // 按游戏窗口真实宽高比自适应铺满，避免固定 176px 高度导致两侧留黑边。
+        aspectRatio: String(sourceAspect),
+        maxHeight: bare ? 240 : undefined,
+        maxWidth: bare ? Math.round(240 * sourceAspect) : undefined,
+        background: dwmState === "on" ? "transparent" : "var(--side-left)",
         border: dwmState === "on" ? "none" : "1px solid var(--border)",
       }}
     >

@@ -6,6 +6,12 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v3.5.4
+
+- 优化 Windows 拖动窗口流畅度：Win11 22H2+（Build ≥ 22621）改用系统原生 `DWMWA_SYSTEMBACKDROP_TYPE`（配合暗色窗口属性 `DWMWA_USE_IMMERSIVE_DARK_MODE`）绕开旧版 Acrylic 拖动卡顿；Win10 默认跳过旧版 `SetWindowCompositionAttribute` Acrylic（设置中手动选择仍保留）。
+- 窗口 DPI 适配对 `WindowEvent::Moved` 增加 180ms 尾沿防抖，避免拖动中频繁查询显示器或抢占窗口位置；按下标题栏起拖不再等待 DWM 隐藏 IPC 往返。
+- 实时预览改按游戏窗口真实客户区宽高比自适应铺满（右栏上限 240px），移除固定 176px 高度、2px 内缩与 `#000` 纯黑底色，消除两侧黑边。
+
 ## v3.5.3
 
 - 挂机和首页支持继续队列。按账号保存已处理任务和有场次目标的比赛进度，24 小时内核对账号、任务及参数后恢复。重新开始会清除旧进度。

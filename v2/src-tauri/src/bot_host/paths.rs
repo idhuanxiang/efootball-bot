@@ -9,6 +9,22 @@ const WEEKDAY_LABELS: [&str; 7] = ["周日", "周一", "周二", "周三", "周�
 /// 兼容性垫片谎报为 6.2；`.NET` 的 `OSVersion` 内部同样走 `RtlGetVersion`）；
 /// 拿不到时退到 `os arch`，绝不在此 panic。
 #[cfg(target_os = "windows")]
+pub(crate) fn windows_build_number() -> Option<u32> {
+    use windows::Wdk::System::SystemServices::RtlGetVersion;
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+    unsafe {
+        let mut info = OSVERSIONINFOW {
+            dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        if RtlGetVersion(&mut info).is_ok() {
+            return Some(info.dwBuildNumber);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
 pub(super) fn os_version_string() -> String {
     use windows::Wdk::System::SystemServices::RtlGetVersion;
     use windows::Win32::System::SystemInformation::OSVERSIONINFOW;

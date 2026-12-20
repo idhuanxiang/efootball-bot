@@ -1170,13 +1170,19 @@ export const previewStatus = singleFlight(() => call<PreviewStatusDto>("preview_
  * `x/y/w/h` 是预览框在窗口客户区的物理像素矩形（CSS 值 × devicePixelRatio）。
  * 成功返回一句状态文案；找不到游戏窗口 / DWM 拒绝注册时抛错，调用方回退帧流。
  */
+export interface DwmSyncInfo {
+  message: string;
+  source_width: number;
+  source_height: number;
+}
+
 export async function previewDwmSync(
   x: number,
   y: number,
   w: number,
   h: number,
-): Promise<string> {
-  return call<string>("preview_dwm_sync", { x, y, w, h });
+): Promise<DwmSyncInfo> {
+  return call<DwmSyncInfo>("preview_dwm_sync", { x, y, w, h });
 }
 
 /** 注销 DWM 缩略图（关预览 / 切页 / 卸载时调用）。 */
