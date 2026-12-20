@@ -38,7 +38,27 @@ struct UnknownPage {
     reopened: bool,
 }
 
+// A stable line inside the dialog distinguishes consecutive receipts with
+// identical headings. Ignore counters, low confidence and background labels.
+fn receipt_body(obs: &Observation, button: &PopupButton) -> Option<String> {
+    if button.label != "ok" || obs.popup_buttons.len() != 1 || button.luma < 190
+        || !label_score(obs, button).is_some_and(|s| s.is_finite() && s >= 0.85) {
+        return None;
+    }
+    let mut lines = obs.words.iter().filter(|w| {
+        w.score.is_finite() && w.score >= 0.90 && (0.36..=0.64).contains(&crate::scenarios::cx(w))
+            && crate::scenarios::cy(w) >= 0.54 && crate::scenarios::cy(w) + 0.045 < button.center_y
+    }).filter_map(|w| {
+        let text: String = crate::ocr_norm::normalize_text(&w.text).chars()
+            .filter(|c| c.is_alphabetic()).take(48).collect();
+        (text.chars().count() >= 4).then_some(text)
+    });
+    let line = lines.next()?;
+    lines.next().is_none().then_some(line)
+}
+
 struct Notice {
+    body: Option<String>,
     label: String,
     title: Option<String>,
     center: (f32, f32),
@@ -94,7 +114,7 @@ impl DialogReview {
     }
 }
 
-fn protected(obs: &Observation) -> bool {
+pub(super) fn protected(obs: &Observation) -> bool {
     obs.probes.pitch_like || obs.contains_any(&[
         "付款", "购买", "覆盖", "消耗", "兑换", "使用物品", "使用的物品", "删除",
         "退出比赛", "放弃", "换人", "合约", "重新开始", "使用GP", "重试",
@@ -105,19 +125,19 @@ fn protected(obs: &Observation) -> bool {
         || PopupBrain::is_replace_dialog(obs)
 }
 
-fn ordinary(b: &PopupButton) -> bool {
+pub(super) fn ordinary(b: &PopupButton) -> bool {
     b.is_confirm && matches!(b.label.as_str(), "ok" | "确认" | "确定" | "確定" | "confirm" | "下一步" | "继续" | "完成" | "next")
         && (0.24..=0.76).contains(&b.center_x) && (0.38..=0.96).contains(&b.center_y)
 }
 
-fn label_score(obs: &Observation, button: &PopupButton) -> Option<f32> {
+pub(super) fn label_score(obs: &Observation, button: &PopupButton) -> Option<f32> {
     obs.words.iter().find(|w| {
         (crate::scenarios::cx(w) - button.center_x).abs() < 0.012
             && (crate::scenarios::cy(w) - button.center_y).abs() < 0.012
     }).map(|w| w.score)
 }
 
-fn title(obs: &Observation, button: &PopupButton) -> Option<String> {
+pub(super) fn title(obs: &Observation, button: &PopupButton) -> Option<String> {
     obs.words.iter().filter(|w| (0.28..=0.72).contains(&crate::scenarios::cx(w))
         && (0.12..0.53).contains(&crate::scenarios::cy(w))
         && crate::scenarios::cy(w) + 0.05 < button.center_y && w.text.chars().count() >= 4)
@@ -531,6 +551,7 @@ impl BotEngine {
             return Some(wait);
         }
         let heading = title(obs, target);
+        let body = receipt_body(obs, target);
         let mut chain_confirms = 0;
         if let Some(prior) = &mut self.dialog_review.current {
             // One missing option never converts a pair to a single confirmation.
@@ -547,7 +568,9 @@ impl BotEngine {
                 && (target.center_y - prior.center.1).abs() <= 0.06 {
                 prior.title = heading.clone();
             }
-            let changed = prior.label != target.label || (prior.title != heading && !missing_heading)
+            let new_body = prior.last_confirm.is_some() && !prior.paired && prior.title == heading
+                && heading.is_some() && prior.body.as_ref().zip(body.as_ref()).is_some_and(|(a,b)| a != b);
+            let changed = new_body || prior.label != target.label || (prior.title != heading && !missing_heading)
                 || (target.center_x - prior.center.0).abs() > 0.06
                 || (target.center_y - prior.center.1).abs() > 0.06;
             if changed {
@@ -561,6 +584,8 @@ impl BotEngine {
                     && label_score(obs, target).is_some_and(|s| s.is_finite() && s >= 0.85);
                 let new = if let Some(title) = heading.as_ref().filter(|t| Some(*t) != prior.title.as_ref()) {
                     title.clone()
+                } else if new_body {
+                    format!("body:{:?}", body)
                 } else if moved_ok {
                     format!("ok@{:.0}", target.center_y * 20.0)
                 } else {
@@ -581,7 +606,7 @@ impl BotEngine {
             }
         }
         let prior = self.dialog_review.current.get_or_insert_with(|| Notice {
-            label: target.label.clone(), title: heading, center: (target.center_x, target.center_y),
+            body, label: target.label.clone(), title: heading, center: (target.center_x, target.center_y),
             paired: buttons.len() > 1, cancel: other.cloned(), since: now, last_move: None, last_confirm: None,
             blackout: None, loading: Duration::ZERO, missing: false, weak_read: false,
             last_pixels: self.last_ocr_frame, still_since: now, reopened: false,
@@ -655,6 +680,57 @@ mod tests {
         ], ..Default::default() };
         track.probes.has_pixels = true;
         (reward, track)
+    }
+
+    #[test]
+    fn release_replay_queue_returns_only_on_fresh_safe_frames() {
+        let mut cfg = AppConfig::default();
+        cfg.my_league.stop_after_matches = 1;
+        let mut e = BotEngine::new(cfg);
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intl"));
+        e.enable_queue_return();
+        e.stopped = true;
+        let _ = e.poll_side_channels();
+        assert!(e.stopped && e.queue_return.is_none());
+        e.reset_session();
+        e.enable_queue_return();
+        e.note_match_done(false);
+        assert!(e.task_completed());
+        let _ = e.poll_side_channels();
+        assert!(!e.stopped && e.queue_return.is_some());
+        let at = Instant::now();
+        let mut o = campaign_samples().0;
+        o.words[0].text = "比赛结果通知".into();
+        o.words.truncate(1);
+        o.words.push(crate::Word { text:"OK".into(), x:0.48,y:0.914,w:0.04,h:0.032,score:0.99 });
+        let run = |e: &mut BotEngine, o: &Observation, page, fresh, ms| {
+            e.review_queue_return(o, page, fresh, at + Duration::from_millis(ms))
+        };
+        assert!(!run(&mut e,&o,PageKind::HasConfirm,false,0).is_confirm());
+        assert!(run(&mut e,&o,PageKind::HasConfirm,true,100).is_confirm());
+        assert!(!run(&mut e,&o,PageKind::HasConfirm,true,200).is_confirm());
+        o.words[0].text = "第二项奖励".into();
+        assert!(run(&mut e,&o,PageKind::HasConfirm,true,1200).is_confirm());
+        o.replace_words(vec![crate::Word{text:"确认购买".into(),x:0.4,y:0.2,w:0.2,h:0.04,score:0.99},o.words[1].clone()]);
+        assert!(!run(&mut e,&o,PageKind::HasConfirm,true,2400).is_confirm());
+        o.popup_buttons.clear();
+        o.replace_words(vec![crate::Word{text:"返回".into(),x:0.08,y:0.9,w:0.1,h:0.04,score:0.99}]);
+        assert_eq!(run(&mut e,&o,PageKind::LeaguePage,true,2700),BotAction::Back);
+        let (reward, track) = campaign_samples();
+        assert!(run(&mut e,&reward,PageKind::HasConfirm,true,3900).is_confirm());
+        assert!(run(&mut e,&track,PageKind::Unknown,true,5100).is_confirm());
+        let _ = run(&mut e,&o,PageKind::MainMenu,true,6300);
+        assert!(!e.stopped);
+        let _ = run(&mut e,&o,PageKind::MainMenu,true,6700);
+        assert!(e.stopped && e.last_page == PageKind::MainMenu);
+        e.reset_session();
+        assert!(e.queue_return.is_none() && !e.return_after_goal);
+        e.queue_return = Some(queue_return::QueueReturn::default());
+        let _ = run(&mut e,&o,PageKind::Unknown,false,15000);
+        assert!(e.stopped && e.last_page == PageKind::Unknown);
+        assert!(e.take_failure_dump_request());
+        assert!(!e.take_failure_dump_request());
     }
 
     #[test]
@@ -843,6 +919,27 @@ mod tests {
             obs.replace_words(words);
             if mode == "intl" { assert_eq!(run(&mut e, &obs, true, 660), None); }
         }
+    }
+
+    #[test]
+    fn release_replay_distinct_body_needs_two_reads_and_ignores_counters() {
+        let mut e = BotEngine::new(AppConfig::default());
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intl"));
+        let now = Instant::now();
+        let mut obs = campaign_samples().0;
+        obs.words[0].text = "活动通知".into();
+        obs.words[1].y = 0.57;
+        for (ms, body, expected) in [(0,"完成挑战任务1",true),(220,"完成挑战任务2",false),
+            (440,"完成挑战任务2",false),(660,"已领取活动奖励",false),(880,"已领取活动奖励",true)] {
+            let mut words = obs.words.clone();
+            words[1].text = body.into();
+            obs.replace_words(words);
+            let frame = FramePage::for_scenario(&obs, Some("intl"));
+            let action = e.review_dialog(&frame, PageKind::HasConfirm, true, now + Duration::from_millis(ms));
+            assert_eq!(action.is_some_and(|a| a.is_confirm()), expected, "at {ms}");
+        }
+        assert_eq!(e.dialog_review.current.as_ref().unwrap().chain_confirms, 2);
     }
 
     #[test]

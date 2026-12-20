@@ -2,7 +2,7 @@
 use super::{lock, run_blocking, BotHost};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
-use tauri::{AppHandle, State};
+use tauri::AppHandle;
 use v2_core::config::{AppConfig, QueueFailurePolicy};
 
 #[cfg(any(windows, test))]
@@ -17,6 +17,10 @@ fn recover(policy: QueueFailurePolicy, task: &str, verified: bool, retries: u8) 
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct QueueView {
     pub resume_count: usize,
+    pub resume_preview: Option<super::queue_progress::Preview>,
+    pub resume_issue: Option<String>,
+    #[serde(skip)]
+    pub(crate) has_next: bool,
     pub skipped_tasks: Vec<String>,
     pub skipped_task_count: usize,
     pub task_seconds: std::collections::BTreeMap<String, u64>,
@@ -88,15 +92,24 @@ pub(crate) async fn steam_queue_avatar(id: String) -> Result<Option<String>, Str
 }
 
 #[tauri::command]
-pub(crate) fn steam_queue_status(host: State<'_, BotHost>, include_resume: Option<bool>) -> QueueView {
-    let mut view = lock(&host.state).rotation_view.clone();
-    if let (Some(start), Some(task)) = (view.started, &view.task_id) {
-        view.task_seconds.insert(task.clone(), start.elapsed().as_secs());
-    }
-    if include_resume == Some(true) {
-        view.resume_count = super::queue_progress::Progress::offered(&host.data_dir);
-    }
-    view
+pub(crate) async fn steam_queue_status(app: AppHandle, include_resume: Option<bool>, scenario: Option<String>) -> Result<QueueView, String> {
+    run_blocking(app, move |host| {
+        let mut view = lock(&host.state).rotation_view.clone();
+        if let (Some(start), Some(task)) = (view.started, &view.task_id) {
+            view.task_seconds.insert(task.clone(), start.elapsed().as_secs());
+        }
+        if include_resume == Some(true) {
+            view.resume_count = super::queue_progress::Progress::offered(&host.data_dir);
+            #[cfg(windows)]
+            if view.resume_count > 0 {
+                match runner::preview(host, scenario.as_deref().unwrap_or("intl")) {
+                    Ok(p) => view.resume_preview = Some(p),
+                    Err(e) => view.resume_issue = Some(e),
+                }
+            }
+        }
+        view
+    }).await
 }
 
 #[tauri::command]
@@ -298,6 +311,25 @@ mod runner {
     };
     use tauri::Manager;
 
+    pub(super) fn preview(host: &BotHost, scenario: &str) -> Result<super::super::queue_progress::Preview, String> {
+        let cfg = host.load_config();
+        if cfg.load_failed || cfg.dry_run { return Err("请检查配置或关闭影子模式".into()); }
+        let tasks = planned_tasks(&cfg, scenario).ok_or("任务队列已关闭")?;
+        validate_tasks(&tasks)?;
+        for task in &tasks { has_goal(&cfg, task)?; }
+        let current = steam::active_user()?;
+        let ids = if cfg.steam_rotation_enabled {
+            let selected = steam::account_order(&cfg.steam_rotation_accounts)?;
+            let (mut ids, _) = steam::retain_remembered(selected, &steam::remembered_ids()?);
+            steam::validate_start_account_count(ids.len())?;
+            steam::prioritize_current(&mut ids, current);
+            ids
+        } else { vec![current.ok_or("请先登录 Steam")?] };
+        let mut p = super::super::queue_progress::Progress::new(&cfg, &ids, &tasks);
+        p.restore(&host.data_dir, tasks.len())?;
+        p.validate_resume(&cfg, &ids, &tasks)
+    }
+
     fn has_goal(cfg: &AppConfig, task: &str) -> Result<(), String> {
         let error = match task {
             "intlweekly" => return Ok(()),
@@ -398,18 +430,7 @@ mod runner {
             let mut saved = super::super::queue_progress::Progress::new(&cfg, &ids, &tasks);
             if resume {
                 saved.restore(&self.data_dir, tasks.len())?;
-                // Reject a damaged partial checkpoint before changing accounts or closing a game.
-                for &id in &ids {
-                    let (played, key) = saved.partial(&ids, id);
-                    if played == 0 { continue; }
-                    let limit = tasks.get(saved.completed(&ids, id))
-                        .and_then(|task| super::super::find_module(task))
-                        .and_then(|m| m.resume_limits(&cfg));
-                    if !limit.is_some_and(|(games, keys)| (games <= 0 || played < games as u32)
-                        && (keys <= 0 || key < keys as u32)) {
-                        return Err("场次断点与任务目标不符，未启动队列".into());
-                    }
-                }
+                saved.validate_resume(&cfg, &ids, &tasks)?;
             }
             let canonical_ids: Vec<String> = ids.iter().map(|id| steam::steam_id64(*id)).collect();
             let token = Arc::new(AtomicBool::new(false));
@@ -665,13 +686,14 @@ mod runner {
                             v.started = Some(started);
                             v.retry_count = retries;
                             v.seed = seed;
+                            v.has_next = task_idx + 1 < tasks.len();
                             v.recoverable = false;
                         }
                         let home = task_idx > completed && retries == 0 && lock(&self.state).rotation_view.at_home;
                         if home {
                             self.queue_message("preparing", "已回到主菜单，核对账号后定位下一项");
                             steam::prepare_current_game(target, cancel)?;
-                        } else if retries > 0 || task_idx > completed || seed.0 > 0 {
+                        } else if retries > 0 || task_idx > completed || seed.0 > 0 || (completed > 0 && !game_ready) {
                             self.queue_message("preparing", if retries > 0 {
                                 "重新启动游戏并定位任务"
                             } else if seed.0 > 0 { "恢复已结算场次，重新启动游戏以避免重复结算" }
@@ -703,10 +725,13 @@ mod runner {
                             if let Some((games, key)) = limits {
                                 let reached = (games > 0 && matches.0 >= games as u32)
                                     || (key > 0 && matches.1 >= key as u32);
-                                if !reached && matches != saved.partial(ids, target) {
+                                if matches != saved.partial(ids, target) {
                                     if steam::active_user().ok().flatten() != Some(target) {
                                         self.stop();
                                         return Err("账号变化，未写入场次断点".into());
+                                    }
+                                    if reached {
+                                        lock(&self.state).push_log("info", "[任务接力] 场次已达标，等待结算并保存断点");
                                     }
                                     if let Err(e) = saved.save_matches(&self.data_dir, ids, target, matches) {
                                         self.stop();
@@ -723,7 +748,9 @@ mod runner {
                                 }
                                 if st.rotation_completed && st.last_error.is_none() { break 'attempt false; }
                                 let reason = st.last_error.as_ref().or(st.stop_reason.as_ref()).cloned().unwrap_or_default();
-                                let allowed = st.rotation_view.recoverable && st.last_error.is_none();
+                                let at_limit = limits.is_some_and(|(games, keys)| (games > 0 && matches.0 >= games as u32)
+                                    || (keys > 0 && matches.1 >= keys as u32));
+                                let allowed = !at_limit && st.rotation_view.recoverable && st.last_error.is_none();
                                 match recover(cfg.queue_failure_policy, task, allowed, retries) {
                                     QueueFailurePolicy::Stop => return Err(format!("{title} 未正常完成：{reason}")),
                                     QueueFailurePolicy::Skip => {

@@ -184,7 +184,14 @@ impl RustOcr {
         // Dynamic-width line batches are latency-bound on DirectML. Keep GPU detection,
         // but run recognition in the same bounded CPU pool as the CPU path.
         let rec_ep = if ep == vision_svc::infer::Ep::Dml { vision_svc::infer::Ep::Cpu } else { ep };
-        let count = if rec_ep != vision_svc::infer::Ep::Cpu || (tiny && threads < 8) { 1 } else { (threads / 2).clamp(1, 4) };
+        // The four-thread Tiny CPU profile uses two two-thread line workers.
+        // Preserve other budgets and DirectML fallback until separately benchmarked.
+        let split_tiny = threads == 4 && ep == vision_svc::infer::Ep::Cpu;
+        let count = if rec_ep != vision_svc::infer::Ep::Cpu || (tiny && threads < 8 && !split_tiny) {
+            1
+        } else {
+            (threads / 2).clamp(1, 4)
+        };
         let rec_threads = (threads / count).max(1);
         let weights = (count > 1).then(PrepackedWeights::new);
         let open_rec = |threads| -> Result<Recognition, Box<dyn Error>> {

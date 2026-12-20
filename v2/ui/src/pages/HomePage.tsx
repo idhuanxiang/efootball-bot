@@ -1,3 +1,4 @@
+import { resumeLabel } from "../steamQueuePlan";
 import { recoveryText } from "../eta";
 import { TaskProgress } from "../components/TaskProgress";
 import { Dropdown } from "../components/Dropdown";
@@ -10,7 +11,7 @@ import {
   checkUpdate,
   friendlyInvokeError,
   getSteamQueueConfig,
-  queueResumeCount,
+  queueResumeInfo,
   getDailyStats,
   launchGame,
   listSwitchableModules,
@@ -262,15 +263,16 @@ export default function HomePage({
     "";
 
 
-  const [hasQueueProgress, setHasQueueProgress] = useState(false);
+  const [checkpoint, setCheckpoint] = useState<Awaited<ReturnType<typeof queueResumeInfo>>>();
+  const hasQueueProgress = !!checkpoint?.resume_count;
   useEffect(() => {
     let alive = true;
-    setHasQueueProgress(false);
+    setCheckpoint(undefined);
     if ((taskPlan || rotationEnabled) && !bot?.running && !bot?.steam_rotation_active) {
-      void queueResumeCount().then(n => { if (alive) setHasQueueProgress(n > 0); }).catch(() => {});
+      void queueResumeInfo(stats?.last_mode || "intl").then(view => { if (alive) setCheckpoint(view); }).catch(() => {});
     }
     return () => { alive = false; };
-  }, [taskPlan, rotationEnabled, bot?.running, bot?.steam_rotation_active]);
+  }, [taskPlan, rotationEnabled, stats?.last_mode, bot?.running, bot?.steam_rotation_active]);
   const resume = bot?.resume_offer;
   const onContinue = async (restore = false, resumeQueue = false) => {
     if (actionBusy) return;
@@ -508,8 +510,8 @@ export default function HomePage({
                 <SectionTitle bar={false}>快速开始</SectionTitle>
                 {hasQueueProgress && !botVisible && (
                   <div className="my-2 flex flex-wrap items-center gap-2">
-                    <GhostButton disabled={actionBusy} onClick={() => void onContinue(false, true)}>继续队列</GhostButton>
-                    <Muted>检测到上次进度。重新开始会清除断点。</Muted>
+                    {checkpoint?.resume_preview && <GhostButton disabled={actionBusy} onClick={() => void onContinue(false, true)}>继续队列</GhostButton>}
+                    <Muted>{resumeLabel(checkpoint)}。重新开始会清除断点。</Muted>
                   </div>
                 )}
                 {resume && !botVisible && !rotationEnabled && !taskPlan && (

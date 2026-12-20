@@ -100,6 +100,21 @@ fn current_visit<T>(
     &history[history.len() - len..]
 }
 
+// Restrict the conclusion to what the current visit actually proves.
+fn triage(unchanged: usize, pending: usize, ignored: u64, diverged: bool) -> (&'static str, &'static str) {
+    if unchanged >= 3 {
+        ("focus_stalled", "连续操作后焦点未变。对照末尾决策帧和手柄提交记录，检查焦点与弹窗遮挡。")
+    } else if pending > 0 && ignored > 0 {
+        ("awaiting_evidence", "部分操作尚无有效后续画面。先查捕获与识别时间线，不能据此认定手柄失效。")
+    } else if diverged {
+        ("unexpected_transition", "导航结果与预期不一致。对照首个分歧帧及下一张有效画面，检查迟到弹窗。")
+    } else if pending > 0 {
+        ("pending", "有操作等待后续画面，暂无法判定执行结果。")
+    } else {
+        ("inconclusive", "当前导航记录未定位异常。请结合停止原因和运行日志排查。")
+    }
+}
+
 impl Snapshot {
     pub fn capture(host: &BotHost) -> Self {
         let (preview, history, decisions) = host.feedback_frames();
@@ -353,6 +368,11 @@ impl Snapshot {
             if let (Some(at), Some(start)) = (ms, status.started_at_ms) {
                 if at >= start {
                     let code = match log.message.as_str() {
+                        m if m.starts_with("[任务接力] 未核实主菜单") => Some("queue_restart"),
+                        m if m.starts_with("[任务接力] 已核实主菜单") => Some("queue_reuse"),
+                        m if m.starts_with("[任务接力]") => Some("queue_transition"),
+                        m if m.starts_with("[导航保护]") => Some("route_review"),
+                        m if m.starts_with("[弹窗复核] 画面静止") => Some("dialog_reopen"),
                         m if m.starts_with("[识别恢复] 连续") => Some("vision_reload"),
                         m if m.starts_with("[识别恢复] 模型") => Some("vision_loaded"),
                         m if m.starts_with("视觉模型重载失败") || m.starts_with("重载后缺少必要模型") => Some("vision_failed"),
@@ -533,12 +553,15 @@ impl Snapshot {
             if alerts.is_empty() {"无".into()} else {alerts.join("\n")});
         recovery.sort_by_key(|entry| entry.0);
         let guide = format!("{guide}\n本次运行有 {} 条恢复记录，详见 timeline.json 的 recovery_events（相对毫秒、事件类型）。\n\n{}", recovery.len(), self.replay_guide());
+        let (category, advice) = triage(unchanged, pending, ignored, first_divergence.is_some());
+        let guide = format!("导航初判 · {advice}\n\n{guide}");
         save("00-start-here.txt", &guide)?;
         let timeline = redactor.config(json!({
             "schema":1, "group_id":group, "last_change_frame":progress.map(|n| n.frame),
             "worker_elapsed_sec_working_set_mb": &self.memory_samples,
             "recovery_events": recovery,
             "navigation_summary": {
+                "triage": category, "advice": advice,
                 "events": visit_count, "pending": pending, "ignored_frames": ignored,
                 "unchanged_focus_tail": unchanged,
                 "first_frame": visit.first().map(|n| n.frame),
@@ -583,6 +606,15 @@ impl Snapshot {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn triage_does_not_infer_input_failure_from_pending_frames() {
+        assert_eq!(triage(0, 0, 0, false).0, "inconclusive");
+        assert_eq!(triage(1, 1, 0, false).0, "pending");
+        assert_eq!(triage(1, 1, 9, true).0, "awaiting_evidence");
+        assert_eq!(triage(1, 0, 0, true).0, "unexpected_transition");
+        assert_eq!(triage(3, 1, 0, true).0, "focus_stalled");
+    }
 
     #[test]
     fn visit_excludes_prior_sessions_and_interleaved_tasks() {

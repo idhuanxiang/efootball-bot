@@ -25,6 +25,13 @@ impl FramePolicy {
         configured.max(STEADY_IN_MATCH_OCR_INTERVAL_MS + extra)
     }
 
+    // A changed menu without a matching OCR read is already ineligible for
+    // input. Don't start YOLO solely to populate a discarded observation.
+    pub(super) fn defer_menu_detection(&self, page: PageKind, changed: bool, pending: bool) -> bool {
+        changed && !pending && !self.transition && matches!(page,
+            PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage | PageKind::PointsPage)
+    }
+
     pub(super) fn skip_detection(&self, ocr_due: bool, input_due: bool) -> bool {
         self.may_skip && !ocr_due && !input_due
     }
@@ -34,6 +41,20 @@ impl FramePolicy {
 mod tests {
     use super::*;
     use crate::probes::MatchWakeCue;
+
+    #[test]
+    fn release_replay_defer_only_unusable_menu_detections() {
+        let p = FramePolicy::new(None, PageKind::LeaguePage, false, false);
+        assert!(p.defer_menu_detection(PageKind::LeaguePage, true, false));
+        assert!(!p.defer_menu_detection(PageKind::LeaguePage, true, true));
+        assert!(!p.defer_menu_detection(PageKind::LeaguePage, false, false));
+        for page in [PageKind::Unknown, PageKind::HasConfirm, PageKind::FullTime, PageKind::InMatch, PageKind::PurchaseDialog] {
+            assert!(!p.defer_menu_detection(page, true, false));
+        }
+        let cue = MatchWakeProbe { ordinary_pitch: false, cue: Some(MatchWakeCue::Dialog) };
+        assert!(!FramePolicy::new(Some(cue), PageKind::LeaguePage, false, false)
+            .defer_menu_detection(PageKind::LeaguePage, true, false));
+    }
 
     #[test]
     fn release_replay_priority_and_pressure_never_delay_review() {

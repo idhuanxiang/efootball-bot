@@ -2,6 +2,18 @@
 
 从仓库根目录打开 Windows PowerShell。基础回放只读取仓库中的六张截图，无需启动游戏，也不会发送按键。
 
+## v3.6.0 主线视觉对照
+
+推送 main 或手动在 main 运行 v2 CI 时，vision-comparison 作业分别构建 v3.5.5 和当前提交的 Release 示例。两个版本使用同一台 Windows 运行器和同一份 ONNX Runtime，按旧、新、新、旧顺序运行。原始 CSV 和 summary.csv 保留 14 天。
+
+本地短测使用 PowerShell 7。为两个源码目录分别构建 ocr_matrix 和 yolo_matrix 示例，保持两个目录可读，示例会从各自编译时的源码路径读取样本和模型。设置 ORT_DYLIB_PATH 后运行以下命令，输出目录须为新目录。
+
+~~~powershell
+./tools/compare_vision.ps1 -Baseline ../baseline-355/v2/target/release/examples -Candidate ./v2/target/release/examples -OutputDirectory ./vision-comparison
+~~~
+
+Tiny 和 Small 各按四线程 CPU 测试，分别汇总全图、切换、焦点及静态画面。YOLO 按八线程 CPU 测试。每版每档 OCR 192 条记录，YOLO 120 条记录。用场景、样本和轮次核对输出摘要及标签命中，缺样或输出变化会使作业失败。耗时只作参考，跨机器结果不能直接比较。此短测不代表实际游戏中的调度收益，也不替代 GitHub 长测。
+
 ## 对照完整识别与增量识别
 
 ```powershell

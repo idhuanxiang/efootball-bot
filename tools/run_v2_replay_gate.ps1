@@ -49,6 +49,10 @@ $expectedLibReplays = @(
     'scenarios::weekly::tests::release_replay_weekly_home_ok_preempts_background_back',
     'scenarios::weekly::tests::release_replay_delayed_and_consecutive_notices',
     'engine::dialog_review::tests::release_replay_unknown_footer_retries_then_relocates_and_stops',
+    'engine::dialog_review::tests::release_replay_distinct_body_needs_two_reads_and_ignores_counters',
+    'engine::loop_watch::tests::release_replay_stuck_entry_and_four_page_loop',
+    'engine::visual_policy::tests::release_replay_defer_only_unusable_menu_detections',
+    'engine::dialog_review::tests::release_replay_queue_returns_only_on_fresh_safe_frames',
     'engine::dialog_review::tests::release_replay_late_dialog_over_foreign_menu_preempts_back',
     'scenarios::weekly::tests::release_replay_weekly_retries_are_bounded'
 )

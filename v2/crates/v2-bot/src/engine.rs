@@ -212,6 +212,7 @@ mod loop_watch;
 mod recovery;
 mod input_review;
 mod dialog_review;
+mod queue_return;
 mod field_review;
 mod static_menu;
 #[cfg(test)]
@@ -757,6 +758,8 @@ pub struct BotEngine {
     /// 三条停机路径（输入链路死 / 场次达标 / 场景判定完成）都留一句原因。
     stop_note: Option<String>,
     task_completed: bool,
+    return_after_goal: bool,
+    queue_return: Option<queue_return::QueueReturn>,
     /// 连续异常次数（G32：指数退避 1s→8s；10 次升级触发 failure-dump 信号）。
     step_faults: faults::StepFaults,
     consecutive_yolo_timeouts: u32,
@@ -916,6 +919,8 @@ impl BotEngine {
             input_not_responding: false,
             stop_note: None,
             task_completed: false,
+            return_after_goal: false,
+            queue_return: None,
             step_faults: faults::StepFaults::default(),
             consecutive_yolo_timeouts: 0,
             consecutive_slow_frames: 0,
@@ -1192,6 +1197,8 @@ impl BotEngine {
         self.paused = false;
         self.stopped = false;
         self.task_completed = false;
+        self.queue_return = None;
+        self.return_after_goal = false;
         self.step_once = false;
         self.black_streak = 0;
         self.popup.reset();

@@ -5,7 +5,7 @@ import { transformWithOxc } from "vite";
 
 const source = await readFile(new URL("../src/steamQueuePlan.ts", import.meta.url), "utf8");
 const { code: outputText } = await transformWithOxc(source, "fixture.ts");
-const { CORE_TASKS, taskOrderLabel, missingTaskGoals, coreKey, moveCard, taskSummary, effectiveAccountOrder, moveQueuedAccount, queueProgress } = await import(
+const { resumeLabel, CORE_TASKS, taskOrderLabel, missingTaskGoals, coreKey, moveCard, taskSummary, effectiveAccountOrder, moveQueuedAccount, queueProgress } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
@@ -55,4 +55,10 @@ test("queue progress retains skipped accounts in the original total", () => {
   assert.equal(queueProgress(2, 2, 0, 0), "已完成 2/2 个账号");
   assert.equal(queueProgress(1, 1, 1, 1), "已完成 1/2 个账号 · 已跳过 1 · 其中 1 个登录未确认");
   assert.equal(queueProgress(0, 0, 2, 0), "已完成 0/2 个账号 · 已跳过 2");
+});
+
+test("resume preview distinguishes finished key matches from blocked progress", () => {
+  assert.equal(resumeLabel({resume_issue:"账号变化"}), "账号变化");
+  const p = {account:2, task:"intl", played:5, games:10, key:2, keys:2, settled:true};
+  assert.match(resumeLabel({resume_preview:p}), /账号 2 · 我的联赛 · 已完成 5\/10 场 · 关键场 2\/2 · 已达标/);
 });

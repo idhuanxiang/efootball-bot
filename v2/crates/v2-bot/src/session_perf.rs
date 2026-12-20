@@ -85,6 +85,7 @@ pub struct SessionPerformance {
     yolo_window: Window,
     yolo_stages: [Window; 3],
     yolo_rejected: AtomicU64,
+    yolo_deferred: AtomicU64,
     yolo_hits: AtomicU64,
     yolo_pitch: AtomicU64,
     yolo_black: AtomicU64,
@@ -123,6 +124,7 @@ impl Default for SessionPerformance {
             yolo_runs: AtomicU64::new(0),
             yolo_stages: Default::default(),
             yolo_rejected: AtomicU64::new(0),
+            yolo_deferred: AtomicU64::new(0),
             yolo_hits: AtomicU64::new(0),
             yolo_pitch: AtomicU64::new(0),
             yolo_black: AtomicU64::new(0),
@@ -178,6 +180,10 @@ impl SessionPerformance {
         if count != 0 { self.yolo_rejected.fetch_add(count as u64, Relaxed); }
     }
 
+    pub(crate) fn defer_yolo(&self) {
+        self.yolo_deferred.fetch_add(1, Relaxed);
+    }
+
     pub(crate) fn yolo_hit(&self) {
         self.yolo_hits.fetch_add(1, Relaxed);
     }
@@ -218,9 +224,9 @@ impl SessionPerformance {
             0.0
         };
         let detector = format!(
-            "检测调度：同帧复用 {} 次，草地跳过 {} 次（含稳态），黑屏跳过 {} 次\n无效检测框：{} 个\n检测预处理 {}\n检测推理 {}\n检测后处理 {}",
+            "检测调度：同帧复用 {} 次，草地跳过 {} 次（含稳态），黑屏跳过 {} 次，等待同帧 OCR 延后 {} 次\n无效检测框：{} 个\n检测预处理 {}\n检测推理 {}\n检测后处理 {}",
             self.yolo_hits.load(Relaxed), self.yolo_pitch.load(Relaxed), self.yolo_black.load(Relaxed),
-            self.yolo_rejected.load(Relaxed),
+            self.yolo_deferred.load(Relaxed), self.yolo_rejected.load(Relaxed),
             self.yolo_stages[0].summary(), self.yolo_stages[1].summary(), self.yolo_stages[2].summary(),
         );
         let trend_line = {
@@ -291,12 +297,14 @@ mod tests {
         p.capture(Duration::from_millis(3), true);
         p.yolo_rejected(3);
         p.yolo_hit();
+        p.defer_yolo();
         p.yolo_skip(false);
         p.yolo_skip(true);
         p.yolo_skip(true);
         p.yolo_stages([0.5, 11.0, 0.1]);
         let text = p.render().unwrap();
         assert!(text.contains("无效检测框：3 个"));
+        assert!(text.contains("等待同帧 OCR 延后 1 次"));
         assert!(text.contains("同帧复用 1 次，草地跳过 1 次（含稳态），黑屏跳过 2 次"));
         assert!(text.contains("检测推理 最近 1 次 P50/P95/P99：11.00/11.00/11.00 ms"));
     }

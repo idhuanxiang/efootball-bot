@@ -1,3 +1,4 @@
+import { resumeLabel } from "../steamQueuePlan";
 import "./botWorkspace.css";
 import TaskQueuePanel from "./TaskQueuePanel";
 import { missingTaskGoals, taskOrderLabel } from "../steamQueuePlan";
@@ -8,7 +9,7 @@ import { resolveRecentIssue } from "../recentIssue";
 import { createUnreadLogTracker } from "../unreadLogs";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  queueResumeCount,
+  queueResumeInfo,
   botPause,
   botResume,
   botStart,
@@ -960,7 +961,8 @@ export default function BotPage({
   // 再 bot_start——否则后台读的是落盘旧配置，刚拨的开关（如“只打关键比赛”）
   // 会被静默丢掉；保存失败则不启动（saveConfigNow 已显示错误并重读磁盘）。
   const resumeQueue = useRef(false);
-  const [resumeCount, setResumeCount] = useState(0);
+  const [checkpoint, setCheckpoint] = useState<Awaited<ReturnType<typeof queueResumeInfo>>>();
+  const resumeCount = checkpoint?.resume_count ?? 0;
   // Queue writes use their own save gate. Keep them out of the module draft.
   const [plan, setPlan] = useState<{ enabled: boolean; tasks: string[] }>();
   const onPlan = useCallback((enabled: boolean, tasks: string[]) => setPlan({ enabled, tasks }), []);
@@ -979,9 +981,9 @@ export default function BotPage({
   };
   useEffect(() => {
     let current = true;
-    setResumeCount(0);
+    setCheckpoint(undefined);
     if (queued && !status?.running && !status?.steam_rotation_active) {
-      void queueResumeCount().then(n => { if (current) setResumeCount(n); }).catch(() => {});
+      void queueResumeInfo(effectiveModuleId || "intl").then(view => { if (current) setCheckpoint(view); }).catch(() => {});
     }
     return () => { current = false; };
   }, [queued, autoTasks, orderLabel, status?.running, status?.steam_rotation_active, effectiveModuleId]);
@@ -1389,8 +1391,8 @@ export default function BotPage({
                 )}
                 {!running && queued && resumeCount > 0 && (
                   <div className="run-resume text-sm">
-                    <span>上次队列有 {resumeCount} 项进度。继续时核对账号和设置，恢复已记录的场次，跳过已处理的任务。</span>
-                    <GhostButton disabled={busy !== null || !!status?.steam_rotation_active} onClick={() => requestStart(true)}>继续队列</GhostButton>
+                    <span>{resumeLabel(checkpoint)}。重新开始会清除断点。</span>
+                    {checkpoint?.resume_preview && <GhostButton disabled={busy !== null || !!status?.steam_rotation_active} onClick={() => requestStart(true)}>继续队列</GhostButton>}
                   </div>
                 )}
                 <div className="run-actions flex flex-wrap items-center gap-2">

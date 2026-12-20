@@ -221,6 +221,10 @@ impl BotEngine {
         // During this window the engine may observe, but must not move any
         // scenario/session state or retry A until the new destination is proven.
         let now = Instant::now();
+        if self.queue_return.is_some() {
+            if self.paused { self.step_once = false; }
+            return self.review_queue_return(obs, frame_page.get(&self.match_brain), fresh_ocr, now);
+        }
         if let Some(wait) = self.gap_observation_wait(frame_page, fresh_ocr, now)
             .or_else(|| self.cutscene_observation_wait(frame_page, fresh_ocr, now))
         {
@@ -801,6 +805,10 @@ impl BotEngine {
     ) -> BotAction {
         let obs = frame_page.obs;
         self.last_decision_reason = None;
+        if self.queue_return.is_some() {
+            // Do not let a previous scenario's focus verification send input during handoff.
+            return self.tick_frame(frame_page, fresh_ocr, reread);
+        }
         let focus_outcome = if self.page_transition.difficulty_review.is_some() {
             input_review::DifficultyReview::check(&mut self.page_transition.difficulty_review,
                 frame_page.get(&self.match_brain), obs, fresh_ocr, Instant::now())

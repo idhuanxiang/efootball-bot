@@ -15,6 +15,29 @@ impl BotEngine {
     /// 不改 `tick` / `run_step` 的既有派发顺序。
     #[must_use]
     pub fn poll_side_channels(&mut self) -> SideChannelOutcome {
+        if self.queue_return.is_some() {
+            return SideChannelOutcome {
+                logs: std::mem::take(&mut self.diag_logs),
+                navigation: std::mem::take(&mut self.navigation_events),
+                stop_requested: self.stopped,
+                ..Default::default()
+            };
+        }
+        let mut out = self.poll_scenario_channels();
+        if self.stopped && self.task_completed && self.return_after_goal && !out.restart_requested
+            && !self.match_active && !self.collection_guard && !self.cfg.dry_run
+            && matches!(self.active_scenario_id(), Some("intl" | "intlweekly" | "intlladder"))
+        {
+            self.queue_return = Some(queue_return::QueueReturn::default());
+            self.stopped = false;
+            out.stop_requested = false;
+            self.wait_watch.force_read = true;
+            out.logs.push("[任务接力] 任务达标，尝试回到主菜单".into());
+        }
+        out
+    }
+
+    fn poll_scenario_channels(&mut self) -> SideChannelOutcome {
         // G-教学：教学日志先读（无活跃场景时也排出，不随 early return 丢）。
         let mut out = SideChannelOutcome {
             logs: self.teaching.take_pending_logs(),

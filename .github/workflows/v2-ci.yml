@@ -16,10 +16,12 @@ on:
       - '.github/workflows/v2-ci.yml'
       - '.github/workflows/v2-release.yml'
       - 'tools/run_v2_replay_gate.ps1'
+      - 'tools/compare_vision.ps1'
       - 'tools/*compare_ocr_matrix.py'
       - 'tools/*publish_v2_release.py'
   pull_request:
     paths:
+      - 'tools/compare_vision.ps1'
       - 'tools/*compare_ocr_matrix.py'
       - 'v2/**'
       - 'rust/vision-svc/src/**'
@@ -174,3 +176,34 @@ jobs:
         env:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
         run: cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot
+
+  vision-comparison:
+    # Timing is advisory, output parity is mandatory.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 0cbf0d09b6ff30abda7cf1af19fd29a24a87f513
+          path: baseline-355
+          persist-credentials: false
+      - name: Compare Tiny, Small and YOLO with v3.5.5
+        shell: pwsh
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}/v2/vendor/onnxruntime.dll
+        run: |
+          foreach ($root in 'baseline-355','.') {
+            cargo build --locked --release --manifest-path "$root/v2/Cargo.toml" --target-dir "$root/v2/target" -p v2-vision --example ocr_matrix --example yolo_matrix
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          ./tools/compare_vision.ps1 -Baseline baseline-355/v2/target/release/examples -Candidate v2/target/release/examples -OutputDirectory vision-comparison
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vision-comparison-${{ github.run_id }}-${{ github.run_attempt }}
+          path: vision-comparison/
+          retention-days: 14

@@ -213,6 +213,13 @@ impl BotHost {
             return Err(format!("场景 {scenario_id} 已注册但切换失败"));
         }
         engine.reset_session();
+        #[cfg(windows)]
+        {
+            let st = lock(&self.state);
+            if st.rotation_owner.is_some() && st.rotation_view.has_next {
+                engine.enable_queue_return();
+            }
+        }
         if let Some(cp) = &saved {
             if !cp.valid(engine.config(), scenario_id) || !engine.restore_completed_matches(cp.completed, cp.key) {
                 return Err("断点与当前任务不匹配".into());

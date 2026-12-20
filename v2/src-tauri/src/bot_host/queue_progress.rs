@@ -33,7 +33,49 @@ impl Detail {
     }
 }
 
+#[derive(Clone, Serialize, Debug)]
+pub(crate) struct Preview {
+    account: usize,
+    task: String,
+    played: u32,
+    key: u32,
+    games: i32,
+    keys: i32,
+    settled: bool,
+}
+
+fn reached((played, key): (u32, u32), (games, keys): (i32, i32)) -> Result<bool, String> {
+    if (games > 0 && played > games as u32) || (keys > 0 && key > keys as u32) {
+        return Err("断点场次超出任务目标，请检查后重新开始。".into());
+    }
+    Ok((games > 0 && played == games as u32) || (keys > 0 && key == keys as u32))
+}
+
 impl Progress {
+    // A trusted end-of-match can precede the worker's final cleanup. On explicit
+    // resume consume this boundary without replaying the last match or its inputs.
+    pub(super) fn validate_resume(&mut self, cfg: &AppConfig, ids: &[u32], tasks: &[String]) -> Result<Preview, String> {
+        let mut preview = None;
+        for (idx, &id) in ids.iter().enumerate() {
+            let done = self.completed(ids, id);
+            let Some(task) = tasks.get(done) else { continue };
+            let (played, key) = self.partial(ids, id);
+            let limits = super::find_module(task).and_then(|m| m.resume_limits(cfg));
+            if played > 0 && limits.is_none() { return Err("当前任务不支持恢复场次".into()); }
+            let (games, keys) = limits.unwrap_or_default();
+            let settled = reached((played, key), (games, keys))?;
+            preview.get_or_insert_with(|| Preview {
+                account: idx + 1, task: task.clone(), played, key, games, keys, settled,
+            });
+            if settled {
+                let i = ids.iter().filter(|&&n| n < id).count();
+                self.counts[i] += 1;
+                self.details[i].matches = (0, 0);
+            }
+        }
+        preview.ok_or_else(|| "队列已全部完成".into())
+    }
+
     pub(super) fn new(cfg: &AppConfig, ids: &[u32], tasks: &[String]) -> Self {
         let mut sorted = ids.to_vec();
         sorted.sort_unstable();
@@ -122,6 +164,45 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reached_boundary_is_consumed_once_and_never_replayed() {
+        let mut cfg = AppConfig::default();
+        cfg.my_league.stop_after_matches = 10;
+        cfg.my_league.stop_after_key_matches = 2;
+        let tasks = vec!["intl".into(),"intlweekly".into()];
+        for (counts, settled) in [((9,1),false), ((10,1),true), ((6,2),true)] {
+            let mut p = Progress::new(&cfg, &[42], &tasks);
+            p.details[0].matches = counts;
+            let info = p.validate_resume(&cfg, &[42], &tasks).unwrap();
+            assert_eq!(info.settled, settled);
+            assert_eq!(p.completed(&[42], 42), usize::from(settled));
+            let next = p.validate_resume(&cfg, &[42], &tasks).unwrap();
+            assert_eq!(next.task, if settled { "intlweekly" } else { "intl" });
+        }
+        assert!(reached((11, 1), (10, 2)).is_err());
+    }
+
+    #[test]
+    fn persisted_final_match_survives_restart_and_account_reordering() {
+        let dir = std::env::temp_dir().join(format!("efb-boundary-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.my_league.stop_after_matches = 3;
+        let tasks = vec!["intl".into()];
+        let mut p = Progress::new(&cfg, &[17, 4], &tasks);
+        p.save_matches(&dir, &[17, 4], 17, (3, 1)).unwrap();
+        let mut loaded = Progress::new(&cfg, &[4, 17], &tasks);
+        loaded.restore(&dir, 1).unwrap();
+        let first = loaded.validate_resume(&cfg, &[4, 17], &tasks).unwrap();
+        assert_eq!(first.account, 1);
+        assert!(!first.settled);
+        assert_eq!(loaded.completed(&[4, 17], 17), 1);
+        assert_eq!(loaded.partial(&[4, 17], 17), (0, 0));
+        assert_eq!(loaded.completed(&[4, 17], 4), 0);
+        Progress::clear(&dir).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
+
     #[test]
     fn first_task_resume_and_legacy_prefix_are_distinct() {
         let dir = std::env::temp_dir().join(format!("efb-first-task-{}", std::process::id()));

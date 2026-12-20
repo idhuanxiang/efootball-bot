@@ -71,7 +71,7 @@ impl LoopWatch {
             _ => None,
         };
         if let (Some(k), Some(p)) = (key, position(page, obs)) {
-            if self.moves.len() == 9 {
+            if self.moves.len() == 12 {
                 self.moves.pop_front();
             }
             self.moves.push_back((p, k, now));
@@ -82,13 +82,19 @@ impl LoopWatch {
 
     fn period(&self) -> Option<usize> {
         let m = &self.moves;
-        for width in [2, 3] {
+        for width in [1, 2, 3, 4] {
             let Some(start) = m.len().checked_sub(width * 3) else { continue };
             let at = |i: usize| &m[start + i];
             if !(width..width * 3).all(|i| at(i).0 == at(i % width).0 && at(i).1 == at(i % width).1) {
                 continue;
             }
             use Key::*;
+            if width == 1 {
+                // Only the positively identified entry card has a stable
+                // slot and title. Repeated A elsewhere may be a notice chain.
+                if at(0).1 == Enter && at(0).0.tile.is_some() { return Some(1); }
+                continue;
+            }
             if width == 2 {
                 match (&at(0).1, &at(1).1) {
                     (Enter, Back) | (Back, Enter) if at(0).0.page != at(1).0.page => return Some(2),
@@ -97,9 +103,9 @@ impl LoopWatch {
                 }
             }
             // Never treat scrolling through three cards or a forward-only route as a loop.
-            if (0..3).all(|i| at(i).0.page != at((i + 1) % 3).0.page)
-                && (0..3).any(|i| at(i).1 == Back) && (0..3).any(|i| at(i).1 == Enter)
-            { return Some(3); }
+            if (0..width).all(|i| (0..i).all(|j| at(i).0 != at(j).0))
+                && (0..width).any(|i| at(i).1 == Back) && (0..width).any(|i| at(i).1 == Enter)
+            { return Some(width); }
         }
         None
     }
@@ -161,10 +167,13 @@ impl BotEngine {
             format!("{}{slot} 按{button}", p.page.describe())
         })
             .collect::<Vec<_>>().join(" → ");
-        let detail = format!("连续三次往返 {steps}");
+        let detail = if route.len() == 1 {
+            format!("连续三次确认后仍在同一入口 {steps}")
+        } else { format!("连续三次往返 {steps}") };
         if repeated {
             self.failure_dump_requested = true;
             self.stopped = true;
+            self.diag_logs.push(format!("[导航保护] 复核后再次循环，已停止。{detail}"));
             self.stop_note = Some(format!("导航复核后再次循环，已停止。{detail}"));
             return Some(BotAction::Nothing);
         }
@@ -197,6 +206,32 @@ impl BotEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_replay_stuck_entry_and_four_page_loop() {
+        use PageKind::*;
+        let now = Instant::now();
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+        obs.focused_hub_slot = Some(0);
+        obs.replace_words(vec![crate::Word { text:"我的联赛".into(),x:0.10,y:0.50,w:0.12,h:0.04,score:0.98 }]);
+        let mut watch = LoopWatch::default();
+        for _ in 0..3 { watch.pressed(MatchHub, &obs, &BotAction::Confirm, now); }
+        assert!(watch.needs_review());
+        obs.focused_hub_slot = Some(1);
+        assert_eq!(watch.check(MatchHub, &obs, now), None);
+        obs.focused_hub_slot = Some(0);
+        assert_eq!(watch.check(MatchHub, &obs, now), Some(false));
+        for _ in 0..3 {
+            for (p, a) in [(MainMenu,BotAction::Confirm),(MatchHub,BotAction::Confirm),
+                (LeaguePage,BotAction::Confirm),(PointsPage,BotAction::Back)] {
+                watch.pressed(p, &obs, &a, now);
+            }
+        }
+        assert_eq!(watch.check(MainMenu, &obs, now), Some(false));
+        for _ in 0..3 { watch.pressed(MainMenu, &obs, &BotAction::Confirm, now); }
+        assert!(!watch.needs_review());
+    }
 
     #[test]
     fn release_replay_three_page_cycle_requires_inputs_fresh_return_and_same_route_to_stop() {

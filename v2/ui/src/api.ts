@@ -1283,6 +1283,8 @@ export interface SteamAccountCard {
 }
 export interface SteamQueueView {
   resume_count?: number;
+  resume_issue?: string | null;
+  resume_preview?: { account: number; task: string; played: number; key: number; games: number; keys: number; settled: boolean } | null;
   skipped_tasks?: string[];
   skipped_task_count?: number;
   task_seconds?: Record<string, number>;
@@ -1302,7 +1304,7 @@ export interface SteamQueueView {
 export const steamQueueAccounts = () => call<SteamAccountCard[]>("steam_queue_accounts");
 export const steamQueueAvatar = (id: string) => call<string | null>("steam_queue_avatar", { id });
 export const steamQueueStatus = () => call<SteamQueueView>("steam_queue_status");
-export const queueResumeCount = async () => (await call<SteamQueueView>("steam_queue_status", { includeResume: true })).resume_count ?? 0;
+export const queueResumeInfo = (scenario: string) => call<SteamQueueView>("steam_queue_status", { includeResume: true, scenario });
 export const steamQueueSave = (enabled?: boolean, accounts?: string[], tasks?: string[], manualOrder?: boolean,
   expected?: { ids: string[]; manual: boolean }, taskQueueEnabled?: boolean,
   queueFailurePolicy?: AppConfig["QueueFailurePolicy"]) => {

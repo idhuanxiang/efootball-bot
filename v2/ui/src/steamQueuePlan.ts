@@ -1,4 +1,12 @@
-import type { AppConfig } from "./api";
+import type { AppConfig, SteamQueueView } from "./api";
+
+export function resumeLabel(view?: Partial<SteamQueueView>): string {
+  const p = view?.resume_preview;
+  if (!p) return view?.resume_issue || "未能核实上次进度";
+  const progress = p.games > 0 || p.played ? " · 已完成 " + p.played + (p.games > 0 ? "/" + p.games : "") + " 场" : "";
+  const key = p.keys > 0 ? " · 关键场 " + p.key + "/" + p.keys : "";
+  return "账号 " + p.account + " · " + taskOrderLabel([p.task]) + progress + key + (p.settled ? " · 已达标，继续时跳过此任务" : "");
+}
 
 export const CORE_TASKS = [
   { key: "intl", title: "我的联赛", icon: "trophy" },
