@@ -12,15 +12,15 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 用与本地一致的 mingw-w64 工具链构建：MSVC 版在 CI 上历史失败（cl /DEF 组合），
       # 产物语义已由 gcc 版实测（导出序号 2..8 / 100..103 与 System32 一致）。
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: false
-          install: mingw-w64-x86_64-gcc
+          install: mingw-w64-ucrt-x86_64-gcc
 
       - name: Build proxies
         shell: msys2 {0}
@@ -42,7 +42,7 @@ jobs:
           ./verify-dll.ps1 -Path ./xinput1_3.dll
           ./verify-dll.ps1 -Path ./xinput1_4.dll
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: xinput-proxy-x64
           path: |
@@ -53,7 +53,7 @@ jobs:
   build-rust:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -78,7 +78,7 @@ jobs:
           ./tools/xinput-proxy/verify-dll.ps1 -Path ./rust-proxy-out/xinput1_3.dll
           ./tools/xinput-proxy/verify-dll.ps1 -Path ./rust-proxy-out/xinput1_4.dll
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: xinput-proxy-rust-x64
           path: |

@@ -41,10 +41,10 @@ jobs:
   check:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '26.15.1'
           cache: npm
@@ -65,7 +65,7 @@ jobs:
         run: node --test
         working-directory: v2/ui
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -84,7 +84,7 @@ jobs:
         run: python -B -m unittest discover -s tools -p test_triage_v2_feedback.py
 
       - name: Setup .NET for the offline differential patch generator
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
 
@@ -183,10 +183,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: 0cbf0d09b6ff30abda7cf1af19fd29a24a87f513
           path: baseline-355
@@ -201,7 +201,7 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
           ./tools/compare_vision.ps1 -Baseline baseline-355/v2/target/release/examples -Candidate v2/target/release/examples -OutputDirectory vision-comparison
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: vision-comparison-${{ github.run_id }}-${{ github.run_attempt }}

@@ -50,7 +50,7 @@ jobs:
       ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
       SOAK_OUT: ocr-continuous-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Verify resource guard
@@ -62,7 +62,7 @@ jobs:
       - name: Run a single process for 24 hours
         shell: pwsh
         run: ./tools/test_ocr_soak.ps1 -OutputDirectory $env:SOAK_OUT -Seconds 86400
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: ${{ env.SOAK_OUT }}
@@ -83,7 +83,7 @@ jobs:
       ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
       SOAK_MINUTES: ${{ matrix.segment != 0 && '240' || github.event_name == 'workflow_dispatch' && github.event.inputs.minutes || (github.event_name == 'schedule' && '60' || '10') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Check duration and resource alerts
@@ -115,7 +115,7 @@ jobs:
       - name: Compare Tiny and Small results and monitor resources
         shell: pwsh
         run: ./tools/test_ocr_soak.ps1 -OutputDirectory ./ocr-soak -Seconds (60 * [int]$env:SOAK_MINUTES)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: ocr-soak-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.segment }}
