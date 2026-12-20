@@ -1,5 +1,32 @@
 mod common;
 
+#[test]
+#[ignore = "KEY_DIFFICULTY_FRAME: five choices, Legend checked, Confirm focused"]
+fn restricted_five_row_key_match() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    common::ensure_ort_dylib();
+    let path = std::env::var("KEY_DIFFICULTY_FRAME").unwrap();
+    let (bgra, w, h) = load_image_bgra(Path::new(&path)).unwrap();
+    let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(&root.join("src/EfootballBot/models"), Ep::Cpu,
+            VisionOptions { tier, ..Default::default() }).unwrap();
+        let words = vision.recognize(&frame.as_bgra()).unwrap();
+        let probes = compute_screen_probes(&frame, &words);
+        let p = probes.league_difficulty;
+        assert_eq!((p.rows, p.checked, p.focus), (124, Some(6), Some(LeagueDifficultyFocus::Confirm)),
+            "{tier:?} {:?}", words.iter().map(|w| &w.text).collect::<Vec<_>>());
+        let mut cfg = v2_core::AppConfig::default();
+        cfg.my_league.key_match_difficulty = "超级球星".into();
+        let mut s = MyLeagueScenario::new();
+        let obs = Observation { words, probes, ..Default::default() };
+        assert_eq!(s.step(&obs, &cfg).inner(), &BotAction::DpadUp);
+        assert!(s.next_match_is_key(), "{tier:?} {:?}", obs.words.iter().map(|w| &w.text).collect::<Vec<_>>());
+        cfg.my_league.key_match_difficulty = "传奇".into();
+        assert!(MyLeagueScenario::new().step(&obs, &cfg).is_confirm());
+    }
+}
+
 use std::path::Path;
 use v2_bot::probes::{compute_screen_probes, LeagueDifficultyFocus};
 use v2_bot::scenarios::my_league::MyLeagueScenario;

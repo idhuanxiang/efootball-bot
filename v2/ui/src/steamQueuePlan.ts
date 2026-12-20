@@ -11,6 +11,20 @@ export type CoreTask = (typeof CORE_TASKS)[number]["key"];
 export type StudTask = "intlstudtrain" | "intlstudbuy";
 export type QueueTask = Exclude<CoreTask, "stud"> | StudTask;
 
+export function taskOrderLabel(tasks: readonly string[]): string {
+  return tasks.map(id => {
+    if (id === "intlstudbuy") return "种马购买";
+    return CORE_TASKS.find(task => task.key === coreKey(id))?.title ?? id;
+  }).join(" → ");
+}
+
+export function missingTaskGoals(cfg: AppConfig, tasks: readonly string[]): string[] {
+  return tasks.filter(id => {
+    const key = coreKey(id);
+    return key && !taskSummary(cfg, key, id === "intlstudbuy" ? id : "intlstudtrain");
+  });
+}
+
 export function coreKey(task: string): CoreTask | undefined {
   if (task === "intlstudtrain" || task === "intlstudbuy") return "stud";
   return CORE_TASKS.find(({ key }) => key === task)?.key;

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { THEMES, useTheme } from "../theme";
 import { useMotion } from "../motion";
 import { friendlyInvokeError, getAppVersion, openUrl } from "../api";
-import { Card, Muted, PageContainer, SectionTitle } from "../components/ui";
+import { Card, GhostButton, Muted, PageContainer, SectionTitle } from "../components/ui";
 
 /**
  * K1 关于页：按 C# AboutPage.xaml 改写——适配范围 / 画面与运行建议 /
@@ -49,7 +49,7 @@ function Bullet({ children }: { children: React.ReactNode }) {
   );
 }
 
-export default function AboutPage() {
+export default function AboutPage({ onFeedback }: { onFeedback: () => void }) {
   const { theme } = useTheme();
   const { mode, reduced } = useMotion();
   const currentTheme = THEMES.find((t) => t.id === theme) ?? THEMES[0];
@@ -66,7 +66,10 @@ export default function AboutPage() {
   return (
     <PageContainer maxWidth={760}>
       <Card>
-        <SectionTitle>关于</SectionTitle>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <SectionTitle>关于</SectionTitle>
+          <GhostButton small onClick={onFeedback}>问题反馈</GhostButton>
+        </div>
         <Muted>
           面向 Steam 国际服的桌面挂机控制台：适配说明、运行建议、免责声明与开源致谢。
         </Muted>
@@ -179,17 +182,17 @@ export default function AboutPage() {
               项目主页：
               <LinkButton
                 url="https://github.com/idhuanxiang/efootball-bot"
-                label="github.com/idhuanxiang/efootball-bot"
+                label="eFootball Bot · GitHub"
               />
             </p>
             <p className="mt-2 text-sm">
               问题反馈与建议：
               <LinkButton
                 url="https://github.com/idhuanxiang/efootball-bot/issues"
-                label="github.com/idhuanxiang/efootball-bot/issues"
+                label="GitHub Issues"
               />
               <span style={{ color: "var(--text-secondary)" }}>
-                （正式版亦在 Releases 区同步发布）
+                （公开可见，请先检查附件）
               </span>
             </p>
           </div>

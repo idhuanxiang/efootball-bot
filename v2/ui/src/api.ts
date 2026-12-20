@@ -376,6 +376,7 @@ export interface MyLeagueConfig {
   BuyConditionBoost?: boolean;
   ConditionLevel?: string;
   Difficulty?: string;
+  KeyMatchDifficulty?: string;
   AutoSwapMaxLevel?: boolean;
   AutoSwapEveryMatches?: number;
   StopAfterMatches?: number;

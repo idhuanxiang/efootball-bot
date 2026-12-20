@@ -1,13 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { friendlyInvokeError, getSteamQueueConfig, steamQueueSave, steamQueueStatus, type AppConfig, type SteamQueueView } from "../api";
 import { ModuleIcon } from "../components/ModuleIcon";
-import { AccentButton, Card, Muted, SectionTitle, Toggle } from "../components/ui";
+import { AccentButton, Card, GhostButton, Muted, SectionTitle, Toggle } from "../components/ui";
 import { CORE_TASKS, coreKey, moveCard, taskSummary, type CoreTask, type QueueTask, type StudTask } from "../steamQueuePlan";
 
 const initialOrder = CORE_TASKS.map(({ key }) => key);
 const panelBorder = "1px solid var(--border)";
 
-export default function TaskQueuePanel({ running, botBusy }: { running: boolean; botBusy: boolean }) {
+export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpenTask }: {
+  running: boolean;
+  botBusy: boolean;
+  onPlan?: (enabled: boolean, tasks: string[]) => void;
+  draft?: AppConfig | null;
+  onOpenTask: (id: QueueTask) => void;
+}) {
   const [cfg, setCfg] = useState<AppConfig>();
   const [order, setOrder] = useState<CoreTask[]>(initialOrder);
   const [selected, setSelected] = useState<CoreTask[]>([]);
@@ -35,12 +41,13 @@ export default function TaskQueuePanel({ running, botBusy }: { running: boolean;
       savedPlan.current = JSON.stringify(tasks);
       setCfg(data);
       setEnabled(data.TaskQueueEnabled ?? false);
+      onPlan?.(!!data.TaskQueueEnabled, tasks);
       setSelected(selections);
       setOrder([...selections, ...initialOrder.filter((key) => !selections.includes(key))]);
       setStud(tasks.includes("intlstudbuy") ? "intlstudbuy" : "intlstudtrain");
     }).catch((e) => { if (!gone) setError(friendlyInvokeError(e)); });
     return () => { gone = true; };
-  }, []);
+  }, [onPlan]);
 
   useEffect(() => {
     let gone = false;
@@ -65,14 +72,19 @@ export default function TaskQueuePanel({ running, botBusy }: { running: boolean;
     setRetryPlan(false);
     setNotice("正在保存…");
     setError("");
-    void pending.then(() => { if (savedPlan.current === planKey) setNotice("已自动保存"); }).catch((e) => {
+    void pending.then(() => {
+      if (savedPlan.current === planKey) {
+        setNotice("已自动保存");
+        onPlan?.(enabled, tasks);
+      }
+    }).catch((e) => {
       if (savedPlan.current !== planKey) return;
       savedPlan.current = "";
       setRetryPlan(true);
       setNotice("");
       setError(friendlyInvokeError(e));
     });
-  }, [cfg, active, planKey]);
+  }, [cfg, active, planKey, enabled, onPlan]);
 
   const save = async () => {
     setBusy(true); setError(""); setNotice("");
@@ -80,6 +92,7 @@ export default function TaskQueuePanel({ running, botBusy }: { running: boolean;
       setView(await steamQueueSave(undefined, undefined, queueTasks));
       savedPlan.current = planKey;
       setRetryPlan(false);
+      onPlan?.(enabled, queueTasks);
       setNotice("任务顺序已保存");
     } catch (e) { setError(friendlyInvokeError(e)); }
     finally { setBusy(false); }
@@ -93,6 +106,7 @@ export default function TaskQueuePanel({ running, botBusy }: { running: boolean;
       savedPlan.current = planKey;
       setRetryPlan(false);
       setEnabled(next);
+      onPlan?.(next, queueTasks);
     } catch (e) { setError(friendlyInvokeError(e)); }
     finally { setBusy(false); }
   };
@@ -105,17 +119,19 @@ export default function TaskQueuePanel({ running, botBusy }: { running: boolean;
     setNotice("");
     setSelected((list) => checked ? list.includes(key) ? list : [...list, key] : list.filter((x) => x !== key));
   };
-  const goals = cfg;
+  const goals = draft ?? cfg;
   return (
         <Card>
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <SectionTitle bar={false}><ModuleIcon icon="arrows-right-left" size={18} />自动切换任务</SectionTitle>
-            <Toggle label="启用自动切换任务" checked={enabled} disabled={locked || (!enabled && !orderedTasks.length)} onChange={(value) => void switchEnabled(value)} />
+            <SectionTitle bar={false}><ModuleIcon icon="arrows-right-left" size={18} />任务顺序</SectionTitle>
+            <div className="flex items-center gap-2 text-sm">自动切换任务
+              <Toggle label="启用自动切换任务" checked={enabled} disabled={locked || (!enabled && !orderedTasks.length)} onChange={(value) => void switchEnabled(value)} />
+            </div>
           </div>
-          <Muted>{enabled ? "启动后按下方顺序执行，完成一项自动进入下一项。" : "当前只运行启动时选择的任务。下方顺序会保留，开启后才生效。"}</Muted>
+          <Muted>{enabled ? (cfg?.SteamRotationEnabled ? "每个账号都按下方顺序执行。" : "仅用当前账号，完成一项自动进入下一项。全部完成后停止，不换号。") : "当前只运行启动时选择的任务。下方顺序会保留，开启后才生效。"}</Muted>
           <div className="mt-4 flex flex-wrap justify-between gap-2 text-sm">
             <strong>已选 {orderedTasks.length} 项</strong>
-            <Muted>{orderedTasks.length ? "拖动或用箭头排序，任务目标在挂机页设置。" : "先勾选任务，再开启自动切换。"}</Muted>
+            <Muted>{orderedTasks.length ? "拖动或用箭头排序，点击「设置」调整任务目标。" : "先勾选任务，再开启自动切换。"}</Muted>
           </div>
           <div className="mt-3 flex flex-col gap-2">
             {order.map((key, idx) => {
@@ -142,7 +158,7 @@ export default function TaskQueuePanel({ running, botBusy }: { running: boolean;
                       {position >= 0 ? String(position + 1).padStart(2, "0") : <ModuleIcon icon={meta.icon} size={18} />}
                     </span>
                     <span className="min-w-0"><span className="block font-medium">{meta.title}</span>
-                      <span className="block truncate text-xs" style={{ color: "var(--text-secondary)" }}>
+                      <span className="block break-words text-sm leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                         {complete ? "已完成" : current ? "正在处理" : goals ? taskSummary(goals, key, stud) || "需到功能页设定目标" : "读取设定中"}
                       </span>
                     </span>
@@ -152,6 +168,7 @@ export default function TaskQueuePanel({ running, botBusy }: { running: boolean;
                     className="rounded-md p-1.5 text-xs" style={{ border: panelBorder, background: "var(--surface-elevated)", color: "var(--text-primary)" }}>
                     <option value="intlstudtrain">培训</option><option value="intlstudbuy">购买</option>
                   </select>}
+                  <GhostButton small onClick={() => onOpenTask(id)}>{current ? "查看运行" : "设置"}</GhostButton>
                   <span aria-hidden="true" data-testid="task-drag-grip" title={locked ? undefined : "按住拖动排序"}
                     className={`inline-flex size-6 shrink-0 items-center justify-center ${locked ? "opacity-35" : "cursor-grab active:cursor-grabbing"}`}
                     style={{ color: "var(--text-secondary)" }}>
@@ -162,9 +179,9 @@ export default function TaskQueuePanel({ running, botBusy }: { running: boolean;
                     </svg>
                   </span>
                   <div className="flex gap-1">
-                    <button type="button" draggable={false} className="px-1 text-sm disabled:opacity-30" aria-label={`上移${meta.title}`}
+                    <button type="button" draggable={false} className="size-8 rounded-lg text-sm hover:bg-[var(--surface-subtle)] disabled:opacity-30" aria-label={`上移${meta.title}`}
                       disabled={locked || idx === 0} onClick={() => setOrder((list) => moveCard(list, key, list[idx - 1]))}>↑</button>
-                    <button type="button" draggable={false} className="px-1 text-sm disabled:opacity-30" aria-label={`下移${meta.title}`}
+                    <button type="button" draggable={false} className="size-8 rounded-lg text-sm hover:bg-[var(--surface-subtle)] disabled:opacity-30" aria-label={`下移${meta.title}`}
                       disabled={locked || idx + 1 === order.length} onClick={() => setOrder((list) => moveCard(list, key, list[idx + 1]))}>↓</button>
                   </div>
                 </div>

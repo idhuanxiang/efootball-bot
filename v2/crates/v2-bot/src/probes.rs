@@ -1826,20 +1826,31 @@ fn detect_league_difficulty(v: &BgraView<'_>, words: &[Word]) -> LeagueDifficult
     let mut result = LeagueDifficultyProbe::default();
     let mut focus = Vec::with_capacity(2);
     let mut checked = Vec::with_capacity(2);
-    let mut last_y = 0.0f32;
-    for (idx, difficulty) in crate::match_brain::DIFFICULTIES.iter().enumerate() {
-        let mut matches = words.iter().filter(|w| {
-            if !(0.245..0.37).contains(&(w.x + w.w / 2.0))
-                || !(0.29..0.81).contains(&(w.y + w.h / 2.0))
-            {
-                return false;
+    // Normalize each candidate once, then validate rank order independently of OCR order.
+    let mut labels = [None; crate::match_brain::DIFFICULTIES.len()];
+    for w in words {
+        if !(0.245..0.37).contains(&(w.x + w.w / 2.0))
+            || !(0.29..0.81).contains(&(w.y + w.h / 2.0))
+        {
+            continue;
+        }
+        let t = text(w);
+        let rank = match t.as_str() {
+            "普通" => Some(2),
+            "顶级球员" => Some(4),
+            "超级巨星" => Some(5),
+            _ => crate::match_brain::DIFFICULTIES.iter().position(|&name| name == t),
+        };
+        if let Some(idx) = rank {
+            if labels[idx].replace(w).is_some() {
+                return LeagueDifficultyProbe::default();
             }
-            let t = text(w);
-            t == *difficulty
-                || matches!((idx, t.as_str()), (2, "普通") | (4, "顶级球员") | (5, "超级巨星"))
-        });
-        let Some(w) = matches.next() else { continue };
-        if matches.next().is_some() || w.y + w.h / 2.0 <= last_y + 0.025 {
+        }
+    }
+    let mut last_y = 0.0f32;
+    for (idx, label) in labels.into_iter().enumerate() {
+        let Some(w) = label else { continue };
+        if w.y + w.h / 2.0 <= last_y + 0.025 {
             return LeagueDifficultyProbe::default();
         }
         last_y = w.y + w.h / 2.0;

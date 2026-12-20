@@ -61,14 +61,14 @@
 }
 
 @media (width < 64rem) {
-  .tools-shell > aside > div {
+  :is(.tools-shell, .about-shell) > aside > div {
     display: flex;
     overflow-x: auto;
     gap: .25rem;
     margin: .375rem .75rem 0;
   }
-  .tools-shell > aside .bot-module-title { display: none; }
-  .tools-shell > aside .sidelist-item {
+  :is(.tools-shell, .about-shell) > aside .bot-module-title { display: none; }
+  :is(.tools-shell, .about-shell) > aside .sidelist-item {
     min-width: max-content;
     justify-content: center;
   }

@@ -9,7 +9,7 @@ import {
   botStart,
   checkUpdate,
   friendlyInvokeError,
-  getConfig,
+  getSteamQueueConfig,
   getDailyStats,
   launchGame,
   listSwitchableModules,
@@ -30,6 +30,7 @@ import {
   levelRank,
   recentRuntimeRows,
 } from "../runtimeLogFilter";
+import { taskOrderLabel } from "../steamQueuePlan";
 import type { BotModule } from "../api";
 import {
   AccentButton,
@@ -140,6 +141,7 @@ export default function HomePage({
   const [switchModule, setSwitchModule] = useState("");
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [rotationEnabled, setRotationEnabled] = useState(false);
+  const [taskPlan, setTaskPlan] = useState<string[] | null>(null);
   const [queueIssue, setQueueIssue] = useState<QueueGoalIssue | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [applying, setApplying] = useState(false);
@@ -176,13 +178,14 @@ export default function HomePage({
 
   // A8：新版本横幅只在检查到可用更新时出现；遵守 Update.CheckOnStartup。
   useEffect(() => {
-    if (homeUpdateChecked) {
-      if (cachedHomeUpdate?.available) setUpdate(cachedHomeUpdate);
-      return;
-    }
     let alive = true;
-    void getConfig()
+    if (cachedHomeUpdate?.available) setUpdate(cachedHomeUpdate);
+    void getSteamQueueConfig()
       .then((cfg) => {
+        if (!alive) return;
+        setRotationEnabled(!!cfg.SteamRotationEnabled);
+        setTaskPlan(cfg.TaskQueueEnabled ? cfg.SteamRotationTasks ?? [] : null);
+        if (homeUpdateChecked) return;
         if (cfg.Update?.CheckOnStartup === false) {
           homeUpdateChecked = true;
           return;
@@ -257,11 +260,6 @@ export default function HomePage({
     stats?.last_mode ??
     "";
 
-  useEffect(() => {
-    let alive = true;
-    void getConfig().then((cfg) => { if (alive) setRotationEnabled(cfg.SteamRotationEnabled ?? false); }).catch(() => undefined);
-    return () => { alive = false; };
-  }, []);
 
   const resume = bot?.resume_offer;
   const onContinue = async (restore = false) => {
@@ -275,7 +273,7 @@ export default function HomePage({
       markTransition("starting");
       const s = await botStart(target, restore);
       updateStatus(s);
-      setActionMsg(s.steam_rotation_active ? "已启动自动换号队列" : `已继续「${targetName}」`);
+      setActionMsg(s.steam_rotation_active ? (rotationEnabled ? "已启动自动换号" : "当前账号已开始执行任务队列") : `已继续「${targetName}」`);
     } catch (err) {
       clearTransition();
       const reason = friendlyInvokeError(err);
@@ -498,7 +496,7 @@ export default function HomePage({
             ) : (
               <>
                 <SectionTitle bar={false}>快速开始</SectionTitle>
-                {resume && !botVisible && !rotationEnabled && (
+                {resume && !botVisible && !rotationEnabled && !taskPlan && (
                   <div className="my-2 flex flex-wrap items-center gap-2">
                     <Muted>
                       上次异常中断 · {modules.find((m) => m.id === resume.scenario)?.display_name ?? resume.scenario}
@@ -512,8 +510,8 @@ export default function HomePage({
                   </div>
                 )}
                 <Muted>
-                  {stats?.last_mode
-                    ? `上次：${lastModeName}`
+                  {taskPlan ? `${rotationEnabled ? "每个账号" : "当前账号"} · ${taskOrderLabel(taskPlan) || "尚未选择任务"}`
+                    : stats?.last_mode ? `上次：${lastModeName}`
                     : "暂无记录，默认从我的联赛开始"}
                 </Muted>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -523,7 +521,8 @@ export default function HomePage({
                   >
                     {actionBusy
                       ? "执行中…"
-                      : rotationEnabled ? "▶ 开始挂机 · 自动换号"
+                      : rotationEnabled ? "▶ 开始自动换号"
+                      : taskPlan ? "▶ 开始任务队列"
                       : stats?.last_mode
                         ? `▶ 开始：${lastModeName}`
                         : "▶ 开始：我的联赛"}
@@ -540,7 +539,7 @@ export default function HomePage({
                       value: m.id, label: m.display_name,
                     }))]}
                   />
-                  <GhostButton onClick={() => onGoBot("prematch")}>赛前设置</GhostButton>
+                  <GhostButton onClick={() => onGoBot(taskPlan ? "task-queue" : "prematch")}>{taskPlan ? "任务顺序" : "赛前设置"}</GhostButton>
                 </div>
               </>
             )}
@@ -605,7 +604,9 @@ export default function HomePage({
               </div>
             </div>
             <div className="mt-2">
-              {stats ? (
+              {stats && stats.days.length === 0 ? (
+                <Muted>该时段暂无比赛记录，完成比赛后会在这里显示趋势。</Muted>
+              ) : stats ? (
                 <WeekChart
                   days={stats.days}
                   weekTotalMatches={stats.week_total_matches}

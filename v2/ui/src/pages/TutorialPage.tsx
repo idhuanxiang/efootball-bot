@@ -58,8 +58,8 @@ export default function TutorialPage({ onViewLegal, focusSwap }: { onViewLegal: 
         <SectionTitle>单刷、任务接力和自动换号</SectionTitle>
         <ul className="mt-3 list-disc space-y-2 pl-5 text-sm leading-6" style={{ color: "var(--text-secondary)" }}>
           <li><strong>只跑一个功能：</strong>关闭「启用自动切换任务」。在哪个功能页点「开始」，就只跑那个功能。</li>
-          <li><strong>依次跑多个功能：</strong>在「换号 → 任务顺序」勾选任务并拖动排序，再开启自动切换。点「开始」后，从上往下执行。</li>
-          <li><strong>多个账号轮流跑：</strong>在「换号 → 账号轮换」选择至少两个账号，再启用自动换号。每个账号跑当前功能或已选任务，最后一个账号跑完只停止挂机，不关闭软件。</li>
+          <li><strong>依次跑多个功能：</strong>在「挂机 → 任务顺序」勾选并排序，设好各项结束目标后开启。关闭自动换号时，只用当前账号依次执行，全部完成后停止。</li>
+          <li><strong>多个账号轮流跑：</strong>在「换号」选择至少两个账号，再启用自动换号。每个账号跑当前功能或已选任务，最后一个账号跑完只停止挂机，不关闭软件。</li>
         </ul>
       </Card>
 

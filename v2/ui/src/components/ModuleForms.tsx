@@ -222,10 +222,10 @@ export function MyLeagueRunSettings({
   const ml = draft.MyLeague ?? {};
   return (
     <div>
-      <SettingRow title="比赛难度" desc="请选择与游戏内一致的难度。">
+      <SettingRow title="普通比赛难度" desc="普通比赛开始前自动选择。">
         <StringSelect
           value={ml.Difficulty ?? "新手"}
-          ariaLabel="比赛难度"
+          ariaLabel="普通比赛难度"
           options={DIFFICULTIES.map((d) => ({ value: d, label: d }))}
           onChange={(v) =>
             patch((c) => {
@@ -234,7 +234,16 @@ export function MyLeagueRunSettings({
           }
         />
       </SettingRow>
-      {/* 原版顺序：停止条件紧跟难度，在“只打关键比赛”之前。 */}
+      <SettingRow title="关键比赛难度" desc="仅对关键比赛生效。指定难度不可选时选最接近的一档，距离相同优先较简单的。">
+        <StringSelect
+          value={ml.KeyMatchDifficulty ?? ""}
+          ariaLabel="关键比赛难度"
+          options={[{ value: "", label: "跟随游戏" }, ...DIFFICULTIES.map((d) => ({ value: d, label: d }))]}
+          onChange={(v) => patch((c) => {
+            c.MyLeague = { ...(c.MyLeague ?? {}), KeyMatchDifficulty: v };
+          })}
+        />
+      </SettingRow>
       <SettingRow title="场次上限" desc="完成指定场次后停止，填 0 不限场次。">
         <StopChips
           value={ml.StopAfterMatches ?? 0}

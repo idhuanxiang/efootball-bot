@@ -5,9 +5,21 @@ import { transformWithOxc } from "vite";
 
 const source = await readFile(new URL("../src/steamQueuePlan.ts", import.meta.url), "utf8");
 const { code: outputText } = await transformWithOxc(source, "fixture.ts");
-const { CORE_TASKS, coreKey, moveCard, taskSummary, effectiveAccountOrder, moveQueuedAccount, queueProgress } = await import(
+const { CORE_TASKS, taskOrderLabel, missingTaskGoals, coreKey, moveCard, taskSummary, effectiveAccountOrder, moveQueuedAccount, queueProgress } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
+
+test("only selected tasks need goals, weekly can finish naturally", () => {
+  assert.deepEqual(missingTaskGoals({}, ["intlweekly", "intl"]), ["intl"]);
+  assert.deepEqual(missingTaskGoals({ MyLeague: { StopAfterKeyMatches: 1 } }, ["intl", "intlladder"]), ["intlladder"]);
+  assert.deepEqual(missingTaskGoals({ AiLadder: { StopAtDivision: 3 } }, ["intlladder"]), []);
+});
+
+test("single-account summary preserves the actual order and training mode", () => {
+  assert.equal(taskOrderLabel(["intlweekly", "intl", "intlstudbuy"]), "每周活动 → 我的联赛 → 种马购买");
+  assert.equal(taskOrderLabel(["intlladder", "intlstudtrain"]), "AI排位 → 种马培训");
+  assert.equal(taskOrderLabel([]), "");
+});
 
 test("dragging reorders exactly four cards without mutating the prior order", () => {
   const order = CORE_TASKS.map(({ key }) => key);

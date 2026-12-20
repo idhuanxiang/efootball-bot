@@ -1,4 +1,6 @@
 import "./botWorkspace.css";
+import TaskQueuePanel from "./TaskQueuePanel";
+import { missingTaskGoals, taskOrderLabel } from "../steamQueuePlan";
 import { botRailStats } from "../botRailStats";
 import type { RailStat } from "../botRailStats";
 import { recoveryText, taskPresentation } from "../eta";
@@ -118,10 +120,11 @@ function formatElapsedMs(ms: number): string {
 const START_CONFIRMED_KEY = "efootball-bot.start-confirmed";
 const RAIL_WIDTH_KEY = "efootball-bot.rail-width";
 
-type LeftId = "prematch" | "intl" | "intlweekly" | "intlladder" | "stud";
+type LeftId = "prematch" | "task-queue" | "intl" | "intlweekly" | "intlladder" | "stud";
 
 const LEFT_ITEMS: { id: LeftId; name: string; icon: string }[] = [
   { id: "prematch", name: "赛前快捷设置", icon: "sliders" },
+  { id: "task-queue", name: "任务顺序", icon: "arrows-right-left" },
   { id: "intl", name: "我的联赛", icon: "trophy" },
   { id: "intlweekly", name: "每周活动", icon: "calendar" },
   { id: "intlladder", name: "AI排位", icon: "trend" },
@@ -635,12 +638,10 @@ async function saveModuleConfig(draft: AppConfig, baseline: string | null) {
 }
 
 export default function BotPage({
-  onTasks,
   initialModule,
   onSelectedChange,
   onSwapTutorial,
 }: {
-  onTasks: () => void;
   initialModule?: string | null;
   /** 外壳已渲染全局左导航轨道时置 true，页内不再重复一份模块列表。 */
   /** 上报当前选中的模块，供全局左栏高亮（页内切模块时也要同步）。 */
@@ -792,7 +793,7 @@ export default function BotPage({
   // 首页快捷卡 / 上次模块切换跳过来时选中对应模块；"prematch" 为赛前设置。
   useEffect(() => {
     if (!initialModule) return;
-    if (initialModule === "prematch" || initialModule === "task-queue") pickModule("prematch");
+    if (initialModule === "prematch" || initialModule === "task-queue" || initialModule === "stud") pickModule(initialModule);
     else if (initialModule === "intlstudbuy") {
       setStudTab("buy");
       pickModule("stud");
@@ -830,7 +831,7 @@ export default function BotPage({
     prevRunningRef.current = status.running;
     const pickedRecently = Date.now() - lastUserPickRef.current < 5000;
     if (
-      selected !== "prematch" && status.active_scenario &&
+      selected !== "prematch" && selected !== "task-queue" && status.active_scenario &&
       !pickedRecently &&
       (scenarioChanged || runningChanged)
     ) {
@@ -941,7 +942,7 @@ export default function BotPage({
 
   /** 左栏选中项对应的实际启动场景 id（种马按页签分购买/培训两个入口）。 */
   const effectiveModuleId =
-    selected === "prematch"
+    selected === "prematch" || selected === "task-queue"
       ? null
       : selected === "stud"
         ? studTab === "buy"
@@ -960,7 +961,22 @@ export default function BotPage({
   // 会被静默丢掉；保存失败则不启动（saveConfigNow 已显示错误并重读磁盘）。
   const resumeQueue = useRef(false);
   const [resumeCount, setResumeCount] = useState(0);
-  const queued = Boolean(config?.TaskQueueEnabled || config?.SteamRotationEnabled);
+  // Queue writes use their own save gate. Keep them out of the module draft.
+  const [plan, setPlan] = useState<{ enabled: boolean; tasks: string[] }>();
+  const onPlan = useCallback((enabled: boolean, tasks: string[]) => setPlan({ enabled, tasks }), []);
+  const autoTasks = plan?.enabled ?? config?.TaskQueueEnabled ?? false;
+  const plannedTasks = plan?.tasks ?? config?.SteamRotationTasks ?? [];
+  const orderLabel = taskOrderLabel(plannedTasks);
+  const missingGoals = autoTasks && config ? missingTaskGoals(config, plannedTasks) : [];
+  const queued = Boolean(autoTasks || config?.SteamRotationEnabled);
+  const openTask = (id: string) => {
+    if (id === "intlstudbuy" || id === "intlstudtrain") {
+      setStudTab(id === "intlstudbuy" ? "buy" : "train");
+      pickModule("stud");
+    } else if (id === "intl" || id === "intlweekly" || id === "intlladder") {
+      pickModule(id);
+    }
+  };
   useEffect(() => {
     let current = true;
     setResumeCount(0);
@@ -968,7 +984,7 @@ export default function BotPage({
       void queueResumeCount().then(n => { if (current) setResumeCount(n); }).catch(() => {});
     }
     return () => { current = false; };
-  }, [queued, status?.running, status?.steam_rotation_active, effectiveModuleId]);
+  }, [queued, autoTasks, orderLabel, status?.running, status?.steam_rotation_active, effectiveModuleId]);
   const doStart = async (skipProxyCheck = false) => {
     if (!selectedModule || busy !== null) return;
     setBusy("start");
@@ -1294,16 +1310,11 @@ export default function BotPage({
                   <PreMatch />
                 </div>
               </Card>
-              <Card>
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <SectionTitle>自动切换任务</SectionTitle>
-                    <Muted>{config?.TaskQueueEnabled ? "已启用，启动后按任务顺序执行。" : "默认只运行启动时选择的任务。"}</Muted>
-                  </div>
-                  <GhostButton onClick={onTasks}>管理任务顺序</GhostButton>
-                </div>
-              </Card>
             </div>
+          ) : selected === "task-queue" ? (
+            <TaskQueuePanel running={!!status?.running || !!status?.steam_rotation_active}
+              botBusy={busy !== null || status?.session_phase === "starting" || !!status?.stop_pending}
+              draft={config} onPlan={onPlan} onOpenTask={openTask} />
           ) : meta && selectedModule ? (
             <>
               <Card className="run-console">
@@ -1324,7 +1335,9 @@ export default function BotPage({
                 </div>
                 <RunStepIndicator
                   active={running && !paused && !pausePending && !status?.stop_pending && !recovery && !statusError}
-                  label={statusError ?? recovery ?? describeRunStep(status, modules.find((m) => m.id === status?.active_scenario)?.display_name, transition)}
+                  label={statusError ?? recovery ?? (!running && !status?.steam_rotation_active && missingGoals.length > 0 && !transition
+                    ? `还有 ${missingGoals.length} 项任务需要设置结束目标`
+                    : describeRunStep(status, modules.find((m) => m.id === status?.active_scenario)?.display_name, transition))}
                   meta={
                     running &&
                     !paused &&
@@ -1342,6 +1355,22 @@ export default function BotPage({
                       <span className="tabular-nums">{[task.counts, task.key].filter(Boolean).join(" · ")}</span>
                     </div>
                     {task.percent != null && <progress aria-label="已完成场次" max={100} value={task.percent} />}
+                  </div>
+                )}
+                {!running && !status?.steam_rotation_active && (
+                  <div className="my-3 flex flex-wrap items-center justify-between gap-2 text-sm">
+                    <Muted>{autoTasks
+                      ? `${config?.SteamRotationEnabled ? "每个账号" : "当前账号"} · ${orderLabel || "请先选择任务"}`
+                      : config?.SteamRotationEnabled ? "每个账号只运行当前任务" : "当前账号 · 只运行当前任务"}</Muted>
+                    <GhostButton small onClick={() => pickModule("task-queue")}>任务顺序</GhostButton>
+                    {missingGoals.length > 0 && (
+                      <div className="flex w-full flex-wrap items-center gap-2" role="status">
+                        <span style={{ color: "var(--warn)" }}>前往设置</span>
+                        {missingGoals.map(id => (
+                          <GhostButton key={id} small onClick={() => openTask(id)}>{taskOrderLabel([id])} →</GhostButton>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
                 {!running && queued && resumeCount > 0 && (

@@ -411,7 +411,13 @@ export default function ToolsPage({
 
           {item === "diagnostics" ? (
             diagnosticsTab === "logs" ? (
-              <LogViewerPage />
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Muted>遇到卡住或误操作？可附上最近的游戏画面。</Muted>
+                  <GhostButton small onClick={() => onItemChange("feedback")}>前往问题反馈</GhostButton>
+                </div>
+                <LogViewerPage />
+              </>
             ) : (
               <>
                 <StepCard />

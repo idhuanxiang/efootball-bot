@@ -332,10 +332,16 @@ pub fn difficulty_leg_plan(round: i32) -> Option<(bool, usize, usize)> {
     Some((true, 10, if round % 2 == 0 { 2 } else { 1 }))
 }
 
-/// 关键比赛时尊重游戏难度（不改选）。对应 C# `MyLeagueBrain.RespectGameDifficulty`。
+/// 识别关键比赛限制提示。低对比度说明中的「比赛」可能漏读。
 #[must_use]
 pub fn respect_game_difficulty(next_match_is_key: bool, obs: &Observation) -> bool {
     next_match_is_key || obs.contains_joined("关键比赛")
+        || (obs.contains_joined("选择赛事等级") && obs.words.iter().any(|w| {
+            let y = w.y + w.h * 0.5;
+            (0.14..0.29).contains(&y) && w.x < 0.4
+                && ((w.text.contains("即将") && w.text.contains("关键"))
+                    || w.text.contains("选项已受到限制"))
+        }))
 }
 
 /// 购买流程阶段（C# `MyLeagueScenario.PurchasePhase`）。
@@ -619,6 +625,7 @@ pub struct MyLeagueScenario {
     difficulty_launch_deadline: Option<Instant>,
     difficulty_last_probe: Option<crate::probes::LeagueDifficultyProbe>,
     difficulty_same_reads: u8,
+    key_rows_pending: bool,
     swap_queued: bool,
     /// 赛后活动任务页状态机（G06：三场景 step 开头优先拦截）。
     pm: PostMatchActivityController,
@@ -719,6 +726,7 @@ impl MyLeagueScenario {
             difficulty_launch_deadline: None,
             difficulty_last_probe: None,
             difficulty_same_reads: 0,
+            key_rows_pending: false,
             swap_queued: false,
             pm: PostMatchActivityController::new(),
             guide: ReturnToHomeGuide::new(),
@@ -1299,17 +1307,89 @@ impl MyLeagueScenario {
     fn clear_safe_difficulty(&mut self) {
         self.difficulty_safe_attempts = 0;
         self.difficulty_last_probe = None;
+        self.key_rows_pending = false;
         self.difficulty_same_reads = 0;
     }
 
-    /// Ordinary matches use current-pixel evidence. Key matches follow the
-    /// existing confirmation path without changing the game's difficulty.
+    /// Resolve a restricted list by name. A tie goes to the easier level.
+    fn key_target(rows: u8, wanted: u8) -> Option<u8> {
+        (0u8..7).filter(|i| rows & (1 << i) != 0)
+            .min_by_key(|i| i.abs_diff(wanted))
+    }
+
+    fn handle_key_difficulty(&mut self, obs: &Observation, cfg: &AppConfig, wanted: u8) -> BotAction {
+        use crate::probes::LeagueDifficultyFocus::{Cancel, Confirm, Row};
+        let menu = obs.probes.league_difficulty;
+        let previous = self.difficulty_last_probe;
+        self.difficulty_last_probe = Some(menu);
+        self.difficulty_safe_attempts = self.difficulty_safe_attempts.saturating_add(1);
+        if self.difficulty_safe_attempts > 24 {
+            self.stop_requested = true;
+            let visible = DIFFICULTIES.iter().enumerate()
+                .filter_map(|(i, &name)| menu.shows_row(i as u8).then_some(name))
+                .collect::<Vec<_>>().join("、");
+            self.logs.push(format!("[我的联赛] 关键比赛目标={} 可见=[{visible}] 勾选={:?} 焦点={:?}",
+                DIFFICULTIES[wanted as usize], menu.checked.and_then(|i| DIFFICULTIES.get(i as usize)), menu.focus));
+            self.stop_reason = Some("关键比赛难度页未能核验焦点，已停止重复操作".into());
+            return BotAction::Nothing;
+        }
+        let wait = BotAction::Wait(450);
+
+        let Some(target) = Self::key_target(menu.rows, wanted) else { return wait };
+        // A missing name must survive a second read of the same list.
+        if !menu.shows_row(wanted) && !previous.is_some_and(|p| p.rows == menu.rows) {
+            self.key_rows_pending = true;
+            return wait;
+        }
+        if !std::mem::take(&mut self.key_rows_pending) && previous == Some(menu) {
+            self.difficulty_same_reads = self.difficulty_same_reads.saturating_add(1);
+        } else {
+            self.difficulty_same_reads = 0;
+        }
+        // A delayed frame must not enqueue another direction or confirmation.
+        if self.difficulty_same_reads % 3 != 0 {
+            return wait;
+        }
+        let apply = menu.checked == Some(target);
+        // Never confirm a row just because the tick or cursor was not read.
+        let fallback = self.difficulty_same_reads >= 3 && menu.checked.is_none();
+        match menu.focus {
+            Some(Confirm) if apply || fallback => {
+                self.logs.push(if fallback {
+                    "[我的联赛] 关键比赛勾选不清，保留游戏选择".into()
+                } else {
+                    format!("[我的联赛] 关键比赛目标「{}」，已核验「{}」", DIFFICULTIES[wanted as usize], DIFFICULTIES[target as usize])
+                });
+                self.difficulty_launch_deadline = Some(Instant::now() + cfg.timing.verify_timeout());
+                BotAction::Confirm.with_wait(1200)
+            }
+            Some(Cancel) if apply || fallback => BotAction::DpadRight.with_wait(350),
+            Some(Confirm | Cancel) if menu.checked.is_some() => BotAction::DpadUp.with_wait(380),
+            Some(Row(row)) if menu.shows_row(row) => {
+                if apply || fallback {
+                    // The footer follows the last visible row, even without Legend.
+                    return BotAction::DpadDown.with_wait(480);
+                }
+                if row == target {
+                    return BotAction::Confirm.with_wait(480);
+                }
+                // Re-read the actual cursor after every step. A rank can be absent.
+                if row < target { BotAction::DpadDown.with_wait(480) }
+                else { BotAction::DpadUp.with_wait(480) }
+            }
+            _ => wait,
+        }
+    }
+
     fn handle_difficulty(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         use crate::probes::LeagueDifficultyFocus::{Cancel, Confirm, Row};
-        if !respect_game_difficulty(self.next_match_is_key, obs) {
-            if obs.evidence_stale || obs.mostly_black {
-                return BotAction::Wait(450);
+        if obs.evidence_stale || obs.mostly_black { return BotAction::Wait(450); }
+        if respect_game_difficulty(self.next_match_is_key, obs) {
+            self.next_match_is_key = true;
+            if let Some(rank) = DIFFICULTIES.iter().position(|&d| d == cfg.my_league.key_match_difficulty) {
+                return self.handle_key_difficulty(obs, cfg, rank as u8);
             }
+        } else {
             let wanted = cfg.my_league.difficulty.as_str();
             let Some(target) = DIFFICULTIES.iter().position(|&d| d == wanted).map(|i| i as u8) else {
                 self.stop_requested = true;
@@ -1807,7 +1887,20 @@ impl Scenario for MyLeagueScenario {
         match classify_menu(obs) {
             MenuScreen::LeaguePage if self.seq.is_empty() && self.phase == PurchasePhase::Idle
                 && !self.swap_active && !self.pm.is_active() => UiOcrRequest::league_go(obs),
-            MenuScreen::DifficultyPage => UiOcrRequest::difficulty(obs, &cfg.my_league.difficulty, true),
+            MenuScreen::DifficultyPage => {
+                let wanted = if respect_game_difficulty(self.next_match_is_key, obs) {
+                    // A stable restricted list does not need another crop for every move.
+                    let menu = obs.probes.league_difficulty;
+                    if !self.key_rows_pending && menu.rows.count_ones() >= 2
+                        && menu.focus.is_some() && menu.checked.is_some()
+                        && self.difficulty_last_probe.is_some_and(|p| p.rows == menu.rows)
+                    {
+                        return None;
+                    }
+                    &cfg.my_league.key_match_difficulty
+                } else { &cfg.my_league.difficulty };
+                UiOcrRequest::difficulty(obs, wanted, true)
+            }
             MenuScreen::MatchHub => UiOcrRequest::hub(obs, "我的联赛"),
             _ => None,
         }
@@ -2712,6 +2805,45 @@ mod league_difficulty_route_tests {
         }
         assert_eq!(scenario.handle_difficulty(&missing, &config), BotAction::Wait(1200));
         assert!(scenario.stop_reason().unwrap().contains("未继续开赛"));
+    }
+
+    #[test]
+    fn release_replay_key_difficulty_uses_visible_names_and_checks_footer() {
+        for rows in 1u8..128 {
+            for wanted in 0u8..7 {
+                let target = MyLeagueScenario::key_target(rows, wanted).unwrap();
+                assert_ne!(rows & (1 << target), 0);
+                for visible in (0u8..7).filter(|r| rows & (1 << r) != 0) {
+                    assert!((target.abs_diff(wanted), target) <= (visible.abs_diff(wanted), visible));
+                }
+            }
+        }
+        let mut cfg = AppConfig::default();
+        cfg.my_league.key_match_difficulty = "超级球星".into();
+        for rows in [0b1111100, 0b1110000, 0b1100100, 0b1111111] {
+            let mut s = MyLeagueScenario::new();
+            s.next_match_is_key = true;
+            let mut run = |focus, checked| s.handle_difficulty(&menu(Some(focus), Some(checked), rows), &cfg);
+            assert_eq!(run(Focus::Confirm, 6).inner(), &BotAction::DpadUp);
+            assert_eq!(run(Focus::Row(6), 6).inner(), &BotAction::DpadUp);
+            assert!(run(Focus::Row(5), 6).is_confirm());
+            assert!(!run(Focus::Row(5), 6).is_confirm());
+            assert_eq!(run(Focus::Row(5), 5).inner(), &BotAction::DpadDown);
+            assert!(run(Focus::Confirm, 5).is_confirm());
+        }
+        let mut s = MyLeagueScenario::new();
+        s.next_match_is_key = true;
+        let sparse = menu(Some(Focus::Row(4)), Some(6), 0b1010100);
+        assert!(!s.handle_difficulty(&sparse, &cfg).is_confirm());
+        assert!(s.handle_difficulty(&sparse, &cfg).is_confirm());
+        assert!(!s.handle_difficulty(&sparse, &cfg).is_confirm());
+        s.clear_safe_difficulty();
+        let mut obs = menu(Some(Focus::Confirm), Some(4), 0b1010100);
+        obs.evidence_stale = true;
+        assert!(!s.handle_difficulty(&obs, &cfg).is_confirm());
+        obs.evidence_stale = false;
+        assert!(!s.handle_difficulty(&obs, &cfg).is_confirm());
+        assert!(s.handle_difficulty(&obs, &cfg).is_confirm());
     }
 
     #[test]

@@ -775,6 +775,8 @@ pub struct MyLeagueConfig {
     pub condition_level: String,
     /// 比赛难度：新手 / 业余 / 标准 / 职业 / 顶尖球员 / 超级球星 / 传奇。
     pub difficulty: String,
+    /// 空字符串沿用游戏选择，其他值为七档难度名称。
+    pub key_match_difficulty: String,
     /// 满级自动换人。
     pub auto_swap_max_level: bool,
     /// 自动换人间隔场次（每 N 场比赛结束后触发一次巡检，1~50）。
@@ -801,6 +803,7 @@ impl Default for MyLeagueConfig {
             buy_condition_boost: false,
             condition_level: "普通+".to_string(),
             difficulty: "新手".to_string(),
+            key_match_difficulty: String::new(),
             auto_swap_max_level: false,
             auto_swap_every_matches: 5,
             stop_after_matches: 0,
@@ -2070,6 +2073,18 @@ mod tests {
   "Monitor": { "Enabled": false, "Port": 18321, "Token": "" },
   "Audio": { "MuteGame": true }
 }"#;
+
+    #[test]
+    fn key_difficulty_is_independent_and_optional() {
+        let mut cfg = AppConfig::from_json(r#"{"MyLeague":{"Difficulty":"传奇"}}"#).unwrap();
+        assert!(cfg.my_league.key_match_difficulty.is_empty());
+        cfg.my_league.key_match_difficulty = "超级球星".into();
+        let json = cfg.to_json_pretty().unwrap();
+        assert!(json.contains("KeyMatchDifficulty"));
+        let restored = AppConfig::from_json(&json).unwrap();
+        assert_eq!(restored.my_league.difficulty, "传奇");
+        assert_eq!(restored.my_league.key_match_difficulty, "超级球星");
+    }
 
     #[test]
     fn default_round_trip() {

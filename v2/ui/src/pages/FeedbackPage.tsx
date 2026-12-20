@@ -60,15 +60,18 @@ export default function FeedbackPage({
       <Card>
         <SectionTitle>生成反馈包</SectionTitle>
         <Muted>
-          遇到问题时可直接生成，无需停止挂机。反馈包包含日志、脱敏配置、系统信息和操作记录，仅保存在本机。
+          挂机时也能生成。日志、脱敏配置、系统信息和操作记录只保存在本机，不会自动上传。
         </Muted>
-        <label
+        <label htmlFor="feedback-note"
           className="mt-3 block text-sm"
           style={{ color: "var(--text-secondary)" }}
         >
-          补充说明（选填，写入包内，请勿填写账号或密码） {note.length}/500
+          <span className="flex flex-wrap justify-between gap-2">
+            <span>补充说明（选填，请勿填写账号或密码）</span>
+            <span className="tabular-nums">{note.length}/500</span>
+          </span>
         </label>
-        <textarea
+        <textarea id="feedback-note"
           disabled={busy}
           value={note}
           onChange={(e) => setNote(e.target.value)}
