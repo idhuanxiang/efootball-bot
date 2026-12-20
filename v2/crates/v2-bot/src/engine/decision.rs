@@ -196,7 +196,7 @@ impl BotEngine {
         self.tick_frame(&FramePage::for_scenario(obs, self.active_scenario_id()), fresh_ocr, reread)
     }
 
-    fn diagnostic_reason(&mut self, code: &'static str, detail: &'static str) {
+    pub(super) fn diagnostic_reason(&mut self, code: &'static str, detail: &'static str) {
         self.last_decision_reason = Some(crate::scenario::DecisionReason::new(code, None, detail));
     }
 
@@ -520,16 +520,8 @@ impl BotEngine {
             return action;
         }
 
-        let active = self.active_scenario_id();
-        if matches!(active, Some("intl" | "intlladder")) {
-            if let Some(action) = self.popup.arbitrate_foreground_notice(
-                obs, fresh_ocr, active == Some("intl"),
-                active == Some("intlladder") && page == PageKind::HasConfirm,
-            ) {
-                self.foreground_notice_confirm_this_tick = action.is_confirm();
-                self.diagnostic_reason("foreground_notice_review", "由前景提示弹窗复核分支决定本轮动作。");
-                return action;
-            }
+        if let Some(action) = self.review_foreground_notice(obs, page, fresh_ocr) {
+            return action;
         }
 
         // Known reward tracks have their own retry budget. Use the footer
@@ -544,8 +536,20 @@ impl BotEngine {
             }
         }
 
-        if let Some(action) = self.review_dialog(frame_page, page, fresh_ocr, now) {
-            self.diagnostic_reason("dialog_review", "由弹窗复核分支决定本轮动作。");
+        // Stud tasks retain their original control handling and navigation.
+        // They do not participate in shared receipt recovery or weekly routing.
+        let dialog = match self.active_scenario_id() {
+            Some("intlstudbuy" | "intlstudtrain") =>
+                self.review_dialog_controls(frame_page, page, fresh_ocr, now),
+            _ => self.review_dialog(frame_page, page, fresh_ocr, now),
+        };
+        if let Some(action) = dialog {
+            let detail = if self.stopped {
+                "弹窗未推进，已停止输入并请求保存诊断。"
+            } else {
+                self.dialog_review.decision_detail(&action, obs, fresh_ocr)
+            };
+            self.diagnostic_reason("dialog_review", detail);
             return action;
         }
 
@@ -809,7 +813,8 @@ impl BotEngine {
             // Do not let a previous scenario's focus verification send input during handoff.
             return self.tick_frame(frame_page, fresh_ocr, reread);
         }
-        let focus_outcome = if self.page_transition.difficulty_review.is_some() {
+        let reviewing_difficulty = self.page_transition.difficulty_review.is_some();
+        let focus_outcome = if reviewing_difficulty {
             input_review::DifficultyReview::check(&mut self.page_transition.difficulty_review,
                 frame_page.get(&self.match_brain), obs, fresh_ocr, Instant::now())
         } else if self.page_transition.focus_review.is_some() {
@@ -844,6 +849,7 @@ impl BotEngine {
                     return BotAction::Wait(100);
                 }
                 self.diag_logs.push(match other {
+                    _ if reviewing_difficulty => "[输入复核] 难度列表未到达预期行，按当前画面重新判断",
                     input_review::Outcome::Unchanged => "[输入复核] 比赛页连续两帧焦点未移动，按当前画面重新判断",
                     _ => "[输入复核] 比赛页焦点与预期不符，按当前画面重新判断",
                 }.into());

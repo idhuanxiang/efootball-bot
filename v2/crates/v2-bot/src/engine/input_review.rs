@@ -32,6 +32,13 @@ pub(super) fn unique_title(obs: &Observation, slot: usize) -> Option<String> {
     titles.all(|other| other == first).then_some(first)
 }
 
+// Hand control back to page classification. This never approves a button.
+fn fresh_dialog(page: PageKind, obs: &Observation, fresh: bool) -> bool {
+    fresh && page == PageKind::HasConfirm && obs.probes.has_pixels
+        && !obs.evidence_stale && !obs.mostly_black && !obs.probes.pitch_like
+        && !obs.popup_buttons.is_empty()
+}
+
 impl FocusReview {
     pub(super) fn begin(
         page: PageKind,
@@ -106,6 +113,7 @@ impl FocusReview {
         let Some(mut review) = pending.take() else {
             return Outcome::Proceed;
         };
+        if fresh_dialog(page, obs, fresh) { return Outcome::Proceed; }
         if review.weekly_entry && page == PageKind::MatchHub
             && now.saturating_duration_since(review.released) < Duration::from_secs(4)
             && (!fresh || !usable(obs) || obs.hub_focus_needs_retry || obs.focused_hub_slot.is_none())
@@ -195,6 +203,10 @@ impl DifficultyReview {
         fresh: bool, now: Instant) -> Outcome {
         use crate::probes::LeagueDifficultyFocus::Row;
         let Some(review) = pending.as_ref() else { return Outcome::Proceed };
+        if fresh_dialog(page, obs, fresh) {
+            *pending = None;
+            return Outcome::Proceed;
+        }
         let menu = obs.probes.league_difficulty;
         let ready = fresh && page == PageKind::DifficultyPage && usable(obs)
             && menu.shows_row(review.row) && menu.focus == Some(Row(review.row));
@@ -273,6 +285,30 @@ mod tests {
     use super::*;
     use BotAction::*;
     use PageKind::MatchHub;
+
+    #[test]
+    fn release_replay_fresh_modal_interrupts_focus_wait_without_authorizing_input() {
+        let now = Instant::now();
+        let mut hub = Observation::default();
+        hub.probes.has_pixels = true;
+        hub.focused_hub_slot = Some(1);
+        let mut popup = hub.clone();
+        popup.popup_buttons.push(crate::popup_brain::PopupButton {
+            label: "ok".into(), is_confirm: true, center_x: 0.50, center_y: 0.72,
+            w: 0.06, h: 0.04, luma: 245, accent: 0.8,
+        });
+        for weekly in [false, true] {
+            let mut p = FocusReview::begin(MatchHub, &hub, &DpadLeft, now)
+                .map(|r| r.for_weekly_entry(weekly));
+            p.as_mut().unwrap().defer("活动".into(), now + Duration::from_millis(900));
+            assert_eq!(FocusReview::check(&mut p, PageKind::HasConfirm, &popup, false, now), Outcome::Wait);
+            assert_eq!(FocusReview::check(&mut p, PageKind::HasConfirm, &popup, true, now), Outcome::Proceed);
+            assert!(p.is_none());
+        }
+        let mut pending = Some(DifficultyReview { row: 3, until: now + Duration::from_millis(420) });
+        assert_eq!(DifficultyReview::check(&mut pending, PageKind::HasConfirm, &popup, true, now), Outcome::Proceed);
+        assert!(pending.is_none());
+    }
 
     #[test]
     fn deferred_move_requires_fresh_evidence_and_polls_early() {

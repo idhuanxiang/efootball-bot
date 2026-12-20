@@ -484,6 +484,29 @@ fn weekly_intro_and_next_screen_replay_without_back_or_second_confirm() {
             VisionOptions { tier, line_reread: false, ..VisionOptions::default() },
         ).unwrap();
         assert_eq!(vision.ocr_tier(), tier);
+        let mut lists = vec![observe(&mut vision, &cfg, &root, "weekly_events_list_vsplayers.png")];
+        if let Some(path) = std::env::var_os("WEEKLY_PLAYERS_WINDOW") {
+            lists.push(client_observation(Path::new(&path), &cfg, &mut vision));
+        }
+        for list in lists {
+            let mut engine = BotEngine::new(cfg.clone());
+            engine.register(Box::new(WeeklyScenario::new()));
+            let action = engine.tick(&list);
+            eprintln!("{tier:?} {:?} {:?} {action:?}", classify_weekly(&list), list.probes.weekly_list_focus);
+            assert_eq!(classify_weekly(&list), WkScreen::EventsList);
+            assert_eq!(action.inner(), &BotAction::DpadUp);
+        }
+        if let Some(path) = std::env::var_os("WEEKLY_LEVEL_WINDOW") {
+            let mut settings = cfg.clone();
+            settings.weekly.event_level = "超级球星".into();
+            let o = client_observation(Path::new(&path), &settings, &mut vision);
+            assert_eq!(classify_weekly(&o), WkScreen::EventSettings);
+            assert_eq!(o.probes.weekly_dropdown_focus, Some(6));
+            let mut engine = BotEngine::new(settings);
+            engine.register(Box::new(WeeklyScenario::new()));
+            assert!(matches!(engine.tick(&o), BotAction::Wait(_)));
+            assert_eq!(engine.tick(&o).inner(), &BotAction::DpadUp);
+        }
         let intro = observe(&mut vision, &cfg, &root, "challenge_intro.png");
         let next = observe(&mut vision, &cfg, &root, "challenge_list.png");
         assert_eq!(classify_weekly(&intro), WkScreen::EventIntro, "{tier:?}");
@@ -732,6 +755,16 @@ fn local_weekly_settings() {
         assert!(matches!(s.step(closed, &config), BotAction::Wait(_)));
         assert!(s.step(closed, &config).is_back());
     }
+}
+
+fn client_observation(path: &Path, cfg: &AppConfig, vision: &mut Vision) -> Observation {
+    let (pixels, w, h) = load_image_bgra(path).unwrap();
+    let stride = w * 4;
+    let (bgra, h) = match (w, h) {
+        (1280, 759) => (pixels[38 * stride as usize..758 * stride as usize].to_vec(), 720),
+        _ => (pixels, h),
+    };
+    BotEngine::new(cfg.clone()).observe(&Frame { bgra, w, h, stride, dbg: String::new() }, vision).unwrap()
 }
 
 fn window_observation(path: &Path, config: &AppConfig, vision: &mut Vision) -> Observation {

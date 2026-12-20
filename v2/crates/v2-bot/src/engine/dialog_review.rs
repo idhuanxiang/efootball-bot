@@ -64,6 +64,7 @@ struct Notice {
     center: (f32, f32),
     paired: bool,
     cancel: Option<PopupButton>,
+    cancel_review_at: Option<Instant>,
     since: Instant,
     blackout: Option<Instant>,
     loading: Duration,
@@ -82,6 +83,29 @@ struct Notice {
 }
 
 impl DialogReview {
+    // The feedback package records this alongside actual pad submission and
+    // the next observed frame. Do not copy arbitrary recognized text into it.
+    pub(super) fn decision_detail(&self, action: &BotAction, obs: &Observation, fresh: bool) -> &'static str {
+        if action.is_confirm() { return "已核验确认项，等待按键后的新画面。"; }
+        if matches!(action.inner(), BotAction::DpadLeft | BotAction::DpadRight
+            | BotAction::DpadUp | BotAction::DpadDown) {
+            return "焦点在其他选项，先移动，下一帧再核验确认项。";
+        }
+        if !fresh || obs.evidence_stale || obs.mostly_black { return "等待弹窗的新画面，未沿用旧焦点。"; }
+        if obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button {
+            return "仍有未识别选项，暂不确认，等待重新识别。";
+        }
+        if let Some(n) = &self.current {
+            if n.conflict.is_some() { return "弹窗内容已变化，等待第二次识别确认。"; }
+            if n.paired && obs.popup_buttons.len() < 2 { return "双按钮弹窗缺少选项，等待复核。"; }
+            if n.weak_read { return "按钮识别置信度偏低，等待下一帧复核。"; }
+            if n.confirms >= 3 { return "已达到同一弹窗的确认次数上限，等待画面变化。"; }
+            if n.last_confirm.is_some() { return "已尝试确认，等待弹窗消失或出现新提示。"; }
+            if n.last_move.is_some() { return "已尝试移动焦点，尚未确认目标高亮。"; }
+        }
+        "等待确认按钮或焦点清晰可见。"
+    }
+
     pub(super) fn clear_unknown(&mut self) { self.unknown = None; }
 
     pub(super) fn has_next_footer(obs: &Observation) -> bool {
@@ -256,6 +280,7 @@ impl BotEngine {
     // One crop per dialog. Old coordinates can locate a missing sibling but
     // only the current text and current pixel probes can authorize a move.
     pub(super) fn review_cancel(&mut self, obs: &mut Observation, frame: &v2_vision::Frame, vision: &mut v2_vision::Vision) {
+        let allow_retry = matches!(self.active_scenario_id(), Some("intl" | "intlweekly" | "intlladder"));
         let Some(prior) = self.dialog_review.current.as_mut() else { return };
         let [target] = obs.popup_buttons.as_slice() else { return };
         if prior.cancel.is_none() || !ordinary(target) || obs.evidence_stale || obs.mostly_black
@@ -263,7 +288,10 @@ impl BotEngine {
             || (prior.center.1 - target.center_y).abs() > 0.025 || protected(obs)
             || prior.title != title(obs, target) || vision.ocr_tier() != v2_core::config::OcrModelTier::Tiny
         { return; }
-        let Some(c) = prior.cancel.take() else { return };
+        if prior.cancel_review_at.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        let Some(c) = prior.cancel.clone() else { return };
         // Follow a small translation of the visible sibling during a transition.
         let x = c.center_x + (target.center_x - prior.center.0) - c.w * 0.5;
         let y = c.center_y + (target.center_y - prior.center.1) - c.h * 0.5;
@@ -278,6 +306,13 @@ impl BotEngine {
         };
         let Some(crop) = roi.crop_line(frame) else { return };
         let start = Instant::now();
+        // A clipped crop is not an OCR attempt. One retry may use a later
+        // frame, never the previous label as proof of the current focus.
+        if !allow_retry || prior.cancel_review_at.is_some() {
+            prior.cancel = None;
+        } else {
+            prior.cancel_review_at = Some(start);
+        }
         let result = vision.review_tiny_line(&crop);
         self.add_roi_ocr_cost(start.elapsed());
         if let Some(mut word) = result.filter(|w| w.score >= 0.9 && w.text.trim() == "取消") {
@@ -290,6 +325,7 @@ impl BotEngine {
                 && reviewed.popup_buttons.iter().any(|b| b.label == target.label)
             {
                 *obs = reviewed;
+                if let Some(n) = &mut self.dialog_review.current { n.cancel = None; }
                 self.diag_logs.push("[弹窗复核] Small 已在当前画面补读取消键".into());
             }
         }
@@ -300,7 +336,7 @@ impl BotEngine {
         self.stopped && !self.match_active() && self.dialog_review.recoverable_stop
     }
 
-    fn stop_dialog(&mut self, reason: &str) -> BotAction {
+    pub(super) fn stop_dialog(&mut self, reason: &str) -> BotAction {
         if let Some(n) = &self.dialog_review.current {
             self.diag_logs.push(format!(
                 "[弹窗诊断] 目标={} 双按钮={} 移焦={} 确认={} 累计确认={} 黑屏={}ms 已请求重建={} 最后状态={}",
@@ -398,24 +434,70 @@ impl BotEngine {
         Some(BotAction::Confirm.with_wait(VERIFIED_POPUP_RECHECK_MS))
     }
 
+    pub(super) fn review_foreground_notice(
+        &mut self, obs: &Observation, page: PageKind, fresh: bool,
+    ) -> Option<BotAction> {
+        let active = self.active_scenario_id()?;
+        if !matches!(active, "intl" | "intlladder") || self.collection_guard { return None; }
+        let action = self.popup.arbitrate_foreground_notice(
+            obs, fresh, active == "intl", active == "intlladder" && page == PageKind::HasConfirm,
+        )?;
+        let (title, attempts, limit, expired) = self.popup.notice_status()?;
+        if fresh && !obs.evidence_stale && !obs.mostly_black {
+            self.dialog_review.current = None;
+            self.popup.clear_regular_dialog();
+            if expired {
+                self.diagnostic_reason("foreground_notice_timeout", "前景通知持续未消失，停止输入并保存诊断。");
+                return Some(self.stop_dialog(&format!("{title}：12 秒内未能关闭，已尝试确认 {attempts} 次")));
+            }
+            if self.popup.take_notice_refresh() {
+                self.wait_watch.force_read = true;
+                self.diag_logs.push(format!("[弹窗复核] {title} 仍在，强制重新识别"));
+            }
+        }
+        if action.is_confirm() {
+            self.diag_logs.push(format!("[弹窗复核] {title}：高亮 OK，尝试确认 {attempts}/{limit}"));
+        }
+        self.foreground_notice_confirm_this_tick = action.is_confirm();
+        let detail = if action.is_confirm() {
+            "已识别唯一高亮 OK，等待通知关闭。"
+        } else if attempts >= limit {
+            "通知确认次数已达上限，等待通知消失。"
+        } else if !fresh || obs.evidence_stale || obs.mostly_black {
+            "等待通知的新画面，未沿用旧按钮。"
+        } else {
+            "等待重新核验通知标题和唯一高亮 OK。"
+        };
+        self.last_decision_reason = Some(crate::scenario::DecisionReason::new(
+            "foreground_notice_review", Some(title), detail,
+        ));
+        Some(action)
+    }
+
     pub(super) fn review_dialog(
         &mut self, frame: &FramePage<'_>, page: PageKind, fresh: bool, now: Instant,
     ) -> Option<BotAction> {
-        let obs = frame.obs;
+        use crate::scenarios::weekly::WkScreen;
         let active = self.active_scenario_id()?;
-        if self.collection_guard || !matches!(active, "intl" | "intlweekly" | "intlladder" | "intlstudbuy" | "intlstudtrain") {
-            return None;
-        }
-        let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
-        // A focused event card's Continue is navigation, not a foreground notice.
-        // Use the same list/overlay distinction as Weekly, before the late-result
-        // exception below can treat a residual card footer as a confirmation.
-        if matches!(active, "intl" | "intlladder")
-            && frame.scenario.weekly_page() == crate::scenarios::weekly::WkScreen::EventsList
+        if !matches!(active, "intl" | "intlweekly" | "intlladder") { return None; }
+        // Card captions and the intro's Enter / Details belong to navigation,
+        // even when OCR only found one highlighted caption.
+        if matches!(frame.scenario.weekly_page(), WkScreen::EventsList | WkScreen::EventIntro)
+            || (active == "intlweekly" && crate::scenarios::weekly::is_intro_detail_panel(frame.obs))
         {
             self.dialog_review.current = None;
             return None;
         }
+        self.review_dialog_controls(frame, page, fresh, now)
+    }
+
+    pub(super) fn review_dialog_controls(
+        &mut self, frame: &FramePage<'_>, page: PageKind, fresh: bool, now: Instant,
+    ) -> Option<BotAction> {
+        if self.collection_guard { return None; }
+        let obs = frame.obs;
+        let active = self.active_scenario_id()?;
+        let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
         // A dimmed menu can outrank HasConfirm. Only a centered, titled
         // foreground control may preempt it. Scenario-owned dialogs still win.
         let centered = obs.popup_buttons.iter().any(|button| ordinary(button)
@@ -458,6 +540,7 @@ impl BotEngine {
         let suppressed = !league_receipt && self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame.scenario));
         // A late result dialog can still expose weekly/ladder words underneath.
         // Reuse the task's yield check so purchases and swaps keep ownership.
+        let shared = matches!(active, "intl" | "intlweekly" | "intlladder");
         let late_result = centered && matches!(active, "intl" | "intlladder")
             && !obs.contains_joined("收件箱"); // Inbox receipts have their own subtype and validation.
         if !obs.probes.has_pixels || protected(obs)
@@ -543,9 +626,12 @@ impl BotEngine {
                 return self.dialog_review.current.is_some().then_some(wait);
             }
         };
+        let incomplete = obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
+            || (other.is_none() && obs.contains_joined("取消"));
+        // A first incomplete reading previously returned before starting the
+        // recovery clock. Never treat a cached frame as a new dialog.
         if !fresh || obs.evidence_stale || obs.mostly_black
-            || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
-            || (other.is_none() && obs.contains_joined("取消"))
+            || (incomplete && (self.dialog_review.current.is_some() || !shared))
         {
             self.wait_watch.force_read = true;
             return Some(wait);
@@ -607,11 +693,16 @@ impl BotEngine {
         }
         let prior = self.dialog_review.current.get_or_insert_with(|| Notice {
             body, label: target.label.clone(), title: heading, center: (target.center_x, target.center_y),
-            paired: buttons.len() > 1, cancel: other.cloned(), since: now, last_move: None, last_confirm: None,
+            paired: buttons.len() > 1, cancel: other.cloned(), cancel_review_at: None, since: now, last_move: None, last_confirm: None,
             blackout: None, loading: Duration::ZERO, missing: false, weak_read: false,
             last_pixels: self.last_ocr_frame, still_since: now, reopened: false,
             moves: 0, confirms: 0, chain_confirms, conflict: None, refreshed: false,
         });
+        if incomplete {
+            self.wait_watch.force_read = true;
+            self.diag_logs.push(format!("[弹窗复核] 首帧选项不完整，等待新画面，已读按钮数={}", buttons.len()));
+            return Some(wait);
+        }
         if !prior.paired && buttons.len() > 1 { prior.cancel = other.cloned(); prior.paired = true; }
         let score = label_score(obs, target);
         if score.is_some_and(|s| !s.is_finite() || s < 0.55) {
@@ -840,6 +931,70 @@ mod tests {
             assert!(e.review_campaign(&results, PageKind::HasConfirm, true, Instant::now()).is_none());
             assert!(e.review_campaign(&track, PageKind::DifficultyPage, true, Instant::now()).is_none());
             assert!(e.dialog_review.campaign.is_none());
+        }
+    }
+
+    #[test]
+    fn release_replay_stud_tasks_skip_shared_dialog_and_receipt_recovery() {
+        for id in ["intlstudbuy", "intlstudtrain"] {
+            let mut e = BotEngine::new(AppConfig::default());
+            for s in crate::scenarios::all_scenarios() { e.register(s); }
+            assert!(e.set_active(id));
+            let mut o = Observation::default();
+            o.probes.has_pixels = true;
+            o.replace_words(vec![crate::Word {
+                text: "实力评分保持不变".into(), x: 0.4, y: 0.44, w: 0.2, h: 0.03, score: 1.0,
+            }]);
+            o.popup_buttons.push(PopupButton {
+                label: "ok".into(), is_confirm: true, center_x: 0.5, center_y: 0.75,
+                w: 0.05, h: 0.03, luma: 141, accent: 0.94,
+            });
+            let frame = FramePage::for_scenario(&o, Some(id));
+            assert!(e.review_foreground_notice(&o, PageKind::HasConfirm, true).is_none());
+            assert!(e.review_dialog(&frame, PageKind::HasConfirm, true, Instant::now()).is_none());
+            assert!(!e.popup.foreground_notice_pending() && !e.dialog_review.needs_read());
+        }
+    }
+
+    #[test]
+    fn release_replay_weekly_card_and_intro_keep_navigation_ownership() {
+        use crate::probes::{WeeklyIntroFocus, WeeklyListFocus};
+        use crate::scenarios::weekly::WkScreen;
+        let word = |s: &str, x, y| crate::Word {
+            text: s.into(), x, y, w: 0.05, h: 0.035, score: 0.99,
+        };
+        for focus in [WeeklyListFocus::AiCard, WeeklyListFocus::PlayersCard] {
+            for count in [1, 3] {
+                let mut obs = Observation::default();
+                obs.probes.has_pixels = true;
+                obs.probes.weekly_list_focus = focus;
+                let mut words = vec![word("对阵AI", 0.37, 0.06), word("对阵玩家", 0.57, 0.06),
+                    word("挑战活动", 0.42, 0.24), word("返回", 0.08, 0.92)];
+                for x in [0.47, 0.17, 0.77].into_iter().take(count) {
+                    words.push(word("继续", x, 0.78));
+                }
+                obs.replace_words(words);
+                obs.popup_buttons = PopupBrain::find_buttons(&obs);
+                assert!(!obs.popup_buttons.is_empty());
+                obs.popup_buttons[0].luma = 255;
+                obs.popup_buttons[0].accent = 0.9;
+                let mut e = BotEngine::new(AppConfig::default());
+                for s in crate::scenarios::all_scenarios() { e.register(s); }
+                assert!(e.set_active("intlweekly"));
+                let frame = FramePage::for_scenario(&obs, Some("intlweekly"));
+                assert_eq!(frame.scenario.weekly_page(), WkScreen::EventsList);
+                assert!(e.review_dialog(&frame, PageKind::HasConfirm, true, Instant::now()).is_none());
+                if focus == WeeklyListFocus::PlayersCard { assert!(!e.tick(&obs).is_confirm()); }
+                obs.replace_words(vec![word("进入", 0.23, 0.68), word("详情", 0.23, 0.80)]);
+                obs.popup_buttons = PopupBrain::find_buttons(&obs);
+                obs.probes.weekly_list_focus = WeeklyListFocus::Unknown;
+                for f in [WeeklyIntroFocus::Detail, WeeklyIntroFocus::Enter] {
+                    obs.probes.weekly_intro_focus = f;
+                    let frame = FramePage::for_scenario(&obs, Some("intlweekly"));
+                    assert_eq!(frame.scenario.weekly_page(), WkScreen::EventIntro);
+                    assert!(e.review_dialog(&frame, PageKind::HasConfirm, true, Instant::now()).is_none());
+                }
+            }
         }
     }
 
@@ -1080,6 +1235,39 @@ mod tests {
             }
             assert!(engine.wait_watch.force_read);
         }
+    }
+
+    #[test]
+    fn release_replay_unread_sibling_on_first_frame_has_a_deadline() {
+        let mut engine = BotEngine::new(AppConfig::default());
+        engine.register(Box::new(crate::scenarios::MyLeagueScenario::new()));
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+        obs.probes.unlabelled_popup_button = true;
+        obs.popup_buttons.push(PopupButton {
+            label: "ok".into(), is_confirm: true, center_x: 0.5, center_y: 0.65,
+            w: 0.06, h: 0.03, luma: 240, accent: 0.8,
+        });
+        let now = Instant::now();
+        let run = |e: &mut BotEngine, o: &Observation, ms, fresh| {
+            e.review_dialog(&FramePage::for_scenario(o, Some("intl")), PageKind::HasConfirm,
+                fresh, now + Duration::from_millis(ms)).unwrap()
+        };
+        assert!(matches!(run(&mut engine, &obs, 0, false), BotAction::Wait(_)));
+        assert!(engine.dialog_review.current.is_none());
+        assert!(engine.dialog_review.decision_detail(&BotAction::Wait(220), &obs, true).contains("未识别选项"));
+        assert!(matches!(run(&mut engine, &obs, 200, true), BotAction::Wait(_)));
+        assert!(matches!(run(&mut engine, &obs, 4300, true), BotAction::Wait(_)));
+        assert!(engine.take_capture_reopen_request());
+        assert!(matches!(run(&mut engine, &obs, 6000, true), BotAction::Wait(_)));
+        assert!(!engine.take_capture_reopen_request());
+        assert_eq!(run(&mut engine, &obs, 8300, true), BotAction::Nothing);
+        assert!(engine.is_stopped() && engine.failure_dump_requested);
+        let mut recovered = BotEngine::new(AppConfig::default());
+        recovered.register(Box::new(crate::scenarios::MyLeagueScenario::new()));
+        assert!(!run(&mut recovered, &obs, 0, true).is_confirm());
+        obs.probes.unlabelled_popup_button = false;
+        assert!(run(&mut recovered, &obs, 250, true).is_confirm());
     }
 
     #[test]

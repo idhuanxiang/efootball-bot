@@ -3125,6 +3125,64 @@ mod points_entry_tests {
     }
 
     #[test]
+    fn release_replay_item_charge_then_optional_replacement() {
+        let word = |text: &str, y| crate::Word {
+            text: text.into(), x: 0.45, y, w: 0.1, h: 0.03, score: 0.99,
+        };
+        let mut debit = Observation::default();
+        debit.replace_words(vec![word("使用物品", 0.33), word("消耗我的联赛积分以使用物品", 0.43),
+            word("9,000", 0.53), word("取消", 0.63)]);
+        let mut replace = Observation::default();
+        replace.replace_words(vec![word("要覆盖目前的物品吗？", 0.33), word("覆盖", 0.53), word("取消", 0.63)]);
+        check_charge_then_replace(AppConfig::default(), debit, replace);
+    }
+
+    fn check_charge_then_replace(mut cfg: AppConfig, debit: Observation, replace: Observation) {
+        cfg.my_league.buy_exp_boost = true;
+        cfg.my_league.exp_boost_level = "4x".into();
+        let mut idle = crate::engine::BotEngine::new(cfg.clone());
+        idle.register(Box::new(MyLeagueScenario::new()));
+        assert!(idle.tick(&debit).is_back());
+        let mut scenario = MyLeagueScenario::new();
+        scenario.phase = PurchasePhase::Buying;
+        scenario.pending_target = Some(MlItemTarget { kind: MlItemKind::ExpBoost, level: "4x".into() });
+        assert!(scenario.accepts_item_charge(9000, &cfg));
+        assert!(!scenario.accepts_item_charge(6000, &cfg));
+        let mut buying = crate::engine::BotEngine::new(cfg);
+        buying.register(Box::new(scenario));
+        for frame in [debit, replace] {
+            let first = buying.tick(&frame);
+            let second = buying.tick(&frame);
+            eprintln!("item dialog: {first:?} -> {second:?}");
+            assert_eq!(first.inner(), &BotAction::DpadUp);
+            assert!(second.is_confirm());
+        }
+    }
+
+    #[test]
+    #[ignore = "LEAGUE_PURCHASE_WINDOW and LEAGUE_REPLACE_WINDOW: 1280x759 window captures"]
+    fn local_league_purchase_then_replace() {
+        use v2_core::config::OcrModelTier;
+        use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+            let cfg = AppConfig { ocr_tier: tier, ..Default::default() };
+            let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), Ep::Cpu,
+                VisionOptions { tier, ..Default::default() }).unwrap();
+            let [debit, replace] = ["LEAGUE_PURCHASE_WINDOW", "LEAGUE_REPLACE_WINDOW"].map(|key| {
+                let path = std::env::var_os(key).unwrap();
+                let (pixels, w, h) = load_image_bgra(std::path::Path::new(&path)).unwrap();
+                assert_eq!((w, h), (1280, 759));
+                let stride = w * 4;
+                let frame = Frame { w, h: 720, stride, dbg: String::new(),
+                    bgra: pixels[38 * stride as usize..758 * stride as usize].to_vec() };
+                crate::engine::BotEngine::new(cfg.clone()).observe(&frame, &mut vision).unwrap()
+            });
+            check_charge_then_replace(cfg, debit, replace);
+        }
+    }
+
+    #[test]
     fn condition_charge_must_match_the_selected_row() {
         for (level, price) in [("普通+", 1000), ("好+", 3000), ("杰出", 5000)] {
             let mut cfg = AppConfig::default();
