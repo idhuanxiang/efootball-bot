@@ -981,6 +981,11 @@ fn worker_loop_windows(deps: LoopDeps) {
         }
         if auto_close {
             lock(&state).push_log("info", "打完场次，自动关闭应用（AutoCloseWhenDone）");
+            #[cfg(windows)]
+            if let Some(a) = archive.as_ref() {
+                let _ = a.wait_until_empty(Duration::from_millis(300));
+            }
+            file_log::sync();
             std::process::exit(0);
         }
         // H3：MinimizeToTrayOnDone——自动关闭未开启时，引擎自停且配置开启，

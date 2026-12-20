@@ -94,6 +94,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     setStatus(null);
     setFrame(null);
     setError(null);
+    setDwmState((prev) => (prev === "fail" ? "probing" : prev));
   }, [captureEpoch, frameReader]);
 
   // ---- 帧流：DWM 生效时不轮询（省 IPC 与 base64 解码）；DWM 失败/未启用时照旧 ----

@@ -6,6 +6,12 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v3.5.5
+
+- 修复 Webhook 测试通知在主线程同步阻塞及挂机工作线程外层异常未兜底收尾的问题，自动关闭前补齐日志与对局归档刷盘。
+- 局域网服务改为严格校验 `Content-Length` 上限（超限直接拒绝，不再静默截断请求体）；修复网络流表按毫秒取模导致过期流难以定期清理的问题。
+- 修复设置页搜索跳转缺失「YOLO / OCR 推理设备」页签映射、快速改回原值跳过自动保存、挂机页右栏拖拽监听未在卸载时清理、更新页异步状态乱序覆盖，以及 DWM 预览失败后新会话不自动重试的问题。
+
 ## v3.5.4
 
 - 优化 Windows 拖动窗口流畅度：Win11 22H2+（Build ≥ 22621）改用系统原生 `DWMWA_SYSTEMBACKDROP_TYPE`（配合暗色窗口属性 `DWMWA_USE_IMMERSIVE_DARK_MODE`）绕开旧版 Acrylic 拖动卡顿；Win10 默认跳过旧版 `SetWindowCompositionAttribute` Acrylic（设置中手动选择仍保留）。

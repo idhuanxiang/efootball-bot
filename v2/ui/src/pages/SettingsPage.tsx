@@ -313,7 +313,9 @@ export default function SettingsPage({
     });
     try {
       const receipt = await patchConfig(changedConfigFields(baseline, payload));
-      setSnapshot(structuredClone(payload));
+      const nextSnapshot = structuredClone(payload);
+      snapshotRef.current = nextSnapshot;
+      setSnapshot(nextSnapshot);
       setDraft((prev) => prev ? {
         ...prev,
         Appearance: { ...prev.Appearance, MotionMode: payload.Appearance?.MotionMode },

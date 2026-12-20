@@ -211,6 +211,8 @@ export const ROW_TAB: Record<string, SettingsTabId> = {
   "hotkey-resume": "anti",
   "post-match-activity": "tasks",
   "idle-tap": "tasks",
+  "inference-Ep": "capture",
+  "inference-OcrEp": "capture",
   capture: "capture",
   "ocr-engine": "capture",
   "ocr-interval": "capture",

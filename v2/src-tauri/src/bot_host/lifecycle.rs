@@ -453,16 +453,38 @@ impl BotHost {
                 let handle = thread::Builder::new()
                     .name("v2-bot-worker".into())
                     .spawn(move || {
-                        let previous_engine = { lock(&idle_engine).take() };
-                        drop(previous_engine);
+                        let panic_state = Arc::clone(&worker_state);
+                        let panic_stop = Arc::clone(&worker_stop);
+                        let idle_for_loop = Arc::clone(&idle_engine);
                         let owned = Arc::new(Mutex::new(Some(engine)));
-                        worker_loop(
-                            Arc::clone(&owned), worker_state, worker_stop, data_dir, ring, notify,
-                            sampling, diagnostics, run,
-                            #[cfg(windows)]
-                            archive,
-                        );
-                        *lock(&idle_engine) = lock(&owned).take();
+                        let owned_for_loop = Arc::clone(&owned);
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let previous_engine = { lock(&idle_for_loop).take() };
+                            drop(previous_engine);
+                            worker_loop(
+                                owned_for_loop, worker_state, worker_stop, data_dir, ring, notify,
+                                sampling, diagnostics, run,
+                                #[cfg(windows)]
+                                archive,
+                            );
+                        }));
+                        if let Err(payload) = result {
+                            let detail = payload
+                                .downcast_ref::<&str>()
+                                .map(|s| (*s).to_string())
+                                .or_else(|| payload.downcast_ref::<String>().cloned())
+                                .unwrap_or_else(|| "未知 panic".to_string());
+                            let msg = format!("挂机线程异常崩溃：{detail}");
+                            {
+                                let mut st = lock(&panic_state);
+                                st.push_log("error", msg.clone());
+                                st.note_error(msg);
+                            }
+                            finish_worker(&panic_state, &panic_stop, StopReason::WorkerPanic);
+                        }
+                        if let Ok(mut guard) = owned.lock() {
+                            *lock(&idle_engine) = guard.take();
+                        };
                     })
                     .map_err(|e| format!("无法启动挂机线程：{e}"))?;
                 st.running = true;

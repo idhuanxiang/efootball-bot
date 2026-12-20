@@ -2684,7 +2684,7 @@ pub async fn pick_dir(app: AppHandle, initial_dir: Option<String>) -> Result<Pic
 /// 走 `notifier::send_now` 与正式通知同一发送路径（C# 口径：URL 占位符 GET /
 /// 企微特殊格式 / 其余 POST JSON），超时 8s；失败返回 Err。
 #[tauri::command(rename_all = "snake_case")]
-pub fn notify_test(webhook_url: String, instance_name: String) -> Result<OkMessage, String> {
+pub async fn notify_test(webhook_url: String, instance_name: String) -> Result<OkMessage, String> {
     let url = webhook_url.trim().to_string();
     if url.is_empty() {
         return Err("Webhook URL 为空".to_string());
@@ -2693,23 +2693,27 @@ pub fn notify_test(webhook_url: String, instance_name: String) -> Result<OkMessa
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err(format!("Webhook URL 必须是 http(s)：{url}"));
     }
-    let mut cfg = AppConfig::default();
-    cfg.notify.webhook_url = url;
-    cfg.notify.instance_name = instance_name;
-    let (ok, msg) = notifier::send_now(
-        &cfg,
-        notifier::NotifyKind::Test,
-        "测试通知",
-        "Webhook 已接通（eFootball Bot v2）",
-    );
-    if ok {
-        Ok(OkMessage {
-            ok: true,
-            message: "测试通知已发送，请查看接收端".to_string(),
-        })
-    } else {
-        Err(msg)
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cfg = AppConfig::default();
+        cfg.notify.webhook_url = url;
+        cfg.notify.instance_name = instance_name;
+        let (ok, msg) = notifier::send_now(
+            &cfg,
+            notifier::NotifyKind::Test,
+            "测试通知",
+            "Webhook 已接通（eFootball Bot v2）",
+        );
+        if ok {
+            Ok(OkMessage {
+                ok: true,
+                message: "测试通知已发送，请查看接收端".to_string(),
+            })
+        } else {
+            Err(msg)
+        }
+    })
+    .await
+    .map_err(|e| format!("测试通知任务异常终止：{e}"))?
 }
 
 /// 系统通知测试（`system_notify_test`，B5）：总开关关时拒绝（与设置页

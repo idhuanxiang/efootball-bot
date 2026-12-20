@@ -320,7 +320,11 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
                         for line in head_str.lines().skip(1) {
                             if let Some((k, v)) = line.split_once(':') {
                                 if k.trim().eq_ignore_ascii_case("content-length") {
-                                    content_len = v.trim().parse::<usize>().unwrap_or(0).min(65536 - hend);
+                                    let parsed = v.trim().parse::<usize>().ok()?;
+                                    if hend.saturating_add(parsed) > 65536 {
+                                        return None;
+                                    }
+                                    content_len = parsed;
                                     break;
                                 }
                             }

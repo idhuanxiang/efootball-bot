@@ -1127,9 +1127,14 @@ export default function BotPage({
       /* 配置回写失败不打扰用户：下次拖动会再试 */
     }
   }, []);
+  const railDragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => {
+    railDragCleanupRef.current?.();
+  }, []);
   const onRailDragStart = useCallback(
     (e: React.PointerEvent) => {
       e.preventDefault();
+      railDragCleanupRef.current?.();
       const startX = e.clientX;
       const startW = railWidthRef.current;
       const onMove = (ev: PointerEvent) => {
@@ -1137,13 +1142,22 @@ export default function BotPage({
         railWidthRef.current = w;
         setRailWidth(w);
       };
-      const onUp = () => {
+      const cleanup = () => {
         document.removeEventListener("pointermove", onMove);
         document.removeEventListener("pointerup", onUp);
+        document.removeEventListener("pointercancel", onUp);
+        if (railDragCleanupRef.current === cleanup) {
+          railDragCleanupRef.current = null;
+        }
+      };
+      const onUp = () => {
+        cleanup();
         void persistRailWidth(railWidthRef.current);
       };
+      railDragCleanupRef.current = cleanup;
       document.addEventListener("pointermove", onMove);
       document.addEventListener("pointerup", onUp);
+      document.addEventListener("pointercancel", onUp);
     },
     [persistRailWidth],
   );

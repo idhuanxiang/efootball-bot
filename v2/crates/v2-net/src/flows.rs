@@ -282,6 +282,7 @@ pub struct FlowTable {
     peers: u32,
     stun: StunTable,
     speed: SpeedProbe,
+    last_cleanup_ms: u64,
 }
 
 impl FlowTable {
@@ -470,8 +471,9 @@ impl FlowTable {
         if let Some(g) = best_game {
             best = Some(g);
         }
-        // 长时间没有活跃流：把流表清掉，避免越积越多。
-        if now % 30 < 1 {
+        // 长时间没有活跃流：每 30s 清掉超过 60s 未活跃的流，避免越积越多。
+        if now.saturating_sub(self.last_cleanup_ms) >= 30_000 {
+            self.last_cleanup_ms = now;
             self.flows
                 .retain(|_, f| now.saturating_sub(f.last_seen_ms()) <= 60_000);
         }
@@ -690,5 +692,30 @@ mod tests {
             mode_for("1.1.1.1", 5521, 3, true, FlowRole::Game, None),
             "测速中"
         );
+    }
+
+    #[test]
+    fn tick_cleans_stale_flows_without_modulo_gate() {
+        let mut table = FlowTable::new();
+        let pkt = ParsedUdpPacket {
+            src_ip: u32::from_be_bytes([192, 168, 1, 10]),
+            dst_ip: u32::from_be_bytes([203, 0, 113, 5]),
+            src_port: 50000,
+            dst_port: 5735,
+            wire_bytes: 120,
+            stun_kind: 0,
+            stun_txid_hi: 0,
+            stun_txid_lo: 0,
+            _pad: [0; 3],
+        };
+        let local_ips = HashSet::from([IpAddr::from([192, 168, 1, 10])]);
+        let game_ports = HashSet::from([50000]);
+        let relay_ports = HashSet::new();
+        table.on_packet(&pkt, &local_ips, &game_ports, &relay_ports, 10_007);
+        assert_eq!(table.flows.len(), 1);
+        let _ = table.sample_rates(1000, 30_007);
+        assert_eq!(table.flows.len(), 1, "not yet older than 60s");
+        let _ = table.sample_rates(1000, 71_013);
+        assert!(table.flows.is_empty(), "stale flow evicted even when now % 30 != 0");
     }
 }

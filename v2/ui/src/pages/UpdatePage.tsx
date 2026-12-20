@@ -1,5 +1,5 @@
 import { Dropdown } from "../components/Dropdown";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   applyUpdate,
@@ -84,16 +84,31 @@ export default function UpdatePage({
       });
   };
 
+  const mountedRef = useRef(true);
+  const checkSeqRef = useRef(0);
+  const logSeqRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const doCheck = useCallback(async () => {
+    const seq = ++checkSeqRef.current;
     setChecking(true);
     setInfoError(null);
     try {
       const r = await checkUpdate();
+      if (!mountedRef.current || seq !== checkSeqRef.current) return;
       setInfo(r);
     } catch (err) {
+      if (!mountedRef.current || seq !== checkSeqRef.current) return;
       setInfoError(friendlyInvokeError(err));
     } finally {
-      setChecking(false);
+      if (mountedRef.current && seq === checkSeqRef.current) {
+        setChecking(false);
+      }
     }
   }, []);
 
@@ -142,16 +157,21 @@ export default function UpdatePage({
   }, [info]);
 
   const loadChangelog = useCallback(async (v?: string) => {
+    const seq = ++logSeqRef.current;
     setLoadingLog(true);
     setChangelogError(null);
     try {
       const c = await getChangelog(v);
+      if (!mountedRef.current || seq !== logSeqRef.current) return;
       setChangelog(c);
       if (v) setVersion(v);
     } catch (err) {
+      if (!mountedRef.current || seq !== logSeqRef.current) return;
       setChangelogError(friendlyInvokeError(err));
     } finally {
-      setLoadingLog(false);
+      if (mountedRef.current && seq === logSeqRef.current) {
+        setLoadingLog(false);
+      }
     }
   }, []);
 
