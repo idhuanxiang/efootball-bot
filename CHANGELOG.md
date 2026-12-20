@@ -6,6 +6,11 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v3.6.5
+
+- **修复「上一场比赛被放弃」单 OK 告知弹窗误拦**：在 `popup_safety` 与 `dialog_review` 中新增 `is_previous_match_abandoned_notice()`，仅在无取消/非确认按钮且无其他敏感词时放行「上一场比赛被放弃 / 无法返回比赛。你败北了。」单 `OK` 提示，避免标题页误按 `B` 卡死；主动放弃比赛与含取消/消费词的弹窗仍保持拦截。
+- **修复含「金币」的每日/特别登录奖励与收件箱回执误拦**：将通用弹窗敏感词中的裸词 `"金币"` 收敛为 `"使用金币"` 与 `"花费"`（继续拦截 `"支付"` / `"付款"` / `"消耗"` / `"购买"` 等全部消费确认），并将干净的 `is_login_reward_overlay` 归类为 `ScenarioOwned("login_reward_overlay")`，恢复免费领奖界面的自动确认。
+
 ## v3.6.4
 
 - **手柄代理与可靠性升级**：共享内存 `reserved[1..=4]`（保持 ABI v1 104 字节向后兼容）区分实际输入读取 `XInputGetState(Ex)`、设备查询与震动调用，并回写最近消费的快照序号；钳制 `HeartbeatTimeoutMs` 到 `250..=10000ms` 并校验 `structSize`；前后端统一拒绝未来时间戳；`BotIsActiveNow()` 检查 `PAD_FLAG_PANIC`；`PadWriter::init()` 清零残留载荷与遥测、`reclaim()` 刷新心跳、`PadSharedMapping::drop` 自动全松手；代理热路径先校验共享内存再做调用方栈回溯并增加 16 槽位调用方缓存；宿主机支持检测系统睡眠唤醒时钟跳变并安排重检。

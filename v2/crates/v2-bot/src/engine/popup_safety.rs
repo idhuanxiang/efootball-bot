@@ -33,7 +33,8 @@ const ALWAYS_BLOCKED: &[&str] = &[
     "放弃",
     "支付",
     "付款",
-    "金币",
+    "使用金币",
+    "花费",
     "消耗GP",
     "使用GP",
     "消耗",
@@ -54,9 +55,7 @@ fn compact_upper(text: &str) -> String {
         .to_ascii_uppercase()
 }
 
-/// 判断居中弹窗区域是否命中敏感词。
-/// 返回命中的词条用于诊断记录。
-pub(crate) fn sensitive_reason(obs: &Observation) -> Option<&'static str> {
+fn modal_tokens(obs: &Observation) -> (Vec<String>, String) {
     let merged = obs.merged_words();
     let iter = obs
         .words
@@ -74,11 +73,48 @@ pub(crate) fn sensitive_reason(obs: &Observation) -> Option<&'static str> {
             tokens.push(t);
         }
     }
+    (tokens, joined)
+}
+
+/// 识别「上一场比赛被放弃 / 无法返回比赛。你败北了。」这一类仅含单个 OK 的纯告知弹窗。
+/// 只要出现取消按钮、非确认按钮或其他敏感词，一律不视为安全告知。
+pub(crate) fn is_previous_match_abandoned_notice(obs: &Observation) -> bool {
+    if obs.popup_buttons.iter().any(|b| !b.is_confirm) {
+        return false;
+    }
+    let (tokens, joined) = modal_tokens(obs);
+    if tokens.is_empty() {
+        return false;
+    }
+    let matches_notice = joined.contains("上一场比赛被放弃")
+        || (joined.contains("无法返回比赛") && joined.contains("败北"));
+    if !matches_notice || joined.contains("取消") {
+        return false;
+    }
+    for &needle in ALWAYS_BLOCKED {
+        if needle == "放弃" {
+            continue;
+        }
+        if joined.contains(&needle.to_ascii_uppercase()) {
+            return false;
+        }
+    }
+    !tokens.iter().any(|t| t.contains("兑换") && t != "兑换积分")
+}
+
+/// 判断居中弹窗区域是否命中敏感词。
+/// 返回命中的词条用于诊断记录。
+pub(crate) fn sensitive_reason(obs: &Observation) -> Option<&'static str> {
+    let (tokens, joined) = modal_tokens(obs);
     if tokens.is_empty() {
         return None;
     }
 
+    let abandoned_notice = is_previous_match_abandoned_notice(obs);
     for &needle in ALWAYS_BLOCKED {
+        if needle == "放弃" && abandoned_notice {
+            continue;
+        }
         let n = needle.to_ascii_uppercase();
         if joined.contains(&n) {
             return Some(needle);
@@ -108,6 +144,15 @@ pub(crate) fn classify_generic_popup(obs: &Observation) -> PopupSafety {
     }
     if PopupBrain::is_replace_dialog(obs) {
         return PopupSafety::ScenarioOwned("replace_dialog");
+    }
+    if crate::match_brain::is_login_reward_overlay(obs) {
+        let (_, joined) = modal_tokens(obs);
+        if !obs.popup_buttons.iter().any(|b| !b.is_confirm)
+            && !joined.contains("取消")
+            && sensitive_reason(obs).is_none()
+        {
+            return PopupSafety::ScenarioOwned("login_reward_overlay");
+        }
     }
     if let Some(reason) = sensitive_reason(obs) {
         return PopupSafety::SensitiveBlocked(reason);
@@ -186,6 +231,178 @@ mod tests {
         };
         assert!(matches!(
             classify_generic_popup(&obs),
+            PopupSafety::SensitiveBlocked(_)
+        ));
+    }
+
+    #[test]
+    fn allows_previous_match_abandoned_single_ok_notice() {
+        let obs = Observation {
+            words: vec![
+                Word { text: "上一场比赛被放弃".into(), x: 0.36, y: 0.37, w: 0.28, h: 0.06, score: 0.99 },
+                Word { text: "无法返回比赛。你败北了。".into(), x: 0.39, y: 0.49, w: 0.22, h: 0.03, score: 0.99 },
+                Word { text: "OK".into(), x: 0.47, y: 0.59, w: 0.06, h: 0.04, score: 0.99 },
+            ],
+            popup_buttons: vec![crate::popup_brain::PopupButton {
+                label: "ok".into(),
+                is_confirm: true,
+                center_x: 0.50,
+                center_y: 0.61,
+                w: 0.06,
+                h: 0.04,
+                luma: 235,
+                accent: 0.85,
+            }],
+            ..Default::default()
+        };
+        assert!(is_previous_match_abandoned_notice(&obs));
+        assert_eq!(classify_generic_popup(&obs), PopupSafety::Safe);
+    }
+
+    #[test]
+    fn still_blocks_active_forfeit_and_abandoned_with_cancel_or_spend() {
+        let active_forfeit = centered("是否放弃比赛");
+        assert_eq!(
+            classify_generic_popup(&active_forfeit),
+            PopupSafety::SensitiveBlocked("放弃")
+        );
+
+        let with_cancel = Observation {
+            words: vec![
+                Word { text: "上一场比赛被放弃".into(), x: 0.36, y: 0.37, w: 0.28, h: 0.06, score: 0.99 },
+                Word { text: "取消".into(), x: 0.32, y: 0.59, w: 0.08, h: 0.04, score: 0.99 },
+            ],
+            popup_buttons: vec![
+                crate::popup_brain::PopupButton {
+                    label: "取消".into(),
+                    is_confirm: false,
+                    center_x: 0.36,
+                    center_y: 0.61,
+                    w: 0.08,
+                    h: 0.04,
+                    luma: 230,
+                    accent: 0.1,
+                },
+                crate::popup_brain::PopupButton {
+                    label: "ok".into(),
+                    is_confirm: true,
+                    center_x: 0.62,
+                    center_y: 0.61,
+                    w: 0.06,
+                    h: 0.04,
+                    luma: 235,
+                    accent: 0.85,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!is_previous_match_abandoned_notice(&with_cancel));
+        assert_eq!(
+            classify_generic_popup(&with_cancel),
+            PopupSafety::SensitiveBlocked("放弃")
+        );
+
+        let with_spend = Observation {
+            words: vec![
+                Word { text: "上一场比赛被放弃".into(), x: 0.36, y: 0.37, w: 0.28, h: 0.06, score: 0.99 },
+                Word { text: "支付金币".into(), x: 0.40, y: 0.49, w: 0.20, h: 0.04, score: 0.99 },
+            ],
+            ..Default::default()
+        };
+        assert!(!is_previous_match_abandoned_notice(&with_spend));
+        assert!(matches!(
+            classify_generic_popup(&with_spend),
+            PopupSafety::SensitiveBlocked(_)
+        ));
+    }
+
+    #[test]
+    fn allows_login_reward_overlay_with_coins_and_inbox_coin_receipt() {
+        let login_reward = Observation {
+            words: vec![
+                Word { text: "游戏主菜单".into(), x: 0.08, y: 0.08, w: 0.12, h: 0.04, score: 0.99 },
+                Word { text: "商店".into(), x: 0.40, y: 0.08, w: 0.06, h: 0.04, score: 0.99 },
+                Word { text: "学院".into(), x: 0.60, y: 0.08, w: 0.06, h: 0.04, score: 0.99 },
+                Word { text: "登录奖励".into(), x: 0.42, y: 0.28, w: 0.16, h: 0.05, score: 0.99 },
+                Word { text: "50 金币".into(), x: 0.44, y: 0.50, w: 0.12, h: 0.04, score: 0.99 },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_generic_popup(&login_reward),
+            PopupSafety::ScenarioOwned("login_reward_overlay")
+        );
+
+        let inbox_receipt = Observation {
+            words: vec![
+                Word { text: "奖励已发送至收件箱。".into(), x: 0.40, y: 0.34, w: 0.20, h: 0.04, score: 0.99 },
+                Word { text: "50 金币".into(), x: 0.44, y: 0.48, w: 0.12, h: 0.04, score: 0.99 },
+                Word { text: "OK".into(), x: 0.47, y: 0.62, w: 0.06, h: 0.04, score: 0.99 },
+            ],
+            popup_buttons: vec![crate::popup_brain::PopupButton {
+                label: "ok".into(),
+                is_confirm: true,
+                center_x: 0.50,
+                center_y: 0.64,
+                w: 0.06,
+                h: 0.04,
+                luma: 235,
+                accent: 0.85,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(classify_generic_popup(&inbox_receipt), PopupSafety::Safe);
+
+        let special_login = Observation {
+            words: vec![
+                Word { text: "特别登录活动".into(), x: 0.40, y: 0.34, w: 0.20, h: 0.04, score: 0.99 },
+                Word { text: "50 金币".into(), x: 0.44, y: 0.48, w: 0.12, h: 0.04, score: 0.99 },
+                Word { text: "OK".into(), x: 0.47, y: 0.62, w: 0.06, h: 0.04, score: 0.99 },
+            ],
+            popup_buttons: vec![crate::popup_brain::PopupButton {
+                label: "ok".into(),
+                is_confirm: true,
+                center_x: 0.50,
+                center_y: 0.64,
+                w: 0.06,
+                h: 0.04,
+                luma: 235,
+                accent: 0.85,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(classify_generic_popup(&special_login), PopupSafety::Safe);
+    }
+
+    #[test]
+    fn still_blocks_coin_spend_even_if_mixed_with_reward_words() {
+        let login_spend = Observation {
+            words: vec![
+                Word { text: "登录奖励".into(), x: 0.42, y: 0.28, w: 0.16, h: 0.05, score: 0.99 },
+                Word { text: "支付50金币".into(), x: 0.40, y: 0.48, w: 0.20, h: 0.04, score: 0.99 },
+            ],
+            ..Default::default()
+        };
+        assert!(matches!(
+            classify_generic_popup(&login_spend),
+            PopupSafety::SensitiveBlocked(_)
+        ));
+
+        let inbox_spend = Observation {
+            words: vec![
+                Word { text: "奖励已发送至收件箱。".into(), x: 0.40, y: 0.34, w: 0.20, h: 0.04, score: 0.99 },
+                Word { text: "是否消耗50金币".into(), x: 0.38, y: 0.48, w: 0.24, h: 0.04, score: 0.99 },
+            ],
+            ..Default::default()
+        };
+        assert!(matches!(
+            classify_generic_popup(&inbox_spend),
+            PopupSafety::SensitiveBlocked(_)
+        ));
+
+        let use_coin = centered("是否使用金币续约");
+        assert!(matches!(
+            classify_generic_popup(&use_coin),
             PopupSafety::SensitiveBlocked(_)
         ));
     }

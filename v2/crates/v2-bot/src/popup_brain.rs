@@ -797,7 +797,7 @@ impl PopupBrain {
             || obs.probes.weekly_footer_unlabelled_button
             || !(0.35..=0.65).contains(&ok.center_x)
             || !(0.025..=0.42).contains(&(ok.center_y - title_y))
-            || obs.contains_any(&["取消", "购买", "支付", "付款", "金币", "消耗", "消耗GP", "使用GP", "兑换", "删除", "覆盖",
+            || obs.contains_any(&["取消", "购买", "支付", "付款", "使用金币", "消耗", "消耗GP", "使用GP", "兑换", "删除", "覆盖",
                 "使用物品", "解约", "出售", "重置", "退出比赛", "离开比赛", "放弃"])
         {
             return Some(wait);

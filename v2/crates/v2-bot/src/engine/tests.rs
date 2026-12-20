@@ -2516,3 +2516,100 @@ fn dangerous_generic_popup_rejects_centered_destructive_word_and_ignores_edge() 
     ];
     assert!(!super::popup_safety::is_sensitive_generic_popup(&edge));
 }
+
+#[test]
+fn previous_match_abandoned_single_ok_notice_confirms_instead_of_backing_out() {
+    let mut cfg = AppConfig::default();
+    cfg.dry_run = false;
+    let mut engine = BotEngine::new(cfg);
+    let mut obs = Observation::default();
+    obs.words = vec![
+        Word { text: "上一场比赛被放弃".into(), x: 0.36, y: 0.37, w: 0.28, h: 0.06, score: 0.99 },
+        Word { text: "无法返回比赛。你败北了。".into(), x: 0.39, y: 0.49, w: 0.22, h: 0.03, score: 0.99 },
+        Word { text: "OK".into(), x: 0.47, y: 0.59, w: 0.06, h: 0.04, score: 0.99 },
+        Word { text: "按“确认”按钮".into(), x: 0.42, y: 0.80, w: 0.16, h: 0.04, score: 0.95 },
+        Word { text: "法律及隐私政策".into(), x: 0.43, y: 0.89, w: 0.14, h: 0.03, score: 0.90 },
+    ];
+    obs.detects = vec![v2_vision::Detect {
+        c: crate::match_brain::CLASS_BTN_CONFIRM,
+        s: 0.95,
+        x: 0.33,
+        y: 0.57,
+        w: 0.34,
+        h: 0.08,
+    }];
+    obs.popup_buttons = vec![crate::popup_brain::PopupButton {
+        label: "ok".into(),
+        is_confirm: true,
+        center_x: 0.50,
+        center_y: 0.61,
+        w: 0.06,
+        h: 0.04,
+        luma: 235,
+        accent: 0.85,
+    }];
+    obs.probes.has_pixels = true;
+    obs.evidence_stale = false;
+
+    let action = engine.tick(&obs);
+    assert!(
+        action.is_confirm(),
+        "expected Confirm for single-OK previous match abandoned notice, got {action:?}"
+    );
+}
+
+#[test]
+fn daily_login_reward_with_coins_and_inbox_coin_receipt_confirm() {
+    let mut cfg = AppConfig::default();
+    cfg.dry_run = false;
+    let mut engine = BotEngine::new(cfg.clone());
+
+    let mut login_reward = Observation::default();
+    login_reward.words = vec![
+        Word { text: "游戏主菜单".into(), x: 0.08, y: 0.08, w: 0.12, h: 0.04, score: 0.99 },
+        Word { text: "商店".into(), x: 0.40, y: 0.08, w: 0.06, h: 0.04, score: 0.99 },
+        Word { text: "学院".into(), x: 0.60, y: 0.08, w: 0.06, h: 0.04, score: 0.99 },
+        Word { text: "登录奖励".into(), x: 0.42, y: 0.28, w: 0.16, h: 0.05, score: 0.99 },
+        Word { text: "50 金币".into(), x: 0.44, y: 0.50, w: 0.12, h: 0.04, score: 0.99 },
+    ];
+    login_reward.probes.has_pixels = true;
+    login_reward.evidence_stale = false;
+    let action = engine.tick(&login_reward);
+    assert!(
+        action.is_confirm(),
+        "expected Confirm for login reward overlay with coins, got {action:?}"
+    );
+
+    let mut engine2 = BotEngine::new(cfg);
+    let mut inbox_receipt = Observation::default();
+    inbox_receipt.words = vec![
+        Word { text: "奖励已发送至收件箱。".into(), x: 0.40, y: 0.34, w: 0.20, h: 0.04, score: 0.99 },
+        Word { text: "50 金币".into(), x: 0.44, y: 0.48, w: 0.12, h: 0.04, score: 0.99 },
+        Word { text: "OK".into(), x: 0.47, y: 0.62, w: 0.06, h: 0.04, score: 0.99 },
+    ];
+    inbox_receipt.detects = vec![v2_vision::Detect {
+        c: crate::match_brain::CLASS_BTN_CONFIRM,
+        s: 0.95,
+        x: 0.33,
+        y: 0.60,
+        w: 0.34,
+        h: 0.08,
+    }];
+    inbox_receipt.popup_buttons = vec![crate::popup_brain::PopupButton {
+        label: "ok".into(),
+        is_confirm: true,
+        center_x: 0.50,
+        center_y: 0.64,
+        w: 0.06,
+        h: 0.04,
+        luma: 235,
+        accent: 0.85,
+    }];
+    inbox_receipt.probes.has_pixels = true;
+    inbox_receipt.evidence_stale = false;
+    let action2 = engine2.tick(&inbox_receipt);
+    assert!(
+        action2.is_confirm(),
+        "expected Confirm for inbox coin reward receipt, got {action2:?}"
+    );
+}
