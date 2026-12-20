@@ -968,14 +968,14 @@ fn worker_loop_windows(deps: LoopDeps) {
         #[cfg(target_os = "windows")]
         match power_action.as_str() {
             "shutdown" => {
-                completion::schedule_shutdown(&state, &stop, auto_close);
+                let scheduled = completion::schedule_shutdown(&state, &stop, auto_close);
                 // The timer owns AutoCloseWhenDone until shutdown has been requested.
-                if auto_close { return; }
+                if auto_close && scheduled { return; }
             }
             "sleep" => {
-                completion::schedule_sleep(&state, &stop, auto_close);
+                let scheduled = completion::schedule_sleep(&state, &stop, auto_close);
                 // The timer owns AutoCloseWhenDone until sleep has been requested.
-                if auto_close { return; }
+                if auto_close && scheduled { return; }
             }
             _ => {}
         }

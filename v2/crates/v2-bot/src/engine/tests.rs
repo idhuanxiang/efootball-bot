@@ -2463,3 +2463,56 @@ fn fulltime_incremental_ocr_reuses_exact_lines_without_text_drift() {
     let timings = vision.ocr_timings().unwrap();
     assert!(timings.cached > 0, "expected incremental line reuse on FullTime, got {timings:?}");
 }
+
+#[test]
+fn dangerous_generic_popup_rejects_centered_destructive_word_and_ignores_edge() {
+    let mut cfg = AppConfig::default();
+    cfg.dry_run = false;
+    let mut engine = BotEngine::new(cfg);
+    let mut obs = Observation::default();
+    obs.words = vec![
+        Word { text: "确定要解约这名球员吗？".into(), x: 0.35, y: 0.35, w: 0.30, h: 0.05, score: 0.99 },
+        Word { text: "确认".into(), x: 0.35, y: 0.62, w: 0.12, h: 0.05, score: 0.99 },
+        Word { text: "取消".into(), x: 0.55, y: 0.62, w: 0.12, h: 0.05, score: 0.99 },
+    ];
+    obs.popup_buttons = vec![
+        crate::popup_brain::PopupButton {
+            label: "确认".into(),
+            is_confirm: true,
+            center_x: 0.41,
+            center_y: 0.645,
+            w: 0.12,
+            h: 0.05,
+            luma: 240,
+            accent: 0.0,
+        },
+        crate::popup_brain::PopupButton {
+            label: "取消".into(),
+            is_confirm: false,
+            center_x: 0.61,
+            center_y: 0.645,
+            w: 0.12,
+            h: 0.05,
+            luma: 80,
+            accent: 0.0,
+        },
+    ];
+    obs.probes.has_pixels = true;
+    obs.evidence_stale = false;
+    // 1) pre_scenario_popup must never confirm a centered destructive dialog.
+    assert!(!engine.tick(&obs).is_confirm());
+
+    // 2) Single-OK shape with centered destructive text must also not confirm.
+    let mut single_ok = obs.clone();
+    single_ok.popup_buttons.truncate(1);
+    single_ok.popup_buttons[0].label = "ok".into();
+    assert!(!engine.tick(&single_ok).is_confirm());
+
+    // 3) Predicate detects centered destructive words and ignores edge words.
+    assert!(super::decision::is_dangerous_generic_popup(&obs));
+    let mut edge = Observation::default();
+    edge.words = vec![
+        Word { text: "解约".into(), x: 0.02, y: 0.02, w: 0.06, h: 0.03, score: 0.99 },
+    ];
+    assert!(!super::decision::is_dangerous_generic_popup(&edge));
+}

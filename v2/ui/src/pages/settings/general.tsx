@@ -260,7 +260,7 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
   },
   {
     id: "prevent-sleep",
-    section: "作息安排",
+    section: "运行计划",
     title: "挂机期间防止电脑休眠",
     desc: "挂机运行期间阻止系统自动休眠（不影响正常息屏）。停止挂机、退出助手或触发「完成后进入睡眠」时自动恢复。",
     keywords: "休眠 睡眠 防休眠 电源 通宵 sleep awake",

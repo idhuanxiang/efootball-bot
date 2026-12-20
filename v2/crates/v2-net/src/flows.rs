@@ -353,10 +353,6 @@ impl FlowTable {
         relay_ports: &HashSet<u16>,
         now: u64,
     ) {
-        if pkt.stun_kind != 0 {
-            self.stun
-                .record(pkt.stun_kind, pkt.stun_txid_hi, pkt.stun_txid_lo, now);
-        }
         let src = IpAddr::from(pkt.src_ip.to_be_bytes());
         let dst = IpAddr::from(pkt.dst_ip.to_be_bytes());
         let src_local = local_ips.contains(&src);
@@ -386,6 +382,10 @@ impl FlowTable {
         } else {
             return;
         };
+        if pkt.stun_kind != 0 {
+            self.stun
+                .record(pkt.stun_kind, pkt.stun_txid_hi, pkt.stun_txid_lo, now);
+        }
         let key = format!("{remote_ip_str}|{remote_port}|{local_port}");
         let flow = self
             .flows

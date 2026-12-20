@@ -75,7 +75,7 @@ fn run_nonforced_shutdown() -> bool {
     false
 }
 
-pub(super) fn schedule_sleep(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, auto_close: bool) {
+pub(super) fn schedule_sleep(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, auto_close: bool) -> bool {
     let host = Arc::clone(state);
     let token = Arc::clone(stop);
     let result = thread::Builder::new().name("power-sleep-delay".into()).spawn(move || {
@@ -94,17 +94,25 @@ pub(super) fn schedule_sleep(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBoo
         ) {
             let st = lock(&host);
             if owns_completion(&st, &token) {
+                drop(st);
+                file_log::sync();
                 std::process::exit(0);
             }
         }
     });
     match result {
-        Ok(_) => lock(state).push_log("info", "达标完成，60 秒后请求睡眠。启动新任务会取消本次睡眠"),
-        Err(e) => lock(state).push_log("warn", format!("无法安排睡眠：{e}")),
+        Ok(_) => {
+            lock(state).push_log("info", "达标完成，60 秒后请求睡眠。启动新任务会取消本次睡眠");
+            true
+        }
+        Err(e) => {
+            lock(state).push_log("warn", format!("无法安排睡眠：{e}"));
+            false
+        }
     }
 }
 
-pub(super) fn schedule_shutdown(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, auto_close: bool) {
+pub(super) fn schedule_shutdown(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, auto_close: bool) -> bool {
     let host = Arc::clone(state);
     let token = Arc::clone(stop);
     let result = thread::Builder::new().name("power-shutdown-delay".into()).spawn(move || {
@@ -120,13 +128,21 @@ pub(super) fn schedule_shutdown(state: &Arc<Mutex<HostState>>, stop: &Arc<Atomic
         ) {
             let st = lock(&host);
             if owns_completion(&st, &token) {
+                drop(st);
+                file_log::sync();
                 std::process::exit(0);
             }
         }
     });
     match result {
-        Ok(_) => lock(state).push_log("info", "达标完成，60 秒后执行关机（应用内倒计时）。启动新任务会取消本次关机"),
-        Err(e) => lock(state).push_log("warn", format!("无法安排关机：{e}")),
+        Ok(_) => {
+            lock(state).push_log("info", "达标完成，60 秒后执行关机（应用内倒计时）。启动新任务会取消本次关机");
+            true
+        }
+        Err(e) => {
+            lock(state).push_log("warn", format!("无法安排关机：{e}"));
+            false
+        }
     }
 }
 

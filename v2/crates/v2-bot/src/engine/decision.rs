@@ -578,7 +578,7 @@ impl BotEngine {
         }
 
         // YOLO 可能漏掉弹窗，仅凭明确的按钮组合接管。
-        if pre_scenario_popup {
+        if pre_scenario_popup && !is_dangerous_generic_popup(obs) {
             let buttons = PopupBrain::button_candidates(obs);
             let single_ok = buttons.len() == 1 && buttons[0].label.eq_ignore_ascii_case("ok");
             let confirm_cancel = buttons.iter().any(|b| b.is_confirm)
@@ -662,6 +662,17 @@ impl BotEngine {
             && !crate::match_brain::is_difficulty_choice(obs)
             && !crate::match_brain::is_game_settings_dialog(obs)
         {
+            if is_dangerous_generic_popup(obs) {
+                if !fresh_ocr || obs.evidence_stale {
+                    return BotAction::Wait(150);
+                }
+                self.popup.clear_regular_dialog();
+                self.diagnostic_reason(
+                    "dangerous_popup_guard",
+                    "通用弹窗命中敏感词（解约/出售/删除/重置/放弃/消耗），拒绝确认并返回。",
+                );
+                return BotAction::Back.with_wait(1200);
+            }
             let popup_action = self.popup.decide(obs);
             if popup_action != BotAction::Nothing {
                 if !matches!(popup_action.inner(), BotAction::PressX) {
@@ -857,6 +868,20 @@ impl BotEngine {
             }
         }
     }
+}
+
+pub(super) fn is_dangerous_generic_popup(obs: &Observation) -> bool {
+    const WORDS: &[&str] = &[
+        "解约", "出售", "删除", "重置", "退出比赛", "离开比赛", "放弃", "使用GP", "兑换",
+    ];
+    obs.words.iter().any(|w| {
+        let cx = w.x + w.w * 0.5;
+        let cy = w.y + w.h * 0.5;
+        (0.18..=0.82).contains(&cx)
+            && (0.15..=0.80).contains(&cy)
+            && WORDS.iter().any(|needle| w.text.contains(needle))
+            && !w.text.contains("兑换积分")
+    })
 }
 
 fn is_high_risk_degraded_blocked(page: PageKind, obs: &Observation) -> bool {

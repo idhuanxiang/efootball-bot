@@ -440,6 +440,9 @@ impl BotHost {
             let registered = self.register_hotkey(&engine);
             let muted_ok = if mute_game && check_cancel(&lock(&self.state)).is_ok() {
                 let (ok, msg) = audio::set_game_muted(true);
+                if ok {
+                    lock(&self.state).game_muted_by_bot = true;
+                }
                 let level = if ok || msg.contains("原本已静音") { "info" } else { "warn" };
                 self.log(level, msg);
                 ok
@@ -495,7 +498,7 @@ impl BotHost {
                     })
                     .map_err(|e| format!("无法启动挂机线程：{e}"))?;
                 st.running = true;
-                st.game_muted_by_bot = muted_ok;
+                st.game_muted_by_bot = st.game_muted_by_bot || muted_ok;
                 st.hotkey_available = registered;
                 st.worker = Some(handle);
                 st.starting = false;
@@ -503,7 +506,8 @@ impl BotHost {
             })
         };
         if let Err(error) = spawned {
-            if muted_ok {
+            let restore_audio = std::mem::take(&mut lock(&self.state).game_muted_by_bot);
+            if restore_audio {
                 let (ok, msg) = audio::set_game_muted(false);
                 self.log(if ok { "info" } else { "warn" }, msg);
             }
@@ -557,8 +561,12 @@ impl BotHost {
     pub(super) fn stop_game_session(&self) -> BotStatus {
         {
             let mut st = lock(&self.state);
-            st.pending_power_action = None;
+            let had_pending = st.pending_power_action.take().is_some();
             st.pending_power_remaining_secs = None;
+            if had_pending {
+                st.stop.store(true, Ordering::Release);
+                st.push_log("info", "已取消待执行的自动关机/睡眠倒计时");
+            }
         }
         let status = stop_inner(&self.state, &self.notify);
         // The active startup/worker still owns resources. Do not restore
@@ -643,6 +651,11 @@ impl BotHost {
         let _ = self.stop_net_monitor();
         // 手柄：把临时禁用的物理手柄恢复回去（未运行过也调一次，幂等）。
         self.restore_pending_pads("关闭应用时");
+        let restore_audio = std::mem::take(&mut lock(&self.state).game_muted_by_bot);
+        if restore_audio {
+            let (ok, msg) = audio::set_game_muted(false);
+            self.log(if ok { "info" } else { "warn" }, format!("关闭应用时：{msg}"));
+        }
         // 兜底：worker 若在 join 超时内没退，停靠的窗口可能还停在屏外。
         #[cfg(target_os = "windows")]
         {

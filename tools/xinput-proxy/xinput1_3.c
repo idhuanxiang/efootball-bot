@@ -95,6 +95,8 @@ static BOOL         g_steamHookSaved;
 static BOOL         g_ownHookActive;
 static CRITICAL_SECTION g_hookCs;
 static volatile LONG g_hookCsReady;
+static CRITICAL_SECTION g_logCs;
+static volatile LONG g_logCsReady;
 static HMODULE      g_selfModule;
 static BOOL         g_callerScope = TRUE;
 static ULONGLONG    g_lastScopeLog;
@@ -120,16 +122,19 @@ static void LogW(const WCHAR* fmt, ...)
     if (n <= 0) return;
     utf8[n - 1] = 0;
 
+    if (g_logCsReady) EnterCriticalSection(&g_logCs);
     FILE* f = _wfopen(g_logPath, L"ab");
-    if (!f) return;
-    SYSTEMTIME st; GetLocalTime(&st);
-    char head[64];
-    int h = sprintf(head, "[%04d-%02d-%02d %02d:%02d:%02d] ",
-                    st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    if (h > 0) fwrite(head, 1, (size_t)h, f);
-    fwrite(utf8, 1, strlen(utf8), f);
-    fwrite("\r\n", 1, 2, f);
-    fclose(f);
+    if (f) {
+        SYSTEMTIME st; GetLocalTime(&st);
+        char head[64];
+        int h = sprintf(head, "[%04d-%02d-%02d %02d:%02d:%02d] ",
+                        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        if (h > 0) fwrite(head, 1, (size_t)h, f);
+        fwrite(utf8, 1, strlen(utf8), f);
+        fwrite("\r\n", 1, 2, f);
+        fclose(f);
+    }
+    if (g_logCsReady) LeaveCriticalSection(&g_logCs);
 }
 
 /* 序号 1 占位：System32 里导出名是 DllMain（真实入口），这里放个空桩保证
@@ -137,25 +142,29 @@ static void LogW(const WCHAR* fmt, ...)
 void __stdcall ProxyOrdinal1(void) { }
 
 /* 导出函数前置声明（EnsureOwnHook 需要取地址） */
+#if defined(__GNUC__)
+__attribute__((aligned(16)))
+#endif
 DWORD WINAPI XInputGetState(DWORD idx, XINPUT_STATE* st);
 
 /* ---------------- 内联 JMP 改写（可逆反 Steam Input hook，8B 原子 CAS 避免撕裂） ---------------- */
 static BOOL PatchBytes8(void* at, LONG64 desired)
 {
+    if ((((uintptr_t)at) & 7u) != 0) return FALSE;
     DWORD old = 0;
     if (!VirtualProtect(at, 8, PAGE_EXECUTE_READWRITE, &old)) return FALSE;
-    if ((((uintptr_t)at) & 7u) == 0) {
-        volatile LONG64* slot = (volatile LONG64*)at;
-        for (int i = 0; i < 4; i++) {
-            LONG64 cur = *slot;
-            if (InterlockedCompareExchange64(slot, desired, cur) == cur) break;
+    BOOL ok = FALSE;
+    volatile LONG64* slot = (volatile LONG64*)at;
+    for (int i = 0; i < 4; i++) {
+        LONG64 cur = *slot;
+        if (InterlockedCompareExchange64(slot, desired, cur) == cur) {
+            ok = TRUE;
+            break;
         }
-    } else {
-        memcpy(at, &desired, 8);
     }
     VirtualProtect(at, 8, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), at, 8);
-    return TRUE;
+    if (ok) FlushInstructionCache(GetCurrentProcess(), at, 8);
+    return ok;
 }
 
 static LONG64 MakeJmpBytes8(void* at, void* to, LONG64 cur)
@@ -371,6 +380,11 @@ static void InitOnce(void)
         return;
     }
 
+    if (!g_logCsReady) {
+        InitializeCriticalSection(&g_logCs);
+        InterlockedExchange(&g_logCsReady, 1);
+    }
+
     HMODULE self = NULL;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        (LPCWSTR)&InitOnce, &self);
@@ -427,10 +441,12 @@ static void InitOnce(void)
          selfName, g_proxyVersionMarker, g_proxyEnabled, g_whitelisted ? L"命中" : L"非目标",
          g_whitelisted, g_targetBit, g_shm, real, loadedRealName[0] ? loadedRealName : L"无");
 
-    if (g_proxyEnabled && g_whitelisted && g_counterHook) {
+    if (g_proxyEnabled && g_whitelisted) {
         HMODULE pinned = NULL;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                            (LPCWSTR)&InitOnce, &pinned);
+    }
+    if (g_proxyEnabled && g_whitelisted && g_counterHook) {
         InitializeCriticalSection(&g_hookCs);
         InterlockedExchange(&g_hookCsReady, 1);
         SyncCounterHook();
@@ -556,6 +572,9 @@ static DWORD WINAPI FilterGetState(DWORD idx, XINPUT_STATE* st)
 }
 
 /* ---------------- 导出函数（名称 + 序号，见 xinput1_3.def） ---------------- */
+#if defined(__GNUC__)
+__attribute__((aligned(16)))
+#endif
 DWORD WINAPI XInputGetState(DWORD idx, XINPUT_STATE* st)
 {
     InitOnce();

@@ -213,7 +213,8 @@ impl RustOcr {
             match open_rec(rec_threads) {
                 Ok(worker) => parallel_recognition.push((worker, Vec::new())),
                 Err(err) => {
-                    eprintln!("[v2-vision] 无法增加 Small OCR 并行会话：{err}");
+                    let tier = if split_tiny { "Tiny" } else { "Small" };
+                    eprintln!("[v2-vision] 无法增加 {tier} OCR 并行会话：{err}");
                     break;
                 }
             }

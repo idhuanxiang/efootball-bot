@@ -99,16 +99,22 @@ mod native {
                                     target - now
                                 } else {
                                     *guard = None;
+                                    pending.move_timer_active.store(false, Ordering::Release);
                                     break;
                                 }
                             }
-                            None => break,
+                            None => {
+                                pending.move_timer_active.store(false, Ordering::Release);
+                                break;
+                            }
                         },
-                        Err(_) => break,
+                        Err(_) => {
+                            pending.move_timer_active.store(false, Ordering::Release);
+                            break;
+                        }
                     };
                     std::thread::sleep(wait);
                 }
-                pending.move_timer_active.store(false, Ordering::Release);
                 schedule(&w, &pending);
             })
             .is_err()

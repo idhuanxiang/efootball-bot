@@ -877,6 +877,7 @@ export default function BotPage({
     });
   }, []);
 
+  const [configSaveTick, setConfigSaveTick] = useState(0);
   const saveConfig = useCallback(async () => {
     if (!config) return;
     setConfigSaving(true);
@@ -884,6 +885,7 @@ export default function BotPage({
     try {
       const receipt = await saveModuleConfig(config, savedRef.current);
       savedRef.current = JSON.stringify(config);
+      setConfigSaveTick((t) => t + 1);
       setConfigMsg(receipt?.pending ? receipt.message : "模块设置已保存");
     } catch (err) {
       setConfigMsg(`保存失败：${friendlyInvokeError(err)}`);
@@ -905,6 +907,7 @@ export default function BotPage({
       try {
         const receipt = await saveModuleConfig(next, savedRef.current);
         savedRef.current = JSON.stringify(next);
+        setConfigSaveTick((t) => t + 1);
         setConfigMsg(receipt?.pending ? receipt.message : "模块设置已保存");
         return true;
       } catch (err) {
@@ -986,7 +989,7 @@ export default function BotPage({
       void queueResumeInfo(effectiveModuleId || "intl").then(view => { if (current) setCheckpoint(view); }).catch(() => {});
     }
     return () => { current = false; };
-  }, [queued, autoTasks, orderLabel, status?.running, status?.steam_rotation_active, effectiveModuleId]);
+  }, [queued, autoTasks, orderLabel, status?.running, status?.steam_rotation_active, effectiveModuleId, configSaveTick]);
   const doStart = async (skipProxyCheck = false) => {
     if (!selectedModule || busy !== null) return;
     setBusy("start");

@@ -1307,3 +1307,21 @@ fn r10_multi_fault_combo_pause_settlement_audio_and_rotation_stop() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stop_cancels_pending_power_action_token() {
+    let dir = std::env::temp_dir().join(format!("eb-stop-power-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let host = BotHost::with_data_dir(dir.clone());
+    let token = {
+        let mut st = lock(&host.state);
+        st.stop.store(false, Ordering::Release);
+        st.pending_power_action = Some("sleep");
+        st.pending_power_remaining_secs = Some(42);
+        Arc::clone(&st.stop)
+    };
+    let status = host.stop();
+    assert!(token.load(Ordering::Acquire), "stop must cancel pending completion timer");
+    assert_eq!(status.pending_power_action, None);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -98,13 +98,13 @@ pub(crate) fn detach(window: &str) {
 /// 临时隐藏或恢复缩略图（不注销，用于拖动窗口或滚动越界时防飘移）。
 #[cfg(target_os = "windows")]
 fn set_visible(window: &str, visible: bool) {
-    let thumb = lock_state().get(window).map(|a| a.thumb);
-    let Some(thumb) = thumb else { return };
+    let guard = lock_state();
+    let Some(attached) = guard.get(window) else { return };
     unsafe {
         let mut props = DWM_THUMBNAIL_PROPERTIES::default();
         props.dwFlags = DWM_TNP_VISIBLE;
         props.fVisible = visible.into();
-        let _ = DwmUpdateThumbnailProperties(thumb, &props);
+        let _ = DwmUpdateThumbnailProperties(attached.thumb, &props);
     }
 }
 
@@ -146,16 +146,19 @@ fn sync(window: &str, dest: isize, rect: DwmRect) -> Result<DwmSyncInfo, String>
         return Err("预览区域不可见".to_string());
     }
 
-    // 已有注册：目标窗口没换、游戏窗口还活着 → 只更新矩形。
-    let reuse = lock_state().get(window).filter(|a| a.dest == dest).map(|a| (a.thumb, a.src));
-    let reuse = reuse.filter(|&(_, src)| unsafe { IsWindow(Some(HWND(src as _))) }.as_bool());
-    if let Some((thumb, src)) = reuse {
-        let (sw, sh) = update(thumb, src, rect)?;
-        return Ok(DwmSyncInfo {
-            message: "DWM 零拷贝缩略图".to_string(),
-            source_width: sw,
-            source_height: sh,
-        });
+    // 已有注册：目标窗口没换、游戏窗口还活着 → 持锁更新矩形，避免与 detach 并发注销。
+    {
+        let guard = lock_state();
+        if let Some(a) = guard.get(window).filter(|a| a.dest == dest) {
+            if unsafe { IsWindow(Some(HWND(a.src as _))) }.as_bool() {
+                let (sw, sh) = update(a.thumb, a.src, rect)?;
+                return Ok(DwmSyncInfo {
+                    message: "DWM 零拷贝缩略图".to_string(),
+                    source_width: sw,
+                    source_height: sh,
+                });
+            }
+        }
     }
 
     detach(window);
@@ -239,15 +242,15 @@ fn dest_rect(size: Option<(i32, i32)>, rect: DwmRect) -> RECT {
 #[cfg(target_os = "windows")]
 #[must_use]
 fn source_healthy(window: &str) -> bool {
-    let entry = lock_state().get(window).map(|a| (a.thumb, a.src));
-    let Some((thumb, src)) = entry else {
+    let guard = lock_state();
+    let Some(a) = guard.get(window) else {
         return false;
     };
-    if !unsafe { IsWindow(Some(HWND(src as _))) }.as_bool() {
+    if !unsafe { IsWindow(Some(HWND(a.src as _))) }.as_bool() {
         return false;
     }
     unsafe {
-        DwmQueryThumbnailSourceSize(thumb)
+        DwmQueryThumbnailSourceSize(a.thumb)
             .map(|s| s.cx > 0 && s.cy > 0)
             .unwrap_or(false)
     }
