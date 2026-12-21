@@ -3,9 +3,6 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
-> 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
-> （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
-
 ## v3.9.0
 
 - **视觉推理与线程调度修复（P1）**：`rust_ocr` 的 DirectML 检测会话同步接入单线程图调度（`intra = 1`），CPU 回退继续保留原始线程预算；Tiny 档位 `threads >= 4` 支持多线程 CPU 识别池；单行复核会话线程数改为跟随配置（`threads.clamp(1, 2)`）。反向 ABBA 实测全设备输出哈希、检测类别与文字命中 100% 一致（RTX 5060 `Some(0)` 动态 YOLO p50 2.79→2.75 ms、OCR p50 34.08→32.92 ms；Intel iGPU `Some(1)` OCR p50 48.60→46.00 ms）。
