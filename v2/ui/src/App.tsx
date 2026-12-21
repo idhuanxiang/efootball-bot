@@ -92,22 +92,29 @@ function TitleBar({
   const { reduced } = useMotion();
 
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     try {
       const win = getCurrentWindow();
-      void win.isMaximized().then(setMaximized).catch(() => {});
+      void win.isMaximized().then((m) => {
+        if (!cancelled) setMaximized(m);
+      }).catch(() => {});
       void win
         .onResized(() => {
-          void win.isMaximized().then(setMaximized).catch(() => {});
+          void win.isMaximized().then((m) => {
+            if (!cancelled) setMaximized(m);
+          }).catch(() => {});
         })
         .then((fn) => {
-          unlisten = fn;
+          if (cancelled) fn();
+          else unlisten = fn;
         })
         .catch(() => {});
     } catch {
       /* 非 Tauri 环境忽略 */
     }
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, []);

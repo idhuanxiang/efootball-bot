@@ -202,16 +202,31 @@ export default function LogViewerPage() {
     }
   }, []);
 
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadLines = useCallback(async (f: LogFileEntry) => {
+    const seq = ++loadSeqRef.current;
     setLoadingLines(true);
     setLinesError(null);
     try {
-      setLines(await readLogFile(f.path, 500));
+      const next = await readLogFile(f.path, 500);
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      setLines(next);
     } catch (err) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setLines([]);
       setLinesError(friendlyInvokeError(err));
     } finally {
-      setLoadingLines(false);
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setLoadingLines(false);
+      }
     }
   }, []);
 
