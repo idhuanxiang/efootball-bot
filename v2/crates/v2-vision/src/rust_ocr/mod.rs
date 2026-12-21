@@ -107,6 +107,7 @@ pub(crate) struct RustOcr {
     scratch: reuse::Scratch,
     reviewer: Option<Option<Box<Recognition>>>,
     pub(super) review_counts: (u64, u64),
+    review_threads: usize,
     detector: Session,
     recognizer: Recognition,
     batch_outputs: Vec<Vec<Word>>,
@@ -165,7 +166,9 @@ impl RustOcr {
     ) -> Result<Self, Box<dyn Error>> {
         let session = |threads: usize, ep: vision_svc::infer::Ep| -> Result<SessionBuilder, Box<dyn Error>> {
             if ep != vision_svc::infer::Ep::Cpu {
-                return vision_svc::infer::provider_builder(ep, threads, device, false);
+                // DirectML schedules the graph sequentially; keep full CPU budget on fallback.
+                let intra = if ep == vision_svc::infer::Ep::Dml { 1 } else { threads };
+                return vision_svc::infer::provider_builder(ep, intra, device, false);
             }
             let builder = Session::builder(env)?
                 .with_intra_threads(threads.max(1))?
@@ -184,11 +187,10 @@ impl RustOcr {
         // Dynamic-width line batches are latency-bound on DirectML. Keep GPU detection,
         // but run recognition in the same bounded CPU pool as the CPU path.
         let rec_ep = if ep == vision_svc::infer::Ep::Dml { vision_svc::infer::Ep::Cpu } else { ep };
-        // The four-thread Tiny CPU profile uses two two-thread line workers.
-        // DirectML also runs line recognition on CPU. Split the same four
-        // threads across two workers, without adding any GPU sessions.
-        let split_tiny = tiny && threads == 4 && rec_ep == vision_svc::infer::Ep::Cpu;
-        let count = if rec_ep != vision_svc::infer::Ep::Cpu || (tiny && threads < 8 && !split_tiny) {
+        // Tiny with >=4 threads splits CPU line recognition across workers (2..4).
+        // Machines with fewer than 4 threads stay on a single Tiny session.
+        let split_tiny = tiny && threads >= 4 && rec_ep == vision_svc::infer::Ep::Cpu;
+        let count = if rec_ep != vision_svc::infer::Ep::Cpu || (tiny && !split_tiny) {
             1
         } else {
             (threads / 2).clamp(1, 4)
@@ -246,6 +248,7 @@ impl RustOcr {
             scratch: reuse::Scratch::default(),
             reviewer: None,
             review_counts: (0, 0),
+            review_threads: threads.clamp(1, 2),
             detector,
             recognizer,
             batch_outputs: Vec::new(),
@@ -531,11 +534,12 @@ impl RustOcr {
         let [x0, y0, x1, y1] = bounds;
         let line = Line::new(TextBox { x0, y0, x1, y1 }, image, REREAD_MAX_W as usize, 16)?;
         self.review_counts.0 = self.review_counts.0.saturating_add(1);
+        let review_threads = self.review_threads;
         let review = self.reviewer.get_or_insert_with(|| {
             let load = || -> Result<Box<Recognition>, Box<dyn Error>> {
                 let dict = load_dictionary(&dir.join("v6/ppocrv6_small_dict.txt"))?;
                 let session = Session::builder(vision_svc::infer::env()?)?
-                    .with_intra_threads(2)?
+                    .with_intra_threads(review_threads)?
                     .with_intra_op_spinning(false)?
                     .commit_from_file(dir.join("v6/PP-OCRv6_rec_small.onnx"))?;
                 Ok(Box::new(Recognition {

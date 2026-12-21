@@ -6,6 +6,13 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v3.9.0
+
+- **视觉推理与线程调度修复（P1）**：`rust_ocr` 的 DirectML 检测会话同步接入单线程图调度（`intra = 1`），CPU 回退继续保留原始线程预算；Tiny 档位 `threads >= 4` 支持多线程 CPU 识别池；单行复核会话线程数改为跟随配置（`threads.clamp(1, 2)`）。反向 ABBA 实测全设备输出哈希、检测类别与文字命中 100% 一致（RTX 5060 `Some(0)` 动态 YOLO p50 2.79→2.75 ms、OCR p50 34.08→32.92 ms；Intel iGPU `Some(1)` OCR p50 48.60→46.00 ms）。
+- **核心引擎与宿主结构精简**：`BotEngine` 新增 `ParkWatch` 与 `DiagState` 分组收口平铺状态字段并简化 `reset_session()`；从 `worker.rs` 拆出 `worker/degraded.rs`（降级循环）与 `worker/setup.rs`（防休眠、手柄隐藏与退避策略）；`HostState::transition` 在状态机内部直接守卫 `stopping`，防止迟到启动或状态写入越界。
+- **跨组件故障恢复集成测试**：新增 `fault_recovery_sequences.rs`，离线覆盖黑屏突增→恢复、延迟敏感弹窗拒确认、手柄提交失败与加载态区分、断点恢复边界校验与防重复记账，以及全注册场景复位隔离。
+- **发布门禁与 IPC 契约修复（P1/P2）**：`v2-release.yml` 的 `test` 与 `build` 作业补齐前端单测门禁（`node --test tests/*.test.mjs`）；`BotEvent` 补齐 `session_id?: string` 以匹配宿主 DTO。
+
 ## v3.8.2
 
 - 核心引擎以 `SessionState` 统一收口暂停、停止、单步、完成、诊断与故障状态；故障后在 `side_channels` 屏蔽旧场景目标完成、接力与重启信号，并补齐并发故障与复位单元测试。

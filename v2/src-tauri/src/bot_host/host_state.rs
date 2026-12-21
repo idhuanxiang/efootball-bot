@@ -383,10 +383,16 @@ impl HostState {
             }
             SessionEvent::Started => {
                 self.starting = false;
-                self.running = true;
+                if !self.stopping {
+                    self.running = true;
+                }
             }
             SessionEvent::StartFailed => self.starting = false,
-            SessionEvent::Activity(activity) => self.worker_activity = activity,
+            SessionEvent::Activity(activity) => {
+                if !self.stopping {
+                    self.worker_activity = activity;
+                }
+            }
             SessionEvent::Pause(paused) => self.paused = self.running && !self.stopping && paused,
             SessionEvent::StopRequested => {
                 self.stopping = true;

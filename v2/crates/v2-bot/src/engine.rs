@@ -776,12 +776,7 @@ pub struct BotEngine {
     hard_case: Option<String>,
     unknown_since: Option<Instant>,
     hard_case_at: Option<Instant>,
-    /// ParkedBlindWatch（契约 4）：连续全黑帧计数（每次观察间隔 ≥1s 才算）。
-    park_blind_count: u32,
-    /// 上次黑帧观察时刻。
-    park_last_seen_at: Option<Instant>,
-    /// ParkedBlindWatch 触发时置位（契约 4，宿主消费后恢复）。
-    park_restore_requested: bool,
+    park: ParkWatch,
     /// 接力后场次计数基线（G05：`set_active` 时记当前累计，`check_match_stop` 用差值）。
     matches_baseline: u32,
     stats_matches_baseline: u32,
@@ -827,10 +822,22 @@ pub struct BotEngine {
     page_history: VecDeque<(PageKind, Instant)>,
     /// 上次跨页循环告警时刻（30s 节流）。
     last_loop_diag_at: Option<Instant>,
+    diag: DiagState,
+    observed_page_seq: u64,
+}
+
+#[derive(Default)]
+struct ParkWatch {
+    blind_count: u32,
+    last_seen_at: Option<Instant>,
+    restore_requested: bool,
+}
+
+#[derive(Default)]
+struct DiagState {
     last_pad_submit_failed_at: Option<Instant>,
     last_proxy_read_advanced: Option<bool>,
     last_fault_cause: Option<fault_diag::FaultCause>,
-    observed_page_seq: u64,
     last_popup_basis: Option<fault_diag::PopupDecisionInfo>,
 }
 
@@ -930,9 +937,7 @@ impl BotEngine {
             hard_case: None,
             unknown_since: None,
             hard_case_at: None,
-            park_blind_count: 0,
-            park_last_seen_at: None,
-            park_restore_requested: false,
+            park: ParkWatch::default(),
             matches_baseline: 0,
             stats_matches_baseline: 0,
             stats_key_matches_baseline: 0,
@@ -963,11 +968,8 @@ impl BotEngine {
             diag_logs: Vec::new(),
             page_history: VecDeque::with_capacity(12),
             last_loop_diag_at: None,
-            last_pad_submit_failed_at: None,
-            last_proxy_read_advanced: None,
-            last_fault_cause: None,
+            diag: DiagState::default(),
             observed_page_seq: 0,
-            last_popup_basis: None,
         }
     }
 
@@ -1333,7 +1335,7 @@ impl BotEngine {
     /// 取走 ParkedBlindWatch 恢复请求（契约 4）：连续 3 帧全黑且每次观察
     /// 间隔 ≥1s 时返回 `true` 并消费一次。
     pub fn take_park_restore_request(&mut self) -> bool {
-        std::mem::replace(&mut self.park_restore_requested, false)
+        std::mem::replace(&mut self.park.restore_requested, false)
     }
 
     /// Diagnostic context only. Never treat a ring-buffer snapshot as a paired label.

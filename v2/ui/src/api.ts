@@ -147,6 +147,7 @@ export interface BotEvent extends LogEntry {
   kind?: string;
   action?: string;
   session?: string;
+  session_id?: string;
   match_id?: string;
 }
 

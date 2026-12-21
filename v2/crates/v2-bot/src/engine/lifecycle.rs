@@ -76,27 +76,28 @@ impl BotEngine {
     /// 记录最近一次手柄提交与代理读取推进状态（仅写内存字段，零阻塞）。
     pub fn note_pad_delivery(&mut self, submitted: bool, proxy_read_advanced: Option<bool>) {
         if !submitted {
-            self.last_pad_submit_failed_at = Some(Instant::now());
+            self.diag.last_pad_submit_failed_at = Some(Instant::now());
         } else {
-            self.last_pad_submit_failed_at = None;
+            self.diag.last_pad_submit_failed_at = None;
         }
-        self.last_proxy_read_advanced = proxy_read_advanced;
+        self.diag.last_proxy_read_advanced = proxy_read_advanced;
     }
 
     #[must_use]
     pub fn last_fault_cause(&self) -> Option<fault_diag::FaultCause> {
-        self.last_fault_cause
+        self.diag.last_fault_cause
     }
 
     #[must_use]
     pub fn last_popup_basis(&self) -> Option<&fault_diag::PopupDecisionInfo> {
-        self.last_popup_basis.as_ref()
+        self.diag.last_popup_basis.as_ref()
     }
 
     /// 按当前运行状态计算 6 类导航/输入故障根因（懒计算，不拖慢正常导航）。
     #[must_use]
     pub fn diagnose_current_fault(&self, obs: &Observation) -> fault_diag::FaultCause {
         let submit_failed = self
+            .diag
             .last_pad_submit_failed_at
             .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
         let post_input_frame_seen = self.confirmed_after_release.is_some();
@@ -107,7 +108,7 @@ impl BotEngine {
             submit_failed,
             actions_sent: self.progress.actions,
             post_input_frame_seen,
-            proxy_read_advanced: self.last_proxy_read_advanced,
+            proxy_read_advanced: self.diag.last_proxy_read_advanced,
             visual_changed: self.progress.changed,
             loop_detected: self.last_loop_diag_at.is_some_and(|t| t.elapsed() < Duration::from_secs(15)),
             page_misclassified: self
@@ -174,10 +175,7 @@ impl BotEngine {
         self.diag_logs.clear();
         self.page_history.clear();
         self.last_loop_diag_at = None;
-        self.last_pad_submit_failed_at = None;
-        self.last_proxy_read_advanced = None;
-        self.last_fault_cause = None;
-        self.last_popup_basis = None;
+        self.diag = DiagState::default();
         self.input_not_responding = false;
         self.step_faults = faults::StepFaults::default();
         self.consecutive_yolo_timeouts = 0;
@@ -186,9 +184,7 @@ impl BotEngine {
         self.hard_case = None;
         self.unknown_since = None;
         self.hard_case_at = None;
-        self.park_blind_count = 0;
-        self.park_last_seen_at = None;
-        self.park_restore_requested = false;
+        self.park = ParkWatch::default();
         self.restart_request_pending = false;
         self.maxed_count = 0;
         self.last_maxed_at = None;

@@ -10,10 +10,16 @@
 
 use super::*;
 
+mod degraded;
+mod setup;
 #[cfg(target_os = "windows")]
 mod completion;
 #[cfg(target_os = "windows")]
 mod runtime_ops;
+
+use self::degraded::worker_loop_degraded;
+#[cfg(target_os = "windows")]
+use self::setup::{error_backoff_ms, should_hide_physical_pads, SleepInhibitor};
 
 use super::worker_helpers::{end_daily_stats, wait_for_daily_stats};
 #[cfg(target_os = "windows")]
@@ -86,160 +92,7 @@ pub(super) fn worker_loop(
     }
 }
 
-/// 降级循环（Linux 常态；Windows 外设装配失败时的退路）：
-/// 捕获/手柄不可用是已知事实，不伪造动作、不 panic。
-/// `reason` 已记进 `last_error`；之后每 200ms 只轮询边信道
-///（无观测时场景不会置位），`bot_status` 如实报 `running=true` 但
-/// `last_error` 非空。
-///
-/// N3：每拍包 `catch_unwind`——`poll_side_channels` 一旦 panic，线程不再
-/// 静默死亡：记 error 日志、调 `finish_worker` 清理状态后退出，
-/// UI 不会一直显示“运行中但 bot 已死”，且可以重新启动。
-fn worker_loop_degraded(deps: LoopDeps, reason: String) {
-    let LoopDeps {
-        engine,
-        state,
-        stop,
-        data_dir: _data_dir,
-        ring,
-        notify,
-        sampling: _sampling,
-        diagnostics,
-        collection: _collection,
-        ..
-    } = deps;
-    {
-        let mut st = lock(&state);
-        st.transition(SessionEvent::Activity(WorkerActivity::Degraded));
-        st.note_error(reason);
-    }
-    let mut watcher = NotifyWatcher::from_state(&lock(&state));
-    // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
-    let mut last_heartbeat = Instant::now();
-    let stop_reason = loop {
-        if stop.load(Ordering::Relaxed) {
-            // 降级循环因 stop 标志退出：`last_error` 非空（装配失败的原因）
-            // 即降级退出，否则是用户停止。
-            break if lock(&state).last_error.is_some() {
-                StopReason::DegradedExit
-            } else {
-                StopReason::UserStop
-            };
-        }
-        // N17：热键每拍轮询一次（仅 Windows；Linux 上无钩子，整段编译掉）。
-        #[cfg(target_os = "windows")]
-        if let Some(outcome) = poll_hotkey(&state) {
-            if apply_hotkey_outcome(&state, &stop, outcome) {
-                continue;
-            }
-        }
-        if last_heartbeat.elapsed() >= Duration::from_secs(30 * 60) {
-            last_heartbeat = Instant::now();
-            let line = heartbeat_line(&lock(&state));
-            file_log::write("info", &line);
-        }
-        // 每拍的 panic 边界：闭包只借 engine/state 的 Arc，不跨 panic 持锁。
-        let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (outcome, stopped, counters, dump, stop_note) = {
-                let mut guard = lock(&engine);
-                let e = guard.as_mut()?;
-                apply_pending_controls(e, &state);
-                let outcome = e.poll_side_channels();
-                let stopped = e.is_stopped();
-                let counters = (
-                    e.matches_done(),
-                    e.key_matches_done(),
-                    e.skipped_matches(),
-                    e.maxed_count(),
-                    e.is_paused(),
-                    e.active_scenario_id().map(str::to_string),
-                    // O1：直接取数值版组别；旧写法 `e.division()` 是
-                    // `"Division 8"` 展示串，`parse::<i32>()` 恒失败，
-                    // `BotStatus.division` 恒为 0。
-                    e.division_number(),
-                    e.rating(),
-                    e.last_page_label().to_string(),
-                    // P2-9：累计开赛次数（每开赛一次 +1）。
-                    e.matches_started().max(0) as u32,
-                );
-                let dump = e.take_failure_dump_request();
-                // 降级循环同样要交代停机原因：场次达标/熔断在这条路径上
-                // 也会触发，不能只有正常主循环写「停止原因」。
-                let stop_note = if stopped { e.take_stop_note() } else { None };
-                (outcome, stopped, counters, dump, stop_note)
-            };
-            // 缓存写回（合入 HEAD 的 `bot_status` 缓存读）：`bot_status` 不抢
-            // 引擎锁，只读这里；worker 每拍把计数/暂停/停机写回。
-            {
-                let mut st = lock(&state);
-                st.matches_done = counters.0;
-                st.key_matches = counters.1;
-                st.skipped_matches = counters.2;
-                st.maxed_count = counters.3;
-                st.transition(SessionEvent::Pause(counters.4));
-                st.active_scenario = counters.5.clone();
-                st.division = counters.6 as i32; // O1: counters.6 已是数值版组别
-                st.rating = counters.7 as i32;
-                st.last_screen = Some(counters.8.clone());
-                st.engine_stopped = stopped;
-            }
-            {
-                let mut st = lock(&state);
-                // 顺序与主循环一致：具体原因先入环，apply_side_channel
-                // 看到 stop_reason 就不再补一条笼统的「场景请求停止」。
-                if let Some(note) = stop_note {
-                    st.note_stop_reason(note);
-                }
-                apply_side_channel(&mut st, &outcome);
-            }
-            // 降级循环（Linux / 装配失败）执行不了真重启：如实记错误，
-            // 引擎侧已按失败回调场景、熔断 3 次后停用。
-            if outcome.restart_requested {
-                lock(&state)
-                    .note_error("重启游戏仅支持 Windows（降级循环无法执行重启）".to_string());
-            }
-            // P2-9：开赛事件——新增开赛时记一条运行日志（通知通道待 Feed 接线）。
-            let (last_error_snap, stop_reason_snap) = {
-                let st = lock(&state);
-                (st.last_error.clone(), st.stop_reason.clone())
-            };
-            let new_starts = watcher.observe(
-                &notify,
-                counters.0,
-                counters.1,
-                counters.3,
-                counters.9,
-                stopped,
-                last_error_snap.as_deref(),
-                stop_reason_snap.as_deref(),
-            );
-            if new_starts > 0 {
-                lock(&state).push_log(
-                    "info",
-                    format!("比赛开始（累计开赛 {} 场）", counters.9),
-                );
-            }
-            if dump {
-                diagnostics.dump(&ring, &state);
-            }
-            Some(stopped)
-        }));
-        match tick {
-            Ok(Some(true)) | Ok(None) => break StopReason::EngineStop,
-            Ok(Some(false)) => {}
-            Err(e) => {
-                lock(&state).note_error(format!(
-                    "后台线程 panic（已捕获，挂机停止）：{}",
-                    panic_payload(&e)
-                ));
-                break StopReason::WorkerPanic;
-            }
-        }
-        thread::sleep(TICK_INTERVAL);
-    };
-    wait_for_daily_stats(end_daily_stats(&engine), &state);
-    finish_worker(&state, &stop, stop_reason);
-}
+
 
 
 
@@ -1029,62 +882,7 @@ use super::worker_pad::handle_pad_rebuild;
 
 
 
-#[cfg(target_os = "windows")]
-#[derive(Default)]
-struct SleepInhibitor {
-    active: bool,
-}
 
-#[cfg(target_os = "windows")]
-impl SleepInhibitor {
-    fn set_enabled(&mut self, enabled: bool, state: &Arc<Mutex<HostState>>) {
-        if self.active == enabled {
-            return;
-        }
-        use windows::Win32::System::Power::{
-            SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
-        };
-        let flags = if enabled {
-            ES_CONTINUOUS | ES_SYSTEM_REQUIRED
-        } else {
-            ES_CONTINUOUS
-        };
-        // SAFETY: pure thread execution state flag call with no pointers or lifetimes.
-        let prev = unsafe { SetThreadExecutionState(flags) };
-        if prev.0 == 0 {
-            lock(state).push_log(
-                "warn",
-                if enabled {
-                    "启用挂机防休眠失败（SetThreadExecutionState 返回 0）"
-                } else {
-                    "释放挂机防休眠失败（SetThreadExecutionState 返回 0）"
-                },
-            );
-            return;
-        }
-        self.active = enabled;
-        lock(state).push_log(
-            "info",
-            if enabled {
-                "已启用挂机防休眠（阻止系统自动休眠，允许正常息屏）"
-            } else {
-                "已释放挂机防休眠，恢复系统休眠策略"
-            },
-        );
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl Drop for SleepInhibitor {
-    fn drop(&mut self) {
-        if self.active {
-            use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS};
-            // SAFETY: restore default thread execution state on worker exit/panic.
-            unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
-            self.active = false;
-        }
-    }
-}
 
 /// Windows 真机循环的每拍部分（`worker_loop_windows` 的循环体抽出，
 /// 以便调用方在循环结束后统一做 `panic_release`）。
@@ -1661,47 +1459,7 @@ fn worker_loop_windows_tick(
     (engine_stopped, reason)
 }
 
-#[cfg(any(target_os = "windows", test))]
-fn should_hide_physical_pads(
-    hide_physical: bool,
-    pad_backend: v2_core::config::PadBackendKind,
-) -> bool {
-    hide_physical && matches!(pad_backend, v2_core::config::PadBackendKind::Vigem)
-}
 
-fn error_backoff_ms(consecutive_errors: u32) -> u64 {
-    match consecutive_errors {
-        0..=2 => TICK_INTERVAL.as_millis() as u64,
-        3 => 350,
-        4 => 600,
-        _ => 1_000,
-    }
-}
-
-#[cfg(test)]
-mod worker_stability_tests {
-    use super::{error_backoff_ms, should_hide_physical_pads};
-    use v2_core::config::PadBackendKind;
-
-    #[test]
-    fn progressive_error_backoff_caps_at_1000ms() {
-        assert_eq!(error_backoff_ms(0), 200);
-        assert_eq!(error_backoff_ms(1), 200);
-        assert_eq!(error_backoff_ms(2), 200);
-        assert_eq!(error_backoff_ms(3), 350);
-        assert_eq!(error_backoff_ms(4), 600);
-        assert_eq!(error_backoff_ms(5), 1_000);
-        assert_eq!(error_backoff_ms(20), 1_000);
-    }
-
-    #[test]
-    fn hide_physical_pads_only_runs_for_vigem_backend() {
-        assert!(should_hide_physical_pads(true, PadBackendKind::Vigem));
-        assert!(!should_hide_physical_pads(false, PadBackendKind::Vigem));
-        assert!(!should_hide_physical_pads(true, PadBackendKind::XInputProxy));
-        assert!(!should_hide_physical_pads(true, PadBackendKind::Unknown(99)));
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Tauri 命令（命令名与参数名与前端约定一字不差；错误一律返回 String）

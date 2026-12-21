@@ -261,17 +261,18 @@ impl BotEngine {
             // 间隔 <1s，计数恒为 1，不会误触发。
             let now = Instant::now();
             let gap_ok = self
-                .park_last_seen_at
+                .park
+                .last_seen_at
                 .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1));
-            self.park_last_seen_at = Some(now);
+            self.park.last_seen_at = Some(now);
             if gap_ok {
-                self.park_blind_count += 1;
+                self.park.blind_count += 1;
             } else {
-                self.park_blind_count = 1;
+                self.park.blind_count = 1;
             }
-            if self.park_blind_count >= 3 {
-                self.park_restore_requested = true;
-                self.park_blind_count = 0;
+            if self.park.blind_count >= 3 {
+                self.park.restore_requested = true;
+                self.park.blind_count = 0;
             }
             return if self.black_streak >= BLACK_STREAK_SUSTAINED {
                 BotAction::Wait(1000)
@@ -280,8 +281,8 @@ impl BotEngine {
             };
         }
         self.black_streak = 0;
-        self.park_blind_count = 0;
-        self.park_last_seen_at = None;
+        self.park.blind_count = 0;
+        self.park.last_seen_at = None;
 
         // G08：自家窗口遮挡游戏画面时整帧丢弃，本拍什么都不做。
         if looks_like_own_gui(obs) {
@@ -371,13 +372,13 @@ impl BotEngine {
             let status = self.progress.observe_frame(page, obs, Instant::now(), fresh_ocr);
             if !matches!(&status, progress::Status::Running) {
                 let cause = self.diagnose_current_fault(obs);
-                self.last_fault_cause = Some(cause);
+                self.diag.last_fault_cause = Some(cause);
                 self.diag_logs.push(format!("[进度诊断] 初步判断：{} ({})", cause.label(), cause.code()));
             }
             match status {
                 progress::Status::Running => {
                     if !self.progress.stalled_active() {
-                        self.last_fault_cause = None;
+                        self.diag.last_fault_cause = None;
                     }
                 }
                 progress::Status::Reopen(evidence) => {
@@ -691,7 +692,7 @@ impl BotEngine {
                 popup_safety::classify_generic_popup(obs)
             {
                 if !fresh_ocr || obs.evidence_stale {
-                    self.last_popup_basis = Some(fault_diag::PopupDecisionInfo {
+                    self.diag.last_popup_basis = Some(fault_diag::PopupDecisionInfo {
                         kind: "has_confirm_fallback",
                         basis: hit,
                         blocked_reason: Some(format!("帧未刷新，暂缓处理敏感词「{hit}」")),
@@ -699,7 +700,7 @@ impl BotEngine {
                     return BotAction::Wait(150);
                 }
                 self.popup.clear_regular_dialog();
-                self.last_popup_basis = Some(fault_diag::PopupDecisionInfo {
+                self.diag.last_popup_basis = Some(fault_diag::PopupDecisionInfo {
                     kind: "has_confirm_fallback",
                     basis: hit,
                     blocked_reason: Some(format!("命中敏感词「{hit}」，拒绝自动确认并返回")),
@@ -759,7 +760,7 @@ impl BotEngine {
                 }
                 self.popup.clear_regular_dialog();
                 self.match_brain.clear_sequence();
-                self.last_popup_basis = Some(fault_diag::PopupDecisionInfo {
+                self.diag.last_popup_basis = Some(fault_diag::PopupDecisionInfo {
                     kind: "match_brain_guard",
                     basis: hit,
                     blocked_reason: Some(format!("阻止兜底确认：命中敏感词「{hit}」")),
@@ -779,7 +780,7 @@ impl BotEngine {
                 }
                 self.popup.clear_regular_dialog();
                 self.match_brain.clear_sequence();
-                self.last_popup_basis = Some(fault_diag::PopupDecisionInfo {
+                self.diag.last_popup_basis = Some(fault_diag::PopupDecisionInfo {
                     kind: "match_brain_guard",
                     basis: hit,
                     blocked_reason: Some(format!("阻止未知页兜底确认：命中敏感词「{hit}」")),
