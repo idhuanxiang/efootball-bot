@@ -3,6 +3,14 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
+## v3.9.1
+
+- **宿主工作循环拆分收尾**：将 `worker_loop_windows_tick` 从 `worker.rs` 完整抽离至独立子模块 `worker/tick.rs`（`worker.rs` 精简至 899 行），并统一 `tick.rs` 内 `super::super::` 路径风格，职责清晰且零行为变更。
+- **核心引擎状态进一步收口**：`BotEngine` 将 `hard_case` / `unknown_since` / `hard_case_at` 收口为 `HardCaseWatch`，将 `last_fulltime_at` / `last_league_at` 收口为 `MatchTimestamps`，简化 `reset_session()` 与重启复位逻辑。
+- **`OcrTimings` 分段剖析**：为 `rust_ocr::OcrTimings` 补充 `prep()`、`infer()`、`post()`、`total()` 辅助方法并新增一致性单元测试，与 `vision-svc` 耗时口径对齐。
+- **跨组件故障仿真补齐**：在 `fault_recovery_sequences.rs` 新增 3 组离线集成测试（断网重连提示有界处理与场次保护、捕获重绑与模型重载预算边界、手柄无响应与 `queue_navigation_stalled` 隔离）。
+- **全面更新 `README.md`**：补齐 v3.0–v3.9.1 的核心能力说明（DirectML 双路推理与 AVX2 加速、任务队列与多账号轮换、赛前实时手柄/窗口检测与挂机画面设置、挂机防休眠、6 类故障诊断、统一会话与故障屏蔽及开发排查入口）。
+
 ## v3.9.0
 
 - **视觉推理与线程调度修复（P1）**：`rust_ocr` 的 DirectML 检测会话同步接入单线程图调度（`intra = 1`），CPU 回退继续保留原始线程预算；Tiny 档位 `threads >= 4` 支持多线程 CPU 识别池；单行复核会话线程数改为跟随配置（`threads.clamp(1, 2)`）。反向 ABBA 实测全设备输出哈希、检测类别与文字命中 100% 一致（RTX 5060 `Some(0)` 动态 YOLO p50 2.79→2.75 ms、OCR p50 34.08→32.92 ms；Intel iGPU `Some(1)` OCR p50 48.60→46.00 ms）。

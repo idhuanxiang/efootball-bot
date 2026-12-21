@@ -103,10 +103,10 @@ impl BotEngine {
         let now = Instant::now();
         // G16：TitleGrace 的流程记忆时刻（FullTime → 90s 档；LeaguePage → 3 分钟记忆）。
         if page == PageKind::FullTime {
-            self.last_fulltime_at = Some(now);
+            self.timestamps.last_fulltime_at = Some(now);
         }
         if page == PageKind::LeaguePage {
-            self.last_league_at = Some(now);
+            self.timestamps.last_league_at = Some(now);
         }
         if page == PageKind::KeyMatchDialog
             || obs.contains_joined("关键比赛")

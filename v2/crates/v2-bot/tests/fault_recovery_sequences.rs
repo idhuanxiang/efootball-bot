@@ -183,3 +183,74 @@ fn reset_session_isolates_all_registered_scenarios_after_stale_or_fault() {
         assert_eq!(engine.last_page_kind(), PageKind::Unknown);
     }
 }
+
+#[test]
+fn network_disconnect_notice_is_bounded_and_preserves_match_counts() {
+    let mut engine = setup_engine("intl");
+    assert!(engine.restore_completed_matches(4, 1));
+
+    let disconnect = menu_obs(&[
+        ("与服务器断开连接", 0.42, 0.36),
+        ("重试", 0.48, 0.68),
+    ]);
+    for _ in 0..5 {
+        let act = engine.tick(&disconnect);
+        assert!(
+            !matches!(act.inner(), BotAction::DpadLeft | BotAction::DpadRight),
+            "disconnect dialog must not trigger lateral menu navigation, got {act:?}"
+        );
+    }
+    assert_eq!(engine.matches_done_count(), 4);
+    assert_eq!(engine.task_counts(), (4, 1));
+
+    // Returning to live hub clears disconnect without corrupting totals.
+    let live = menu_obs(&[
+        ("比赛", 0.10, 0.08),
+        ("锦标赛", 0.12, 0.58),
+        ("活动", 0.46, 0.58),
+        ("我的联赛", 0.76, 0.38),
+    ]);
+    let _ = engine.tick(&live);
+    assert_eq!(engine.matches_done_count(), 4);
+    assert_eq!(engine.task_counts(), (4, 1));
+}
+
+#[test]
+fn capture_rebind_and_vision_reload_budget_stay_bounded_across_faults() {
+    let mut engine = setup_engine("intl");
+    assert!(!engine.take_vision_reload_request());
+    engine.vision_reload_failed();
+    assert!(!engine.is_stopped());
+
+    // Capture rebound clears transient perception state without resetting match totals.
+    assert!(engine.restore_completed_matches(2, 0));
+    engine.capture_rebound();
+    assert_eq!(engine.matches_done_count(), 2);
+    assert_eq!(engine.task_counts(), (2, 0));
+    assert_eq!(engine.last_page_kind(), PageKind::Unknown);
+}
+
+#[test]
+fn pad_unresponsive_does_not_mark_recoverable_navigation_stall_without_verified_stop() {
+    let mut engine = setup_engine("intl");
+    let live = menu_obs(&[
+        ("比赛", 0.10, 0.08),
+        ("我的联赛", 0.76, 0.38),
+    ]);
+
+    for _ in 0..3 {
+        engine.note_pad_delivery(false, Some(false));
+        assert_eq!(
+            engine.diagnose_current_fault(&live),
+            FaultCause::InputSubmitFailed
+        );
+        assert!(!engine.queue_navigation_stalled());
+    }
+
+    // Recovery clears the pad delivery fault cleanly.
+    engine.note_pad_delivery(true, Some(true));
+    assert_eq!(
+        engine.diagnose_current_fault(&live),
+        FaultCause::NoKeyEmitted
+    );
+}

@@ -444,9 +444,11 @@ impl BotEngine {
         if page == PageKind::TitleScreen {
             let recent_flow = self.match_brain.in_match_recently()
                 || self
+                    .timestamps
                     .last_league_at
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(180));
             let post_match = self
+                .timestamps
                 .last_fulltime_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(120));
             if self.title_grace.should_wait(recent_flow, post_match) {
@@ -825,18 +827,18 @@ impl BotEngine {
         if !self.cfg.learning.collect_suspicious || self.session.paused || self.cfg.dry_run
             || self.collection_guard || obs.mostly_black || page == PageKind::Black
         {
-            self.unknown_since = None;
-            self.hard_case = None;
+            self.hard_case.unknown_since = None;
+            self.hard_case.pending = None;
             return;
         }
         let now = Instant::now();
         let unknown = if page == PageKind::Unknown {
-            now.duration_since(*self.unknown_since.get_or_insert(now)) >= Duration::from_secs(5)
+            now.duration_since(*self.hard_case.unknown_since.get_or_insert(now)) >= Duration::from_secs(5)
         } else {
-            self.unknown_since = None;
+            self.hard_case.unknown_since = None;
             false
         };
-        if obs.evidence_stale || self.hard_case_at.is_some_and(|at| {
+        if obs.evidence_stale || self.hard_case.last_at.is_some_and(|at| {
             now.duration_since(at) < Duration::from_secs(self.cfg.learning.throttle_seconds.max(1) as u64)
         }) {
             return;
@@ -857,8 +859,8 @@ impl BotEngine {
             format!("{}@{:.3}[{:.3},{:.3},{:.3},{:.3}]", d.c, d.s, d.x, d.y, d.w, d.h)
         }).collect();
         let history: Vec<_> = self.page_history.iter().rev().take(6).map(|(p, _)| *p).collect();
-        self.hard_case = Some(format!("{reason} page={page:?} recent_first={history:?} xywh={boxes:?}"));
-        self.hard_case_at = Some(now);
+        self.hard_case.pending = Some(format!("{reason} page={page:?} recent_first={history:?} xywh={boxes:?}"));
+        self.hard_case.last_at = Some(now);
     }
 
     /// 记录非 InMatch/Unknown 界面跳转历史，并在 60s 内出现连续 3 次 A↔B 往返时输出根因告警（30s 节流）。

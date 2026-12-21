@@ -22,6 +22,49 @@ pub struct OcrTimings {
     pub cached: usize,
 }
 
+impl OcrTimings {
+    /// Preprocessing duration (image resize and normalization).
+    #[must_use]
+    pub fn prep(&self) -> Duration {
+        self.preprocess
+    }
+
+    /// Model inference duration (detector + recognizer + optional reread).
+    #[must_use]
+    pub fn infer(&self) -> Duration {
+        self.detect + self.recognize + self.reread
+    }
+
+    /// Postprocessing duration (connected-components box extraction).
+    #[must_use]
+    pub fn post(&self) -> Duration {
+        self.boxes
+    }
+
+    /// Total wall time across prep, infer, and post stages.
+    #[must_use]
+    pub fn total(&self) -> Duration {
+        self.prep() + self.infer() + self.post()
+    }
+}
+
+#[test]
+fn ocr_timings_breakdown_matches_total() {
+    let t = OcrTimings {
+        preprocess: Duration::from_millis(4),
+        detect: Duration::from_millis(12),
+        boxes: Duration::from_millis(3),
+        recognize: Duration::from_millis(15),
+        reread: Duration::from_millis(2),
+        lines: 8,
+        cached: 3,
+    };
+    assert_eq!(t.prep(), Duration::from_millis(4));
+    assert_eq!(t.infer(), Duration::from_millis(29));
+    assert_eq!(t.post(), Duration::from_millis(3));
+    assert_eq!(t.total(), Duration::from_millis(36));
+}
+
 mod text;
 
 use std::{error::Error, fs, path::Path, sync::Arc};

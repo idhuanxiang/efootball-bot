@@ -2005,12 +2005,12 @@ fn suspicious_context_is_opt_in_fresh_and_throttled() {
     obs.evidence_stale = false;
     engine.note_hard_case(&obs, PageKind::Unknown, false);
     assert!(engine.take_hard_case().is_none());
-    engine.unknown_since = Some(Instant::now() - Duration::from_secs(6));
+    engine.hard_case.unknown_since = Some(Instant::now() - Duration::from_secs(6));
     engine.note_hard_case(&obs, PageKind::Unknown, false);
     assert!(engine.take_hard_case().unwrap().contains("unknown-page"));
     engine.note_hard_case(&obs, PageKind::MatchHub, true);
     assert!(engine.take_hard_case().is_none());
-    engine.hard_case_at = None;
+    engine.hard_case.last_at = None;
     engine.note_hard_case(&obs, PageKind::MatchHub, true);
     assert!(engine.take_hard_case().unwrap().contains("navigation-loop"));
 }

@@ -773,9 +773,7 @@ pub struct BotEngine {
     latency: frame_health::LatencyState,
     /// 虚拟手柄提交失败计数与重建决策（G32：3 次失败重建，2 次重建失败放弃）。
     pad_rebuild: PadRebuildTracker,
-    hard_case: Option<String>,
-    unknown_since: Option<Instant>,
-    hard_case_at: Option<Instant>,
+    hard_case: HardCaseWatch,
     park: ParkWatch,
     /// 接力后场次计数基线（G05：`set_active` 时记当前累计，`check_match_stop` 用差值）。
     matches_baseline: u32,
@@ -803,10 +801,7 @@ pub struct BotEngine {
     perf_trace_sink: Option<PerfTraceSink>,
     step_metrics: StepMetrics,
     session_performance: Option<Arc<crate::session_perf::SessionPerformance>>,
-    /// 上次见到 FullTime 的时刻（TitleGrace 赛后链 90s 档用）。
-    last_fulltime_at: Option<Instant>,
-    /// 上次见到 LeaguePage 的时刻（TitleGrace 3 分钟流程记忆用）。
-    last_league_at: Option<Instant>,
+    timestamps: MatchTimestamps,
     /// 教学控制器（G-教学：录制/复现；默认 Off，见 `teaching.rs`）。
     teaching: TeachingController,
     /// 连续平稳处于 InMatch + 球场绿的拍数（≥4 拍跳过 YOLO 并将 OCR 降频至 4s）。
@@ -824,6 +819,19 @@ pub struct BotEngine {
     last_loop_diag_at: Option<Instant>,
     diag: DiagState,
     observed_page_seq: u64,
+}
+
+#[derive(Default)]
+struct HardCaseWatch {
+    pending: Option<String>,
+    unknown_since: Option<Instant>,
+    last_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct MatchTimestamps {
+    last_fulltime_at: Option<Instant>,
+    last_league_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -934,9 +942,7 @@ impl BotEngine {
             consecutive_yolo_timeouts: 0,
             latency: Default::default(),
             pad_rebuild: PadRebuildTracker::new(),
-            hard_case: None,
-            unknown_since: None,
-            hard_case_at: None,
+            hard_case: HardCaseWatch::default(),
             park: ParkWatch::default(),
             matches_baseline: 0,
             stats_matches_baseline: 0,
@@ -958,8 +964,7 @@ impl BotEngine {
             perf_trace_sink: None,
             step_metrics: StepMetrics::default(),
             session_performance: None,
-            last_fulltime_at: None,
-            last_league_at: None,
+            timestamps: MatchTimestamps::default(),
             teaching,
             pitch_pressure: 0,
             inference_pressure: false,
@@ -1324,8 +1329,7 @@ impl BotEngine {
             self.dialog_review = Default::default();
             self.reconnect_watch.reset();
             self.title_grace.reset();
-            self.last_fulltime_at = None;
-            self.last_league_at = None;
+            self.timestamps = MatchTimestamps::default();
         }
         if let Some(i) = self.active {
             self.scenarios[i].on_restarted(restarted);
@@ -1340,7 +1344,7 @@ impl BotEngine {
 
     /// Diagnostic context only. Never treat a ring-buffer snapshot as a paired label.
     pub fn take_hard_case(&mut self) -> Option<String> {
-        self.hard_case.take()
+        self.hard_case.pending.take()
     }
 
     pub fn take_ocr_miss(&mut self) -> Option<&'static str> {
