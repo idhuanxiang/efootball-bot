@@ -567,7 +567,9 @@ pub fn diagnostic_error(err: &dyn std::error::Error, paths: &[&std::path::Path])
 fn open_session(ep: Ep, threads: usize, path: &std::path::Path, device: Option<i32>, spin: bool)
     -> Result<(Session, Ep, Option<String>), Box<dyn std::error::Error>>
 {
-    match open_session_exact(ep, threads, path, device, spin) {
+    // DirectML schedules the graph sequentially. Keep the full CPU budget on fallback.
+    let intra = if ep == Ep::Dml { 1 } else { threads };
+    match open_session_exact(ep, intra, path, device, spin) {
         Ok(session) => Ok((session, ep, None)),
         Err(e) if ep != Ep::Cpu => {
             let reason = diagnostic_error(e.as_ref(), &[path]);

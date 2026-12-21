@@ -140,7 +140,7 @@ impl BotEngine {
         self.steady_observation_skipped = false;
         self.costs = Default::default();
         let mostly_black = captured_black.unwrap_or_else(|| frame.mostly_black());
-        if mostly_black && !force_ocr && !self.collection_guard && !self.step_once {
+        if mostly_black && !force_ocr && !self.collection_guard && !self.session.step_once {
             return Ok(self.black_transition(frame, vision));
         }
         let was_steady = self.steady_in_match_streak >= STEADY_IN_MATCH_MIN_STREAK;
@@ -164,7 +164,7 @@ impl BotEngine {
         }
         let policy = visual_policy::FramePolicy::new(
             quick, self.last_page, was_steady,
-            force_ocr || self.step_once || self.collection_guard || self.pending_ui_refresh
+            force_ocr || self.session.step_once || self.collection_guard || self.pending_ui_refresh
                 || self.ocr_stale_failures > 0,
         );
         let steady_match = policy.steady;
@@ -178,7 +178,7 @@ impl BotEngine {
         let periodic = self.last_ocr_at.is_none_or(|t| t.elapsed().as_millis() >= interval);
         // IdleTap can actually press A. Refresh before a due tap instead of
         // allowing an old screenshot to authorize input, even on a green pitch.
-        let input_due = steady_match && !self.paused && self.idle_tap_due();
+        let input_due = steady_match && !self.session.paused && self.idle_tap_due();
         if steady_match && !periodic && !input_due {
             self.steady_observation_skipped = true;
             if self.cfg.yolo.enabled && vision.yolo.is_some() {
@@ -222,7 +222,7 @@ impl BotEngine {
             self.last_ocr_attempt_at,
         );
         let urgent = force_ocr
-            || self.step_once
+            || self.session.step_once
             || wakeup_now
             || (edge_wake && !mostly_black)
             || popup_early

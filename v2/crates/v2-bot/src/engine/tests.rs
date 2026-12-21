@@ -202,7 +202,7 @@ fn account_rotation_requires_real_completion_and_survives_side_channel_poll() {
     assert!(engine.task_completed());
     engine.reset_session();
     assert!(!engine.task_completed());
-    engine.stopped = true;
+    engine.session.stopped = true;
     assert!(!engine.task_completed());
 }
 
@@ -1522,9 +1522,9 @@ fn static_ocr_bypass_keeps_requested_refreshes_and_failure_retries() {
     engine.ocr_stale_failures = 1;
     assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
     assert_eq!(engine.ocr_stale_failures, 0);
-    engine.step_once = true;
+    engine.session.step_once = true;
     assert!(engine.observe_with_request(&frame, &mut vision, false).unwrap().fresh_ocr);
-    engine.step_once = false;
+    engine.session.step_once = false;
 
     let modal = match_wake_fixture("keymatch_ok_focused.png");
     assert!(engine.observe_with_request(&modal, &mut vision, false).unwrap().fresh_ocr);
@@ -1993,7 +1993,7 @@ fn steady_in_match_streak_activates_and_resets_on_non_pitch() {
 fn suspicious_context_is_opt_in_fresh_and_throttled() {
     let mut engine = test_engine();
     engine.cfg.dry_run = false;
-    engine.paused = false;
+    engine.session.paused = false;
     let mut obs = Observation::default();
     engine.cfg.learning.collect_suspicious = false;
     engine.note_hard_case(&obs, PageKind::MatchHub, true);
@@ -2149,7 +2149,7 @@ fn league_wait_reopens_once_then_skips_only_with_verified_home() {
             }
         }
         assert_eq!(reopened, 1);
-        assert_eq!(engine.stopped, blocked);
+        assert_eq!(engine.session.stopped, blocked);
         assert_eq!(engine.take_failure_dump_request(), blocked);
         assert_eq!(engine.scenarios[0].navigation_wait_reason().is_some(), blocked);
     }
@@ -2184,7 +2184,7 @@ fn navigation_faults_monitor_only_recognized_non_transactional_menus() {
         for n in 21..=72 {
             engine.review_short_wait(i, PageKind::PaymentConfirmDialog, &o, &BotAction::Wait(300), start+Duration::from_secs(n));
         }
-        assert!(!engine.stopped && !engine.take_capture_reopen_request());
+        assert!(!engine.session.stopped && !engine.take_capture_reopen_request());
     }
 }
 
@@ -2211,7 +2211,7 @@ fn verified_points_loop_can_skip_only_an_unsubmitted_optional_task() {
     assert!(engine.scenarios[0].navigation_wait_reason().is_some());
     assert_eq!(engine.review_loop(LeaguePage, &home, true, now), Some(Wait(120)));
     assert!(engine.scenarios[0].navigation_wait_reason().is_none());
-    assert!(engine.wait_watch.force_read && !engine.stopped);
+    assert!(engine.wait_watch.force_read && !engine.session.stopped);
 }
 
 #[test]

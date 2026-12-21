@@ -1,18 +1,30 @@
 //! Session transitions. A fault can never authorize goal-completion actions.
 use super::*;
 
+#[derive(Default)]
+pub(super) struct SessionState {
+    pub(super) paused: bool,
+    pub(super) stopped: bool,
+    pub(super) step_once: bool,
+    pub(super) task_completed: bool,
+    pub(super) failure_dump_requested: bool,
+    pub(super) stop_note: Option<String>,
+    pub(super) faulted: bool,
+}
+
 impl BotEngine {
     pub(super) fn stop_for_fault(&mut self, message: String) {
-        self.stopped = true;
-        self.task_completed = false;
-        self.failure_dump_requested = true;
-        self.stop_note = Some(message);
+        self.session.faulted = true;
+        self.session.stopped = true;
+        self.session.task_completed = false;
+        self.session.failure_dump_requested = true;
+        self.session.stop_note = Some(message);
     }
 
     // ---- 热键 / 暂停（Ctrl+T 语义走 v2_input::HotkeyState）----
 
     pub(super) fn clear_liveness(&mut self) {
-        if self.paused { self.dialog_review = Default::default(); }
+        if self.session.paused { self.dialog_review = Default::default(); }
         self.page_transition.focus_review = None;
         self.page_transition.difficulty_review = None;
         self.field_review = field_review::FieldReview::default();
@@ -27,12 +39,12 @@ impl BotEngine {
     pub fn on_main_hotkey(&mut self) -> MainPressOutcome {
         match self.hotkey.on_main_press() {
             MainPressOutcome::Pause => {
-                self.paused = true;
+                self.session.paused = true;
                 self.clear_liveness();
                 MainPressOutcome::Pause
             }
             MainPressOutcome::Stop => {
-                self.stopped = true;
+                self.session.stopped = true;
                 MainPressOutcome::Stop
             }
         }
@@ -41,7 +53,7 @@ impl BotEngine {
     /// 恢复热键按下：仅暂停中有效，成功恢复返回 `true`。
     pub fn on_resume_hotkey(&mut self) -> bool {
         if self.hotkey.on_resume_press() {
-            self.paused = false;
+            self.session.paused = false;
             self.clear_liveness();
             true
         } else {
@@ -51,12 +63,12 @@ impl BotEngine {
 
     /// 直接置暂停/恢复（GUI 按钮等非热键入口用）。
     pub fn set_paused(&mut self, on: bool) {
-        self.paused = on;
+        self.session.paused = on;
         // N17/C20：同步热键状态机，否则 GUI 恢复后下一次 Ctrl+T 会直接 Stop 而非 Pause。
         self.hotkey.sync_paused(on);
         self.clear_liveness();
         if on {
-            self.step_once = false;
+            self.session.step_once = false;
         }
     }
 
@@ -107,13 +119,13 @@ impl BotEngine {
 
     #[must_use]
     pub fn is_paused(&self) -> bool {
-        self.paused
+        self.session.paused
     }
 
     /// 是否已彻底停止（主热键在暂停中再按一次）。
     #[must_use]
     pub fn is_stopped(&self) -> bool {
-        self.stopped
+        self.session.stopped
     }
 
     /// 引擎累计完成场次（供离线影子对照核验重复计数）。
@@ -124,8 +136,8 @@ impl BotEngine {
 
     /// 单步执行一拍（仅暂停状态有效）：下一轮 `tick` 跑一次决策后自动回到暂停。
     pub fn request_step(&mut self) {
-        if self.paused {
-            self.step_once = true;
+        if self.session.paused {
+            self.session.step_once = true;
         }
     }
 
@@ -142,12 +154,9 @@ impl BotEngine {
         self.stats_matches_baseline = self.matches_done;
         self.stats_key_matches_baseline = self.key_matches;
         self.hotkey = HotkeyState::new();
-        self.paused = false;
-        self.stopped = false;
-        self.task_completed = false;
+        self.session = Default::default();
         self.queue_return = None;
         self.return_after_goal = false;
-        self.step_once = false;
         self.black_streak = 0;
         self.popup.reset();
         self.dialog_review = Default::default();
@@ -170,12 +179,10 @@ impl BotEngine {
         self.last_fault_cause = None;
         self.last_popup_basis = None;
         self.input_not_responding = false;
-        self.stop_note = None;
         self.step_faults = faults::StepFaults::default();
         self.consecutive_yolo_timeouts = 0;
         self.latency = Default::default();
         self.ocr_stale_failures = 0;
-        self.failure_dump_requested = false;
         self.hard_case = None;
         self.unknown_since = None;
         self.hard_case_at = None;

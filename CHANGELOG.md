@@ -6,6 +6,13 @@
 > 本仓库自 v1.0.0 起独立维护，仅面向 Steam 国际服。v9.4.7 及更早的历史条目属于原始项目
 > （原作者 Dabao#1392，原始仓库 https://github.com/abababaaaa/efootball-bot），不在本仓库重复记录。
 
+## v3.8.2
+
+- 核心引擎以 `SessionState` 统一收口暂停、停止、单步、完成、诊断与故障状态；故障后在 `side_channels` 屏蔽旧场景目标完成、接力与重启信号，并补齐并发故障与复位单元测试。
+- 宿主以 `HostState::transition(SessionEvent)` 统一管理会话状态迁移（停机期间拒绝迟到暂停，保护新会话代际令牌）；将 `worker.rs` 的捕获重建与视觉模型重载拆出至独立模块 `worker/runtime_ops.rs`。
+- 扩展经过新鲜非敏感画面确认的导航停滞恢复：`mark_recoverable_navigation_stop` 覆盖 `loop_watch`、`wait_watch` 与进度停滞保护，严格排除对局中、采集保护、黑屏、过期帧、弹窗及购买/付款/删除/取消等敏感画面，并保留原有业务流程。
+- DirectML 推理会话在 `open_session` 中使用单线程图内调度（`intra = 1`），CPU 回退继续保留原始线程预算；反向 ABBA 实测全设备输出哈希、检测类别与文字命中完全一致（RTX 5060 `Some(0)` 动态 YOLO p50 2.78→2.60 ms、OCR p50 31.26→30.37 ms）。
+
 ## v3.8.1
 
 - 首页和挂机页共用任务进度检查。启动前先读取任务配置，检查超时可重试，重新开始前提示已有断点。

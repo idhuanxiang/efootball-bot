@@ -334,7 +334,26 @@ impl BotEngine {
 
     /// Supervisor may restart the game only after a verified navigation stall.
     pub fn queue_navigation_stalled(&self) -> bool {
-        self.stopped && !self.match_active() && self.dialog_review.recoverable_stop
+        self.session.stopped && !self.match_active() && self.dialog_review.recoverable_stop
+    }
+
+    /// Mark a stop as eligible for bounded queue navigation recovery only when
+    /// fresh, non-sensitive, non-match evidence confirms a stuck menu screen.
+    pub(super) fn mark_recoverable_navigation_stop(&mut self, obs: &Observation) {
+        self.dialog_review.recoverable_stop = !self.match_active()
+            && !self.collection_guard
+            && obs.probes.has_pixels
+            && !obs.mostly_black
+            && !obs.evidence_stale
+            && !obs.probes.pitch_like
+            && !obs.probes.dialog_panel_on_black
+            && !obs.probes.unlabelled_popup_button
+            && !obs.probes.weekly_footer_unlabelled_button
+            && obs.popup_buttons.is_empty()
+            && !protected(obs)
+            && !obs.contains_any(&[
+                "购买", "消耗", "付款", "支付", "取消", "删除", "退出", "确认", "确定",
+            ]);
     }
 
     pub(super) fn stop_dialog(&mut self, reason: &str) -> BotAction {
@@ -780,15 +799,15 @@ mod tests {
         for s in crate::scenarios::all_scenarios() { e.register(s); }
         assert!(e.set_active("intl"));
         e.enable_queue_return();
-        e.stopped = true;
+        e.session.stopped = true;
         let _ = e.poll_side_channels();
-        assert!(e.stopped && e.queue_return.is_none());
+        assert!(e.session.stopped && e.queue_return.is_none());
         e.reset_session();
         e.enable_queue_return();
         e.note_match_done(false);
         assert!(e.task_completed());
         let _ = e.poll_side_channels();
-        assert!(!e.stopped && e.queue_return.is_some());
+        assert!(!e.session.stopped && e.queue_return.is_some());
         let at = Instant::now();
         let mut o = campaign_samples().0;
         o.words[0].text = "比赛结果通知".into();
@@ -811,14 +830,14 @@ mod tests {
         assert!(run(&mut e,&reward,PageKind::HasConfirm,true,3900).is_confirm());
         assert!(run(&mut e,&track,PageKind::Unknown,true,5100).is_confirm());
         let _ = run(&mut e,&o,PageKind::MainMenu,true,6300);
-        assert!(!e.stopped);
+        assert!(!e.session.stopped);
         let _ = run(&mut e,&o,PageKind::MainMenu,true,6700);
-        assert!(e.stopped && e.last_page == PageKind::MainMenu);
+        assert!(e.session.stopped && e.last_page == PageKind::MainMenu);
         e.reset_session();
         assert!(e.queue_return.is_none() && !e.return_after_goal);
         e.queue_return = Some(queue_return::QueueReturn::default());
         let _ = run(&mut e,&o,PageKind::Unknown,false,15000);
-        assert!(e.stopped && e.last_page == PageKind::Unknown);
+        assert!(e.session.stopped && e.last_page == PageKind::Unknown);
         assert!(e.take_failure_dump_request());
         assert!(!e.take_failure_dump_request());
     }
@@ -882,7 +901,7 @@ mod tests {
         assert!(!e.take_capture_reopen_request());
         assert_eq!(run(&mut e, &o, 30), BotAction::Nothing);
         assert!(e.queue_navigation_stalled());
-        assert!(e.is_stopped() && e.failure_dump_requested);
+        assert!(e.is_stopped() && e.session.failure_dump_requested);
     }
 
     #[test]
@@ -1168,7 +1187,7 @@ mod tests {
             assert!(!run(y, 1100 + i * 440).is_confirm());
             assert_eq!(run(y, 1320 + i * 440).is_confirm(), i < 6);
         }
-        assert!(engine.is_stopped() && engine.failure_dump_requested);
+        assert!(engine.is_stopped() && engine.session.failure_dump_requested);
     }
 
     #[test]
@@ -1202,7 +1221,7 @@ mod tests {
         assert!(run(&mut engine, &obs, 13440).is_confirm());
         assert_eq!(engine.dialog_review.current.as_ref().unwrap().confirms, 2);
         assert_eq!(run(&mut engine, &obs, 20000), BotAction::Nothing);
-        assert!(engine.is_stopped() && engine.failure_dump_requested);
+        assert!(engine.is_stopped() && engine.session.failure_dump_requested);
     }
 
     #[test]
@@ -1261,7 +1280,7 @@ mod tests {
         assert!(matches!(run(&mut engine, &obs, 6000, true), BotAction::Wait(_)));
         assert!(!engine.take_capture_reopen_request());
         assert_eq!(run(&mut engine, &obs, 8300, true), BotAction::Nothing);
-        assert!(engine.is_stopped() && engine.failure_dump_requested);
+        assert!(engine.is_stopped() && engine.session.failure_dump_requested);
         let mut recovered = BotEngine::new(AppConfig::default());
         recovered.register(Box::new(crate::scenarios::MyLeagueScenario::new()));
         assert!(!run(&mut recovered, &obs, 0, true).is_confirm());
@@ -1292,7 +1311,7 @@ mod tests {
         assert!(!run(&mut engine, 6).is_confirm());
         assert!(!engine.take_capture_reopen_request());
         assert_eq!(run(&mut engine, 8), BotAction::Nothing);
-        assert!(engine.is_stopped() && engine.failure_dump_requested);
+        assert!(engine.is_stopped() && engine.session.failure_dump_requested);
         assert!(!engine.queue_navigation_stalled());
     }
 }

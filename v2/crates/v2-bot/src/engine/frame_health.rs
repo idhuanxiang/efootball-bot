@@ -56,7 +56,7 @@ impl BotEngine {
             }
         }
         let stale = obs.evidence_stale && !mostly_black && !self.steady_observation_skipped
-            && !self.paused && !self.collection_guard && !self.cfg.dry_run;
+            && !self.session.paused && !self.collection_guard && !self.cfg.dry_run;
         let stage = self.stale_watch.update(stale, Instant::now());
         if stage > 0 {
             let reason = match stage {

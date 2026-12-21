@@ -50,6 +50,7 @@ mod dto;
 mod proxy_probe;
 mod lexicon_io;
 mod host_state;
+use host_state::SessionEvent;
 mod power_action;
 
 pub use dto::*;
@@ -375,7 +376,7 @@ fn apply_pending_controls(engine: &mut BotEngine, state: &Arc<Mutex<HostState>>)
         }
         if let Some(paused) = st.pending_pause.take() {
             engine.set_paused(paused);
-            st.paused = paused;
+            st.transition(SessionEvent::Pause(paused));
             #[cfg(target_os = "windows")]
             if let Some(hk) = st.hotkey.as_mut() {
                 hk.sync_paused(paused);
@@ -574,8 +575,7 @@ fn stop_inner_with_timeout(
         drop(st);
         return status_snapshot(state);
     }
-    st.stopping = true;
-    st.stop.store(true, Ordering::Release);
+    st.transition(SessionEvent::StopRequested);
     st.hotkey_available = false;
     st.hotkey_active = None;
     st.resume_hotkey_active = None;
@@ -618,8 +618,7 @@ fn stop_inner_with_timeout(
     }
     let summary = {
         let mut st = lock(state);
-        st.running = false;
-        st.paused = false;
+        st.transition(SessionEvent::Finished);
         let session = st.active_scenario.clone();
         st.push_log_full(
             "info",
@@ -645,7 +644,7 @@ fn stop_inner_with_timeout(
         let (ok, msg) = audio::set_game_muted(false);
         lock(state).push_log(if ok { "info" } else { "warn" }, msg);
     }
-    lock(state).stopping = false;
+    lock(state).transition(SessionEvent::Joined);
     status_snapshot(state)
 }
 
@@ -1572,12 +1571,8 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
     if !Arc::ptr_eq(&st.stop, stop) {
         return;
     }
-    st.running = false;
-    st.finish_current_pending = false;
-    st.paused = false;
+    st.transition(SessionEvent::Finished);
     st.resume_account = None;
-    st.pending_pause = None;
-    st.pending_step = false;
     st.pending_hot_config = None;
     st.config_pending = false;
     st.pending_scenario = None;

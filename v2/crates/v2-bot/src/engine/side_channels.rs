@@ -15,21 +15,22 @@ impl BotEngine {
     /// 不改 `tick` / `run_step` 的既有派发顺序。
     #[must_use]
     pub fn poll_side_channels(&mut self) -> SideChannelOutcome {
-        if self.queue_return.is_some() {
+        // A scenario goal or handoff queued before an engine fault cannot override it.
+        if self.session.faulted || self.queue_return.is_some() {
             return SideChannelOutcome {
                 logs: std::mem::take(&mut self.diag_logs),
                 navigation: std::mem::take(&mut self.navigation_events),
-                stop_requested: self.stopped,
+                stop_requested: self.session.stopped,
                 ..Default::default()
             };
         }
         let mut out = self.poll_scenario_channels();
-        if self.stopped && self.task_completed && self.return_after_goal && !out.restart_requested
+        if self.session.stopped && self.session.task_completed && self.return_after_goal && !out.restart_requested
             && !self.match_active && !self.collection_guard && !self.cfg.dry_run
             && matches!(self.active_scenario_id(), Some("intl" | "intlweekly" | "intlladder"))
         {
             self.queue_return = Some(queue_return::QueueReturn::default());
-            self.stopped = false;
+            self.session.stopped = false;
             out.stop_requested = false;
             self.wait_watch.force_read = true;
             out.logs.push("[任务接力] 任务达标，尝试回到主菜单".into());
@@ -68,15 +69,15 @@ impl BotEngine {
             out.handoff_unknown = Some(target);
         }
         if stop {
-            self.stopped = true;
-            self.task_completed |= self.scenarios[i].goal_completed()
+            self.session.stopped = true;
+            self.session.task_completed |= self.scenarios[i].goal_completed()
                 || self.scenarios[i].stop_reason().as_deref()
                 == Some(crate::scenarios::weekly::WEEKLY_COMPLETED_STOP_REASON);
             out.stop_requested = true;
-            self.stop_note = Some(
+            self.session.stop_note = Some(
                 self.scenarios[i]
                     .stop_reason()
-                    .unwrap_or_else(|| if self.task_completed {
+                    .unwrap_or_else(|| if self.session.task_completed {
                         "已确认达成场景目标，自动停止挂机".to_string()
                     } else {
                         "场景请求停止，未提供具体原因；任务完成状态未确认".to_string()
@@ -92,5 +93,116 @@ impl BotEngine {
             out.restart_requested = true;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenario::Scenario;
+    use v2_core::AppConfig;
+
+    struct PendingChannels {
+        stop: bool,
+        goal: bool,
+        handoff: Option<String>,
+        restart: bool,
+        logs: Vec<String>,
+        maxed: u32,
+    }
+
+    impl Scenario for PendingChannels {
+        fn id(&self) -> &'static str { "intl" }
+        fn reset(&mut self) {}
+        fn step(&mut self, _obs: &Observation, _cfg: &AppConfig) -> BotAction { BotAction::Nothing }
+        fn should_stop(&self) -> bool { self.stop }
+        fn goal_completed(&self) -> bool { self.goal }
+        fn take_handoff(&mut self) -> Option<String> { self.handoff.take() }
+        fn take_restart_request(&mut self) -> bool { std::mem::take(&mut self.restart) }
+        fn take_pending_logs(&mut self) -> Vec<String> { std::mem::take(&mut self.logs) }
+        fn take_maxed_delta(&mut self) -> u32 { std::mem::take(&mut self.maxed) }
+    }
+
+    #[test]
+    fn fault_blocks_pending_goal_handoff_restart_and_reset_starts_clean() {
+        let mut e = BotEngine::new(AppConfig::default());
+        e.register(Box::new(PendingChannels {
+            stop: true,
+            goal: true,
+            handoff: Some("intlweekly".into()),
+            restart: true,
+            logs: vec!["stale-goal-log".into()],
+            maxed: 2,
+        }));
+        assert!(e.set_active("intl"));
+        e.diag_logs.push("fault-diag".into());
+        e.stop_for_fault("simulated fault".into());
+
+        let out = e.poll_side_channels();
+        assert!(out.stop_requested);
+        assert!(!e.task_completed());
+        assert_eq!(out.handoff_switched, None);
+        assert!(!out.restart_requested);
+        assert_eq!(out.logs, vec!["fault-diag"]);
+        assert_eq!(e.maxed_count(), 0);
+        assert!(e.take_failure_dump_request());
+
+        // Resetting clears the fault state so a fresh run is isolated.
+        e.reset_session();
+        assert!(!e.is_stopped());
+        assert!(!e.session.faulted);
+        assert!(!e.task_completed());
+        assert!(!e.take_failure_dump_request());
+        assert_eq!(e.take_stop_note(), None);
+        assert_eq!(e.matches_done_count(), 0);
+    }
+
+    #[test]
+    fn recoverable_navigation_stop_requires_fresh_non_sensitive_evidence() {
+        let mut e = BotEngine::new(AppConfig::default());
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+
+        // Fresh, non-sensitive, no popup, not in match -> eligible.
+        e.mark_recoverable_navigation_stop(&obs);
+        e.stop_for_fault("loop stop".into());
+        assert!(e.queue_navigation_stalled());
+
+        // Sensitive / purchase text blocks recovery.
+        for word in ["购买", "消耗", "付款", "支付", "取消", "删除", "退出", "确认", "确定"] {
+            let mut sensitive = obs.clone();
+            sensitive.replace_words(vec![crate::Word {
+                text: word.into(),
+                x: 0.5,
+                y: 0.5,
+                w: 0.1,
+                h: 0.04,
+                score: 0.99,
+            }]);
+            e.mark_recoverable_navigation_stop(&sensitive);
+            assert!(!e.queue_navigation_stalled(), "word {word} must block recovery");
+        }
+
+        // Black / stale / missing pixels block recovery.
+        let mut black = obs.clone();
+        black.mostly_black = true;
+        e.mark_recoverable_navigation_stop(&black);
+        assert!(!e.queue_navigation_stalled());
+
+        let mut stale = obs.clone();
+        stale.evidence_stale = true;
+        e.mark_recoverable_navigation_stop(&stale);
+        assert!(!e.queue_navigation_stalled());
+
+        let mut no_pixels = obs.clone();
+        no_pixels.probes.has_pixels = false;
+        e.mark_recoverable_navigation_stop(&no_pixels);
+        assert!(!e.queue_navigation_stalled());
+
+        // Reset clears recoverable flag.
+        e.mark_recoverable_navigation_stop(&obs);
+        assert!(e.queue_navigation_stalled());
+        e.reset_session();
+        assert!(!e.queue_navigation_stalled());
     }
 }

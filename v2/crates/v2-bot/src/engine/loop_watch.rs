@@ -141,7 +141,7 @@ impl BotEngine {
         now: Instant,
     ) -> Option<BotAction> {
         if self.match_active
-            || self.paused
+            || self.session.paused
             || self.cfg.dry_run
             || self.collection_guard
             || matches!(
@@ -171,6 +171,7 @@ impl BotEngine {
             format!("连续三次确认后仍在同一入口 {steps}")
         } else { format!("连续三次往返 {steps}") };
         if repeated {
+            self.mark_recoverable_navigation_stop(obs);
             self.diag_logs.push(format!("[导航保护] 复核后再次循环，已停止。{detail}"));
             self.stop_for_fault(format!("导航复核后再次循环，已停止。{detail}"));
             return Some(BotAction::Nothing);

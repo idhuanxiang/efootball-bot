@@ -27,8 +27,8 @@ impl BotEngine {
         let Some(state) = &mut self.queue_return else { return BotAction::Nothing };
         self.last_page = PageKind::Unknown;
         if now.duration_since(state.start) >= Duration::from_secs(12) {
-            self.stopped = true;
-            self.failure_dump_requested = true;
+            self.session.stopped = true;
+            self.session.failure_dump_requested = true;
             self.diag_logs.push(format!("[任务接力] 未核实主菜单，改用重启定位 · 最后页面={page:?} 已按键={} 新识别={fresh} 过期={} 黑屏={} 按钮数={}",
                 state.presses, obs.evidence_stale, obs.mostly_black, obs.popup_buttons.len()));
             return BotAction::Nothing;
@@ -51,7 +51,7 @@ impl BotEngine {
                 return wait;
             }
             self.last_page = page;
-            self.stopped = true;
+            self.session.stopped = true;
             self.diag_logs.push("[任务接力] 已核实主菜单，复用游戏窗口".into());
             return BotAction::Nothing;
         }

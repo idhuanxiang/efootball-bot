@@ -13,7 +13,7 @@ impl BotEngine {
     }
 
     pub(super) fn foreground_notice_ocr_due(&self, mostly_black: bool, now: Instant) -> bool {
-        !self.paused && !mostly_black && self.popup.foreground_notice_pending()
+        !self.session.paused && !mostly_black && self.popup.foreground_notice_pending()
             && self.last_ocr_attempt_at.is_none_or(|at|
                 now.saturating_duration_since(at) >= Duration::from_millis(VERIFIED_POPUP_RECHECK_MS))
     }
@@ -208,13 +208,13 @@ impl BotEngine {
         self.last_decision_reason = None;
         self.confirm_pacing = ConfirmPacing::Ordinary;
         self.foreground_notice_confirm_this_tick = false;
-        if self.stopped {
+        if self.session.stopped {
             // G12：停止时每日统计 end_session 落盘（幂等：无会话时只刷盘）。
             self.diagnostic_reason("engine_stopped", "本轮决策前挂机已停止。");
             self.end_daily_session();
             return BotAction::Nothing;
         }
-        if self.paused && !self.step_once {
+        if self.session.paused && !self.session.step_once {
             self.diagnostic_reason("engine_paused", "挂机已暂停。");
             return BotAction::Nothing;
         }
@@ -222,13 +222,13 @@ impl BotEngine {
         // scenario/session state or retry A until the new destination is proven.
         let now = Instant::now();
         if self.queue_return.is_some() {
-            if self.paused { self.step_once = false; }
+            if self.session.paused { self.session.step_once = false; }
             return self.review_queue_return(obs, frame_page.get(&self.match_brain), fresh_ocr, now);
         }
         if let Some(wait) = self.gap_observation_wait(frame_page, fresh_ocr, now)
             .or_else(|| self.cutscene_observation_wait(frame_page, fresh_ocr, now))
         {
-            if self.paused { self.step_once = false; }
+            if self.session.paused { self.session.step_once = false; }
             self.diagnostic_reason("post_input_wait", "上一次按键后等待输入间隔或页面复核。");
             return wait;
         }
@@ -243,9 +243,9 @@ impl BotEngine {
                 100
             });
         }
-        if self.paused {
+        if self.session.paused {
             // 单步：消费掉请求，跑一轮决策，本轮结束后仍处于暂停。
-            self.step_once = false;
+            self.session.step_once = false;
         }
 
         // 黑帧门控：捕获全黑时不识别不按键（单帧黑只是过场闪黑）。
@@ -367,7 +367,7 @@ impl BotEngine {
             }
         }
 
-        if !self.stopped && !self.cfg.dry_run {
+        if !self.session.stopped && !self.cfg.dry_run {
             let status = self.progress.observe_frame(page, obs, Instant::now(), fresh_ocr);
             if !matches!(&status, progress::Status::Running) {
                 let cause = self.diagnose_current_fault(obs);
@@ -392,6 +392,7 @@ impl BotEngine {
                 progress::Status::Stop(evidence) => {
                     self.diagnostic_reason("progress_guard_stopped", "未核验到有效推进，进度保护停止；未确认游戏是否收到输入。");
                     self.input_not_responding = true;
+                    self.mark_recoverable_navigation_stop(obs);
                     self.stop_for_fault(format!("{INPUT_DEAD_NOTE} 观测：{evidence}"));
                     return BotAction::Nothing;
                 }
@@ -402,7 +403,7 @@ impl BotEngine {
             self.diagnostic_reason("progress_confirmation_pending", "正在复核页面推进，暂不操作。");
             return BotAction::Nothing;
         }
-        if !self.stopped && !self.paused && !self.cfg.dry_run && !self.collection_guard
+        if !self.session.stopped && !self.session.paused && !self.cfg.dry_run && !self.collection_guard
             && fresh_ocr && self.progress.take_review(Instant::now()) && self.try_hub_return(page, obs)
         {
             self.diag_logs.push("[进度恢复] 已复核比赛入口和焦点，返回上级重新定位一次".into());
@@ -432,7 +433,7 @@ impl BotEngine {
             }
         }
 
-        if self.stopped {
+        if self.session.stopped {
             self.end_daily_session();
             return BotAction::Nothing;
         }
@@ -568,7 +569,7 @@ impl BotEngine {
             _ => self.review_dialog(frame_page, page, fresh_ocr, now),
         };
         if let Some(action) = dialog {
-            let detail = if self.stopped {
+            let detail = if self.session.stopped {
                 "弹窗未推进，已停止输入并请求保存诊断。"
             } else {
                 self.dialog_review.decision_detail(&action, obs, fresh_ocr)
@@ -652,7 +653,7 @@ impl BotEngine {
             let action = self.scenarios[i].step_on_frame(&frame_page.scenario, &self.cfg, reread);
             self.review_short_wait(i, page, obs, &action, now);
             let reason = self.scenarios[i].take_decision_reason();
-            if self.stopped {
+            if self.session.stopped {
                 self.diagnostic_reason("scenario_progress_stopped", "场景进度复核已停止挂机。");
                 return BotAction::Nothing;
             }
@@ -820,7 +821,7 @@ impl BotEngine {
     }
 
     pub(super) fn note_hard_case(&mut self, obs: &Observation, page: PageKind, looping: bool) {
-        if !self.cfg.learning.collect_suspicious || self.paused || self.cfg.dry_run
+        if !self.cfg.learning.collect_suspicious || self.session.paused || self.cfg.dry_run
             || self.collection_guard || obs.mostly_black || page == PageKind::Black
         {
             self.unknown_since = None;
@@ -924,7 +925,7 @@ impl BotEngine {
                 frame_page.get(&self.match_brain), obs, fresh_ocr, Instant::now())
         } else { input_review::Outcome::Proceed };
         match focus_outcome {
-            _ if self.field_review.pending() && !self.paused => {
+            _ if self.field_review.pending() && !self.session.paused => {
                 if self.active_scenario_id() == Some("intlweekly")
                     && frame_page.scenario.weekly_page() == crate::scenarios::weekly::WkScreen::EventSettings
                 {

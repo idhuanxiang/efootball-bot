@@ -12,7 +12,7 @@ impl BotEngine {
     /// Stop at the verified end of the match already in progress.
     pub fn request_finish_current_match(&mut self) -> bool {
         if self.finish_current_requested { return true; }
-        if self.stopped || self.cfg.dry_run || self.collection_guard
+        if self.session.stopped || self.cfg.dry_run || self.collection_guard
             || !(self.match_active || self.waiting_post_match_exit())
         {
             return false;
@@ -28,9 +28,9 @@ impl BotEngine {
 
     fn stop_at_match_boundary(&mut self, note: &str) {
         self.finish_current_stopped = true;
-        self.stopped = true;
-        self.task_completed = false;
-        self.stop_note = Some(note.into());
+        self.session.stopped = true;
+        self.session.task_completed = false;
+        self.session.stop_note = Some(note.into());
     }
 
     /// MatchBrain 当前连续同界面帧数（测试与诊断用）。
@@ -148,7 +148,7 @@ impl BotEngine {
                     .is_some_and(|t| now.duration_since(t) >= MATCH_STOP_SETTLEMENT_MAX_WAIT))
         {
             self.apply_match_stop_check();
-            if self.stopped {
+            if self.session.stopped {
                 return;
             }
         }

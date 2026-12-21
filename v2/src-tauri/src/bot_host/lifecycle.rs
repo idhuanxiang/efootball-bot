@@ -82,16 +82,13 @@ impl BotHost {
             st.pending_hot_config = None;
             st.config_pending = false;
             st.config_applied = None;
-            st.session_generation = st.session_generation.saturating_add(1);
-            st.worker_activity = WorkerActivity::Waiting;
+            st.transition(SessionEvent::Begin);
             st.capture_active = None;
             st.ocr_tier_active = None;
             st.pending_scenario = None;
             st.power_ctrl.cancel();
             st.pending_power_action = None;
             st.pending_power_remaining_secs = None;
-            st.starting = true;
-            st.stop = Arc::new(AtomicBool::new(false));
             Arc::clone(&st.stop)
         };
         // 先停独立预览再进 start_inner，避免 worker_loop 与预览线程并发抢占游戏窗口捕获器。
@@ -99,7 +96,7 @@ impl BotHost {
             .and_then(|()| self.start_inner(scenario_id, run, &stop, resume));
         if outcome.is_err() {
             let mut st = lock(&self.state);
-            st.starting = false;
+            st.transition(SessionEvent::StartFailed);
             st.pending_hot_config = None;
             st.config_pending = false;
         }
@@ -322,7 +319,7 @@ impl BotHost {
             }
             st.pause_signal = pause_signal;
             st.worker_phase = worker_phase;
-            st.paused = false;
+            st.transition(SessionEvent::Pause(false));
             st.engine_stopped = false;
             #[cfg(windows)]
             { st.rotation_completed = false; }
@@ -501,11 +498,10 @@ impl BotHost {
                         };
                     })
                     .map_err(|e| format!("无法启动挂机线程：{e}"))?;
-                st.running = true;
+                st.transition(SessionEvent::Started);
                 st.game_muted_by_bot = st.game_muted_by_bot || muted_ok;
                 st.hotkey_available = registered;
                 st.worker = Some(handle);
-                st.starting = false;
                 Ok(())
             })
         };

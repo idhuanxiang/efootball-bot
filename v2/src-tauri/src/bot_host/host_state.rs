@@ -358,6 +358,114 @@ pub(super) enum WorkerActivity {
     Degraded,
 }
 
+/// Serialized under HostState's lock. Starting and stopping may overlap when
+/// the user cancels startup. Worker activity never supersedes a pending stop.
+pub(super) enum SessionEvent {
+    Begin,
+    Started,
+    StartFailed,
+    Activity(WorkerActivity),
+    Pause(bool),
+    StopRequested,
+    Finished,
+    Joined,
+}
+
+impl HostState {
+    pub(super) fn transition(&mut self, event: SessionEvent) {
+        match event {
+            SessionEvent::Begin => {
+                self.session_generation = self.session_generation.saturating_add(1);
+                self.stop = Arc::new(AtomicBool::new(false));
+                self.worker_activity = WorkerActivity::Waiting;
+                self.starting = true;
+                self.paused = false;
+            }
+            SessionEvent::Started => {
+                self.starting = false;
+                self.running = true;
+            }
+            SessionEvent::StartFailed => self.starting = false,
+            SessionEvent::Activity(activity) => self.worker_activity = activity,
+            SessionEvent::Pause(paused) => self.paused = self.running && !self.stopping && paused,
+            SessionEvent::StopRequested => {
+                self.stopping = true;
+                self.stop.store(true, Ordering::Release);
+            }
+            SessionEvent::Finished => {
+                self.running = false;
+                self.paused = false;
+                self.finish_current_pending = false;
+                self.pending_step = false;
+                self.pending_pause = None;
+            }
+            SessionEvent::Joined => self.stopping = false,
+        }
+    }
+}
+
+#[test]
+fn stop_dominates_late_worker_activity_and_next_generation_is_clean() {
+    let mut st = HostState::default();
+    st.transition(SessionEvent::Begin);
+    let previous = st.stop.clone();
+    assert_eq!(st.session_phase(), "starting");
+    st.transition(SessionEvent::Started);
+    st.transition(SessionEvent::Pause(true));
+    assert_eq!(st.session_phase(), "paused");
+    st.transition(SessionEvent::StopRequested);
+    st.transition(SessionEvent::Activity(WorkerActivity::Restarting));
+    assert_eq!(st.session_phase(), "stopping");
+    st.transition(SessionEvent::Finished);
+    st.transition(SessionEvent::Joined);
+    assert_eq!(st.session_phase(), "idle");
+    st.transition(SessionEvent::Begin);
+    assert!(previous.load(Ordering::Acquire) && !st.stop.load(Ordering::Acquire));
+    assert!(!st.paused && !st.running);
+    st.transition(SessionEvent::StartFailed);
+    assert_eq!(st.session_phase(), "idle");
+}
+
+#[test]
+fn late_start_restart_pause_during_stop_cannot_corrupt_next_session() {
+    let mut st = HostState::default();
+    st.transition(SessionEvent::Begin);
+    let gen1 = st.session_generation;
+    let stop1 = st.stop.clone();
+
+    // Cancel while starting.
+    st.transition(SessionEvent::StopRequested);
+    assert_eq!(st.session_phase(), "stopping");
+    assert!(stop1.load(Ordering::Acquire));
+
+    // Late worker transitions arrive while stop is pending.
+    st.transition(SessionEvent::Started);
+    st.transition(SessionEvent::Pause(true));
+    st.transition(SessionEvent::Activity(WorkerActivity::Restarting));
+    assert!(!st.paused);
+    assert_eq!(st.session_phase(), "stopping");
+
+    // Old worker finishes and joins.
+    st.transition(SessionEvent::Finished);
+    st.transition(SessionEvent::Joined);
+    assert_eq!(st.session_phase(), "idle");
+    assert!(!st.running && !st.starting && !st.stopping && !st.paused);
+
+    // New session gets a new generation and fresh stop token.
+    st.transition(SessionEvent::Begin);
+    assert!(st.session_generation > gen1);
+    assert!(!Arc::ptr_eq(&st.stop, &stop1));
+    assert!(stop1.load(Ordering::Acquire));
+    assert!(!st.stop.load(Ordering::Acquire));
+    assert_eq!(st.session_phase(), "starting");
+
+    // Old stop token must not affect new session's completion flag.
+    st.transition(SessionEvent::Started);
+    st.transition(SessionEvent::Activity(WorkerActivity::Running));
+    assert_eq!(st.session_phase(), "running");
+    assert!(!st.stop.load(Ordering::Acquire));
+}
+
 impl Default for HostState {
     fn default() -> Self {
         Self {

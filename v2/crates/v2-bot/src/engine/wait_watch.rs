@@ -62,7 +62,7 @@ impl BotEngine {
     ) {
         if self.cfg.dry_run
             || self.collection_guard
-            || self.paused
+            || self.session.paused
             || self.match_active
             || obs.mostly_black
             || obs.evidence_stale
@@ -147,6 +147,7 @@ impl BotEngine {
                 }
             }
             Review::Stop => {
+                self.mark_recoverable_navigation_stop(obs);
                 self.stop_for_fault(format!("导航等待超时，已停止。{detail}"));
                 "停止并请求保存诊断"
             }

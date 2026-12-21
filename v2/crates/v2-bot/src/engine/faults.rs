@@ -35,7 +35,7 @@ impl BotEngine {
     /// Call from the host outside the actual model construction. Only a fresh
     /// successful observation clears the failure budget, even after a reload.
     pub fn take_vision_reload_request(&mut self) -> bool {
-        let take = !self.stopped && !self.paused && !self.step_interrupted()
+        let take = !self.session.stopped && !self.session.paused && !self.step_interrupted()
             && std::mem::take(&mut self.step_faults.reload_pending);
         if take {
             self.step_faults.reloads += 1;

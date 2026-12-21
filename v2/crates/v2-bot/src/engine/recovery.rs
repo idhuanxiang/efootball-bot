@@ -32,7 +32,7 @@ impl BotEngine {
 
     /// Read-only view. Never consume a pending request from the status path.
     pub fn recovery_status(&self) -> Option<(&'static str, u32)> {
-        if self.stopped || self.paused { return None; }
+        if self.session.stopped || self.session.paused { return None; }
         if self.step_faults.reloads > 0 { return Some(("vision_reload", self.step_faults.reloads)); }
         if self.step_faults.count > 0 {
             return Some(("step_retry", self.step_faults.count));
@@ -56,7 +56,7 @@ impl BotEngine {
             || self.matches_done != 0
             || self.matches_started != 0
             || self.match_active
-            || self.stopped
+            || self.session.stopped
             || key > completed
             || !(1..=10000).contains(&completed)
         {
@@ -71,8 +71,8 @@ impl BotEngine {
 
     /// Consume one request per stationary menu. A failed probe must not loop.
     pub fn take_capture_reopen_request(&mut self) -> bool {
-        !self.paused
-            && !self.stopped
+        !self.session.paused
+            && !self.session.stopped
             && !self.step_interrupted()
             && std::mem::take(&mut self.progress.reopen_pending)
     }
@@ -180,6 +180,7 @@ mod tests {
                     e.capture_rebound();
                     assert_eq!(e.is_stopped(), n == 10, "{id}: {err}");
                 }
+                assert!(e.poll_side_channels().stop_requested);
                 assert!(!e.task_completed());
                 assert!(e.take_failure_dump_request());
                 assert!(!e.take_failure_dump_request());

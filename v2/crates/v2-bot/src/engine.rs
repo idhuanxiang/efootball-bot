@@ -664,10 +664,7 @@ pub struct BotEngine {
     /// 当前场景在 `scenarios` 里的下标（`None` = 未注册任何场景）。
     active: Option<usize>,
     hotkey: HotkeyState,
-    paused: bool,
-    stopped: bool,
-    /// 暂停状态下的单步请求：跑一轮决策后自动回到暂停（C# `RequestStep`）。
-    step_once: bool,
+    session: lifecycle::SessionState,
     /// 连续全黑帧计数。
     black_streak: u32,
     /// 引擎记账：已完成场次（只在引擎里改，场景里不记）。
@@ -768,14 +765,6 @@ pub struct BotEngine {
     field_review: field_review::FieldReview,
     /// 输入活性探针是否已触发停机（G10①）。
     input_not_responding: bool,
-    /// 本次停机的**原因**（人话，宿主消费一次后写进日志与「停止原因」）。
-    ///
-    /// 2026-12-05：探针触发时只置 `stopped`，日志与前端都没有一个字，
-    /// 用户只看到「已停止」——面板上像是自己挂了。C# 那边是
-    /// `InputNotRespondingException` + `Stats.LastError`，这里补回来：
-    /// 三条停机路径（输入链路死 / 场次达标 / 场景判定完成）都留一句原因。
-    stop_note: Option<String>,
-    task_completed: bool,
     return_after_goal: bool,
     queue_return: Option<queue_return::QueueReturn>,
     /// 连续异常次数（G32：指数退避 1s→8s；10 次升级触发 failure-dump 信号）。
@@ -784,8 +773,6 @@ pub struct BotEngine {
     latency: frame_health::LatencyState,
     /// 虚拟手柄提交失败计数与重建决策（G32：3 次失败重建，2 次重建失败放弃）。
     pad_rebuild: PadRebuildTracker,
-    /// 连续 10 次异常升级时置位（契约 5，宿主消费后写盘）。
-    failure_dump_requested: bool,
     hard_case: Option<String>,
     unknown_since: Option<Instant>,
     hard_case_at: Option<Instant>,
@@ -876,9 +863,7 @@ impl BotEngine {
             scenarios: Vec::new(),
             active: None,
             hotkey: HotkeyState::new(),
-            paused: false,
-            stopped: false,
-            step_once: false,
+            session: Default::default(),
             black_streak: 0,
             matches_done: 0,
             key_matches: 0,
@@ -936,15 +921,12 @@ impl BotEngine {
             loop_watch: Default::default(),
             field_review: field_review::FieldReview::default(),
             input_not_responding: false,
-            stop_note: None,
-            task_completed: false,
             return_after_goal: false,
             queue_return: None,
             step_faults: faults::StepFaults::default(),
             consecutive_yolo_timeouts: 0,
             latency: Default::default(),
             pad_rebuild: PadRebuildTracker::new(),
-            failure_dump_requested: false,
             hard_case: None,
             unknown_since: None,
             hard_case_at: None,
@@ -1146,11 +1128,11 @@ impl BotEngine {
             let k = self.key_matches.saturating_sub(self.key_matches_baseline) as i32;
             let cfg = self.cfg.clone();
             if self.scenarios[i].check_match_stop(m, k, &cfg) {
-                self.stopped = true;
-                self.task_completed = true;
+                self.session.stopped = true;
+                self.session.task_completed = true;
                 // 场次达标：优先用场景给的详细原因（几场 / 哪一项达标），
                 // 场景没给就报一句带数字的通用原因，不再静默停机。
-                self.stop_note = Some(
+                self.session.stop_note = Some(
                     self.scenarios[i]
                         .stop_reason()
                         .unwrap_or_else(|| format!("已完成 {m} 场（关键 {k} 场），达到设定的场次上限，自动停止挂机")),
@@ -1361,31 +1343,31 @@ impl BotEngine {
 
     pub fn take_ocr_miss(&mut self) -> Option<&'static str> {
         let reason = self.scenarios[self.active?].take_ocr_miss()?;
-        (self.cfg.learning.collect_suspicious && !self.paused && !self.cfg.dry_run
+        (self.cfg.learning.collect_suspicious && !self.session.paused && !self.cfg.dry_run
             && !self.collection_guard).then_some(reason)
     }
 
     /// 取走 failure-dump 请求（契约 5）：连续 10 次异常升级时返回 `true` 并消费一次。
     pub fn take_failure_dump_request(&mut self) -> bool {
-        std::mem::replace(&mut self.failure_dump_requested, false)
+        std::mem::replace(&mut self.session.failure_dump_requested, false)
     }
 
     /// 取走本次停机的原因（消费一次）。宿主在观察到 `is_stopped()` 变真时
     /// 读一次，写进运行日志与前端「停止原因」。`None` = 用户自己按了停止，
     /// 或没有任何需要解释的原因。
     pub fn task_completed(&self) -> bool {
-        self.task_completed
+        self.session.task_completed
     }
 
     /// 读取本次停机原因（不消费）。
     #[must_use]
     pub fn stop_note(&self) -> Option<&str> {
-        self.stop_note.as_deref()
+        self.session.stop_note.as_deref()
     }
 
     /// 取走本次停机原因（仅消费一次）。
     pub fn take_stop_note(&mut self) -> Option<String> {
-        self.stop_note.take()
+        self.session.stop_note.take()
     }
 
     /// 每日统计会话收尾（G12）：停止时将最后快照交给后台写入者。
@@ -1579,7 +1561,7 @@ impl BotEngine {
         pad: &mut dyn PadSink,
         sample: Option<impl FnOnce(TrainingFrame)>,
     ) -> Result<BotAction, EngineError> {
-        if self.stopped {
+        if self.session.stopped {
             return Ok(BotAction::Nothing);
         }
         // Keep the existing interruptible wait without borrowing the engine and
@@ -1632,15 +1614,15 @@ impl BotEngine {
         }
         self.phase_probe.mark(EnginePhase::Inference);
         let t_obs = Instant::now();
-        let scenario_force_ocr = (!self.paused || self.step_once)
+        let scenario_force_ocr = (!self.session.paused || self.session.step_once)
             && self.active.is_some_and(|i| self.scenarios[i].wants_fresh_ocr())
             && !mostly_black;
         let foreground_notice_force_ocr = self.foreground_notice_ocr_due(mostly_black, Instant::now());
-        let recovery_review = !self.paused && !self.collection_guard && !mostly_black
+        let recovery_review = !self.session.paused && !self.collection_guard && !mostly_black
             && (self.stale_watch.overdue(500) || std::mem::take(&mut self.wait_watch.force_read) || self.progress.needs_confirmation() || self.progress.review_due(Instant::now()));
         let focus_review = (self.page_transition.focus_review.is_some()
             || self.page_transition.difficulty_review.is_some()) && !mostly_black;
-        let force_ocr = (!self.paused && !mostly_black && self.dialog_review.needs_read())
+        let force_ocr = (!self.session.paused && !mostly_black && self.dialog_review.needs_read())
             || scenario_force_ocr || foreground_notice_force_ocr || recovery_review || focus_review
             || (self.step_faults.count > 0 && !mostly_black);
         let review_start = vision.small_line_reviews();
@@ -1748,8 +1730,8 @@ impl BotEngine {
             None
         };
         if let Some(note) = collection_stop {
-            self.stopped = true;
-            self.stop_note = Some(note.into());
+            self.session.stopped = true;
+            self.session.stop_note = Some(note.into());
             if let Some(consume) = sample {
                 if let Some(paired) = TrainingFrame::from_fresh(
                     &mut captured.frame, obs, |obs| self.match_brain.classify_with_probes(obs, &obs.probes),
@@ -1799,7 +1781,7 @@ impl BotEngine {
         // Attribute it once, without discarding decision-side enrichment time.
         let decision_cost = t_tick.elapsed().saturating_sub(fragment_cost.unwrap_or_default());
         let tick_ms = decision_cost.as_millis();
-        if !self.paused || self.last_page != previous {
+        if !self.session.paused || self.last_page != previous {
             self.log_runtime_observation(previous, &obs, Instant::now());
         }
         // P1-5：执行前再检查一次——感知（OCR+YOLO）耗时近 1s，期间置位的

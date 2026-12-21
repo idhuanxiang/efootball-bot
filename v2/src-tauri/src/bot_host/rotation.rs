@@ -1,5 +1,7 @@
 //! Explicit queue entry point, separate from regular single-task starts.
 use super::{lock, run_blocking, BotHost};
+#[cfg(windows)]
+use super::SessionEvent;
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use tauri::AppHandle;
@@ -781,7 +783,7 @@ mod runner {
                             if finished {
                                 let mut st = lock(&self.state);
                                 if st.running {
-                                    st.running = false;
+                                    st.transition(SessionEvent::Finished);
                                     return Err(format!("{title} 后台提前退出，未记为完成"));
                                 }
                                 if st.rotation_completed && st.last_error.is_none() { break 'attempt false; }
