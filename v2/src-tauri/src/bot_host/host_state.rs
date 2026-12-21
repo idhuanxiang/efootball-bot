@@ -226,6 +226,38 @@ pub(crate) struct PadHealthSnapshot {
     pub(crate) rebuild_failed: u32,
 }
 
+impl PadHealthSnapshot {
+    pub(super) fn record_proxy_reply(
+        &mut self,
+        reply: v2_input::pad::ProxyReply,
+        now_ms: u64,
+        fresh: bool,
+        loaded: Option<bool>,
+    ) {
+        // An unprobed module is unknown. Never retain an old negative verdict.
+        self.proxy_loaded = loaded;
+        self.proxy_seen_age_ms = reply.age_ms(now_ms);
+        self.proxy_fresh = Some(fresh);
+        self.state_calls = reply.state_calls;
+        self.query_calls = reply.query_calls;
+        self.set_state_calls = reply.set_state_calls;
+        self.last_served_seq = reply.last_served_seq;
+    }
+}
+
+#[test]
+fn recovered_proxy_clears_old_missing_module_verdict() {
+    let mut health = PadHealthSnapshot::default();
+    let reply = v2_input::pad::ProxyReply::default();
+    health.record_proxy_reply(reply, 1, false, Some(false));
+    assert_eq!(health.proxy_loaded, Some(false));
+    health.record_proxy_reply(reply, 2, true, None);
+    assert_eq!(health.proxy_loaded, None);
+    assert_eq!(health.proxy_fresh, Some(true));
+    health.record_proxy_reply(reply, 3, true, Some(true));
+    assert_eq!(health.proxy_loaded, Some(true));
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub(crate) struct InputTimelineEntry {
     pub(crate) at_ms: i64,

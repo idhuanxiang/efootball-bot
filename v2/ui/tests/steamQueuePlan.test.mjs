@@ -5,7 +5,7 @@ import { transformWithOxc } from "vite";
 
 const source = await readFile(new URL("../src/steamQueuePlan.ts", import.meta.url), "utf8");
 const { code: outputText } = await transformWithOxc(source, "fixture.ts");
-const { resumeLabel, CORE_TASKS, taskOrderLabel, missingTaskGoals, coreKey, moveCard, taskSummary, effectiveAccountOrder, moveQueuedAccount, queueProgress } = await import(
+const { checkQueueProgress, resumeLabel, CORE_TASKS, taskOrderLabel, missingTaskGoals, coreKey, moveCard, taskSummary, effectiveAccountOrder, moveQueuedAccount, queueProgress } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
@@ -61,4 +61,19 @@ test("resume preview distinguishes finished key matches from blocked progress", 
   assert.equal(resumeLabel({resume_issue:"账号变化"}), "账号变化");
   const p = {account:2, task:"intl", played:5, games:10, key:2, keys:2, settled:true};
   assert.match(resumeLabel({resume_preview:p}), /账号 2 · 我的联赛 · 已完成 5\/10 场 · 关键场 2\/2 · 已达标/);
+});
+
+test("late or cancelled queue checks cannot replace the active plan", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const results = [];
+  const old = Promise.withResolvers();
+  checkQueueProgress(old.promise, v => results.push(v));
+  t.mock.timers.tick(8000);
+  old.resolve("expired");
+  const cancel = checkQueueProgress(Promise.resolve("cancelled"), v => results.push(v));
+  cancel();
+  checkQueueProgress(Promise.resolve("current"), v => results.push(v));
+  await Promise.resolve();
+  t.mock.timers.tick(8000);
+  assert.deepEqual(results, [null, "current"]);
 });

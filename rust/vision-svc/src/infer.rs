@@ -88,7 +88,6 @@ pub struct YoloEngine {
     input_w: u32,
     input_h: u32,
     preprocess: YoloPreprocess,
-    chw: Vec<f32>,
     pub last_ms: f64,
     /// 三阶段耗时（毫秒）：预处理 / 推理 / 后处理（解析 + NMS）
     pub last_prep_ms: f64,
@@ -125,7 +124,6 @@ impl YoloEngine {
             input_w,
             input_h,
             preprocess: YoloPreprocess::default(),
-            chw: Vec::new(),
             last_ms: 0.0,
             last_prep_ms: 0.0,
             last_infer_ms: 0.0,
@@ -153,14 +151,13 @@ pub fn detect(&mut self, img: &Bgra<'_>, score_thresh: f32, iou_thresh: f32) -> 
         let t0 = Instant::now();
         let (iw, ih) = (self.input_w, self.input_h);
         let t_prep = Instant::now();
-        let mut chw = std::mem::take(&mut self.chw);
-        let (scale, ox, oy, nw, nh) = self.preprocess.run(img, iw, ih, 114, &mut chw);
+        let (scale, ox, oy, nw, nh) = self.preprocess.run(img, iw, ih, 114);
         self.last_prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
 
         let t_infer = Instant::now();
         // 借用张量输入：chw 就地复用，不再把 4.9MB Vec 交给 ORT 所有权
         let input = TensorRef::<f32>::from_array_view(
-            ([1usize, 3, ih as usize, iw as usize], &chw[..]),
+            ([1usize, 3, ih as usize, iw as usize], self.preprocess.tensor()),
         )?;
         let token = Arc::new(RunOptions::new()?);
         let deadline = t_infer + self.timeout;
@@ -170,7 +167,6 @@ pub fn detect(&mut self, img: &Bgra<'_>, score_thresh: f32, iou_thresh: f32) -> 
         self.timer.0.send(None).map_err(|_| "YOLO 计时线程已退出")?;
         if expired {
             drop(result);
-            self.chw = chw;
             self.reduce_threads = self.cpu_fallback.is_some();
             return Err(Box::new(YoloTimeoutError {
                 elapsed_ms: t_infer.elapsed().as_millis(),
@@ -214,7 +210,6 @@ pub fn detect(&mut self, img: &Bgra<'_>, score_thresh: f32, iou_thresh: f32) -> 
             self.classes.len(),
         );
         let _ = (nw, nh);
-        self.chw = chw;
         self.last_post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(dets)

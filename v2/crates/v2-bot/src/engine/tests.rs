@@ -1446,7 +1446,7 @@ fn static_ocr_reuses_only_identical_menu_pixels_and_keeps_focus_current() {
     assert!(!repeated.observation.evidence_stale);
     assert_eq!(engine.last_ocr_at, ocr_at);
     assert_eq!(engine.last_ocr_attempt_at, attempted_at);
-    assert!(engine.last_ocr_cost.is_none());
+    assert!(engine.costs.ocr.is_none());
     assert_eq!(first.observation.joined_text(), repeated.observation.joined_text());
     assert_eq!(first.observation.probes, repeated.observation.probes);
     assert_eq!(repeated.observation.focused_hub_slot, Some(0));
@@ -1783,7 +1783,7 @@ fn running_match_wakes_real_replay_before_interval_and_rechecks_current_frame() 
         engine.tick(&skipped),
         BotAction::Wait(decision::STEADY_IN_MATCH_SKIP_WAIT_MS)
     );
-    assert!(engine.last_ocr_cost.is_none() && engine.last_yolo_cost.is_none());
+    assert!(engine.costs.ocr.is_none() && engine.costs.yolo.is_none());
 
     // When OCR is throttled on an ordinary pitch frame in InMatch, YOLO is also skipped
     // rather than burning CPU when evidence_stale is guaranteed true.
@@ -1809,8 +1809,8 @@ fn running_match_wakes_real_replay_before_interval_and_rechecks_current_frame() 
         assert!(transition.observation.words.is_empty() && transition.observation.detects.is_empty());
         assert!(!throttled_engine.tick(&transition.observation).is_confirm());
     }
-    assert!(throttled_engine.last_ocr_cost.is_none());
-    assert!(throttled_engine.last_yolo_cost.is_none(), "ordinary pitch YOLO must skip when OCR is throttled");
+    assert!(throttled_engine.costs.ocr.is_none());
+    assert!(throttled_engine.costs.yolo.is_none(), "ordinary pitch YOLO must skip when OCR is throttled");
 
     let restored = throttled_engine.observe_with_quality(&old, &mut vision, false, Some(false)).unwrap();
     assert!(restored.fresh_ocr && restored.fresh_yolo && !restored.observation.evidence_stale);
@@ -1827,7 +1827,7 @@ fn running_match_wakes_real_replay_before_interval_and_rechecks_current_frame() 
         let obs = engine.observe(&frame, &mut vision).expect("fresh replay inference");
         assert!(crate::match_brain::is_replay_cutscene(&obs), "{name}: {:?}", obs.words);
         assert!(!obs.evidence_stale);
-        assert!(engine.last_ocr_cost.is_some() && engine.last_yolo_cost.is_some());
+        assert!(engine.costs.ocr.is_some() && engine.costs.yolo.is_some());
         let key = Some(BotEngine::evidence_frame_key(&frame));
         assert_eq!(engine.last_ocr_frame, key);
         assert_eq!(engine.last_detect_frame, key);
@@ -1850,7 +1850,7 @@ fn positive_transition_wakes_before_repeat_floor_without_touching_login_or_stead
     engine.last_page = PageKind::MatchPause;
     engine.last_ocr_attempt_at = Some(Instant::now());
     let missed_before = engine.observe(&dialog, &mut vision).unwrap();
-    assert!(engine.last_ocr_cost.is_some(), "fresh pause overlay must beat the retry floor");
+    assert!(engine.costs.ocr.is_some(), "fresh pause overlay must beat the retry floor");
     assert!(missed_before.evidence_stale);
     assert_eq!(engine.tick(&missed_before), BotAction::Wait(100));
 
@@ -1859,7 +1859,7 @@ fn positive_transition_wakes_before_repeat_floor_without_touching_login_or_stead
     engine.steady_in_match_streak = 0;
     engine.last_ocr_attempt_at = Some(Instant::now());
     let obs = engine.observe(&final_score, &mut vision).unwrap();
-    assert!(engine.last_ocr_cost.is_some(), "new settlement tile wakes without steady streak");
+    assert!(engine.costs.ocr.is_some(), "new settlement tile wakes without steady streak");
     assert!(obs.evidence_stale);
     assert_eq!(engine.tick(&obs), BotAction::Wait(100));
 
@@ -1870,7 +1870,7 @@ fn positive_transition_wakes_before_repeat_floor_without_touching_login_or_stead
     engine.last_ocr_attempt_at = Some(Instant::now());
     let obs = engine.observe(&dialog, &mut vision).unwrap();
     assert!(obs.evidence_stale);
-    assert!(engine.last_ocr_cost.is_none(), "no match wake on login");
+    assert!(engine.costs.ocr.is_none(), "no match wake on login");
 }
 
 #[test]
@@ -1942,7 +1942,7 @@ fn match_wake_waits_if_replay_recognition_fails_or_a_tap_would_use_old_pixels() 
     engine.cfg.yolo.enabled = false;
     let replay = match_wake_fixture("inmatch_popup_tr.png");
     let obs = engine.observe(&replay, &mut vision).expect("cached words for diagnosis only");
-    assert!(engine.last_ocr_cost.is_some() && obs.evidence_stale && !obs.mostly_black);
+    assert!(engine.costs.ocr.is_some() && obs.evidence_stale && !obs.mostly_black);
     assert_eq!(engine.tick(&obs), BotAction::Wait(100));
     assert_eq!(engine.last_page, PageKind::InMatch, "stale text must not advance policy");
 
@@ -1951,7 +1951,7 @@ fn match_wake_waits_if_replay_recognition_fails_or_a_tap_would_use_old_pixels() 
     engine.last_idle_tap_at = None; // Tap is due now.
     engine.last_ocr_frame = None;   // Evidence is not from this screenshot.
     let obs = engine.observe(&live, &mut vision).expect("no usable fresh OCR");
-    assert!(engine.last_ocr_cost.is_some() && obs.evidence_stale);
+    assert!(engine.costs.ocr.is_some() && obs.evidence_stale);
     assert_eq!(engine.tick(&obs), BotAction::Wait(100), "no A on stale pitch");
 }
 

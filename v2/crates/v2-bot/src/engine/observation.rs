@@ -138,10 +138,7 @@ impl BotEngine {
             || self.page_transition.focus_review.as_ref().is_some_and(|r| r.needs_refresh());
         let base_interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
         self.steady_observation_skipped = false;
-        self.last_ocr_cost = None;
-        self.last_full_ocr_cost = None;
-        self.last_roi_ocr_cost = None;
-        self.last_yolo_cost = None;
+        self.costs = Default::default();
         let mostly_black = captured_black.unwrap_or_else(|| frame.mostly_black());
         if mostly_black && !force_ocr && !self.collection_guard && !self.step_once {
             return Ok(self.black_transition(frame, vision));
@@ -278,15 +275,15 @@ impl BotEngine {
             let result = vision.recognize_frame(&frame.as_bgra(), incremental);
             let elapsed = started.elapsed();
             self.pending_samples[1] = Some(InferenceSample { elapsed, failed: result.is_err() });
-            self.last_ocr_cost = Some(elapsed);
-            if self.perf_trace_sink.is_some() && result.is_ok() && self.last_ocr_cost.is_some_and(|d| d >= Duration::from_secs(1)) {
+            self.costs.ocr = Some(elapsed);
+            if self.perf_trace_sink.is_some() && result.is_ok() && self.costs.ocr.is_some_and(|d| d >= Duration::from_secs(1)) {
                 if let Some(t) = vision.ocr_timings() {
                     self.emit_perf_trace(&format!("[OCR 慢帧] 预处理 {}ms 检测 {}ms 检测框 {}ms 识别 {}ms 复核 {}ms 复用 {}/{}",
                         t.preprocess.as_millis(), t.detect.as_millis(), t.boxes.as_millis(),
                         t.recognize.as_millis(), t.reread.as_millis(), t.cached, t.lines));
                 }
             }
-            self.last_full_ocr_cost = self.last_ocr_cost;
+            self.costs.full_ocr = self.costs.ocr;
             match result {
                 Ok(words) => {
                     if self.perf_trace_sink.is_some() {
@@ -357,8 +354,7 @@ impl BotEngine {
         if fresh_ocr {
             // Both inference calls share the same frame budget. No CPU polling
             // on the hot path, and no changes to the user's timing settings.
-            let cost = self.last_ocr_cost.unwrap_or_default()
-                .saturating_add(self.last_yolo_cost.unwrap_or_default());
+            let cost = self.costs.total();
             self.pitch_pressure = if steady_match && !input_due {
                 pitch_pressure(self.pitch_pressure, cost)
             } else { 0 };
@@ -580,8 +576,8 @@ impl BotEngine {
                 Some(old) if exact.is_some() => old.refreshed(probes),
                 previous => static_menu::Snapshot::capture(frame, frame_key, probes, previous),
             };
-            if let Some(cost) = self.last_ocr_cost {
-                snapshot.set_cost(cost.saturating_add(self.last_yolo_cost.unwrap_or_default()));
+            if let Some(cost) = self.costs.ocr {
+                snapshot.set_cost(cost.saturating_add(self.costs.yolo.unwrap_or_default()));
             }
             snapshot.hub_focus = Some((focused_hub_slot, hub_focus_needs_retry));
             self.static_ocr_pixels = Some(snapshot);
@@ -599,8 +595,7 @@ impl BotEngine {
     }
 
     pub(super) fn add_roi_ocr_cost(&mut self, elapsed: Duration) {
-        self.last_roi_ocr_cost = Some(self.last_roi_ocr_cost.unwrap_or_default() + elapsed);
-        self.last_ocr_cost = Some(self.last_ocr_cost.unwrap_or_default() + elapsed);
+        self.costs.add_roi(elapsed);
     }
 
     pub(super) fn early_ui_refresh_due(pending: bool, changed: bool, interval: u128, attempted: Option<Instant>) -> bool {

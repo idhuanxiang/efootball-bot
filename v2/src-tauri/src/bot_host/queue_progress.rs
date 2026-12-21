@@ -11,6 +11,9 @@ const MAX: u64 = 16384;
 #[serde(deny_unknown_fields)]
 pub(super) struct Progress {
     plan: [u8; 32],
+    // Only the plan digest is persisted. Keep the actual account set in memory.
+    #[serde(skip)]
+    accounts: Vec<u32>,
     saved: i64,
     // One prefix length per account, indexed by sorted ID, never by login order.
     counts: Vec<usize>,
@@ -55,6 +58,9 @@ impl Progress {
     // A trusted end-of-match can precede the worker's final cleanup. On explicit
     // resume consume this boundary without replaying the last match or its inputs.
     pub(super) fn validate_resume(&mut self, cfg: &AppConfig, ids: &[u32], tasks: &[String]) -> Result<Preview, String> {
+        if !self.same_accounts(ids) || self.details.len() != ids.len() {
+            return Err("账号列表无效或重复，请重新核对队列。".into());
+        }
         let mut preview = None;
         for (idx, &id) in ids.iter().enumerate() {
             let done = self.completed(ids, id);
@@ -82,7 +88,7 @@ impl Progress {
         let key = serde_json::to_vec(&(1, &sorted, tasks, cfg.task_queue_enabled,
             cfg.steam_rotation_enabled, cfg.steam_rotation_manual_order, &cfg.steam_rotation_accounts,
             &cfg.my_league, &cfg.weekly, &cfg.ai_ladder, &cfg.stud_training)).expect("serializable plan");
-        Self { plan: Sha256::digest(key).into(), saved: 0, counts: vec![0; ids.len()], details: vec![Detail::default(); ids.len()] }
+        Self { accounts: sorted, plan: Sha256::digest(key).into(), saved: 0, counts: vec![0; ids.len()], details: vec![Detail::default(); ids.len()] }
     }
 
     fn read(dir: &Path) -> Option<Self> {
@@ -108,7 +114,7 @@ impl Progress {
             && p.counts.len() == self.counts.len() && p.counts.iter().zip(&p.details).all(|(&k,d)| d.valid(k, total))
             && p.counts.iter().any(|&k| k < total) && (p.counts.iter().any(|&k| k > 0) || p.details.iter().any(|d| d.matches.0 > 0)))
             .ok_or("队列进度已过期或账号、任务、设置有变化。未启动，请检查后选择重新开始。")?;
-        *self = saved;
+        *self = Self { accounts: std::mem::take(&mut self.accounts), ..saved };
         Ok(())
     }
 
@@ -124,8 +130,21 @@ impl Progress {
         self.details[ids.iter().filter(|&&id| id < target).count()].skipped
     }
 
+    fn same_accounts(&self, ids: &[u32]) -> bool {
+        !ids.is_empty() && ids.len() == self.accounts.len()
+            && ids.iter().enumerate().all(|(i, id)| *id != 0
+                && !ids[..i].contains(id) && self.accounts.binary_search(id).is_ok())
+    }
+
+    fn write_index(&self, ids: &[u32], target: u32) -> io::Result<usize> {
+        if !self.same_accounts(ids) || !ids.contains(&target) {
+            return Err(io::Error::other("账号与队列不匹配，保留原断点"));
+        }
+        Ok(ids.iter().filter(|&&id| id < target).count())
+    }
+
     pub(super) fn save_matches(&mut self, dir: &Path, ids: &[u32], target: u32, matches: (u32,u32)) -> io::Result<()> {
-        let i = ids.iter().filter(|&&id| id < target).count();
+        let i = self.write_index(ids, target)?;
         let prev = self.details[i].matches;
         if matches == prev { return Ok(()); }
         if matches.0 <= prev.0 || matches.1 < prev.1 || matches.1 > matches.0 || matches.0 > 10000 {
@@ -136,7 +155,10 @@ impl Progress {
     }
 
     pub(super) fn record(&mut self, dir: &Path, ids: &[u32], target: u32, done: usize, skipped: bool) -> io::Result<()> {
-        let index = ids.iter().filter(|&&id| id < target).count();
+        let index = self.write_index(ids, target)?;
+        if !(1..=4).contains(&done) || done <= self.counts[index] {
+            return Err(io::Error::other("任务进度重复或越界，保留原断点"));
+        }
         if skipped { self.details[index].skipped |= 1 << (done - 1); }
         self.details[index].matches = (0, 0);
         self.counts[index] = done;
@@ -164,6 +186,16 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_writer_cannot_overwrite_another_account() {
+        let mut p = Progress::new(&AppConfig::default(), &[4, 17], &["intl".into()]);
+        assert!(p.write_index(&[4, 17], 9).is_err());
+        assert!(p.write_index(&[4, 9], 9).is_err());
+        assert!(p.write_index(&[4, 4], 4).is_err());
+        assert_eq!(p.write_index(&[17, 4], 17).unwrap(), 1);
+        assert!(p.record(Path::new("."), &[4, 17], 4, 0, true).is_err());
+    }
+
     #[test]
     fn reached_boundary_is_consumed_once_and_never_replayed() {
         let mut cfg = AppConfig::default();

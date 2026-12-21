@@ -414,15 +414,7 @@ pub(super) fn handle_pad_rebuild(
                 let mut st = lock(state);
                 let ph = &mut st.diagnostic_telemetry.pad_health;
                 ph.backend = "XInputProxy".to_string();
-                if loaded.is_some() {
-                    ph.proxy_loaded = loaded;
-                }
-                ph.proxy_seen_age_ms = reply.age_ms(now_ms);
-                ph.proxy_fresh = Some(fresh);
-                ph.state_calls = reply.state_calls;
-                ph.query_calls = reply.query_calls;
-                ph.set_state_calls = reply.set_state_calls;
-                ph.last_served_seq = reply.last_served_seq;
+                ph.record_proxy_reply(reply, now_ms, fresh, loaded);
             }
             if let Some(e) = lock(engine).as_mut() {
                 e.note_pad_delivery(failures == 0, Some(fresh));
@@ -546,6 +538,9 @@ pub(super) fn handle_pad_rebuild(
                         .as_mut()
                         .map(|e| e.note_pad_rebuilt(ok))
                         .unwrap_or(PadRebuildAction::None);
+                    lock(state).diagnostic_telemetry.record_recovery(
+                        "pad_rebuild", ok, if ok { "虚拟手柄重建成功" } else { "虚拟手柄重建失败" },
+                    );
                     if ok {
                         lock(state).push_log("info", "虚拟手柄已重建，挂机继续。");
                     }
@@ -553,6 +548,10 @@ pub(super) fn handle_pad_rebuild(
                 }
                 PadRebuildOutcome::VerdictPending => {
                     tick.proxy_rebuild_pending_verdict = Some(v2_input::shm::tick_ms());
+                    // Allow old heartbeats to expire before checking a reclaim.
+                    // The normal 30s cadence resumes automatically after this check.
+                    tick.proxy_seen_next_check = Some(Instant::now()
+                        + Duration::from_millis(PROXY_SEEN_FRESH_MS + 500));
                     false
                 }
             }

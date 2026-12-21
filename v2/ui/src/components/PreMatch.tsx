@@ -1,3 +1,4 @@
+import { watchPadStatus } from "../watchPadStatus";
 import { memo, useEffect, useRef, useState } from "react";
 import {
   detectGamePath,
@@ -29,7 +30,16 @@ export const PreMatch = memo(function PreMatch() {
 
   const mountedRef = useRef(true);
   const detectSeqRef = useRef(0);
-  const padSeqRef = useRef(0);
+  const stopWatch = useRef<(() => void) | null>(null);
+
+  const refreshPad = (launching = false) => {
+    stopWatch.current?.();
+    stopWatch.current = watchPadStatus(padBackendStatus, (status) => {
+      cachedPadStatus = status;
+      setPadStatus(status);
+      setPadLoadError(status === null);
+    }, launching);
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -51,22 +61,9 @@ export const PreMatch = memo(function PreMatch() {
           }
         });
     }
-    const padSeq = ++padSeqRef.current;
-    padBackendStatus()
-      .then((s) => {
-        if (padSeq !== padSeqRef.current) return;
-        cachedPadStatus = s;
-        if (mountedRef.current) {
-          setPadStatus(s);
-          setPadLoadError(false);
-        }
-      })
-      .catch(() => {
-        if (mountedRef.current && padSeq === padSeqRef.current) {
-          setPadLoadError(true);
-        }
-      });
+    refreshPad();
     return () => {
+      stopWatch.current?.();
       mountedRef.current = false;
     };
   }, []);
@@ -77,6 +74,7 @@ export const PreMatch = memo(function PreMatch() {
     try {
       const r = await fn();
       if (mountedRef.current) {
+        if (key === "launch") refreshPad(true);
         setMsg(r && "message" in r && r.message ? r.message : "已执行");
       }
     } catch (err) {
@@ -92,7 +90,6 @@ export const PreMatch = memo(function PreMatch() {
 
   const onDetect = async () => {
     const detectSeq = ++detectSeqRef.current;
-    const padSeq = ++padSeqRef.current;
     setBusy("detect");
     setMsg(null);
     try {
@@ -105,21 +102,8 @@ export const PreMatch = memo(function PreMatch() {
         setFoundPath(nextPath);
         setAutoDetecting(false);
         setMsg(r.message);
+        refreshPad();
       }
-      padBackendStatus()
-        .then((s) => {
-          if (padSeq !== padSeqRef.current) return;
-          cachedPadStatus = s;
-          if (mountedRef.current) {
-            setPadStatus(s);
-            setPadLoadError(false);
-          }
-        })
-        .catch(() => {
-          if (mountedRef.current && padSeq === padSeqRef.current) {
-            setPadLoadError(true);
-          }
-        });
     } catch (err) {
       if (mountedRef.current && detectSeq === detectSeqRef.current) {
         setMsg(friendlyInvokeError(err));

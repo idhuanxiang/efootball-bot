@@ -102,6 +102,28 @@ fn current_visit<T>(
 }
 
 // Restrict the conclusion to what the current visit actually proves.
+fn input_summary(telemetry: &serde_json::Value) -> String {
+    let Some(entries) = telemetry["recent_inputs"].as_array() else {
+        return "无按键采样".into();
+    };
+    let submitted = entries.iter().filter(|e| e["submitted"] == true).count();
+    let read = entries.iter().filter(|e| e["submitted"] == true && e["game_read"] == true).count();
+    let changed = entries.iter().filter(|e| {
+        matches!((e["page_before"].as_str(), e["page_after"].as_str()),
+            (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() && a != b)
+    }).count();
+    format!("最近 {} 次输入，提交成功 {submitted} 次，确认游戏读取 {read} 次，后续页面变化 {changed} 次。缺少回报不能判定按键失败。", entries.len())
+}
+
+#[test]
+fn pending_input_is_not_a_failed_read_or_transition() {
+    let summary = input_summary(&json!({"recent_inputs": [
+        {"submitted":true,"game_read":null,"page_before":"A","page_after":""},
+        {"submitted":true,"game_read":true,"page_before":"A","page_after":"B"}
+    ]}));
+    assert!(summary.contains("提交成功 2 次，确认游戏读取 1 次，后续页面变化 1 次"));
+}
+
 fn triage(unchanged: usize, pending: usize, ignored: u64, diverged: bool) -> (&'static str, &'static str) {
     if unchanged >= 3 {
         ("focus_stalled", "连续操作后焦点未变。对照末尾决策帧和手柄提交记录，检查焦点与弹窗遮挡。")
@@ -554,7 +576,8 @@ impl Snapshot {
             if recent.is_empty() {"无".into()} else {recent.join("\n")},
             if alerts.is_empty() {"无".into()} else {alerts.join("\n")});
         recovery.sort_by_key(|entry| entry.0);
-        let guide = format!("{guide}\n本次运行有 {} 条恢复记录，详见 timeline.json 的 recovery_events（相对毫秒、事件类型）。\n\n{}", recovery.len(), self.replay_guide());
+        let input = input_summary(&self.diagnostic_telemetry);
+        let guide = format!("{guide}\n{input}\n本次运行有 {} 条恢复记录，详见 timeline.json 的 recovery_events（相对毫秒、事件类型）。\n\n{}", recovery.len(), self.replay_guide());
         let (category, advice) = triage(unchanged, pending, ignored, first_divergence.is_some());
         let guide = format!("导航初判 · {advice}\n\n{guide}");
         save("00-start-here.txt", &guide)?;

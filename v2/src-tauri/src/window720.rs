@@ -76,6 +76,10 @@ fn game(h: HWND) -> bool {
         crate::parker::process_name_of_hwnd(h).eq_ignore_ascii_case(crate::tools::GAME_EXE)
     }
 }
+fn protect_fullscreen(foreground: bool, framed: bool, fullscreen: Option<bool>) -> bool {
+    foreground && !framed && fullscreen != Some(false)
+}
+
 fn apply(h: HWND, style: i32, target: (i32, i32)) -> Result<(), String> {
     unsafe {
         if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
@@ -231,6 +235,18 @@ impl Window720 {
         if style == 0 {
             return Err("读取窗口样式失败".into());
         }
+        // The shell signal is global. Another foreground app may be fullscreen.
+        use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+        let fullscreen = unsafe { SHQueryUserNotificationState() }
+            .ok()
+            .map(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN);
+        if protect_fullscreen(
+            unsafe { GetForegroundWindow() == h },
+            style as u32 & WS_CAPTION.0 != 0,
+            fullscreen,
+        ) {
+            return Err("可能处于独占全屏，已保留原窗口，请先切换到窗口模式".into());
+        }
         if size(h)? == self.target
             && style as u32 & (WS_CAPTION | WS_POPUP | WS_MINIMIZE | WS_MAXIMIZE).0 == WS_CAPTION.0
         {
@@ -266,11 +282,12 @@ impl Window720 {
             return Err(e.to_string());
         }
         self.owned = true;
-        self.bound_hwnd = Some(hwnd);
         if let Err(e) = apply(h, style, self.target) {
             self.restore_now();
             return Err(e);
         }
+        // Only a verified resize may opt out of rollback on normal stop.
+        self.bound_hwnd = Some(hwnd);
         Ok(())
     }
     fn restore_now(&mut self) {
@@ -305,7 +322,7 @@ impl Window720 {
 }
 impl Drop for Window720 {
     fn drop(&mut self) {
-        if self.restore_on_stop {
+        if self.restore_on_stop || self.bound_hwnd.is_none() || thread::panicking() {
             self.restore_now();
         } else {
             self.clear_without_restore();
@@ -315,6 +332,32 @@ impl Drop for Window720 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fullscreen_guard_checks_foreground_and_style() {
+        assert!(protect_fullscreen(true, false, Some(true)));
+        assert!(protect_fullscreen(true, false, None));
+        assert!(!protect_fullscreen(false, false, Some(true)));
+        assert!(!protect_fullscreen(true, false, Some(false)));
+        assert!(!protect_fullscreen(true, true, Some(true)));
+    }
+
+    #[test]
+    fn failed_rollback_keeps_journal_when_normal_restore_disabled() {
+        let dir = std::env::temp_dir().join(format!("efb-rollback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = path(&dir);
+        std::fs::write(&journal, b"incomplete").unwrap();
+        let mut guard = Window720::new(&dir);
+        guard.configure(true, TARGET, false);
+        guard.owned = true;
+        guard.restore_now();
+        assert!(guard.owned);
+        drop(guard);
+        assert_eq!(std::fs::read(&journal).unwrap(), b"incomplete");
+        std::fs::remove_file(journal).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn parse_resolution_supports_native_four_tiers() {
         assert_eq!(parse_resolution("1280x720"), (1280, 720));

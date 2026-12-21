@@ -126,6 +126,8 @@ pub fn rgb_to_chw_f32_norm(rgb: &[u8], w: u32, h: u32, mean: [f32; 3], std: [f32
 #[derive(Default)]
 pub(crate) struct YoloPreprocess {
     x: Vec<(u32, u32, f32)>,
+    tensor: Vec<f32>,
+    padding_layout: Option<(u32, u32, u32, u32, u8)>,
     x_shape: (u32, u32),
     y: Vec<(u32, u32, f32)>,
     y_shape: (u32, u32),
@@ -134,13 +136,18 @@ pub(crate) struct YoloPreprocess {
 }
 
 impl YoloPreprocess {
+    pub(crate) fn tensor(&self) -> &[f32] { &self.tensor }
+
     pub(crate) fn run(
-        &mut self, src: &Bgra<'_>, out_w: u32, out_h: u32, pad: u8, out: &mut Vec<f32>,
+        &mut self, src: &Bgra<'_>, out_w: u32, out_h: u32, pad: u8,
     ) -> (f32, u32, u32, u32, u32) {
+        let out = &mut self.tensor;
+        let pad_byte = pad;
         let n = out_w as usize * out_h as usize;
         let pad = pad as f32 / 255.0;
         out.resize(3 * n, 0.0);
         if !src.has_valid_rows() || out_w == 0 || out_h == 0 {
+            self.padding_layout = None;
             out.fill(pad);
             return (1.0, 0, 0, 0, 0);
         }
@@ -175,12 +182,18 @@ impl YoloPreprocess {
             self.y.extend((0..nh).map(|y| axis_sample(y, sy, src.h)));
             self.y_shape = (src.h, nh);
         }
+        // The tensor is private and only borrowed read-only by ORT. Every
+        // content pixel is rewritten, only the constant border survives.
+        let layout = (out_w, out_h, nw, nh, pad_byte);
+        let refill = self.padding_layout.replace(layout) != Some(layout);
         let width = out_w as usize;
         let (r, rest) = out.split_at_mut(n);
         let (g, b) = rest.split_at_mut(n);
-        for c in [&mut *r, &mut *g, &mut *b] {
-            c[..oy as usize * width].fill(pad);
-            c[(oy + nh) as usize * width..].fill(pad);
+        if refill {
+            for c in [&mut *r, &mut *g, &mut *b] {
+                c[..oy as usize * width].fill(pad);
+                c[(oy + nh) as usize * width..].fill(pad);
+            }
         }
         for y in 0..nh {
             let (y0, y1, wy) = self.y[y as usize];
@@ -192,9 +205,11 @@ impl YoloPreprocess {
             let bb = &mut b[start..start + width];
             let left = ox as usize;
             let right = (ox + nw) as usize;
-            for row in [&mut *rr, &mut *gg, &mut *bb] {
-                row[..left].fill(pad);
-                row[right..].fill(pad);
+            if refill && nw != out_w {
+                for row in [&mut *rr, &mut *gg, &mut *bb] {
+                    row[..left].fill(pad);
+                    row[right..].fill(pad);
+                }
             }
             #[cfg(target_arch = "x86_64")]
             let done = if self.blocks.is_empty() { 0 } else {
@@ -300,7 +315,7 @@ mod tests {
     #[test]
     fn yolo_fused_matches_legacy_tensor_bit_for_bit() {
         let mut fused = YoloPreprocess::default();
-        let mut chw = Vec::new();
+
         let mut rgb = Vec::new();
         let mut rng = 1701u32;
         for (w,h,ow,oh,padding,shorten) in [
@@ -321,7 +336,8 @@ mod tests {
             let meta = letterbox_rgb(&src, ow, oh, 114, &mut rgb);
             let mut expected = vec![0.0; (ow * oh * 3) as usize];
             rgb_to_chw_f32(&rgb, ow, oh, &mut expected);
-            assert_eq!(fused.run(&src, ow, oh, 114, &mut chw), meta);
+            assert_eq!(fused.run(&src, ow, oh, 114), meta);
+            let chw = fused.tensor();
             assert_eq!(chw.len(), expected.len());
             assert!(chw.iter().zip(&expected).all(|(a,b)| a.to_bits() == b.to_bits()),
                 "{w}x{h} to {ow}x{oh}, stride {stride}, shortened {shorten}");

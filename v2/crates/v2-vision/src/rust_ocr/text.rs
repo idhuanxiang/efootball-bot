@@ -31,15 +31,33 @@ pub(super) struct Components {
 // Detector maps are sparse. Skip eight background pixels at a time,
 // keeping the exact scalar seed order even for a partial final block.
 fn first_foreground(mask: &[u8]) -> Option<usize> {
-    let mut blocks = mask.chunks_exact(8);
+    // Skip a whole empty cache line without changing seed order.
+    let mut skipped = 0;
+    while let Some(block) = mask.get(skipped..skipped + 64) {
+        if block != [0u8; 64] { break; }
+        skipped += 64;
+    }
+    let mut blocks = mask[skipped..].chunks_exact(8);
     for (i, block) in blocks.by_ref().enumerate() {
         let bits = u64::from_le_bytes(block.try_into().unwrap());
         if bits != 0 {
-            return Some(i * 8 + bits.trailing_zeros() as usize / 8);
+            return Some(skipped + i * 8 + bits.trailing_zeros() as usize / 8);
         }
     }
     let tail = blocks.remainder();
     tail.iter().position(|&v| v != 0).map(|i| mask.len() - tail.len() + i)
+}
+
+#[test]
+fn sparse_scan_preserves_first_seed_across_block_edges() {
+    for n in [0, 1, 7, 8, 63, 64, 65, 127, 320] {
+        let mut mask = vec![0; n];
+        assert_eq!(first_foreground(&mask), None);
+        for i in (0..n).rev() {
+            mask[i] = 1;
+            assert_eq!(first_foreground(&mask), Some(i));
+        }
+    }
 }
 
 impl Components {

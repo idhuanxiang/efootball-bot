@@ -219,6 +219,7 @@ mod execution;
 mod menu_labels;
 mod observation;
 mod visual_policy;
+mod frame_costs;
 mod progress;
 mod wait_watch;
 mod loop_watch;
@@ -809,14 +810,11 @@ pub struct BotEngine {
     runtime_stale_since: Option<Instant>,
     runtime_stale_reported: bool,
     pending_samples: [Option<InferenceSample>; 2],
-    last_ocr_cost: Option<Duration>,
-    last_full_ocr_cost: Option<Duration>,
-    last_roi_ocr_cost: Option<Duration>,
+    costs: frame_costs::FrameCosts,
     foreground_notice_confirm_this_tick: bool,
     last_decision_reason: Option<crate::scenario::DecisionReason>,
     last_feedback_submitted: bool,
     timing_frame: Option<FrameTiming>,
-    last_yolo_cost: Option<Duration>,
     /// PerfTrace 日志宿（任务 7）：宿主接线后，分段耗时经宿主日志通道
     /// 进内存环 + 文件日志；`None` 时仍走 `eprintln!`（单测 / 无宿主不断流）。
     perf_trace_sink: Option<PerfTraceSink>,
@@ -965,14 +963,11 @@ impl BotEngine {
             runtime_stale_since: None,
             runtime_stale_reported: false,
             pending_samples: [None; 2],
-            last_ocr_cost: None,
-            last_full_ocr_cost: None,
-            last_roi_ocr_cost: None,
+            costs: Default::default(),
             foreground_notice_confirm_this_tick: false,
             last_decision_reason: None,
             last_feedback_submitted: false,
             timing_frame: None,
-            last_yolo_cost: None,
             perf_trace_sink: None,
             step_metrics: StepMetrics::default(),
             session_performance: None,
@@ -2039,7 +2034,7 @@ impl BotEngine {
         let requested_input = !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap);
         if let Some(cost) = fragment_cost { self.add_roi_ocr_cost(cost); }
         if let Some(perf) = &self.session_performance {
-            perf.evaluated(self.last_ocr_cost, self.last_yolo_cost);
+            perf.evaluated(self.costs.ocr, self.costs.yolo);
             if self.steady_observation_skipped {
                 perf.record_steady_skip();
             }
@@ -2104,8 +2099,8 @@ impl BotEngine {
                 "menu_repairs": self.menu_repairs,
                 "small_line_attempts": reviews.0.saturating_sub(review_start.0),
                 "small_line_nonempty": reviews.1.saturating_sub(review_start.1),
-                "ocr_ms": self.last_ocr_cost.map(|t| t.as_millis()),
-                "yolo_ms": self.last_yolo_cost.map(|t| t.as_millis()),
+                "ocr_ms": self.costs.ocr.map(|t| t.as_millis()),
+                "yolo_ms": self.costs.yolo.map(|t| t.as_millis()),
                 "detections": obs.detects.len(), "stale": obs.evidence_stale,
             }).to_string()
         };
@@ -2122,10 +2117,10 @@ impl BotEngine {
         let exec_ms = execute_cost.as_millis();
         if self.perf_trace_sink.is_some() {
             self.step_metrics.record(captured.source.backend_name(), model, self.last_page, [
-                Some(capture_cost), self.last_ocr_cost, self.last_yolo_cost,
+                Some(capture_cost), self.costs.ocr, self.costs.yolo,
                 Some(decision_cost), Some(submit_cost), Some(execute_cost),
                 native_capture_at.and_then(|at| dequeued_at.checked_duration_since(at)),
-                self.last_full_ocr_cost, self.last_roi_ocr_cost,
+                self.costs.full_ocr, self.costs.roi_ocr,
             ]);
         }
         if self.perf_trace_sink.is_some()
@@ -2146,9 +2141,9 @@ impl BotEngine {
         // 合法等待（赛后 `Phase::Done` 等画面切走），不是代理确认超时。
         if self.perf_trace_due() {
             let line = Self::perf_trace_segments_line(cap_ms, obs_ms, tick_ms, exec_ms, &action);
-            let ocr = Self::inference_cost(self.last_ocr_cost, true);
+            let ocr = Self::inference_cost(self.costs.ocr, true);
             let detect_enabled = self.cfg.yolo.enabled && vision.yolo.is_some();
-            let yolo = Self::inference_cost(self.last_yolo_cost, detect_enabled);
+            let yolo = Self::inference_cost(self.costs.yolo, detect_enabled);
             let stages = line.replace("[PerfTrace]", "[性能]");
             self.emit_perf_trace(&format!("{stages} / OCR {ocr} / YOLO {yolo}"));
         }

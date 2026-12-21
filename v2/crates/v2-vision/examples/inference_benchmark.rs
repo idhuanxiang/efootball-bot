@@ -11,6 +11,10 @@ fn stats(mut v: Vec<f64>) -> (f64, f64) {
 fn main() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let dynamic = args.iter().any(|x| x == "--dynamic");
+    let cpu = args.iter().any(|x| x == "--cpu");
+    let menu = args.iter().any(|x| x == "--menu");
+    let args: Vec<_> = args.into_iter().filter(|x| !matches!(x.as_str(), "--dynamic" | "--cpu" | "--menu")).collect();
     let check_fallback = args.iter().any(|x| x=="--check-fallback");
     let args: Vec<String> = args.into_iter().filter(|x| x!="--check-fallback").collect();
     let candidates = dml_adapters();
@@ -31,7 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let mut baseline: Option<Vec<(Vec<usize>, Vec<String>)>> = None;
     for adapter in std::iter::once(None).chain(candidates.iter()
-        .filter(|a| !matches!(a.kind, "software" | "virtual")).map(Some)) {
+        .filter(|a| !cpu && !matches!(a.kind, "software" | "virtual")).map(Some)) {
         let device = adapter.map(|a| a.index);
         let ep = if device.is_some() { Ep::Dml } else { Ep::Cpu };
         let mut v = Vision::from_models_dir_with_threads(root.join("src/EfootballBot/models"), ep,
@@ -41,15 +45,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut y = Vec::new();
         let mut o = Vec::new();
         let mut checks = Vec::new();
-        for (bytes, w, h) in &frames {
-            let frame = Bgra { data: bytes, w: *w, h: *h, stride: *w * 4 };
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        for i in 0..frames.len() {
             for n in 0..=12 {
+                let idx = if dynamic { (i * 13 + n) % frames.len() } else { i };
+                let (bytes, w, h) = &frames[idx];
+                let frame = Bgra { data: bytes, w: *w, h: *h, stride: *w * 4 };
                 let now = Instant::now();
                 let boxes = v.detect(&frame, 0.35, 0.45)?;
                 let yd = now.elapsed().as_secs_f64()*1000.;
                 let now = Instant::now();
-                let words = v.recognize_frame(&frame, false)?;
+                let words = v.recognize_frame(&frame, menu)?;
                 let od = now.elapsed().as_secs_f64()*1000.;
+                format!("{boxes:?}{words:?}").hash(&mut digest);
                 if n != 0 { y.push(yd); o.push(od); } else {
                     let mut ids: Vec<_> = boxes.iter().map(|d| d.c as usize).collect(); ids.sort();
                     let mut texts: Vec<_> = words.into_iter().map(|w| w.text).collect(); texts.sort();
@@ -57,6 +66,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
+        println!("dynamic={dynamic} menu={menu} result_hash={:016x}", digest.finish());
         let (y50,y95) = stats(y); let (o50,o95) = stats(o);
         let equal = baseline.as_ref().map_or((checks.len(),checks.len()), |b| (
             checks.iter().zip(b).filter(|(l,r)|l.0==r.0).count(),

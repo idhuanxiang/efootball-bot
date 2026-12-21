@@ -1,5 +1,25 @@
 import type { AppConfig, SteamQueueView } from "./api";
 
+// A slow IPC reply must not block startup forever or overwrite a newer plan.
+export function checkQueueProgress(
+  request: Promise<SteamQueueView>,
+  publish: (view: SteamQueueView | null) => void,
+) {
+  let active = true;
+  const finish = (result: SteamQueueView | null) => {
+    if (!active) return;
+    active = false;
+    clearTimeout(timeout);
+    publish(result);
+  };
+  const timeout = setTimeout(() => finish(null), 8000);
+  void request.then(finish, () => finish(null));
+  return () => {
+    active = false;
+    clearTimeout(timeout);
+  };
+}
+
 export function resumeLabel(view?: Partial<SteamQueueView>): string {
   const p = view?.resume_preview;
   if (!p) return view?.resume_issue || "未能核实上次进度";

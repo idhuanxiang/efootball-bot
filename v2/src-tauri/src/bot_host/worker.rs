@@ -1251,15 +1251,7 @@ fn worker_loop_windows_tick(
                             let mut st = lock(state);
                             let ph = &mut st.diagnostic_telemetry.pad_health;
                             ph.backend = "xinput-proxy".to_string();
-                            if loaded.is_some() {
-                                ph.proxy_loaded = loaded;
-                            }
-                            ph.proxy_seen_age_ms = reply.age_ms(now_ms);
-                            ph.proxy_fresh = Some(fresh);
-                            ph.state_calls = reply.state_calls;
-                            ph.query_calls = reply.query_calls;
-                            ph.set_state_calls = reply.set_state_calls;
-                            ph.last_served_seq = reply.last_served_seq;
+                            ph.record_proxy_reply(reply, now_ms, fresh, loaded);
                         }
                         if !fresh {
                             let detail = proxy_diagnostic(reply, now_ms, Some(pid), loaded);

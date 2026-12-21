@@ -63,7 +63,7 @@ impl BotEngine {
         };
         let started = Instant::now();
         let result = vision.detect(&frame.as_bgra(), score_thresh, iou_thresh);
-        self.last_yolo_cost = Some(started.elapsed());
+        self.costs.yolo = Some(started.elapsed());
         let read = self.handle_detection_result(frame_key, result)?;
         if matches!(read, DetectionRead::Fresh(_)) {
             if let (Some(perf), Some(model)) = (&self.session_performance, &vision.yolo) {
@@ -78,7 +78,7 @@ impl BotEngine {
         frame_key: u64,
         result: Result<Vec<Detect>, Box<dyn std::error::Error>>,
     ) -> Result<DetectionRead, EngineError> {
-        self.pending_samples[0] = self.last_yolo_cost.map(|elapsed| InferenceSample {
+        self.pending_samples[0] = self.costs.yolo.map(|elapsed| InferenceSample {
             elapsed, failed: result.is_err(),
         });
         let mut detects = match result {
@@ -152,7 +152,7 @@ fn four_consecutive_yolo_timeouts_escalate_and_success_resets_budget() {
     assert!(engine.evidence_is_stale(101, false));
 
     // 4th consecutive timeout escalates to EngineError::Inference.
-    engine.last_yolo_cost = Some(Duration::from_secs(2));
+    engine.costs.yolo = Some(Duration::from_secs(2));
     let err = engine.handle_detection_result(100, timeout());
     assert!(matches!(err, Err(EngineError::Inference(_))));
     assert_eq!(engine.take_inference_samples(), [
