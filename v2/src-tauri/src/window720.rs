@@ -8,12 +8,24 @@ use windows::{
     core::w,
     Win32::{
         Foundation::{HANDLE, HWND, RECT},
+        Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
         UI::WindowsAndMessaging::*,
     },
 };
 
 const MARK: windows::core::PCWSTR = w!("eFootballBot.Window720.v1");
 const TARGET: (i32, i32) = (1280, 720);
+
+/// 解析挂机窗口分辨率配置（游戏原生四档 16:9 窗口分辨率）。
+pub fn parse_resolution(spec: &str) -> (i32, i32) {
+    match spec.trim() {
+        "1280x720" => (1280, 720),
+        "1600x900" => (1600, 900),
+        "1920x1080" => (1920, 1080),
+        "2240x1260" => (2240, 1260),
+        _ => TARGET,
+    }
+}
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
     hwnd: isize,
@@ -43,13 +55,13 @@ fn size(h: HWND) -> Result<(i32, i32), String> {
     unsafe { GetClientRect(h, &mut r) }.map_err(|e| e.to_string())?;
     Ok((r.right - r.left, r.bottom - r.top))
 }
-fn corrected(outer: (i32, i32), client: (i32, i32)) -> Result<(i32, i32), String> {
+fn corrected(outer: (i32, i32), client: (i32, i32), target: (i32, i32)) -> Result<(i32, i32), String> {
     let dx = outer.0 - client.0;
     let dy = outer.1 - client.1;
     if !(0..=512).contains(&dx) || !(0..=512).contains(&dy) || client.0 <= 0 || client.1 <= 0 {
         return Err("窗口边框尺寸异常".into());
     }
-    Ok((TARGET.0 + dx, TARGET.1 + dy))
+    Ok((target.0 + dx, target.1 + dy))
 }
 fn path(dir: &Path) -> PathBuf {
     dir.join("window-720-v1.json")
@@ -64,7 +76,7 @@ fn game(h: HWND) -> bool {
         crate::parker::process_name_of_hwnd(h).eq_ignore_ascii_case(crate::tools::GAME_EXE)
     }
 }
-fn apply(h: HWND, style: i32) -> Result<(), String> {
+fn apply(h: HWND, style: i32, target: (i32, i32)) -> Result<(), String> {
     unsafe {
         if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
@@ -74,15 +86,38 @@ fn apply(h: HWND, style: i32) -> Result<(), String> {
             | WS_SYSMENU.0
             | WS_MINIMIZEBOX.0;
         SetWindowLongW(h, GWL_STYLE, framed as i32);
-        let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_FRAMECHANGED;
-        SetWindowPos(h, None, 0, 0, 0, 0, flags | SWP_NOSIZE).map_err(|e| e.to_string())?;
-        for _ in 0..3 {
+        let base_flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED;
+        SetWindowPos(h, None, 0, 0, 0, 0, base_flags | SWP_NOMOVE | SWP_NOSIZE)
+            .map_err(|e| e.to_string())?;
+        for _ in 0..5 {
             let mut r = RECT::default();
             GetWindowRect(h, &mut r).map_err(|e| e.to_string())?;
-            let (width, height) = corrected((r.right - r.left, r.bottom - r.top), size(h)?)?;
-            SetWindowPos(h, None, 0, 0, width, height, flags).map_err(|e| e.to_string())?;
+            let (width, height) = corrected((r.right - r.left, r.bottom - r.top), size(h)?, target)?;
+            let mut x = r.left;
+            let mut y = r.top;
+            let mut flags = base_flags | SWP_NOMOVE;
+            let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let work = mi.rcWork;
+                if r.left < work.left
+                    || r.top < work.top
+                    || r.left + width > work.right
+                    || r.top + height > work.bottom
+                {
+                    let max_x = (work.right - width).max(work.left);
+                    let max_y = (work.bottom - height).max(work.top);
+                    x = r.left.clamp(work.left, max_x);
+                    y = r.top.clamp(work.top, max_y);
+                    flags = base_flags;
+                }
+            }
+            SetWindowPos(h, None, x, y, width, height, flags).map_err(|e| e.to_string())?;
             thread::sleep(Duration::from_millis(100));
-            if size(h)? == TARGET
+            if size(h)? == target
                 && GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0
             {
                 return Ok(());
@@ -91,8 +126,8 @@ fn apply(h: HWND, style: i32) -> Result<(), String> {
     }
     let actual = size(h)?;
     Err(format!(
-        "游戏未接受 1280×720，实际客户区 {}×{}。请检查窗口模式和桌面分辨率",
-        actual.0, actual.1
+        "游戏未接受 {}×{}，实际客户区 {}×{}。请检查窗口模式和桌面分辨率",
+        target.0, target.1, actual.0, actual.1
     ))
 }
 
@@ -152,6 +187,9 @@ pub struct Window720 {
     dir: PathBuf,
     owned: bool,
     enabled: bool,
+    target: (i32, i32),
+    restore_on_stop: bool,
+    bound_hwnd: Option<isize>,
 }
 impl Window720 {
     pub fn new(dir: &Path) -> Self {
@@ -160,10 +198,19 @@ impl Window720 {
             dir: dir.into(),
             owned: false,
             enabled: true,
+            target: TARGET,
+            restore_on_stop: true,
+            bound_hwnd: None,
         }
     }
+    #[allow(dead_code)]
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+    }
+    pub fn configure(&mut self, enabled: bool, target: (i32, i32), restore_on_stop: bool) {
+        self.enabled = enabled;
+        self.target = target;
+        self.restore_on_stop = restore_on_stop;
     }
     pub fn bind(&mut self, hwnd: isize) -> Result<(), String> {
         if !self.enabled {
@@ -182,6 +229,7 @@ impl Window720 {
         }
         recover(&self.dir)?;
         self.owned = false;
+        self.bound_hwnd = None;
 
         let mut p = placement();
         unsafe { GetWindowPlacement(h, &mut p) }.map_err(|e| e.to_string())?;
@@ -189,7 +237,7 @@ impl Window720 {
         if style == 0 {
             return Err("读取窗口样式失败".into());
         }
-        if size(h)? == TARGET
+        if size(h)? == self.target
             && style as u32 & (WS_CAPTION | WS_POPUP | WS_MINIMIZE | WS_MAXIMIZE).0 == WS_CAPTION.0
         {
             return Ok(());
@@ -218,44 +266,82 @@ impl Window720 {
             .and_then(|_| f.sync_all())
             .map_err(|e| e.to_string())?;
         drop(f);
-        std::fs::rename(tmp, dest).map_err(|e| e.to_string())?;
-        unsafe { SetPropW(h, MARK, Some(HANDLE(s.pid as usize as _))) }
-            .map_err(|e| e.to_string())?;
+        std::fs::rename(tmp, &dest).map_err(|e| e.to_string())?;
+        if let Err(e) = unsafe { SetPropW(h, MARK, Some(HANDLE(s.pid as usize as _))) } {
+            let _ = std::fs::remove_file(&dest);
+            return Err(e.to_string());
+        }
         self.owned = true;
-        if let Err(e) = apply(h, style) {
-            self.restore();
+        self.bound_hwnd = Some(hwnd);
+        if let Err(e) = apply(h, style, self.target) {
+            self.restore_now();
             return Err(e);
         }
         Ok(())
     }
-    fn restore(&mut self) {
+    fn restore_now(&mut self) {
         if self.owned {
             match recover(&self.dir) {
-                Ok(()) => self.owned = false,
+                Ok(()) => {
+                    self.owned = false;
+                    self.bound_hwnd = None;
+                }
                 Err(e) => {
                     crate::file_log::write("warn", &format!("恢复游戏窗口失败，下次启动重试：{e}"))
                 }
             }
         }
     }
+    fn clear_without_restore(&mut self) {
+        if !self.owned {
+            return;
+        }
+        if let Some(hwnd) = self.bound_hwnd {
+            let h = HWND(hwnd as _);
+            unsafe {
+                if IsWindow(Some(h)).as_bool() && game(h) {
+                    let _ = RemovePropW(h, MARK);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(path(&self.dir));
+        self.owned = false;
+        self.bound_hwnd = None;
+    }
 }
 impl Drop for Window720 {
     fn drop(&mut self) {
-        self.restore()
+        if self.restore_on_stop {
+            self.restore_now();
+        } else {
+            self.clear_without_restore();
+        }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn parse_resolution_supports_native_four_tiers() {
+        assert_eq!(parse_resolution("1280x720"), (1280, 720));
+        assert_eq!(parse_resolution("1600x900"), (1600, 900));
+        assert_eq!(parse_resolution("1920x1080"), (1920, 1080));
+        assert_eq!(parse_resolution("2240x1260"), (2240, 1260));
+        assert_eq!(parse_resolution("unknown"), (1280, 720));
+    }
+    #[test]
     fn client_pixels_ignore_frame_and_scale() {
         for (x, y) in [(0, 0), (2, 44), (16, 48), (32, 96)] {
             assert_eq!(
-                corrected((1920 + x, 1080 + y), (1920, 1080)).unwrap(),
+                corrected((1920 + x, 1080 + y), (1920, 1080), (1280, 720)).unwrap(),
                 (1280 + x, 720 + y)
             );
+            assert_eq!(
+                corrected((1920 + x, 1080 + y), (1920, 1080), (1600, 900)).unwrap(),
+                (1600 + x, 900 + y)
+            );
         }
-        assert!(corrected((100, 100), (0, 0)).is_err());
+        assert!(corrected((100, 100), (0, 0), (1280, 720)).is_err());
     }
     #[test]
     fn real_window_normal_stop_and_crash_recovery() {
@@ -320,7 +406,16 @@ mod tests {
                 assert_eq!(size(h).unwrap(), old);
                 assert_eq!(GetWindowLongW(h, GWL_STYLE), style);
                 assert!(!path(&dir).exists());
+                drop(capped);
                 SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+                // restore_on_stop = false keeps the target size and clears journal.
+                let mut keep = Window720::new(&dir);
+                keep.configure(true, TARGET, false);
+                keep.bind(h.0 as isize).unwrap();
+                assert_eq!(size(h).unwrap(), TARGET);
+                drop(keep);
+                assert_eq!(size(h).unwrap(), TARGET);
+                assert!(!path(&dir).exists());
                 SetWindowLongPtrW(h, GWLP_WNDPROC, original_proc);
                 DestroyWindow(h).unwrap();
             }

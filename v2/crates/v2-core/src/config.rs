@@ -1264,6 +1264,12 @@ pub struct AppConfig {
     pub power_action_when_done: String,
     /// 设置面板：挂机期间阻止系统自动休眠（允许正常息屏；停机或触发达标睡眠时自动释放）。
     pub prevent_sleep: bool,
+    /// 赛前快捷设置：挂机时自动切换窗口模式与目标分辨率（仅调整运行中窗口，不改 settings.dat；默认开）。
+    pub auto_window_mode: bool,
+    /// 赛前快捷设置：挂机窗口分辨率（"1280x720" | "1600x900" | "1920x1080" | "2240x1260"）。
+    pub bot_window_resolution: String,
+    /// 赛前快捷设置：停止挂机或异常退出后恢复挂机前的窗口大小、位置与样式（默认开）。
+    pub restore_window_on_stop: bool,
     /// 设置面板：结束行为——结束后最小化到托盘（H3/C 组托盘项；默认关）。
     pub minimize_to_tray_on_done: bool,
     /// 右侧实时画面的刷新间隔（毫秒）。50ms ≈ 20fps。
@@ -1384,6 +1390,9 @@ impl Default for AppConfig {
             close_game_when_done: false,
             power_action_when_done: String::new(),
             prevent_sleep: false,
+            auto_window_mode: true,
+            bot_window_resolution: "1280x720".into(),
+            restore_window_on_stop: true,
             minimize_to_tray_on_done: false,
             preview_interval_ms: 50,
             preview_interval_migrated: false,
@@ -2643,5 +2652,26 @@ mod tests {
         assert!(!cfg.prevent_sleep);
         let parsed: AppConfig = serde_json::from_str(r#"{"PreventSleep": true}"#).unwrap();
         assert!(parsed.prevent_sleep);
+    }
+
+    #[test]
+    fn auto_window_config_defaults_and_roundtrips() {
+        let cfg = AppConfig::default();
+        assert!(cfg.auto_window_mode);
+        assert_eq!(cfg.bot_window_resolution, "1280x720");
+        assert!(cfg.restore_window_on_stop);
+
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.auto_window_mode);
+        assert_eq!(legacy.bot_window_resolution, "1280x720");
+        assert!(legacy.restore_window_on_stop);
+
+        let parsed: AppConfig = serde_json::from_str(
+            r#"{"AutoWindowMode": false, "BotWindowResolution": "1920x1080", "RestoreWindowOnStop": false}"#,
+        )
+        .unwrap();
+        assert!(!parsed.auto_window_mode);
+        assert_eq!(parsed.bot_window_resolution, "1920x1080");
+        assert!(!parsed.restore_window_on_stop);
     }
 }

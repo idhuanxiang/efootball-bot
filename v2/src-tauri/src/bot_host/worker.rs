@@ -448,11 +448,24 @@ fn worker_loop_windows(deps: LoopDeps) {
     }
     lock(&state).push_log("info", format!("定位到游戏窗口 hwnd={hwnd}"));
     let mut window720 = crate::window720::Window720::new(&data_dir);
-    let resize = collection.is_none() && lock(&engine).as_ref().is_some_and(|e| !e.config().dry_run);
-    window720.set_enabled(resize);
+    let (resize, target, restore_win) = lock(&engine)
+        .as_ref()
+        .map(|e| {
+            let cfg = e.config();
+            (
+                collection.is_none() && !cfg.dry_run && cfg.auto_window_mode,
+                crate::window720::parse_resolution(&cfg.bot_window_resolution),
+                cfg.restore_window_on_stop,
+            )
+        })
+        .unwrap_or((false, (1280, 720), true));
+    window720.configure(resize, target, restore_win);
     if resize {
         match window720.bind(hwnd) {
-            Ok(()) => lock(&state).push_log("info", "挂机窗口已核验 1280×720"),
+            Ok(()) => lock(&state).push_log(
+                "info",
+                format!("挂机窗口已核验 {}×{}", target.0, target.1),
+            ),
             Err(e) => lock(&state).push_log("warn", format!("无法切换挂机窗口，沿用当前画面：{e}")),
         }
     }
