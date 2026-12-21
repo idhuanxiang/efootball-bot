@@ -80,6 +80,8 @@ impl BotEngine {
     /// Preserve scenario, counters and the stall deadline across backend changes.
     /// Never transfer old pixels or a pending confirmation to a new capture.
     pub fn capture_rebound(&mut self) {
+        self.latency = Default::default();
+        self.costs = Default::default();
         self.progress.invalidate_read();
         self.dialog_review.invalidate_frame();
         if let Some(i) = self.active { self.scenarios[i].discard_frame_review(); }
@@ -144,6 +146,48 @@ mod tests {
         })
         .to_vec();
         obs
+    }
+
+    #[test]
+    fn release_replay_fault_budgets_across_registered_scenarios() {
+        use super::super::EngineError;
+        for scenario in all_scenarios() {
+            let id = scenario.id().to_owned();
+            let mut e = BotEngine::new(AppConfig::default());
+            e.register(scenario);
+            assert!(e.set_active(&id));
+            for err in [
+                EngineError::CaptureUnavailable("offline".into()),
+                EngineError::Io(std::io::Error::other("lost window")),
+                EngineError::VisionMissing("missing".into()),
+                EngineError::Inference("timeout".into()),
+            ] {
+                e.reset_session();
+                for _ in 0..3 { e.step_failure(&err); }
+                e.set_paused(true);
+                assert!(!e.take_vision_reload_request());
+                e.set_paused(false);
+                let reload = matches!(err, EngineError::Inference(_));
+                assert_eq!(e.take_vision_reload_request(), reload);
+                if reload { e.vision_reloaded("offline".into()); }
+                e.observed_live_frame(false, false);
+                e.observed_live_frame(true, true);
+                assert_eq!(e.step_faults.count, 3);
+                e.observed_live_frame(true, false);
+                assert!(e.recovery_status().is_none());
+                for n in 1..=10 {
+                    e.step_failure(&err);
+                    e.capture_rebound();
+                    assert_eq!(e.is_stopped(), n == 10, "{id}: {err}");
+                }
+                assert!(!e.task_completed());
+                assert!(e.take_failure_dump_request());
+                assert!(!e.take_failure_dump_request());
+                assert!(!e.take_vision_reload_request());
+                e.reset_session();
+                assert!(!e.is_stopped() && e.stop_note().is_none());
+            }
+        }
     }
 
     #[test]

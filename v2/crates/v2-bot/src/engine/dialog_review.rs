@@ -349,9 +349,7 @@ impl BotEngine {
             self.diag_logs.push(format!("[导航诊断] 未知页确认={} 已返回={} 已刷新={} 已请求重建={}",
                 u.confirms, u.backed, u.refreshed, u.reopened));
         }
-        self.failure_dump_requested = true;
-        self.stopped = true;
-        self.stop_note = Some(reason.to_owned());
+        self.stop_for_fault(reason.to_owned());
         self.diag_logs.push(format!("[弹窗复核] {reason}"));
         BotAction::Nothing
     }

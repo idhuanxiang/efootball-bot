@@ -147,9 +147,7 @@ impl BotEngine {
                 }
             }
             Review::Stop => {
-                self.failure_dump_requested = true;
-                self.stopped = true;
-                self.stop_note = Some(format!("导航等待超时，已停止。{detail}"));
+                self.stop_for_fault(format!("导航等待超时，已停止。{detail}"));
                 "停止并请求保存诊断"
             }
         };

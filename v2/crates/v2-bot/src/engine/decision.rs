@@ -392,9 +392,7 @@ impl BotEngine {
                 progress::Status::Stop(evidence) => {
                     self.diagnostic_reason("progress_guard_stopped", "未核验到有效推进，进度保护停止；未确认游戏是否收到输入。");
                     self.input_not_responding = true;
-                    self.failure_dump_requested = true;
-                    self.stopped = true;
-                    self.stop_note = Some(format!("{INPUT_DEAD_NOTE} 观测：{evidence}"));
+                    self.stop_for_fault(format!("{INPUT_DEAD_NOTE} 观测：{evidence}"));
                     return BotAction::Nothing;
                 }
             }

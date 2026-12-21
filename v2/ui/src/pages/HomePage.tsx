@@ -1,3 +1,4 @@
+import { useQueueProgress } from "../useQueueProgress";
 import { resumeLabel } from "../steamQueuePlan";
 import { recoveryText } from "../eta";
 import { TaskProgress } from "../components/TaskProgress";
@@ -11,7 +12,6 @@ import {
   checkUpdate,
   friendlyInvokeError,
   getSteamQueueConfig,
-  queueResumeInfo,
   getDailyStats,
   launchGame,
   listSwitchableModules,
@@ -142,6 +142,8 @@ export default function HomePage({
   const [modules, setModules] = useState<BotModule[]>([]);
   const [switchModule, setSwitchModule] = useState("");
   const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const [planState, setPlanState] = useState<"loading" | "ready" | "error">("loading");
+  const [planRetry, setPlanRetry] = useState(0);
   const [rotationEnabled, setRotationEnabled] = useState(false);
   const [taskPlan, setTaskPlan] = useState<string[] | null>(null);
   const [queueIssue, setQueueIssue] = useState<QueueGoalIssue | null>(null);
@@ -182,9 +184,14 @@ export default function HomePage({
   useEffect(() => {
     let alive = true;
     if (cachedHomeUpdate?.available) setUpdate(cachedHomeUpdate);
+    const timeout = setTimeout(() => {
+      if (alive) setPlanState("error");
+    }, 8000);
     void getSteamQueueConfig()
       .then((cfg) => {
         if (!alive) return;
+        clearTimeout(timeout);
+        setPlanState("ready");
         setRotationEnabled(!!cfg.SteamRotationEnabled);
         setTaskPlan(cfg.TaskQueueEnabled ? cfg.SteamRotationTasks ?? [] : null);
         if (homeUpdateChecked) return;
@@ -199,12 +206,14 @@ export default function HomePage({
         });
       })
       .catch(() => {
-        /* 检查失败不展示横幅 */
+        clearTimeout(timeout);
+        if (alive) setPlanState(prev => prev === "ready" ? prev : "error");
       });
     return () => {
+      clearTimeout(timeout);
       alive = false;
     };
-  }, []);
+  }, [planRetry]);
 
   // B1：监听更新进度事件（首页横幅的“立即更新”同款）。
   useEffect(() => {
@@ -263,19 +272,16 @@ export default function HomePage({
     "";
 
 
-  const [checkpoint, setCheckpoint] = useState<Awaited<ReturnType<typeof queueResumeInfo>>>();
+  const { checkpoint, pending, failed, retry } = useQueueProgress(
+    planState === "ready" && !!(taskPlan || rotationEnabled) && !bot?.running && !bot?.steam_rotation_active,
+    stats?.last_mode || "intl",
+    JSON.stringify([taskPlan, rotationEnabled]),
+  );
   const hasQueueProgress = !!checkpoint?.resume_count;
-  useEffect(() => {
-    let alive = true;
-    setCheckpoint(undefined);
-    if ((taskPlan || rotationEnabled) && !bot?.running && !bot?.steam_rotation_active) {
-      void queueResumeInfo(stats?.last_mode || "intl").then(view => { if (alive) setCheckpoint(view); }).catch(() => {});
-    }
-    return () => { alive = false; };
-  }, [taskPlan, rotationEnabled, stats?.last_mode, bot?.running, bot?.steam_rotation_active]);
+  const checking = planState !== "ready" || pending;
   const resume = bot?.resume_offer;
   const onContinue = async (restore = false, resumeQueue = false) => {
-    if (actionBusy) return;
+    if (actionBusy || checking) return;
     setActionBusy(true);
     setActionMsg(null);
     const target = restore && resume ? resume.scenario : stats?.last_mode || "intl";
@@ -508,13 +514,23 @@ export default function HomePage({
             ) : (
               <>
                 <SectionTitle bar={false}>快速开始</SectionTitle>
+                {planState === "error" ? (
+                  <GhostButton small onClick={() => { setPlanState("loading"); setPlanRetry(n => n + 1); }}>
+                    未能读取任务设置，点击重试
+                  </GhostButton>
+                ) : checking ? <Muted>正在核对任务和进度…</Muted> : failed ? (
+                  <div className="my-2 flex flex-wrap items-center gap-2" role="status">
+                    <Muted>未能读取队列进度。重新开始可能清除原断点。</Muted>
+                    <GhostButton small onClick={retry}>重新检查</GhostButton>
+                  </div>
+                ) : null}
                 {hasQueueProgress && !botVisible && (
                   <div className="my-2 flex flex-wrap items-center gap-2">
                     {checkpoint?.resume_preview && <GhostButton disabled={actionBusy} onClick={() => void onContinue(false, true)}>继续队列</GhostButton>}
                     <Muted>{resumeLabel(checkpoint)}。重新开始会清除断点。</Muted>
                   </div>
                 )}
-                {resume && !botVisible && !rotationEnabled && !taskPlan && (
+                {resume && !checking && !botVisible && !rotationEnabled && !taskPlan && (
                   <div className="my-2 flex flex-wrap items-center gap-2">
                     <Muted>
                       上次异常中断 · {modules.find((m) => m.id === resume.scenario)?.display_name ?? resume.scenario}
@@ -534,12 +550,12 @@ export default function HomePage({
                 </Muted>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <AccentButton
-                    disabled={actionBusy}
+                    disabled={actionBusy || checking}
                     onClick={() => void onContinue()}
                   >
                     {actionBusy
                       ? "执行中…"
-                      : hasQueueProgress ? "重新开始队列"
+                      : hasQueueProgress || failed ? "重新开始队列"
                       : rotationEnabled ? "▶ 开始自动换号"
                       : taskPlan ? "▶ 开始任务队列"
                       : stats?.last_mode

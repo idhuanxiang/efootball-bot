@@ -14,6 +14,41 @@ fn recover(policy: QueueFailurePolicy, task: &str, verified: bool, retries: u8) 
     policy
 }
 
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct TaskLaunch {
+    first_account: bool,
+    after_switch: bool,
+    resumed: bool,
+    handoff: bool,
+    at_home: bool,
+    retry: bool,
+    partial: bool,
+}
+
+#[cfg(any(windows, test))]
+enum Route {
+    Current(&'static str),
+    Restart(&'static str),
+    AlreadyStarted,
+}
+
+#[cfg(any(windows, test))]
+impl TaskLaunch {
+    fn route(&self) -> Route {
+        // Never use a previous task's home evidence for a retry or partial match.
+        if self.retry { return Route::Restart("重新启动游戏并定位任务"); }
+        if self.partial { return Route::Restart("恢复已结算场次，重新启动游戏以避免重复结算"); }
+        if self.handoff && self.at_home { return Route::Current("已回到主菜单，核对账号后定位下一项"); }
+        if self.handoff || (self.resumed && !self.after_switch) {
+            return Route::Restart("上一项已结束，重新启动游戏并从主菜单定位");
+        }
+        if self.after_switch { return Route::AlreadyStarted; }
+        if self.first_account { return Route::Current("核对当前账号并复用已打开的游戏"); }
+        Route::Restart("核对 Steam 账号并启动游戏")
+    }
+}
+
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct QueueView {
     pub resume_count: usize,
@@ -689,22 +724,25 @@ mod runner {
                             v.has_next = task_idx + 1 < tasks.len();
                             v.recoverable = false;
                         }
-                        let home = task_idx > completed && retries == 0 && lock(&self.state).rotation_view.at_home;
-                        if home {
-                            self.queue_message("preparing", "已回到主菜单，核对账号后定位下一项");
-                            steam::prepare_current_game(target, cancel)?;
-                        } else if retries > 0 || task_idx > completed || seed.0 > 0 || (completed > 0 && !game_ready) {
-                            self.queue_message("preparing", if retries > 0 {
-                                "重新启动游戏并定位任务"
-                            } else if seed.0 > 0 { "恢复已结算场次，重新启动游戏以避免重复结算" }
-                            else { "上一项已结束，重新启动游戏并从主菜单定位" });
-                            steam::prepare_game(target, cancel)?;
-                        } else if initially_logged_in == Some(target) && idx == 0 {
-                            self.queue_message("preparing", "核对当前账号并复用已打开的游戏");
-                            steam::prepare_current_game(target, cancel)?;
-                        } else if !game_ready {
-                            self.queue_message("preparing", "核对 Steam 账号并启动游戏");
-                            steam::prepare_game(target, cancel)?;
+                        let launch = TaskLaunch {
+                            first_account: idx == 0 && initially_logged_in == Some(target),
+                            after_switch: game_ready,
+                            resumed: completed > 0,
+                            handoff: task_idx > completed,
+                            at_home: lock(&self.state).rotation_view.at_home,
+                            retry: retries > 0,
+                            partial: seed.0 > 0,
+                        };
+                        match launch.route() {
+                            Route::Current(message) => {
+                                self.queue_message("preparing", message);
+                                steam::prepare_current_game(target, cancel)?;
+                            }
+                            Route::Restart(message) => {
+                                self.queue_message("preparing", message);
+                                steam::prepare_game(target, cancel)?;
+                            }
+                            Route::AlreadyStarted => {}
                         }
                         if steam::active_user()? != Some(target) {
                             return Err("账号核对失败，未启动下一项任务".into());
@@ -798,6 +836,27 @@ mod runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_launches_reuse_only_verified_boundaries() {
+        for switched in [false, true] {
+            let mut plan = TaskLaunch { first_account: !switched, after_switch: switched, ..Default::default() };
+            assert_eq!(matches!(plan.route(), Route::AlreadyStarted), switched);
+            plan.handoff = true;
+            assert!(matches!(plan.route(), Route::Restart(_)));
+            plan.at_home = true;
+            assert!(matches!(plan.route(), Route::Current(_)));
+            plan.partial = true;
+            assert!(matches!(plan.route(), Route::Restart(_)));
+            plan.partial = false;
+            plan.retry = true;
+            assert!(matches!(plan.route(), Route::Restart(_)));
+            plan.retry = false;
+            plan.handoff = false;
+            plan.resumed = true;
+            assert_eq!(matches!(plan.route(), Route::Restart(_)), !switched);
+        }
+    }
 
     #[test]
     fn queue_recovery_requires_explicit_safe_failure_and_caps_retries() {

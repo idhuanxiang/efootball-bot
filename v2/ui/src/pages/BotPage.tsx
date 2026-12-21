@@ -1,4 +1,5 @@
-import { checkQueueProgress, resumeLabel } from "../steamQueuePlan";
+import { useQueueProgress } from "../useQueueProgress";
+import { resumeLabel } from "../steamQueuePlan";
 import "./botWorkspace.css";
 import TaskQueuePanel from "./TaskQueuePanel";
 import { missingTaskGoals, taskOrderLabel } from "../steamQueuePlan";
@@ -9,7 +10,6 @@ import { resolveRecentIssue } from "../recentIssue";
 import { createUnreadLogTracker } from "../unreadLogs";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  queueResumeInfo,
   botPause,
   botResume,
   botStart,
@@ -966,10 +966,6 @@ export default function BotPage({
   // 再 bot_start——否则后台读的是落盘旧配置，刚拨的开关（如“只打关键比赛”）
   // 会被静默丢掉；保存失败则不启动（saveConfigNow 已显示错误并重读磁盘）。
   const resumeQueue = useRef(false);
-  const [checkpoint, setCheckpoint] = useState<Awaited<ReturnType<typeof queueResumeInfo>>>();
-  const [resumeError, setResumeError] = useState(false);
-  const [resumeRetry, setResumeRetry] = useState(0);
-  const resumeCount = checkpoint?.resume_count ?? 0;
   // Queue writes use their own save gate. Keep them out of the module draft.
   const [plan, setPlan] = useState<{ enabled: boolean; tasks: string[] }>();
   const onPlan = useCallback((enabled: boolean, tasks: string[]) => setPlan({ enabled, tasks }), []);
@@ -986,16 +982,12 @@ export default function BotPage({
       pickModule(id);
     }
   };
-  useEffect(() => {
-    setCheckpoint(undefined);
-    setResumeError(false);
-    if (queued && !status?.running && !status?.steam_rotation_active) {
-      return checkQueueProgress(queueResumeInfo(effectiveModuleId || "intl"), view => {
-        if (view) setCheckpoint(view);
-        else setResumeError(true);
-      });
-    }
-  }, [resumeRetry, queued, autoTasks, orderLabel, status?.running, status?.steam_rotation_active, effectiveModuleId, configSaveTick]);
+  const { checkpoint, pending: resumePending, failed: resumeError, retry: retryResume } = useQueueProgress(
+    queued && !status?.running && !status?.steam_rotation_active,
+    effectiveModuleId || "intl",
+    JSON.stringify([autoTasks, plannedTasks, config?.SteamRotationEnabled, configSaveTick]),
+  );
+  const resumeCount = checkpoint?.resume_count ?? 0;
   const doStart = async (skipProxyCheck = false) => {
     if (!selectedModule || busy !== null) return;
     setBusy("start");
@@ -1469,7 +1461,7 @@ export default function BotPage({
                   <div className="run-resume text-sm" role="status">
                     {resumeError ? <>
                       <span>未能读取队列进度。重新开始可能清除原断点。</span>
-                      <GhostButton small onClick={() => setResumeRetry(n => n + 1)}>重新检查</GhostButton>
+                      <GhostButton small onClick={retryResume}>重新检查</GhostButton>
                     </> : "正在核对账号和任务进度…"}
                   </div>
                 )}
@@ -1482,7 +1474,7 @@ export default function BotPage({
                 <div className="run-actions flex flex-wrap items-center gap-2">
                   {!running && !status?.steam_rotation_active ? (
                     <AccentButton
-                      disabled={busy !== null || !selectedModule || status?.stop_pending || (queued && !checkpoint && !resumeError)}
+                      disabled={busy !== null || !selectedModule || status?.stop_pending || resumePending || !config}
                       onClick={() => requestStart()}
                     >
                       {status?.stop_pending ? "停止中…" : busy === "start" ? "启动中…" : queued && (resumeCount > 0 || resumeError) ? "重新开始队列" : config?.SteamRotationEnabled ? "开始自动换号" : queued ? "开始任务队列" : "开始挂机"}

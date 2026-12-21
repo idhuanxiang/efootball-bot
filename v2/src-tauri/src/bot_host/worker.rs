@@ -278,30 +278,15 @@ pub(super) struct WindowsTickState {
     pub(super) hwnd: isize,
     /// 捕获后端是否为进程内 WGC（停靠后仍能取到屏外窗口画面；DXGI 整屏不行）。
     pub(super) backend_wgc: bool,
-    /// R1-① XInputProxy 看门狗：会话开始 30s 后查一次 `proxy_seen`（游戏进程
-    /// 是否真的在读共享内存）；`None` = 非代理后端，不查。查过一次后置 `None`。
-    proxy_seen_deadline: Option<Instant>,
-    /// 看门狗已查过（只报一次，不每拍刷屏）。
-    proxy_seen_checked: bool,
-    /// G32：上次尝试重建手柄的时刻（重建失败后 2s 内不重复重建；
-    /// C# 重建失败后等 2000ms 才下一轮，v2 节拍约 200ms，不节流会每拍重建）。
+    pub(super) proxy_watch: ProxyWatch,
     pub(super) pad_last_rebuild_attempt: Option<Instant>,
-    /// G32：代理 `proxy_seen` 下次周期检查时刻（首次检查后每 30s 查一次；
-    /// `None` = 非代理后端，不查）。
-    pub(super) proxy_seen_next_check: Option<Instant>,
-    /// 重建请求发出后的单调时间；只有晚于它的回报才算新响应。
-    pub(super) proxy_rebuild_pending_verdict: Option<u64>,
-    /// P1-5：上次记“代理 DLL 已加载、游戏尚未轮询，继续等待”日志的时刻
-    ///（60s 节流，不刷屏）。
-    pub(super) last_proxy_loaded_wait_log: Option<Instant>,
     /// G32：会话是否配了隐藏物理手柄（ViGEm 重建时按 C# 口径重藏一次）。
     pub(super) hide_physical: bool,
 }
 
 #[cfg(target_os = "windows")]
 use super::worker_pad::{
-    proxy_diagnostic, restore_pads_logged, SteamGuardedPad, WorkerPad, PROXY_SEEN_CHECK_DELAY,
-    PROXY_SEEN_FIRST_CHECK_DELAY, PROXY_SEEN_FRESH_MS,
+    proxy_diagnostic, restore_pads_logged, SteamGuardedPad, WorkerPad, ProxyWatch, PROXY_SEEN_FRESH_MS,
 };
 
 
@@ -855,19 +840,9 @@ fn worker_loop_windows(deps: LoopDeps) {
         data_dir: data_dir.clone(),
         hwnd,
         backend_wgc,
-        proxy_seen_deadline: if matches!(
-            pad_backend,
-            PadBackendKind::XInputProxy | PadBackendKind::Unknown(_)
-        ) {
-            Some(Instant::now() + PROXY_SEEN_FIRST_CHECK_DELAY)
-        } else {
-            None
-        },
-        proxy_seen_checked: false,
+        proxy_watch: ProxyWatch::new(matches!(pad_backend,
+            PadBackendKind::XInputProxy | PadBackendKind::Unknown(_)), Instant::now()),
         pad_last_rebuild_attempt: None,
-        proxy_seen_next_check: None,
-        proxy_rebuild_pending_verdict: None,
-        last_proxy_loaded_wait_log: None,
         hide_physical,
     };
     // G-教学：轨迹落 `data/traces/`（C# `data\traces\` 同款）。
@@ -958,22 +933,10 @@ fn worker_loop_windows(deps: LoopDeps) {
     );
     // G35：AutoCloseWhenDone——引擎自停（非用户点停止）且配置开启时，
     // 停靠已还原（Parker::drop），通知已推，退出应用。
-    let completed = engine_stopped && stats_saved && !stop.load(Ordering::Acquire)
-        && lock(&engine).as_ref().is_some_and(|engine| engine.task_completed() && !engine.config().dry_run);
-    let (navigation_stall, at_home) = lock(&engine).as_ref().map_or((false, false), |e|
-        (e.queue_navigation_stalled(), !e.match_active() && e.last_page_kind() == v2_bot::match_brain::PageKind::MainMenu));
-    {
-        let mut st = lock(&state);
-        st.rotation_completed = completed;
-        st.rotation_view.at_home = completed && at_home;
-        st.rotation_view.recoverable = engine_stopped && stats_saved && !stop.load(Ordering::Acquire)
-            && navigation_stall;
-        // The rotation supervisor owns the transition. No process exit or tray
-        // hide until the user can see any switch/login failure.
-        if st.rotation_owner.is_some() {
-            return;
-        }
-    }
+    let outcome = completion::SessionEnd::classify(
+        lock(&engine).as_ref(), engine_stopped, stats_saved,
+    );
+    let completed = outcome.publish(&mut lock(&state), &stop);
     if completed {
         let (auto_close, close_game, power_action) = lock(&engine)
             .as_ref()
@@ -1165,11 +1128,11 @@ fn worker_loop_windows_tick(
                 adaptive.invalidate_samples();
                 load = Default::default();
                 if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
-                tick.proxy_seen_next_check = Some(Instant::now());
+                tick.proxy_watch.wake(Instant::now());
                 lock(state).push_log(
                     "info",
                     format!(
-                        "[手柄] 检测到系统唤醒或时钟跳变（间隔 {}s），已刷新心跳并安排重检代理回报",
+                        "[手柄] 检测到系统唤醒或时钟跳变（间隔 {}s），已释放按键并刷新心跳",
                         gap.as_secs()
                     ),
                 );
@@ -1229,39 +1192,25 @@ fn worker_loop_windows_tick(
             thread::sleep(TICK_INTERVAL);
             continue;
         }
-        // R1-① XInputProxy 看门狗（只查一次）：启动门禁只拦得住“DLL 不在盘上”，
-        // 拦不住“DLL 在盘上、但游戏在投放前就已启动”（运行中的游戏不会重载 DLL，
-        // 共享内存照写无人读）。会话开始 30s 后查一次 `proxy_seen`：游戏在跑
-        // 但从未读过 → 记 error + `last_error`（运行条/状态栏“最近错误”可见），
-        // 不停机（完全退出游戏重开即恢复）；游戏根本没起来时不报（捕获侧自会处理）。
-        if !tick.proxy_seen_checked {
-            if let Some(deadline) = tick.proxy_seen_deadline {
-                if Instant::now() >= deadline {
-                    tick.proxy_seen_checked = true;
-                    tick.proxy_seen_deadline = None;
-                    // G32：首次检查后每 30s 复查一次 `proxy_seen`（周期性信号：
-                    // 游戏中途关闭 / 代理 DLL 掉线时，陈旧即一次失败事件）。
-                    tick.proxy_seen_next_check = Some(Instant::now() + PROXY_SEEN_CHECK_DELAY);
-                    if let (Some(pid), Some((reply, now_ms))) =
-                        (game_pid_from_window(), pad.timed_proxy_reply())
-                    {
-                        let fresh = reply.fresh(now_ms, PROXY_SEEN_FRESH_MS);
-                        let loaded = if fresh { None } else { probe_proxy_module(pid).0 };
-                        {
-                            let mut st = lock(state);
-                            let ph = &mut st.diagnostic_telemetry.pad_health;
-                            ph.backend = "xinput-proxy".to_string();
-                            ph.record_proxy_reply(reply, now_ms, fresh, loaded);
-                        }
-                        if !fresh {
-                            let detail = proxy_diagnostic(reply, now_ms, Some(pid), loaded);
-                            let message = format!("[手柄代理] 启动检查未收到近期回报（{detail}）");
-                            if loaded == Some(false) {
-                                lock(state).note_error(format!("{message}。请完全退出游戏后重启。{STEAM_INPUT_HELP}"));
-                            } else {
-                                lock(state).push_log(if loaded.is_some() { "info" } else { "warn" }, message);
-                            }
-                        }
+        if tick.proxy_watch.first_due(Instant::now()) {
+            if let (Some(pid), Some((reply, now_ms))) =
+                (game_pid_from_window(), pad.timed_proxy_reply())
+            {
+                let fresh = reply.fresh(now_ms, PROXY_SEEN_FRESH_MS);
+                let loaded = if fresh { None } else { probe_proxy_module(pid).0 };
+                {
+                    let mut st = lock(state);
+                    let ph = &mut st.diagnostic_telemetry.pad_health;
+                    ph.backend = "xinput-proxy".to_string();
+                    ph.record_proxy_reply(reply, now_ms, fresh, loaded);
+                }
+                if !fresh {
+                    let detail = proxy_diagnostic(reply, now_ms, Some(pid), loaded);
+                    let message = format!("[手柄代理] 启动检查未收到近期回报（{detail}）");
+                    if loaded == Some(false) {
+                        lock(state).note_error(format!("{message}。请完全退出游戏后重启。{STEAM_INPUT_HELP}"));
+                    } else {
+                        lock(state).push_log(if loaded.is_some() { "info" } else { "warn" }, message);
                     }
                 }
             }
@@ -1361,6 +1310,10 @@ fn worker_loop_windows_tick(
             };
             let outcome = match rebuilt {
                 Some(Ok((c, hwnd))) => {
+                    if tick.hwnd != hwnd {
+                        tick.proxy_watch.restarted(Instant::now());
+                        tick.pad_last_rebuild_attempt = None;
+                    }
                     tick.hwnd = hwnd;
                     tick.rebind_required = false;
                     if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }

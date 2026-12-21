@@ -22,12 +22,10 @@ impl BotEngine {
         }
         if faults.count >= 10 {
             faults.reload_pending = false;
-            self.stopped = true;
-            self.task_completed = false;
-            self.failure_dump_requested = true;
-            self.stop_note = Some(format!(
+            let count = faults.count;
+            self.stop_for_fault(format!(
                 "捕获或识别连续失败 {} 次，已停止并请求保存诊断。最后一次错误为 {error}",
-                faults.count
+                count
             ));
             return 0;
         }

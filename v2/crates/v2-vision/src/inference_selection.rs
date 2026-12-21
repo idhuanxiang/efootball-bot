@@ -28,7 +28,20 @@ fn decode_sample(bytes: &[u8]) -> std::io::Result<Frame> {
     Ok(Frame { bgra, w, h, stride: w * 4, dbg: "startup-calibration".into() })
 }
 
-fn measure<T: Eq>(stop: &AtomicBool, until: Instant, mut run: impl FnMut() -> Option<T>) -> Option<(T, f64)> {
+#[derive(Clone, Copy)]
+struct Timing {
+    median: f64,
+    worst: f64,
+}
+
+impl Timing {
+    // Do not let a lower median hide a severe spike on either calibration scene.
+    fn wins(self, cpu: Self, incumbent: f64) -> bool {
+        self.median < incumbent && self.worst <= cpu.worst * 1.10
+    }
+}
+
+fn measure<T: Eq>(stop: &AtomicBool, until: Instant, mut run: impl FnMut() -> Option<T>) -> Option<(T, Timing)> {
     if stop.load(Ordering::Relaxed) || Instant::now() >= until { return None; }
     let expected = run()?;
     let mut costs = [0.; 3];
@@ -39,13 +52,16 @@ fn measure<T: Eq>(stop: &AtomicBool, until: Instant, mut run: impl FnMut() -> Op
         *cost = t.elapsed().as_secs_f64() * 1000.;
     }
     costs.sort_by(f64::total_cmp);
-    Some((expected, costs[1]))
+    if stop.load(Ordering::Relaxed) || Instant::now() >= until { return None; }
+    Some((expected, Timing { median: costs[1], worst: costs[2] }))
 }
 
 pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o: bool, stop: &AtomicBool)
     -> (Option<i32>, Option<i32>, String)
 {
-    if !(y || o) || stop.load(Ordering::Relaxed) || eligible_adapters().is_empty() {
+    if !(y || o) || stop.load(Ordering::Relaxed) { return (None, None, "[视觉] 已取消测速".into()); }
+    let adapters = eligible_adapters();
+    if adapters.is_empty() {
         return (None, None, "[视觉] 未启用测速或没有可用显卡".into());
     }
     let Ok(list) = decode_sample(include_bytes!("../../../../tests/EfootballBot.Tests/TestData/weekly/weekly_events_list.png")) else {
@@ -65,19 +81,20 @@ pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o:
         classes.sort_unstable(); (!classes.is_empty()).then_some(classes)
     }).collect::<Option<Vec<_>>>();
     let ocr = |v: &mut Vision| samples.iter().map(|sample| {
-        let mut words: Vec<_> = v.recognize_frame(sample, false).ok()?.into_iter().map(|w| w.text).collect();
+        let mut words: Vec<_> = v.recognize_frame(sample, false).ok()?.into_iter().map(|w| (w.text, (w.x * 32.).round() as i32, (w.y * 32.).round() as i32,
+            (w.w * 32.).round() as i32, (w.h * 32.).round() as i32)).collect();
         words.sort(); (!words.is_empty()).then_some(words)
     }).collect::<Option<Vec<_>>>();
     let y_base = y.then(|| measure(stop, until, || yolo(&mut cpu))).flatten();
     let o_base = o.then(|| measure(stop, until, || ocr(&mut cpu))).flatten();
     drop(cpu);
-    let mut y_best = y_base.as_ref().map(|x| x.1 * 0.9).unwrap_or(0.);
-    let mut o_best = o_base.as_ref().map(|x| x.1 * 0.9).unwrap_or(0.);
+    let mut y_best = y_base.as_ref().map(|x| x.1.median * 0.9).unwrap_or(0.);
+    let mut o_best = o_base.as_ref().map(|x| x.1.median * 0.9).unwrap_or(0.);
     let (mut yp, mut op) = (None, None);
     let display = |ms: Option<f64>| ms.map_or_else(|| "未测".to_owned(), |v| format!("{:.1}", v / samples.len() as f64));
     let mut summary = format!("[视觉] 双场景测速每帧中位耗时(ms) CPU YOLO={} OCR={};",
-        display(y_base.as_ref().map(|x| x.1)), display(o_base.as_ref().map(|x| x.1)));
-    for a in eligible_adapters() {
+        display(y_base.as_ref().map(|x| x.1.median)), display(o_base.as_ref().map(|x| x.1.median)));
+    for a in adapters {
         if (y_base.is_none() && o_base.is_none()) || stop.load(Ordering::Relaxed) || Instant::now() >= until { break; }
         options.yolo_device = Some(a.index);
         options.ocr_device = Some(a.index);
@@ -85,19 +102,21 @@ pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o:
         let Ok(mut gpu) = Vision::from_models_dir(dir, if y_base.is_some() { Ep::Dml } else { Ep::Cpu }, options.clone()) else { continue; };
         if let Some(reason) = gpu.yolo.as_ref().and_then(|e|e.fallback_reason.as_ref()) { summary.push_str(&format!(" {} YOLO: {reason};", a.name)); }
         if let Some(reason) = &gpu.ocr_fallback_reason { summary.push_str(&format!(" {} OCR: {reason};", a.name)); }
-        if let Some((expected, _)) = &y_base {
+        if let Some((expected, baseline)) = &y_base {
             if gpu.yolo_ep == Some(Ep::Dml) {
                 if let Some((got, ms)) = measure(stop, until, || yolo(&mut gpu)) {
-                    summary.push_str(&format!(" {} YOLO={:.1};", a.name, ms / samples.len() as f64));
-                    if got == *expected && ms < y_best { y_best = ms; yp = Some(a.index); }
+                    summary.push_str(&format!(" {} YOLO={:.1} (最慢批次均帧 {:.1});", a.name, ms.median / samples.len() as f64, ms.worst / samples.len() as f64));
+                    if got != *expected { summary.push_str(" YOLO 结果不一致，跳过该设备；"); }
+                    else if ms.wins(*baseline, y_best) { y_best = ms.median; yp = Some(a.index); }
                 }
             }
         }
-        if let Some((expected, _)) = &o_base {
+        if let Some((expected, baseline)) = &o_base {
             if gpu.ocr_ep == Some(Ep::Dml) {
                 if let Some((got, ms)) = measure(stop, until, || ocr(&mut gpu)) {
-                    summary.push_str(&format!(" {} OCR={:.1};", a.name, ms / samples.len() as f64));
-                    if got == *expected && ms < o_best { o_best = ms; op = Some(a.index); }
+                    summary.push_str(&format!(" {} OCR={:.1} (最慢批次均帧 {:.1});", a.name, ms.median / samples.len() as f64, ms.worst / samples.len() as f64));
+                    if got != *expected { summary.push_str(" OCR 结果不一致，跳过该设备；"); }
+                    else if ms.wins(*baseline, o_best) { o_best = ms.median; op = Some(a.index); }
                 }
             }
         }
@@ -111,6 +130,14 @@ pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lower_median_cannot_hide_a_gpu_stall() {
+        let cpu = Timing { median: 40., worst: 50. };
+        assert!(!Timing { median: 20., worst: 90. }.wins(cpu, 36.));
+        assert!(Timing { median: 20., worst: 45. }.wins(cpu, 36.));
+        assert!(!Timing { median: 37., worst: 39. }.wins(cpu, 36.));
+    }
+
     #[test]
     fn bundled_sample_and_unstable_measurements() {
         let sample = startup_sample().unwrap();

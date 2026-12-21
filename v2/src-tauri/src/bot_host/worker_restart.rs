@@ -117,6 +117,8 @@ pub(super) fn do_restart_game(
         note_restart(engine, false);
         return (false, tick.hwnd);
     };
+    tick.proxy_watch.restarted(Instant::now());
+    tick.pad_last_rebuild_attempt = None;
     tick.hwnd = new_hwnd;
     if stop.load(Ordering::Relaxed) {
         log(state, "info", "重启游戏已取消（用户停止）".to_string());

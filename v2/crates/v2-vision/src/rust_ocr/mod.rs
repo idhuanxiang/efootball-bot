@@ -185,8 +185,9 @@ impl RustOcr {
         // but run recognition in the same bounded CPU pool as the CPU path.
         let rec_ep = if ep == vision_svc::infer::Ep::Dml { vision_svc::infer::Ep::Cpu } else { ep };
         // The four-thread Tiny CPU profile uses two two-thread line workers.
-        // Preserve other budgets and DirectML fallback until separately benchmarked.
-        let split_tiny = threads == 4 && ep == vision_svc::infer::Ep::Cpu;
+        // DirectML also runs line recognition on CPU. Split the same four
+        // threads across two workers, without adding any GPU sessions.
+        let split_tiny = tiny && threads == 4 && rec_ep == vision_svc::infer::Ep::Cpu;
         let count = if rec_ep != vision_svc::infer::Ep::Cpu || (tiny && threads < 8 && !split_tiny) {
             1
         } else {

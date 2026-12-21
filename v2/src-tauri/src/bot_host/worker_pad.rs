@@ -12,6 +12,74 @@ pub(super) const PROXY_SEEN_CHECK_DELAY: Duration = Duration::from_secs(30);
 #[cfg(target_os = "windows")]
 pub(super) const PROXY_SEEN_FRESH_MS: u64 = 5_000;
 
+/// Session-scoped timers. A wake must not evaluate an outstanding reclaim
+/// against pre-suspend evidence or start polling a ViGEm device.
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct ProxyWatch {
+    first: Option<Instant>,
+    next: Option<Instant>,
+    pending: Option<u64>,
+    last_wait_log: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl ProxyWatch {
+    pub(super) fn new(enabled: bool, now: Instant) -> Self {
+        Self {
+            first: enabled.then(|| now + PROXY_SEEN_FIRST_CHECK_DELAY),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn first_due(&mut self, now: Instant) -> bool {
+        if self.first.is_none_or(|deadline| now < deadline) { return false; }
+        self.first = None;
+        self.next = Some(now + PROXY_SEEN_CHECK_DELAY);
+        true
+    }
+
+    pub(super) fn restarted(&mut self, now: Instant) {
+        *self = Self::new(self.first.is_some() || self.next.is_some(), now);
+    }
+
+    pub(super) fn wake(&mut self, now: Instant) {
+        if self.next.is_some() && self.pending.is_none() {
+            self.next = Some(now);
+        }
+    }
+
+    fn reclaim(&mut self, now: Instant, marker: u64) {
+        self.first = None;
+        self.pending = Some(marker);
+        self.next = Some(now + Duration::from_millis(PROXY_SEEN_FRESH_MS + 500));
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn wake_and_restart_respect_backend_and_pending_reclaim() {
+    let now = Instant::now();
+    let mut virtual_pad = ProxyWatch::new(false, now);
+    virtual_pad.wake(now);
+    assert!(virtual_pad.next.is_none() && !virtual_pad.first_due(now));
+    let mut proxy = ProxyWatch::new(true, now);
+    assert!(!proxy.first_due(now));
+    let start = now + PROXY_SEEN_FIRST_CHECK_DELAY;
+    assert!(proxy.first_due(start));
+    proxy.wake(start);
+    assert_eq!(proxy.next, Some(start));
+    proxy.reclaim(start, 123);
+    proxy.wake(start);
+    assert!(proxy.next.unwrap() > start + Duration::from_millis(PROXY_SEEN_FRESH_MS));
+    assert_eq!(proxy.pending, Some(123));
+    proxy.restarted(start);
+    assert!(!proxy.first_due(start));
+    virtual_pad.restarted(start);
+    assert!(virtual_pad.first.is_none());
+    assert!(proxy.pending.is_none() && proxy.next.is_none());
+}
+
 /// 工作循环里的手柄输出（W3-B(b)）：按 `AppConfig.Pad.Backend` 二选一，
 /// 引擎只认 `PadSink`，不知道具体后端。
 #[cfg(target_os = "windows")]
@@ -394,13 +462,13 @@ pub(super) fn handle_pad_rebuild(
     let mut proxy_failure = None;
     // 代理周期性检查（每 30s）：待裁决的重建由本次检查判胜负；
     // 无待裁决时 fresh 复位、stale 按加载状态裁决（P1-5）。
-    if let Some(next) = tick.proxy_seen_next_check {
+    if let Some(next) = tick.proxy_watch.next {
         if now >= next {
-            tick.proxy_seen_next_check = Some(now + PROXY_SEEN_CHECK_DELAY);
+            tick.proxy_watch.next = Some(now + PROXY_SEEN_CHECK_DELAY);
             let (reply, now_ms) = pad.timed_proxy_reply()
                 .unwrap_or_else(|| (v2_input::pad::ProxyReply::default(), v2_input::shm::tick_ms()));
             let fresh = reply.fresh(now_ms, PROXY_SEEN_FRESH_MS);
-            let pending = tick.proxy_rebuild_pending_verdict.take();
+            let pending = tick.proxy_watch.pending.take();
             // Normal heartbeat polls need no process enumeration. A failed or
             // post-rebuild check records the module verdict separately from the heartbeat.
             let (game_pid, loaded, deployed_after_start) = if !fresh || pending.is_some() {
@@ -475,11 +543,11 @@ pub(super) fn handle_pad_rebuild(
             }
             // 已加载未轮询：60s 节流记一条“继续等待”，不刷屏、不计失败。
             if verdict == ProxySeenVerdict::WaitLoadedNotPolling {
-                let due = tick.last_proxy_loaded_wait_log.is_none_or(|t| {
+                let due = tick.proxy_watch.last_wait_log.is_none_or(|t| {
                     now.duration_since(t) >= Duration::from_secs(60)
                 });
                 if due {
-                    tick.last_proxy_loaded_wait_log = Some(now);
+                    tick.proxy_watch.last_wait_log = Some(now);
                     lock(state).push_log(
                         "info",
                         format!(
@@ -519,7 +587,7 @@ pub(super) fn handle_pad_rebuild(
         PadRebuildAction::None => false,
         PadRebuildAction::Rebuild => {
             // 待裁决期间不再重建；2s 节流（C# 重建失败后等 2000ms）。
-            if tick.proxy_rebuild_pending_verdict.is_some() {
+            if tick.proxy_watch.pending.is_some() {
                 return false;
             }
             if let Some(last) = tick.pad_last_rebuild_attempt {
@@ -547,11 +615,7 @@ pub(super) fn handle_pad_rebuild(
                     give_up(action, state)
                 }
                 PadRebuildOutcome::VerdictPending => {
-                    tick.proxy_rebuild_pending_verdict = Some(v2_input::shm::tick_ms());
-                    // Allow old heartbeats to expire before checking a reclaim.
-                    // The normal 30s cadence resumes automatically after this check.
-                    tick.proxy_seen_next_check = Some(Instant::now()
-                        + Duration::from_millis(PROXY_SEEN_FRESH_MS + 500));
+                    tick.proxy_watch.reclaim(Instant::now(), v2_input::shm::tick_ms());
                     false
                 }
             }

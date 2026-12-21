@@ -2,6 +2,62 @@
 use super::*;
 use super::super::power_action::{wait_slice, PowerKind};
 
+/// A task can finish, be eligible for a bounded retry, or stop without either.
+/// Publish once under the same session token, after saving daily stats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SessionEnd {
+    Stopped,
+    NavigationStall,
+    Completed { at_home: bool },
+}
+
+impl SessionEnd {
+    pub(super) fn classify(engine: Option<&BotEngine>, stopped: bool, saved: bool) -> Self {
+        let Some(e) = engine else { return Self::Stopped };
+        if !stopped || !saved || e.config().dry_run { return Self::Stopped; }
+        if e.task_completed() {
+            Self::Completed { at_home: !e.match_active()
+                && e.last_page_kind() == v2_bot::match_brain::PageKind::MainMenu }
+        } else if e.queue_navigation_stalled() {
+            Self::NavigationStall
+        } else {
+            Self::Stopped
+        }
+    }
+
+    // True only for a standalone task still allowed to run completion actions.
+    pub(super) fn publish(self, st: &mut HostState, stop: &Arc<AtomicBool>) -> bool {
+        if !Arc::ptr_eq(&st.stop, stop) { return false; }
+        let valid = !stop.load(Ordering::Acquire) && st.last_error.is_none();
+        st.rotation_completed = valid && matches!(self, Self::Completed { .. });
+        st.rotation_view.at_home = valid && self == Self::Completed { at_home: true };
+        st.rotation_view.recoverable = valid && self == Self::NavigationStall;
+        st.rotation_completed && owns_completion(st, stop)
+    }
+}
+
+#[test]
+fn terminal_state_rejects_stale_canceled_and_failed_workers() {
+    let mut st = HostState::default();
+    let token = st.stop.clone();
+    let goal = SessionEnd::Completed { at_home: true };
+    assert!(goal.publish(&mut st, &token));
+    assert!(!SessionEnd::Stopped.publish(&mut st, &Arc::new(AtomicBool::new(false))));
+    assert!(st.rotation_completed && st.rotation_view.at_home);
+    st.rotation_owner = Some(Arc::new(AtomicBool::new(false)));
+    assert!(!goal.publish(&mut st, &token));
+    assert!(st.rotation_completed);
+    assert!(!SessionEnd::NavigationStall.publish(&mut st, &token));
+    assert!(st.rotation_view.recoverable && !st.rotation_completed && !st.rotation_view.at_home);
+    st.last_error = Some("failed".into());
+    assert!(!goal.publish(&mut st, &token));
+    assert!(!st.rotation_completed && !st.rotation_view.recoverable);
+    st.last_error = None;
+    token.store(true, Ordering::Release);
+    assert!(!goal.publish(&mut st, &token));
+    assert!(!st.rotation_completed);
+}
+
 const DELAY_SECS: u64 = 60;
 
 fn owns_completion(st: &HostState, stop: &Arc<AtomicBool>) -> bool {

@@ -7,7 +7,7 @@ use v2_core::config::AppConfig;
 const NAME: &str = "queue-progress.json";
 const MAX: u64 = 16384;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Progress {
     plan: [u8; 32],
@@ -62,6 +62,7 @@ impl Progress {
             return Err("账号列表无效或重复，请重新核对队列。".into());
         }
         let mut preview = None;
+        let mut boundaries = Vec::new();
         for (idx, &id) in ids.iter().enumerate() {
             let done = self.completed(ids, id);
             let Some(task) = tasks.get(done) else { continue };
@@ -75,9 +76,13 @@ impl Progress {
             });
             if settled {
                 let i = ids.iter().filter(|&&n| n < id).count();
-                self.counts[i] += 1;
-                self.details[i].matches = (0, 0);
+                boundaries.push(i);
             }
+        }
+        // Apply settled accounts only after every account passed validation.
+        for i in boundaries {
+            self.counts[i] += 1;
+            self.details[i].matches = (0, 0);
         }
         preview.ok_or_else(|| "队列已全部完成".into())
     }
@@ -150,19 +155,27 @@ impl Progress {
         if matches.0 <= prev.0 || matches.1 < prev.1 || matches.1 > matches.0 || matches.0 > 10000 {
             return Err(io::Error::other("场次计数异常"));
         }
-        self.details[i].matches = matches;
-        self.persist(dir)
+        let mut next = self.clone();
+        next.details[i].matches = matches;
+        self.commit(dir, next)
     }
 
     pub(super) fn record(&mut self, dir: &Path, ids: &[u32], target: u32, done: usize, skipped: bool) -> io::Result<()> {
         let index = self.write_index(ids, target)?;
-        if !(1..=4).contains(&done) || done <= self.counts[index] {
+        if !(1..=4).contains(&done) || done != self.counts[index] + 1 {
             return Err(io::Error::other("任务进度重复或越界，保留原断点"));
         }
-        if skipped { self.details[index].skipped |= 1 << (done - 1); }
-        self.details[index].matches = (0, 0);
-        self.counts[index] = done;
-        self.persist(dir)
+        let mut next = self.clone();
+        if skipped { next.details[index].skipped |= 1 << (done - 1); }
+        next.details[index].matches = (0, 0);
+        next.counts[index] = done;
+        self.commit(dir, next)
+    }
+
+    fn commit(&mut self, dir: &Path, mut next: Self) -> io::Result<()> {
+        next.persist(dir)?;
+        *self = next;
+        Ok(())
     }
 
     fn persist(&mut self, dir: &Path) -> io::Result<()> {
@@ -186,6 +199,26 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_checkpoint_cannot_advance_or_skip_tasks() {
+        let tasks = vec!["intl".into(), "intlweekly".into()];
+        let mut cfg = AppConfig::default();
+        cfg.my_league.stop_after_matches = 3;
+        let ids = &[7, 9];
+        let mut p = Progress::new(&cfg, ids, &tasks);
+        let missing = Path::new(file!()).join("not-a-directory");
+        assert!(p.save_matches(&missing, ids, 7, (1, 0)).is_err());
+        assert_eq!(p.partial(ids, 7), (0, 0));
+        assert!(p.record(&missing, ids, 7, 1, true).is_err());
+        assert_eq!((p.completed(ids, 7), p.skipped(ids, 7)), (0, 0));
+        assert!(p.record(&missing, ids, 7, 2, false).unwrap_err().to_string().contains("越界"));
+        p.details[0].matches = (3, 0);
+        p.details[1].matches = (4, 0);
+        assert!(p.validate_resume(&cfg, ids, &tasks).is_err());
+        assert_eq!(p.completed(ids, 7), 0);
+        assert_eq!(p.partial(ids, 7), (3, 0));
+    }
+
     #[test]
     fn invalid_writer_cannot_overwrite_another_account() {
         let mut p = Progress::new(&AppConfig::default(), &[4, 17], &["intl".into()]);

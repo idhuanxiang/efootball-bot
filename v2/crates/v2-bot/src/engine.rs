@@ -220,6 +220,8 @@ mod menu_labels;
 mod observation;
 mod visual_policy;
 mod frame_costs;
+mod frame_health;
+mod lifecycle;
 mod progress;
 mod wait_watch;
 mod loop_watch;
@@ -779,8 +781,7 @@ pub struct BotEngine {
     /// 连续异常次数（G32：指数退避 1s→8s；10 次升级触发 failure-dump 信号）。
     step_faults: faults::StepFaults,
     consecutive_yolo_timeouts: u32,
-    consecutive_slow_frames: u32,
-    consecutive_overdue_frames: u32,
+    latency: frame_health::LatencyState,
     /// 虚拟手柄提交失败计数与重建决策（G32：3 次失败重建，2 次重建失败放弃）。
     pad_rebuild: PadRebuildTracker,
     /// 连续 10 次异常升级时置位（契约 5，宿主消费后写盘）。
@@ -941,8 +942,7 @@ impl BotEngine {
             queue_return: None,
             step_faults: faults::StepFaults::default(),
             consecutive_yolo_timeouts: 0,
-            consecutive_slow_frames: 0,
-            consecutive_overdue_frames: 0,
+            latency: Default::default(),
             pad_rebuild: PadRebuildTracker::new(),
             failure_dump_requested: false,
             hard_case: None,
@@ -1123,192 +1123,6 @@ impl BotEngine {
         x ^= x >> 27;
         self.idle_tap_seed = x;
         lo + (x >> 11) % (hi - lo + 1)
-    }
-
-    // ---- 热键 / 暂停（Ctrl+T 语义走 v2_input::HotkeyState）----
-
-    /// 主热键（默认 Ctrl+T）按下：运行中 → 暂停；暂停中 → 彻底停止。
-    /// 调用方须先做「同一主键未松开不重复触发」的去抖（见 `HotkeyState` 文档）。
-    fn clear_liveness(&mut self) {
-        if self.paused { self.dialog_review = Default::default(); }
-        self.page_transition.focus_review = None;
-        self.page_transition.difficulty_review = None;
-        self.field_review = field_review::FieldReview::default();
-        self.progress = progress::Progress::default();
-        self.stale_watch = Default::default();
-        self.wait_watch = Default::default();
-        self.loop_watch = Default::default();
-    }
-
-    pub fn on_main_hotkey(&mut self) -> MainPressOutcome {
-        match self.hotkey.on_main_press() {
-            MainPressOutcome::Pause => {
-                self.paused = true;
-                self.clear_liveness();
-                MainPressOutcome::Pause
-            }
-            MainPressOutcome::Stop => {
-                self.stopped = true;
-                MainPressOutcome::Stop
-            }
-        }
-    }
-
-    /// 恢复热键按下：仅暂停中有效，成功恢复返回 `true`。
-    pub fn on_resume_hotkey(&mut self) -> bool {
-        if self.hotkey.on_resume_press() {
-            self.paused = false;
-            self.clear_liveness();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// 直接置暂停/恢复（GUI 按钮等非热键入口用）。
-    pub fn set_paused(&mut self, on: bool) {
-        self.paused = on;
-        // N17/C20：同步热键状态机，否则 GUI 恢复后下一次 Ctrl+T 会直接 Stop 而非 Pause。
-        self.hotkey.sync_paused(on);
-        self.clear_liveness();
-        if on {
-            self.step_once = false;
-        }
-    }
-
-    /// 是否处于暂停状态。
-    /// 记录最近一次手柄提交与代理读取推进状态（仅写内存字段，零阻塞）。
-    pub fn note_pad_delivery(&mut self, submitted: bool, proxy_read_advanced: Option<bool>) {
-        if !submitted {
-            self.last_pad_submit_failed_at = Some(Instant::now());
-        } else {
-            self.last_pad_submit_failed_at = None;
-        }
-        self.last_proxy_read_advanced = proxy_read_advanced;
-    }
-
-    #[must_use]
-    pub fn last_fault_cause(&self) -> Option<fault_diag::FaultCause> {
-        self.last_fault_cause
-    }
-
-    #[must_use]
-    pub fn last_popup_basis(&self) -> Option<&fault_diag::PopupDecisionInfo> {
-        self.last_popup_basis.as_ref()
-    }
-
-    /// 按当前运行状态计算 6 类导航/输入故障根因（懒计算，不拖慢正常导航）。
-    #[must_use]
-    pub fn diagnose_current_fault(&self, obs: &Observation) -> fault_diag::FaultCause {
-        let submit_failed = self
-            .last_pad_submit_failed_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
-        let post_input_frame_seen = self.confirmed_after_release.is_some();
-        fault_diag::classify_fault(fault_diag::FaultInputs {
-            loading_or_black: obs.mostly_black || self.black_streak > 0,
-            evidence_stale: obs.evidence_stale,
-            in_motion: false,
-            submit_failed,
-            actions_sent: self.progress.actions,
-            post_input_frame_seen,
-            proxy_read_advanced: self.last_proxy_read_advanced,
-            visual_changed: self.progress.changed,
-            loop_detected: self.last_loop_diag_at.is_some_and(|t| t.elapsed() < Duration::from_secs(15)),
-            page_misclassified: self
-                .last_decision_reason
-                .as_ref()
-                .is_some_and(|r| r.code == "page_misclassified" || r.code == "unknown_menu_review"),
-        })
-    }
-
-    #[must_use]
-    pub fn is_paused(&self) -> bool {
-        self.paused
-    }
-
-    /// 是否已彻底停止（主热键在暂停中再按一次）。
-    #[must_use]
-    pub fn is_stopped(&self) -> bool {
-        self.stopped
-    }
-
-    /// 引擎累计完成场次（供离线影子对照核验重复计数）。
-    #[must_use]
-    pub fn matches_done_count(&self) -> u32 {
-        self.matches_done
-    }
-
-    /// 单步执行一拍（仅暂停状态有效）：下一轮 `tick` 跑一次决策后自动回到暂停。
-    pub fn request_step(&mut self) {
-        if self.paused {
-            self.step_once = true;
-        }
-    }
-
-    /// 复位运行状态（停止后重新开始用）：清停止/暂停/单步/黑帧 streak 与
-    /// 各大脑内部状态（B10：同时复位 MatchBrain 与 PopupBrain）及比赛会话
-    /// 与 IdleTap 节流状态；场次计数不清零（会话统计由调用方在新建引擎时起算）。
-    /// 外部停机信号（`set_stop_flag`）不清除——那是宿主的句柄，不是会话状态。
-    pub fn reset_session(&mut self) {
-        self.end_daily_session();
-        self.capture_rebound();
-        self.pending_ui_refresh = false;
-        self.navigation_events.clear();
-        self.finished_match = None;
-        self.stats_matches_baseline = self.matches_done;
-        self.stats_key_matches_baseline = self.key_matches;
-        self.hotkey = HotkeyState::new();
-        self.paused = false;
-        self.stopped = false;
-        self.task_completed = false;
-        self.queue_return = None;
-        self.return_after_goal = false;
-        self.step_once = false;
-        self.black_streak = 0;
-        self.popup.reset();
-        self.dialog_review = Default::default();
-        self.match_brain.reset();
-        self.reconnect_watch.reset();
-        self.reset_match_session();
-        self.last_idle_tap_at = None;
-        self.idle_tap_next_interval_ms = 0;
-        self.title_grace.reset();
-        self.progress = progress::Progress::default();
-        self.stale_watch = Default::default();
-        self.wait_watch = Default::default();
-        self.loop_watch = Default::default();
-        self.steady_in_match_streak = 0;
-        self.diag_logs.clear();
-        self.page_history.clear();
-        self.last_loop_diag_at = None;
-        self.last_pad_submit_failed_at = None;
-        self.last_proxy_read_advanced = None;
-        self.last_fault_cause = None;
-        self.last_popup_basis = None;
-        self.input_not_responding = false;
-        self.stop_note = None;
-        self.step_faults = faults::StepFaults::default();
-        self.consecutive_yolo_timeouts = 0;
-        self.consecutive_slow_frames = 0;
-        self.consecutive_overdue_frames = 0;
-        self.ocr_stale_failures = 0;
-        self.failure_dump_requested = false;
-        self.hard_case = None;
-        self.unknown_since = None;
-        self.hard_case_at = None;
-        self.park_blind_count = 0;
-        self.park_last_seen_at = None;
-        self.park_restore_requested = false;
-        self.restart_request_pending = false;
-        self.maxed_count = 0;
-        self.last_maxed_at = None;
-        self.stats_session_start = None;
-        self.last_fulltime_at = None;
-        self.last_league_at = None;
-        self.pad_rebuild = PadRebuildTracker::new();
-        // G05：新会话的场次基线 = 当前累计（`reset_session` 不清场次计数）。
-        self.matches_baseline = self.matches_done;
-        self.key_matches_baseline = self.key_matches;
     }
 
     /// 连续全黑帧计数（测试与诊断用）。
@@ -1832,75 +1646,7 @@ impl BotEngine {
         let review_start = vision.small_line_reviews();
         let ObservedFrame { observation: mut obs, fresh_ocr, fresh_yolo } =
             self.observe_with_quality(frame, vision, force_ocr, Some(mostly_black))?;
-        if !mostly_black {
-            match evaluate_slow_frame_discard(
-                dequeued_at.elapsed(),
-                &mut self.consecutive_slow_frames,
-                &mut self.consecutive_overdue_frames,
-            ) {
-                SlowFrameVerdict::Normal => {}
-                SlowFrameVerdict::Discard => {
-                    obs.evidence_stale = true;
-                    self.last_ocr_at = None;
-                    self.last_detect_frame = None;
-                    self.wait_watch.force_read = true;
-                    self.diag_logs.push(format!(
-                        "[感知] 本帧耗时 {}ms，丢弃过期决策并重新取帧",
-                        dequeued_at.elapsed().as_millis()
-                    ));
-                }
-                SlowFrameVerdict::ProceedAfterLimit => {
-                    obs.slow_frame_degraded = true;
-                    self.diag_logs.push(format!(
-                        "[感知] 连续多帧耗时在 3~5 秒内（{}ms），允许低风险推进",
-                        dequeued_at.elapsed().as_millis()
-                    ));
-                }
-                SlowFrameVerdict::DiscardOverdue => {
-                    obs.evidence_stale = true;
-                    self.last_ocr_at = None;
-                    self.last_detect_frame = None;
-                    self.wait_watch.force_read = true;
-                    let note = if self.consecutive_overdue_frames >= 3 {
-                        "（持续超时，建议切换 Tiny 档或开启桌面流畅优先）"
-                    } else {
-                        ""
-                    };
-                    self.diag_logs.push(format!(
-                        "[感知] 本帧耗时 {}ms 超过 5 秒上限，丢弃过期帧并重新捕获{note}",
-                        dequeued_at.elapsed().as_millis()
-                    ));
-                }
-            }
-        }
-        let stale = obs.evidence_stale && !mostly_black && !self.steady_observation_skipped
-            && !self.paused && !self.collection_guard && !self.cfg.dry_run;
-        let stage = self.stale_watch.update(stale, Instant::now());
-        if stage > 0 {
-            let reason = match stage {
-                1 => "强制重读当前帧",
-                2 => {
-                    self.static_ocr_pixels = None;
-                    self.last_ocr_frame = None;
-                    self.last_ocr_at = None;
-                    "清除菜单缓存"
-                }
-                3 => "复核当前画面弱标签",
-                4 => "等待新证据后再推进",
-                5 => {
-                    self.progress.reopen_pending = true;
-                    "请求重建捕获"
-                }
-                _ => {
-                    self.failure_dump_requested = true;
-                    self.stopped = true;
-                    self.task_completed = false;
-                    self.stop_note = Some("画面连续 20 秒与识别结果不一致，已停止并请求保存诊断".into());
-                    "恢复超时"
-                }
-            };
-            self.diag_logs.push(format!("[识别过期] {reason}"));
-        }
+        self.review_frame_health(&mut obs, mostly_black, dequeued_at.elapsed());
         self.observed_live_frame(fresh_ocr, mostly_black);
         let frame_page = FramePage::for_scenario(&obs, self.active_scenario_id());
         let evidence = FrameEvidence::from_observation(
@@ -2159,102 +1905,6 @@ impl BotEngine {
             }
         }
         Ok(action)
-    }
-}
-
-const MAX_CONSECUTIVE_SLOW_DISCARDS: u32 = 2;
-const SLOW_FRAME_FLOOR: Duration = Duration::from_secs(3);
-const SLOW_FRAME_CEILING: Duration = Duration::from_secs(5);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SlowFrameVerdict {
-    Normal,
-    Discard,
-    ProceedAfterLimit,
-    DiscardOverdue,
-}
-
-fn evaluate_slow_frame_discard(
-    elapsed: Duration,
-    consecutive_slow: &mut u32,
-    consecutive_overdue: &mut u32,
-) -> SlowFrameVerdict {
-    if elapsed < SLOW_FRAME_FLOOR {
-        *consecutive_slow = 0;
-        *consecutive_overdue = 0;
-        SlowFrameVerdict::Normal
-    } else if elapsed > SLOW_FRAME_CEILING {
-        *consecutive_slow = 0;
-        *consecutive_overdue = consecutive_overdue.saturating_add(1);
-        SlowFrameVerdict::DiscardOverdue
-    } else {
-        *consecutive_overdue = 0;
-        if *consecutive_slow < MAX_CONSECUTIVE_SLOW_DISCARDS {
-            *consecutive_slow += 1;
-            SlowFrameVerdict::Discard
-        } else {
-            *consecutive_slow = 0;
-            SlowFrameVerdict::ProceedAfterLimit
-        }
-    }
-}
-
-#[cfg(test)]
-mod slow_frame_tests {
-    use super::{evaluate_slow_frame_discard, SlowFrameVerdict};
-    use std::time::Duration;
-
-    #[test]
-    fn bounds_consecutive_slow_discards_and_always_discards_overdue_frames() {
-        let mut slow_count = 0;
-        let mut overdue_count = 0;
-        let slow = Duration::from_millis(3500);
-        let ceiling = Duration::from_secs(5);
-        let overdue_30s = Duration::from_secs(30);
-        let overdue_100s = Duration::from_secs(100);
-        let fast = Duration::from_millis(400);
-
-        // 3..=5s: 2 discards then 1 low-risk proceed.
-        assert_eq!(
-            evaluate_slow_frame_discard(slow, &mut slow_count, &mut overdue_count),
-            SlowFrameVerdict::Discard
-        );
-        assert_eq!(
-            evaluate_slow_frame_discard(ceiling, &mut slow_count, &mut overdue_count),
-            SlowFrameVerdict::Discard
-        );
-        assert_eq!(
-            evaluate_slow_frame_discard(slow, &mut slow_count, &mut overdue_count),
-            SlowFrameVerdict::ProceedAfterLimit
-        );
-        assert_eq!(slow_count, 0);
-
-        // >5s (e.g. 30s / 100s) is NEVER allowed to proceed, even after consecutive slow frames.
-        assert_eq!(
-            evaluate_slow_frame_discard(slow, &mut slow_count, &mut overdue_count),
-            SlowFrameVerdict::Discard
-        );
-        assert_eq!(
-            evaluate_slow_frame_discard(slow, &mut slow_count, &mut overdue_count),
-            SlowFrameVerdict::Discard
-        );
-        assert_eq!(
-            evaluate_slow_frame_discard(overdue_30s, &mut slow_count, &mut overdue_count),
-            SlowFrameVerdict::DiscardOverdue
-        );
-        assert_eq!(overdue_count, 1);
-        assert_eq!(
-            evaluate_slow_frame_discard(overdue_100s, &mut slow_count, &mut overdue_count),
-            SlowFrameVerdict::DiscardOverdue
-        );
-        assert_eq!(overdue_count, 2);
-
-        // Fast frame resets both counters.
-        assert_eq!(
-            evaluate_slow_frame_discard(fast, &mut slow_count, &mut overdue_count),
-            SlowFrameVerdict::Normal
-        );
-        assert_eq!((slow_count, overdue_count), (0, 0));
     }
 }
 

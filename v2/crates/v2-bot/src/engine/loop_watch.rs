@@ -171,10 +171,8 @@ impl BotEngine {
             format!("连续三次确认后仍在同一入口 {steps}")
         } else { format!("连续三次往返 {steps}") };
         if repeated {
-            self.failure_dump_requested = true;
-            self.stopped = true;
             self.diag_logs.push(format!("[导航保护] 复核后再次循环，已停止。{detail}"));
-            self.stop_note = Some(format!("导航复核后再次循环，已停止。{detail}"));
+            self.stop_for_fault(format!("导航复核后再次循环，已停止。{detail}"));
             return Some(BotAction::Nothing);
         }
         self.wait_watch.force_read = true;

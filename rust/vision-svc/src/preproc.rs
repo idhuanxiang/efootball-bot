@@ -217,9 +217,14 @@ impl YoloPreprocess {
                 // Limit both source rows to the verified width, including the last row.
                 let bytes = src.w as usize * 4;
                 unsafe {
-                    sample_blocks(&self.blocks, &src.data[line0..line0 + bytes],
+                    if nw <= 8192 && nh <= 8192 && src.w == 2 * nw && src.h == 2 * nh {
+                        half_row(&src.data[line0..line0 + bytes], &src.data[line1..line1 + bytes],
+                            &mut rr[left..right], &mut gg[left..right], &mut bb[left..right]);
+                    } else {
+                        sample_blocks(&self.blocks, &src.data[line0..line0 + bytes],
                         &src.data[line1..line1 + bytes], wy,
-                        &mut rr[left..right], &mut gg[left..right], &mut bb[left..right]);
+                            &mut rr[left..right], &mut gg[left..right], &mut bb[left..right]);
+                    }
                 }
                 self.blocks.len() * 8
             };
@@ -244,6 +249,38 @@ impl YoloPreprocess {
             }
         }
         (scale, ox, oy, nw, nh)
+    }
+}
+
+// Exact 2:1 only. Four equally weighted bytes give (sum + 2) >> 2.
+// Process complete groups of 8; the caller handles any scalar tail.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn half_row(top: &[u8], bottom: &[u8], r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
+    use std::arch::x86_64::*;
+    for ((((t, u), red), green), blue) in top.chunks_exact(64).zip(bottom.chunks_exact(64))
+        .zip(r.chunks_exact_mut(8)).zip(g.chunks_exact_mut(8)).zip(b.chunks_exact_mut(8)) {
+        // SAFETY: each row chunk contains two 32-byte loads and each output holds 8 floats.
+        unsafe {
+            let t0 = _mm256_loadu_si256(t.as_ptr().cast());
+            let t1 = _mm256_loadu_si256(t.as_ptr().add(32).cast());
+            let u0 = _mm256_loadu_si256(u.as_ptr().cast());
+            let u1 = _mm256_loadu_si256(u.as_ptr().add(32).cast());
+            macro_rules! channel {
+                ($dst:ident, $shift:literal) => {{
+                    let unpack = |v| _mm256_and_si256(_mm256_srli_epi32::<$shift>(v), _mm256_set1_epi32(255));
+                    let sum = |x, y| _mm256_add_epi32(unpack(x), unpack(y));
+                    let pairs = _mm256_packs_epi32(sum(t0, u0), sum(t1, u1));
+                    let total = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+                    let ordered = _mm256_permute4x64_epi64::<0xd8>(total);
+                    let rounded = _mm256_srli_epi32::<2>(_mm256_add_epi32(ordered, _mm256_set1_epi32(2)));
+                    _mm256_storeu_ps($dst.as_mut_ptr(), _mm256_div_ps(_mm256_cvtepi32_ps(rounded), _mm256_set1_ps(255.0)));
+                }};
+            }
+            channel!(red, 16);
+            channel!(green, 8);
+            channel!(blue, 0);
+        }
     }
 }
 
@@ -319,7 +356,7 @@ mod tests {
         let mut rgb = Vec::new();
         let mut rng = 1701u32;
         for (w,h,ow,oh,padding,shorten) in [
-            (1280,759,640,640,0,0), (1153,713,640,640,3,3),
+            (34,18,17,17,8,4), (1280,759,640,640,0,0), (1153,713,640,640,3,3),
             (47,29,39,33,1,1), (1,1,9,9,0,0), (31,19,41,32,0,0),
             (1280,720,640,640,0,0), (1280,720,640,640,16,1), (1920,1080,640,640,64,0),
             (721,1281,640,640,12,0), (801,601,640,480,8,0),
