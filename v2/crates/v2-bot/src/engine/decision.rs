@@ -375,7 +375,11 @@ impl BotEngine {
                 self.diag_logs.push(format!("[进度诊断] 初步判断：{} ({})", cause.label(), cause.code()));
             }
             match status {
-                progress::Status::Running => {}
+                progress::Status::Running => {
+                    if !self.progress.stalled_active() {
+                        self.last_fault_cause = None;
+                    }
+                }
                 progress::Status::Reopen(evidence) => {
                     self.diagnostic_reason("progress_review_reopen", "未观察到菜单推进，已请求复核捕获。");
                     self.diag_logs.push(format!("[进度告警] {evidence} 请求重建当前捕获会话，原因未确认"));
@@ -703,7 +707,7 @@ impl BotEngine {
                 });
                 self.diagnostic_reason(
                     "dangerous_popup_guard",
-                    "通用弹窗命中敏感词（解约/出售/删除/重置/放弃/支付/金币/消耗/购买/兑换），拒绝确认并返回。",
+                    "通用弹窗命中敏感词（解约/出售/删除/重置/放弃/支付/使用金币/消耗/购买/兑换），拒绝确认并返回。",
                 );
                 return BotAction::Back.with_wait(1200);
             }

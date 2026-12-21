@@ -13,6 +13,11 @@ test("extractTriageHint returns null for empty or normal summaries", () => {
   assert.equal(extractTriageHint(null), null);
   assert.equal(extractTriageHint(""), null);
   assert.equal(extractTriageHint("当前状态：待机中；已完成场次 3"), null);
+  assert.equal(extractTriageHint("预览 非黑帧，373 毫秒前"), null);
+  assert.equal(extractTriageHint("无黑帧"), null);
+  assert.equal(extractTriageHint("不是黑屏"), null);
+  assert.equal(extractTriageHint("未见黑帧"), null);
+  assert.equal(extractTriageHint("没有黑屏"), null);
 });
 
 test("extractTriageHint classifies capture, focus/pad, navigation loop, and OCR faults", () => {

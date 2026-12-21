@@ -29,7 +29,16 @@ impl FramePolicy {
     // input. Don't start YOLO solely to populate a discarded observation.
     pub(super) fn defer_menu_detection(&self, page: PageKind, changed: bool, pending: bool) -> bool {
         changed && !pending && !self.transition && matches!(page,
-            PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage | PageKind::PointsPage)
+            PageKind::MainMenu
+                | PageKind::MatchHub
+                | PageKind::LeaguePage
+                | PageKind::PointsPage
+                | PageKind::ItemList
+                | PageKind::DifficultyPage
+                | PageKind::MatchStartPage
+                | PageKind::LeagueSquadPage
+                | PageKind::MatchHistory
+                | PageKind::CampaignGridPage)
     }
 
     pub(super) fn skip_detection(&self, ocr_due: bool, input_due: bool) -> bool {
@@ -45,9 +54,22 @@ mod tests {
     #[test]
     fn release_replay_defer_only_unusable_menu_detections() {
         let p = FramePolicy::new(None, PageKind::LeaguePage, false, false);
-        assert!(p.defer_menu_detection(PageKind::LeaguePage, true, false));
-        assert!(!p.defer_menu_detection(PageKind::LeaguePage, true, true));
-        assert!(!p.defer_menu_detection(PageKind::LeaguePage, false, false));
+        for page in [
+            PageKind::MainMenu,
+            PageKind::MatchHub,
+            PageKind::LeaguePage,
+            PageKind::PointsPage,
+            PageKind::ItemList,
+            PageKind::DifficultyPage,
+            PageKind::MatchStartPage,
+            PageKind::LeagueSquadPage,
+            PageKind::MatchHistory,
+            PageKind::CampaignGridPage,
+        ] {
+            assert!(p.defer_menu_detection(page, true, false), "{page:?} should defer");
+            assert!(!p.defer_menu_detection(page, true, true), "{page:?} must not defer while pending");
+            assert!(!p.defer_menu_detection(page, false, false), "{page:?} must not defer unchanged");
+        }
         for page in [PageKind::Unknown, PageKind::HasConfirm, PageKind::FullTime, PageKind::InMatch, PageKind::PurchaseDialog] {
             assert!(!p.defer_menu_detection(page, true, false));
         }

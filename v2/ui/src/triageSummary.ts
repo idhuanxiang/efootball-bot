@@ -29,7 +29,7 @@ const RULES: { match: RegExp; hint: TriageHint }[] = [
     },
   },
   {
-    match: /黑屏|黑帧|捕获停滞|无可用画面|捕获不可用|捕获失败|WGC.*失败|DXGI.*失败|GDI.*失败/i,
+    match: /(?<!非|无|不是|未见|没有)黑屏|(?<!非|无|不是|未见|没有)黑帧|捕获停滞|无可用画面|捕获不可用|捕获失败|WGC.*失败|DXGI.*失败|GDI.*失败/i,
     hint: {
       title: "画面捕获停滞或黑屏",
       advice:

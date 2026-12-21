@@ -259,6 +259,18 @@ fn standalone_preview_loop(
 /// 只读缓存，不碰引擎锁——worker 每拍把计数/暂停/停机写回 `HostState`；
 /// 合入修正：旧版这里读引擎锁，与 `bot_status` 缓存读的目标相悖
 ///（暂停/恢复/停止命令也会在 `run_step` 持锁期间被挡住）。
+fn fault_hint_zh(code: &str) -> &'static str {
+    match code {
+        "page_misclassified" => "页面识别出现抖动，正在重新核验当前画面",
+        "no_key_emitted" => "焦点尚未确认或处于安全保护等待，暂未发出按键",
+        "input_submit_failed" => "虚拟手柄提交失败，请检查手柄代理或驱动状态",
+        "game_did_not_read_input" => "已发按键但游戏未读取，请检查代理是否生效及 Steam 输入设置",
+        "page_unchanged_after_input" => "已按按键但画面未推进，正在重试或等待响应",
+        "loading_or_animation" => "游戏处于加载或动画过场中，正在等待画面稳定",
+        _ => "检测到停滞异常，正在尝试恢复",
+    }
+}
+
 fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
     let st = lock(state);
     BotStatus {
@@ -296,6 +308,14 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         navigation: st.navigation.back().cloned(),
         recent_issue: latest_recent_issue(&st.logs),
         last_error: st.last_error.clone(),
+        last_fault_hint: st
+            .running
+            .then(|| {
+                st.diagnostic_telemetry
+                    .last_progress_fault
+                    .map(|code| fault_hint_zh(code).to_string())
+            })
+            .flatten(),
         stop_reason: st.stop_reason.clone(),
         match_id: st.current_match_id.clone(),
         recent_matches: st.recent_matches.iter().cloned().collect(),

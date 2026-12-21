@@ -192,6 +192,10 @@ impl Progress {
         }
         Status::Running
     }
+
+    pub(super) fn stalled_active(&self) -> bool {
+        self.last_warning.is_some() || self.reopened
+    }
 }
 
 fn one_glyph_changed(a: &str, b: &str) -> bool {

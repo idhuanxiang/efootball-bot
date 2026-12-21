@@ -2627,3 +2627,28 @@ fn pad_tick_ms_matches_win32_tick_clock_not_unix_epoch() {
     snap.heartbeat_ms = hb as i64;
     assert!(snap.heartbeat_fresh(now, v2_input::pad::HEARTBEAT_TIMEOUT_MS));
 }
+
+#[cfg(windows)]
+#[test]
+fn engine_execute_publishes_fresh_win32_heartbeat_to_shared_mapping() {
+    let mut cfg = AppConfig::default();
+    cfg.dry_run = false;
+    let mut engine = BotEngine::new(cfg);
+
+    let mut buf = [0u8; v2_input::pad::STRUCT_SIZE];
+    {
+        let mut writer = v2_input::pad::PadWriter::new(&mut buf).unwrap();
+        writer.init(std::process::id());
+        writer.set_targets(v2_input::pad::TARGET_GLOBAL);
+        writer.set_active(true, false);
+        engine.execute(BotAction::Confirm, &mut writer);
+    }
+    let reader = v2_input::pad::PadReader::new(&buf).unwrap();
+    let snap = reader.read_snapshot().unwrap();
+    let (magic, version, struct_size, seq) = (snap.magic, snap.version, snap.struct_size, snap.seq);
+    assert_eq!(magic, v2_input::pad::MAGIC);
+    assert_eq!(version, v2_input::pad::VERSION);
+    assert_eq!(struct_size, v2_input::pad::STRUCT_SIZE as u32);
+    assert!(seq > 0);
+    assert!(snap.heartbeat_fresh(v2_input::shm::tick_ms(), v2_input::pad::HEARTBEAT_TIMEOUT_MS));
+}

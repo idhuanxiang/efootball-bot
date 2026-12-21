@@ -571,7 +571,7 @@ fn is_telemetry_fragment(text: &str) -> bool {
             has_unit = true;
             continue;
         }
-        if matches!(c, ' ' | '.' | ',' | ':' | '/' | '|' | '(' | ')' | '-') {
+        if matches!(c, ' ' | '.' | ',' | ':' | '/' | '|' | '(' | ')' | '-' | '"' | '\'') {
             continue;
         }
         return false;
@@ -942,5 +942,22 @@ mod tests {
             "a".repeat(LEXICON_OVERRIDES_MAX_BYTES + 1)
         );
         assert!(validate_lexicon_overrides_json(&oversized).is_err());
+    }
+
+    #[test]
+    fn perf_osd_keep_mask_strips_quote_corrupted_celsius_tokens() {
+        let words = [
+            ("FPS", 0.30, 0.01, 0.03, 0.025),
+            ("120", 0.35, 0.01, 0.03, 0.025),
+            ("CPU", 0.42, 0.01, 0.03, 0.025),
+            ("82", 0.47, 0.01, 0.02, 0.025),
+            ("\"C", 0.495, 0.01, 0.02, 0.025),
+            ("GPU", 0.54, 0.01, 0.03, 0.025),
+            ("75\"C:", 0.59, 0.01, 0.04, 0.025),
+            ("游戏主菜单", 0.22, 0.08, 0.12, 0.035),
+            ("商店", 0.42, 0.08, 0.06, 0.035),
+        ];
+        let keep = perf_osd_keep_mask(&words);
+        assert_eq!(keep, vec![false, false, false, false, false, false, false, true, true]);
     }
 }

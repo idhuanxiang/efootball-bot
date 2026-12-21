@@ -1431,6 +1431,11 @@ export default function BotPage({
                       : null
                   }
                 />
+                {running && !paused && !statusError && status?.last_fault_hint && (
+                  <p className="mt-1.5 text-xs" style={{ color: "var(--warning, #d99b26)" }}>
+                    当前卡点提示：{status.last_fault_hint}
+                  </p>
+                )}
                 {task && (
                   <div className="run-progress text-sm">
                     <div className="flex flex-wrap items-center justify-between gap-2">

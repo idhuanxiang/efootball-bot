@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { friendlyInvokeError, openPath, openUrl, type DiagReport, type ManualStopReport } from "../api";
 import { extractTriageHint } from "../triageSummary";
+import { FEEDBACK_GROUP_URL } from "../feedback";
 import { GhostButton } from "./ui";
 
 export const NEW_ISSUE = "https://github.com/idhuanxiang/efootball-bot/issues/new";
@@ -15,19 +16,22 @@ export default function FeedbackResult({ report }: { report: DiagReport | Manual
         : report.screenshot_requested ? "未取得缓存截图" : "无截图"}）`
     : report.message;
   const hasImages = "file_count" in report ? report.screenshot_count > 0 : report.has_screenshot;
-  const run = async (action: "copy" | "folder" | "issue") => {
+  const run = async (action: "copy" | "folder" | "issue" | "qq") => {
     setBusy(true);
     setMessage("");
     try {
       if (action === "copy" && report.summary) {
         await navigator.clipboard.writeText(report.summary);
-        setMessage("已复制摘要，请另补复现步骤和预期结果。");
+        setMessage("已复制诊断摘要，可粘贴到反馈Q群或 GitHub 反馈页。");
       } else if (action === "folder") {
         await openPath(report.zip_path, true);
-        setMessage("已定位反馈包。");
+        setMessage("已打开反馈包所在文件夹。");
       } else if (action === "issue") {
         await openUrl(NEW_ISSUE);
-        setMessage("已打开 GitHub，请检查后自行提交。");
+        setMessage("已打开 GitHub 反馈页面，请检查内容后自行提交。");
+      } else if (action === "qq") {
+        await openUrl(FEEDBACK_GROUP_URL);
+        setMessage("已在浏览器中打开反馈Q群。");
       }
     } catch (error) {
       setMessage(action === "copy" ? "复制失败，请选中上方摘要手动复制。" : friendlyInvokeError(error));
@@ -63,9 +67,10 @@ export default function FeedbackResult({ report }: { report: DiagReport | Manual
       <p className="select-text break-all">{report.zip_path}</p>
       <p>解压后先看 00-start-here.txt。{hasImages && "最近画面见 screenshot.png，截图与识别记录见 evidence.json。"}分享前请检查隐私，程序不会自动上传。</p>
       <div className="flex flex-wrap gap-2">
-        {report.summary && <GhostButton disabled={busy} onClick={() => void run("copy")}>复制摘要</GhostButton>}
-        <GhostButton disabled={busy} onClick={() => void run("folder")}>定位反馈包</GhostButton>
-        <GhostButton disabled={busy} onClick={() => void run("issue")}>新建 Issue</GhostButton>
+        {report.summary && <GhostButton disabled={busy} onClick={() => void run("copy")}>复制诊断摘要</GhostButton>}
+        <GhostButton disabled={busy} onClick={() => void run("folder")}>打开所在文件夹</GhostButton>
+        <GhostButton disabled={busy} onClick={() => void run("issue")}>去 GitHub 提交反馈</GhostButton>
+        <GhostButton disabled={busy} onClick={() => void run("qq")}>反馈Q群</GhostButton>
       </div>
       <p role="status">{message}</p>
     </section>

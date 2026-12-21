@@ -11,7 +11,7 @@ pub enum FaultCause {
     NoKeyEmitted,
     /// 3. 输入提交失败（手柄后端发布失败 / 代理掉线）。
     InputSubmitFailed,
-    /// 4. 游戏未读取输入（已提交且有原生新帧，但代理读取未推进或画面毫无变化）。
+    /// 4. 游戏未读取输入（代理读取未推进，输入已提交但游戏未消费）。
     GameDidNotReadInput,
     /// 5. 输入后页面没有变化（游戏收到了或触发了视觉变动/循环，但仍停留在原页）。
     PageUnchangedAfterInput,

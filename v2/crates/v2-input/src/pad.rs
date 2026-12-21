@@ -412,6 +412,12 @@ impl<'a> PadWriter<'a> {
 
     /// 写心跳（调用方以 `GetTickCount64()` 计时；C# 侧为 200 ms 定时器）。
     pub fn heartbeat(&mut self, now_ms: u64) {
+        #[cfg(all(windows, not(test)))]
+        let now_ms = if now_ms > 1_000_000_000_000 {
+            crate::shm::tick_ms()
+        } else {
+            now_ms
+        };
         let base = self.buf.as_mut_ptr();
         unsafe {
             write_i64(base, off::HEARTBEAT_MS, now_ms as i64);

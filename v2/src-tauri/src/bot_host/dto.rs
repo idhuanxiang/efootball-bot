@@ -50,6 +50,7 @@ pub struct BotStatus {
     pub recent_issue: Option<LogEntry>,
     pub navigation: Option<NavigationEvent>,
     pub last_error: Option<String>,
+    pub last_fault_hint: Option<String>,
     /// 本次停机的可读原因（用户自己按停止时为 `None`）。
     pub stop_reason: Option<String>,
     /// 当前对局 id（对局进行中才有；`None` = 不在比赛中）。

@@ -93,6 +93,8 @@ export interface BotStatus {
   last_error: string | null;
   /** 本次停机的可读原因（用户自己按停止时为 null）。 */
   stop_reason?: string | null;
+  /** 最近一次停滞故障的人话提示（仅运行中且触发过停滞诊断时有值）。 */
+  last_fault_hint?: string | null;
   /** 当前对局 id（对局进行中才有；`null` = 不在比赛中）。 */
   match_id?: string | null;
   /** 最近对局（上限 20，新的在前）。 */
@@ -646,6 +648,10 @@ export interface PadBackendStatus {
   proxy_outdated?: boolean;
   /** 旧版代理或缺失原因说明。 */
   proxy_outdated_reason?: string | null;
+  /** 游戏进程当前是否已实际加载代理 DLL（仅游戏运行时探测）。 */
+  proxy_loaded?: boolean | null;
+  /** 游戏当前窗口模式与尺寸。 */
+  game_window_mode?: string | null;
 }
 
 export interface ManualStopReport {

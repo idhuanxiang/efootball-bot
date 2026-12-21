@@ -106,6 +106,10 @@ pub struct PadBackendStatus {
     pub proxy_outdated: bool,
     /// 旧版代理或缺失原因说明。
     pub proxy_outdated_reason: Option<String>,
+    /// 游戏进程当前是否已实际加载代理 DLL（仅游戏运行时探测）。
+    pub proxy_loaded: Option<bool>,
+    /// 游戏当前窗口模式与尺寸（如「窗口模式 1280×720」「无边框 / 全屏 2560×1440」）。
+    pub game_window_mode: Option<String>,
 }
 
 /// 选目录（`pick_dir`）。
@@ -2192,6 +2196,59 @@ pub async fn pad_backend_status(app: AppHandle) -> Result<PadBackendStatus, Stri
     .map_err(|e| format!("后台任务失败：{e}"))
 }
 
+fn inspect_game_window_mode() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, GetWindowLongW, IsIconic, GWL_STYLE, WS_CAPTION,
+        };
+        let Some(hwnd) = find_game_window() else {
+            return game_window_minimized().then(|| "窗口已最小化".to_string());
+        };
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                return Some("窗口已最小化".to_string());
+            }
+            let mut client = RECT::default();
+            if GetClientRect(hwnd, &mut client).is_err() {
+                return None;
+            }
+            let cw = client.right - client.left;
+            let ch = client.bottom - client.top;
+            if cw <= 0 || ch <= 0 {
+                return None;
+            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if (style & WS_CAPTION.0) != 0 {
+                return Some(format!("窗口模式 {cw}×{ch}"));
+            }
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+                let mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                if cw >= mon_w && ch >= mon_h {
+                    return Some(format!(
+                        "无边框 / 全屏 {cw}×{ch}（若为独占全屏请先改窗口模式）"
+                    ));
+                }
+            }
+            Some(format!("无边框窗口 {cw}×{ch}"))
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 fn pad_backend_status_inner(host: &BotHost, app: &AppHandle) -> PadBackendStatus {
     let cfg = host.load_config();
     use v2_core::config::PadBackendKind;
@@ -2249,7 +2306,29 @@ fn pad_backend_status_inner(host: &BotHost, app: &AppHandle) -> PadBackendStatus
             "仅 Windows 可用".to_string()
         }
     };
-    let game_running = !v2_net::socket_map::game_pids().is_empty();
+    let game_pids = v2_net::socket_map::game_pids();
+    let game_running = !game_pids.is_empty();
+    let proxy_loaded = {
+        #[cfg(target_os = "windows")]
+        {
+            if backend == "XInputProxy" {
+                game_pids
+                    .first()
+                    .and_then(|&pid| crate::bot_host::probe_proxy_module(pid).0)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    };
+    let game_window_mode = if game_running {
+        inspect_game_window_mode()
+    } else {
+        None
+    };
     let (proxy_outdated, proxy_outdated_reason) = {
         #[cfg(target_os = "windows")]
         {
@@ -2281,6 +2360,8 @@ fn pad_backend_status_inner(host: &BotHost, app: &AppHandle) -> PadBackendStatus
         game_dir: bin.map(|d| d.to_string_lossy().into_owned()),
         proxy_outdated,
         proxy_outdated_reason,
+        proxy_loaded,
+        game_window_mode,
     }
 }
 
