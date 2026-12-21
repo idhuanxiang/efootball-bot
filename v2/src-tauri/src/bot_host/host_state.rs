@@ -203,6 +203,7 @@ impl BotEventEmitter {
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub(crate) struct DiagnosticTelemetry {
     pub(crate) pad_health: PadHealthSnapshot,
+    pub(crate) last_progress_fault: Option<&'static str>,
     pub(crate) recent_inputs: VecDeque<InputTimelineEntry>,
     pub(crate) recovery_counts: HashMap<String, RecoveryCounter>,
     pub(crate) recovery_events: VecDeque<RecoveryEventEntry>,
@@ -261,6 +262,12 @@ pub(crate) struct PopupTelemetry {
 impl DiagnosticTelemetry {
     const MAX_RING: usize = 64;
 
+    pub(crate) fn observe_input_destination(&mut self, page: &str) {
+        for entry in self.recent_inputs.iter_mut().rev().take_while(|e| e.page_after.is_empty()) {
+            entry.page_after = page.to_string();
+        }
+    }
+
     pub(crate) fn record_input(&mut self, entry: InputTimelineEntry) {
         if self.recent_inputs.len() >= Self::MAX_RING {
             self.recent_inputs.pop_front();
@@ -290,6 +297,25 @@ impl DiagnosticTelemetry {
     pub(crate) fn to_json(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn input_timeline_is_bounded_and_preserves_first_observed_destination() {
+    let mut telemetry = DiagnosticTelemetry::default();
+    for at_ms in 0..70 {
+        telemetry.record_input(InputTimelineEntry {
+            at_ms, submitted: true, ..Default::default()
+        });
+    }
+    telemetry.observe_input_destination("活动列表");
+    telemetry.observe_input_destination("主菜单");
+    let json = telemetry.to_json();
+    let entries = json["recent_inputs"].as_array().unwrap();
+    assert_eq!(entries.len(), 64);
+    assert_eq!(entries[0]["at_ms"], 6);
+    assert_eq!(entries[63]["page_after"], "活动列表");
+    assert!(entries[63]["game_read"].is_null());
 }
 
 #[derive(Clone, Copy)]

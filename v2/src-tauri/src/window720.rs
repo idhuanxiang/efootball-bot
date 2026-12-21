@@ -1,0 +1,302 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
+use windows::{
+    core::w,
+    Win32::{
+        Foundation::{HANDLE, HWND, RECT},
+        UI::WindowsAndMessaging::*,
+    },
+};
+
+const MARK: windows::core::PCWSTR = w!("eFootballBot.Window720.v1");
+const TARGET: (i32, i32) = (1280, 720);
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    hwnd: isize,
+    pid: u32,
+    style: i32,
+    show: u32,
+    flags: u32,
+    normal: [i32; 4],
+    min: [i32; 2],
+    max: [i32; 2],
+}
+fn placement() -> WINDOWPLACEMENT {
+    WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    }
+}
+fn pid(h: HWND) -> u32 {
+    let mut p = 0;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut p));
+    }
+    p
+}
+fn size(h: HWND) -> Result<(i32, i32), String> {
+    let mut r = RECT::default();
+    unsafe { GetClientRect(h, &mut r) }.map_err(|e| e.to_string())?;
+    Ok((r.right - r.left, r.bottom - r.top))
+}
+fn corrected(outer: (i32, i32), client: (i32, i32)) -> Result<(i32, i32), String> {
+    let dx = outer.0 - client.0;
+    let dy = outer.1 - client.1;
+    if !(0..=512).contains(&dx) || !(0..=512).contains(&dy) || client.0 <= 0 || client.1 <= 0 {
+        return Err("窗口边框尺寸异常".into());
+    }
+    Ok((TARGET.0 + dx, TARGET.1 + dy))
+}
+fn path(dir: &Path) -> PathBuf {
+    dir.join("window-720-v1.json")
+}
+fn game(h: HWND) -> bool {
+    #[cfg(test)]
+    {
+        pid(h) == std::process::id()
+    }
+    #[cfg(not(test))]
+    {
+        crate::parker::process_name_of_hwnd(h).eq_ignore_ascii_case(crate::tools::GAME_EXE)
+    }
+}
+fn apply(h: HWND, style: i32) -> Result<(), String> {
+    unsafe {
+        if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        let framed = (style as u32 & !(WS_POPUP | WS_MAXIMIZE | WS_MINIMIZE).0)
+            | WS_CAPTION.0
+            | WS_SYSMENU.0
+            | WS_MINIMIZEBOX.0;
+        SetWindowLongW(h, GWL_STYLE, framed as i32);
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_FRAMECHANGED;
+        SetWindowPos(h, None, 0, 0, 0, 0, flags | SWP_NOSIZE).map_err(|e| e.to_string())?;
+        for _ in 0..3 {
+            let mut r = RECT::default();
+            GetWindowRect(h, &mut r).map_err(|e| e.to_string())?;
+            let (width, height) = corrected((r.right - r.left, r.bottom - r.top), size(h)?)?;
+            SetWindowPos(h, None, 0, 0, width, height, flags).map_err(|e| e.to_string())?;
+            thread::sleep(Duration::from_millis(100));
+            if size(h)? == TARGET
+                && GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err("游戏未接受窗口尺寸，请先在游戏设置中切到窗口模式".into())
+}
+
+pub fn recover(dir: &Path) -> Result<(), String> {
+    let file = path(dir);
+    let raw = match std::fs::read(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        other => other.map_err(|e| e.to_string())?,
+    };
+    let s: Snapshot = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let h = HWND(s.hwnd as _);
+    unsafe {
+        if IsWindow(Some(h)).as_bool() && pid(h) == s.pid {
+            if !game(h) {
+                return Err("无法确认原游戏进程，保留恢复记录".into());
+            }
+            if GetPropW(h, MARK).0 as usize == s.pid as usize {
+                let mut p = placement();
+                p.showCmd = s.show;
+                p.flags = WINDOWPLACEMENT_FLAGS(s.flags);
+                [
+                    p.rcNormalPosition.left,
+                    p.rcNormalPosition.top,
+                    p.rcNormalPosition.right,
+                    p.rcNormalPosition.bottom,
+                ] = s.normal;
+                [p.ptMinPosition.x, p.ptMinPosition.y] = s.min;
+                [p.ptMaxPosition.x, p.ptMaxPosition.y] = s.max;
+                let mask = (WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_MINIMIZEBOX).0 as i32;
+                let style = (GetWindowLongW(h, GWL_STYLE) & !mask) | (s.style & mask);
+                SetWindowLongW(h, GWL_STYLE, style);
+                SetWindowPos(
+                    h,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+                )
+                .map_err(|e| e.to_string())?;
+                SetWindowPlacement(h, &p).map_err(|e| e.to_string())?;
+                if GetWindowLongW(h, GWL_STYLE) & mask != s.style & mask {
+                    return Err("窗口样式恢复失败".into());
+                }
+                RemovePropW(h, MARK).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    std::fs::remove_file(file).map_err(|e| e.to_string())
+}
+
+// Never let a second worker restore an active session through the crash journal.
+static SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub struct Window720 {
+    lease: Option<std::sync::MutexGuard<'static, ()>>,
+    dir: PathBuf,
+    owned: bool,
+    enabled: bool,
+}
+impl Window720 {
+    pub fn new(dir: &Path) -> Self {
+        Self {
+            lease: None,
+            dir: dir.into(),
+            owned: false,
+            enabled: true,
+        }
+    }
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+    pub fn bind(&mut self, hwnd: isize) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let h = HWND(hwnd as _);
+        if !game(h) {
+            return Err("未确认 eFootball 游戏窗口".into());
+        }
+        if self.lease.is_none() {
+            self.lease = Some(match SESSION.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(_) => return Err("上一会话仍在恢复窗口".into()),
+            });
+        }
+        recover(&self.dir)?;
+        self.owned = false;
+
+        let mut p = placement();
+        unsafe { GetWindowPlacement(h, &mut p) }.map_err(|e| e.to_string())?;
+        let style = unsafe { GetWindowLongW(h, GWL_STYLE) };
+        if style == 0 {
+            return Err("读取窗口样式失败".into());
+        }
+        if size(h)? == TARGET
+            && style as u32 & (WS_CAPTION | WS_POPUP | WS_MINIMIZE | WS_MAXIMIZE).0 == WS_CAPTION.0
+        {
+            return Ok(());
+        }
+        let r = p.rcNormalPosition;
+        let s = Snapshot {
+            hwnd,
+            pid: pid(h),
+            style,
+            show: if style as u32 & WS_VISIBLE.0 == 0 {
+                SW_HIDE.0 as u32
+            } else {
+                p.showCmd
+            },
+            flags: p.flags.0,
+            normal: [r.left, r.top, r.right, r.bottom],
+            min: [p.ptMinPosition.x, p.ptMinPosition.y],
+            max: [p.ptMaxPosition.x, p.ptMaxPosition.y],
+        };
+        let dest = path(&self.dir);
+        let tmp = dest.with_extension("tmp");
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut f, &s).map_err(|e| e.to_string())?;
+        f.flush()
+            .and_then(|_| f.sync_all())
+            .map_err(|e| e.to_string())?;
+        drop(f);
+        std::fs::rename(tmp, dest).map_err(|e| e.to_string())?;
+        unsafe { SetPropW(h, MARK, Some(HANDLE(s.pid as usize as _))) }
+            .map_err(|e| e.to_string())?;
+        self.owned = true;
+        if let Err(e) = apply(h, style) {
+            self.restore();
+            return Err(e);
+        }
+        Ok(())
+    }
+    fn restore(&mut self) {
+        if self.owned {
+            match recover(&self.dir) {
+                Ok(()) => self.owned = false,
+                Err(e) => {
+                    crate::file_log::write("warn", &format!("恢复游戏窗口失败，下次启动重试：{e}"))
+                }
+            }
+        }
+    }
+}
+impl Drop for Window720 {
+    fn drop(&mut self) {
+        self.restore()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn client_pixels_ignore_frame_and_scale() {
+        for (x, y) in [(0, 0), (2, 44), (16, 48), (32, 96)] {
+            assert_eq!(
+                corrected((1920 + x, 1080 + y), (1920, 1080)).unwrap(),
+                (1280 + x, 720 + y)
+            );
+        }
+        assert!(corrected((100, 100), (0, 0)).is_err());
+    }
+    #[test]
+    fn real_window_normal_stop_and_crash_recovery() {
+        let dir = std::env::temp_dir().join(format!("efb-window-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        unsafe {
+            for original in [WS_POPUP, WS_OVERLAPPEDWINDOW] {
+                let h = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("Window720 test"),
+                    original,
+                    30,
+                    40,
+                    880,
+                    540,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                let old = size(h).unwrap();
+                let style = GetWindowLongW(h, GWL_STYLE);
+                for crash in [false, true] {
+                    let mut guard = Window720::new(&dir);
+                    guard.bind(h.0 as isize).unwrap();
+                    assert_eq!(size(h).unwrap(), TARGET);
+                    assert!(path(&dir).exists());
+                    let mut second = Window720::new(&dir);
+                    assert!(second.bind(h.0 as isize).is_err());
+                    drop(second);
+                    assert_eq!(size(h).unwrap(), TARGET);
+                    if crash {
+                        guard.owned = false;
+                        recover(&dir).unwrap();
+                    }
+                    drop(guard);
+                    assert_eq!(size(h).unwrap(), old);
+                    assert_eq!(GetWindowLongW(h, GWL_STYLE), style);
+                    assert!(!path(&dir).exists());
+                }
+                DestroyWindow(h).unwrap();
+            }
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+}

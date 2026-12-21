@@ -123,6 +123,10 @@ pub(super) fn do_restart_game(
         note_restart(engine, false);
         return (false, tick.hwnd);
     }
+    drop(tick.parker.take());
+    if let Err(e) = tick.window720.bind(new_hwnd) {
+        log(state, "warn", format!("重启后切换挂机窗口失败：{e}"));
+    }
     // ⑤ 重绑捕获/停靠（偏好文件落真实数据目录，与首选打开同口径）。
     let (opened, budget) = {
         let guard = lock(engine);

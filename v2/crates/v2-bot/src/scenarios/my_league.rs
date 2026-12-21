@@ -2002,13 +2002,14 @@ impl Scenario for MyLeagueScenario {
                 || self.item_aim.polls > 0))
     }
 
+    fn accepts_item_replacement(&self, cfg: &AppConfig) -> bool {
+        self.phase == PurchasePhase::Buying && !self.insufficient_points && !self.purchase_satisfied
+            && self.pending_target.as_ref().is_some_and(|target| Self::configured_items(cfg).contains(target))
+    }
+
     fn accepts_item_charge(&self, price: u32, cfg: &AppConfig) -> bool {
         let Some(target) = &self.pending_target else { return false; };
-        if self.phase != PurchasePhase::Buying || self.insufficient_points
-            || self.purchase_satisfied || !Self::configured_items(cfg).contains(target)
-        {
-            return false;
-        }
+        if !self.accepts_item_replacement(cfg) { return false; }
         match expected_item_row(target) {
             1 => price == 1_000,
             2 => price == 3_000,
@@ -3143,6 +3144,8 @@ mod points_entry_tests {
         let mut idle = crate::engine::BotEngine::new(cfg.clone());
         idle.register(Box::new(MyLeagueScenario::new()));
         assert!(idle.tick(&debit).is_back());
+        assert!(idle.tick(&replace).is_back());
+        assert!(idle.tick(&replace).is_back());
         let mut scenario = MyLeagueScenario::new();
         scenario.phase = PurchasePhase::Buying;
         scenario.pending_target = Some(MlItemTarget { kind: MlItemKind::ExpBoost, level: "4x".into() });
@@ -3180,6 +3183,61 @@ mod points_entry_tests {
             });
             check_charge_then_replace(cfg, debit, replace);
         }
+    }
+
+    #[test]
+    #[ignore = "private 4x and inbox fixtures; run offline"]
+    fn local_popup_matrix() {
+        use v2_core::config::OcrModelTier;
+        use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+        use crate::engine::BotEngine;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut failures = Vec::new();
+        for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+            let cfg = AppConfig { ocr_tier: tier, ..Default::default() };
+            let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), Ep::Cpu, VisionOptions { tier, ..Default::default() }).unwrap();
+            let mut debits = Vec::new();
+            for name in ["LEAGUE_PURCHASE_WINDOW","LEAGUE_REPLACE_WINDOW","WEEKLY_INBOX","weekly/popup_inbox_ok_1109.png","weekly/campaign_popup.png","intlboot/inbox_popup.png","intlboot/boot_abandoned_popup.png","intlboot/login_bonus_popup.png","myleague_gp_reward_popup.png","postmatch_popup_1.png","postmatch_popup_2.png"] {
+                let path = if name.ends_with(".png") { root.join("tests/EfootballBot.Tests/TestData").join(name) }
+                    else { std::path::PathBuf::from(std::env::var_os(name).unwrap()) };
+                let (pixels, sw, sh) = load_image_bgra(&path).unwrap();
+                let (top, height) = if name.starts_with("LEAGUE_") { (38,720) } else { (0,sh) };
+                for w in [1280,1600,1920,2240,2560] {
+                    let h = w*9/16;
+                    let mut bgra = Vec::with_capacity((w*h*4) as usize);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let i = (((top+y*height/h)*sw+x*sw/w)*4) as usize;
+                            bgra.extend_from_slice(&pixels[i..i+4]);
+                        }
+                    }
+                    let mut e = BotEngine::new(cfg.clone());
+                    if name.starts_with("weekly") || name=="WEEKLY_INBOX" {
+                        e.register(Box::new(crate::scenarios::WeeklyScenario::new()));
+                    } else {
+                        e.register(Box::new(MyLeagueScenario::new()));
+                    }
+                    let o=e.observe(&Frame{bgra,w,h,stride:w*4,dbg:String::new()}, &mut vision).unwrap();
+                    let first = e.tick(&o);
+                    let ok = match name {
+                        "LEAGUE_PURCHASE_WINDOW" => {
+                            debits.push(o);
+                            first.is_back()
+                        }
+                        "LEAGUE_REPLACE_WINDOW" => {
+                            check_charge_then_replace(cfg.clone(), debits.remove(0), o);
+                            first.is_back()
+                        }
+                        "WEEKLY_INBOX" => first.is_confirm() && !e.tick(&o).is_confirm(),
+                        "weekly/campaign_popup.png" => first.inner() == &crate::BotAction::DpadUp,
+                        _ => first.is_confirm() || (matches!(first, crate::BotAction::Wait(_)) && e.tick(&o).is_confirm()),
+                    };
+                    eprintln!("MATRIX {tier:?} {name} {w} {first:?} ok={ok}");
+                    if !ok { failures.push((name, tier, w)); }
+                }
+            }
+        }
+        assert!(failures.is_empty(),"{failures:?}");
     }
 
     #[test]

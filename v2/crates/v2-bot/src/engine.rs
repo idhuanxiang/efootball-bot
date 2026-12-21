@@ -831,6 +831,7 @@ pub struct BotEngine {
     last_pad_submit_failed_at: Option<Instant>,
     last_proxy_read_advanced: Option<bool>,
     last_fault_cause: Option<fault_diag::FaultCause>,
+    observed_page_seq: u64,
     last_popup_basis: Option<fault_diag::PopupDecisionInfo>,
 }
 
@@ -975,6 +976,7 @@ impl BotEngine {
             last_pad_submit_failed_at: None,
             last_proxy_read_advanced: None,
             last_fault_cause: None,
+            observed_page_seq: 0,
             last_popup_basis: None,
         }
     }
@@ -1361,9 +1363,12 @@ impl BotEngine {
         self.skipped_matches += 1;
     }
 
-    /// 已完成场次。
+    /// Fresh page classifications only; cached frames cannot close a pending input.
     #[must_use]
+    pub fn observed_page_seq(&self) -> u64 { self.observed_page_seq }
+
     /// 最近一次分类出的游戏画面的中文名（H5 预览芯片用）。
+    #[must_use]
     pub fn last_page_label(&self) -> &'static str {
         self.last_page.describe()
     }

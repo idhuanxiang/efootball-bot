@@ -198,6 +198,11 @@ pub trait Scenario: Send {
         false
     }
 
+    /// An overwrite confirmation must belong to an active item purchase.
+    fn accepts_item_replacement(&self, _cfg: &AppConfig) -> bool {
+        false
+    }
+
     /// Only a scenario with an outstanding item selection can authorize a points debit.
     fn accepts_item_charge(&self, _price: u32, _cfg: &AppConfig) -> bool {
         false

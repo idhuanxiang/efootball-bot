@@ -197,7 +197,7 @@ impl BotHost {
         // G35：AutoLaunchGame——启动时自动拉起游戏（失败只记 warn，不挡启动）。
         // Rotation already prepared a game under the verified target session.
         check_cancel(&lock(&self.state))?;
-        if cfg.auto_launch_game && lock(&self.state).rotation_owner.is_none() {
+        if cfg.auto_launch_game && !cfg.dry_run && lock(&self.state).rotation_owner.is_none() {
             match crate::tools::try_launch_game(&cfg) {
                 Ok(msg) => self.log("info", format!("自动拉起游戏：{msg}")),
                 Err(e) => self.log("warn", format!("自动拉起游戏失败（挂机继续）：{e}")),
@@ -340,6 +340,7 @@ impl BotHost {
             st.division = 0;
             st.rating = 0;
             st.last_action = None;
+            st.diagnostic_telemetry = Default::default();
             st.last_screen = None;
             st.task_status = Default::default();
             st.current_match_id = None;

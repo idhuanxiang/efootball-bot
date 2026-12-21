@@ -258,6 +258,8 @@ pub(super) struct WindowsTickState {
     /// 上次查游戏进程的时刻（每秒一次即可，不必每拍枚举进程表）。
     last_game_check: Option<Instant>,
     pub(super) parker: Option<parker::Parker>,
+    // Drop after Parker so the original placement wins.
+    pub(super) window720: crate::window720::Window720,
     /// G-虚拟显示器：本次会话的停靠目标（重停靠时沿用；默认屏外）。
     pub(super) park_target: parker::ParkTarget,
     /// G-虚拟显示器：本次会话是否用了虚拟屏停靠（结束时 `try_disable` 用）。
@@ -445,6 +447,15 @@ fn worker_loop_windows(deps: LoopDeps) {
         return;
     }
     lock(&state).push_log("info", format!("定位到游戏窗口 hwnd={hwnd}"));
+    let mut window720 = crate::window720::Window720::new(&data_dir);
+    let resize = collection.is_none() && lock(&engine).as_ref().is_some_and(|e| !e.config().dry_run);
+    window720.set_enabled(resize);
+    if resize {
+        match window720.bind(hwnd) {
+            Ok(()) => lock(&state).push_log("info", "挂机窗口已核验 1280×720"),
+            Err(e) => lock(&state).push_log("warn", format!("无法切换挂机窗口，沿用当前画面：{e}")),
+        }
+    }
     // 开跑前窗口异常自动扶正：若游戏窗口被最小化或客户区异常过小，自动还原一次。
     {
         use windows::Win32::Foundation::HWND;
@@ -816,6 +827,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         last_game_check: None,
         parker,
         park_target,
+        window720,
         virtual_parked: virtual_display_enabled,
         blind: parker::ParkedBlindWatch::new(),
         blind_unparked: false,
@@ -1133,7 +1145,12 @@ fn worker_loop_windows_tick(
         let wall_now = std::time::SystemTime::now();
         if let Ok(gap) = wall_now.duration_since(last_tick_wall) {
             if gap >= Duration::from_secs(10) {
+                // A pre-suspend button or cached dialog must not survive a long gap.
+                pad.publish(&v2_input::PadState::neutral());
                 pad.heartbeat(v2_input::shm::tick_ms());
+                adaptive.invalidate_samples();
+                load = Default::default();
+                if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
                 tick.proxy_seen_next_check = Some(Instant::now());
                 lock(state).push_log(
                     "info",
@@ -1287,6 +1304,12 @@ fn worker_loop_windows_tick(
                     if !probe_only && backend != "wgc" && tick.parker.take().is_some() {
                         tick.blind_unparked = true;
                     }
+                    if hwnd != tick.hwnd {
+                        drop(tick.parker.take());
+                        if let Err(e) = tick.window720.bind(hwnd) {
+                            lock(state).push_log("warn", format!("重绑挂机窗口失败：{e}"));
+                        }
+                    }
                     let result = v2_vision::open_capturer_with_data_dir(backend, hwnd, tick.data_dir.clone())
                         .and_then(|session| capture_recovery::validate_session(session, capture_recovery::first_frame_budget(compat_mode, probe_only), || {
                             stop.load(Ordering::Acquire)
@@ -1323,6 +1346,7 @@ fn worker_loop_windows_tick(
                     tick.capture_retry.recovered();
                     {
                         let mut st = lock(state);
+                        st.diagnostic_telemetry.record_recovery("capture", true, c.backend_name());
                         st.task_status.finish_capture();
                         st.capture_active = Some(c.backend_name());
                         st.push_log("info", format!("捕获已恢复：{} 已收到可用画面", c.backend_name()));
@@ -1353,7 +1377,11 @@ fn worker_loop_windows_tick(
                 }
                 Some(Err(e)) => {
                     tick.capture_retry.failed();
-                    lock(state).push_log("warn", format!("捕获重建未通过首帧验证：{e}"));
+                    {
+                        let mut st = lock(state);
+                        st.diagnostic_telemetry.record_recovery("capture", false, "首帧验证失败");
+                        st.push_log("warn", format!("捕获重建未通过首帧验证：{e}"));
+                    }
                     tick.stale
                         .lock()
                         .map(|mut s| s.note_rebuild(false, now))
@@ -1383,12 +1411,18 @@ fn worker_loop_windows_tick(
         }
         let constrained = tick.collection.is_none() && load.sample(Instant::now());
         let mut steam_blocked = false;
+        if recorder.waiting() {
+            let started = lock(engine).as_ref().is_none_or(|e|
+                e.match_active() || e.matches_started() > 0 || e.task_counts() != (0, 0));
+            recorder.retry_initial_account(started, checkpoint::account);
+        }
         let mut checkpoint_update = None;
         let mut capture_pending = false;
         let mut change = None;
         let mut reload_requested = false;
         let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut sample = None;
+            let (input, observed, popup, fault);
             let ocr_miss;
             let hard_case;
             let (action_desc, error_desc, outcome, stopped, counters, park_restore, dump, stop_note, manual_ticket) = {
@@ -1420,15 +1454,25 @@ fn worker_loop_windows_tick(
                 }).flatten();
                 let flow_due = tick.collection.as_ref().is_some_and(|run| run.wants_sample(Instant::now()));
                 let collect = (manual_ticket.is_some() || flow_due).then_some(|paired| sample = Some(paired));
+                let seq = e.observed_page_seq();
+                let mut probe = super::worker_pad::InputProbe::new(pad);
                 let step = if let Some(session) = tick.steam_input.as_ref() {
                     let check = || session.verified();
-                    let mut guarded = SteamGuardedPad { inner: &mut *pad, verified: &check, stop, blocked: false };
+                    let mut guarded = SteamGuardedPad { inner: &mut probe, verified: &check, stop, blocked: false };
                     let result = e.run_step_with_sample(&mut tick.capturer, vision, &mut guarded, collect);
                     steam_blocked = guarded.blocked;
                     result
                 } else {
-                    e.run_step_with_sample(&mut tick.capturer, vision, pad, collect)
+                    e.run_step_with_sample(&mut tick.capturer, vision, &mut probe, collect)
                 };
+                probe.sample();
+                input = probe.at.map(|at| {
+                    e.note_pad_delivery(!probe.failed, probe.read);
+                    (at, !probe.failed, probe.read)
+                });
+                observed = seq != e.observed_page_seq();
+                popup = e.last_popup_basis().cloned();
+                fault = e.last_fault_cause().map(|f| f.code());
                 let samples = e.take_inference_samples();
                 if tick.collection.is_none() && !e.is_stopped() && !e.is_paused() {
                     let idle = step.as_ref().is_ok_and(|action| matches!(action.inner(), v2_bot::BotAction::Wait(_) | v2_bot::BotAction::Nothing));
@@ -1502,6 +1546,28 @@ fn worker_loop_windows_tick(
                 let mut st = lock(state);
                 st.yolo_inference_ms = vision.yolo.as_ref().map(|e| e.last_infer_ms).filter(|ms| *ms > 0.);
                 st.ocr_inference_ms = vision.ocr_timings().map(|t| (t.detect + t.recognize).as_secs_f64() * 1000.).filter(|ms| *ms > 0.);
+                let telemetry = &mut st.diagnostic_telemetry;
+                telemetry.last_progress_fault = fault;
+                if let Some(p) = popup {
+                    if !telemetry.last_popup.as_ref().is_some_and(|prev|
+                        prev.kind == p.kind && prev.basis == p.basis && prev.blocked_reason == p.blocked_reason)
+                    {
+                        telemetry.last_popup = Some(super::host_state::PopupTelemetry {
+                            kind: p.kind.into(), basis: p.basis.into(), blocked_reason: p.blocked_reason,
+                        });
+                    }
+                }
+                if observed {
+                    telemetry.observe_input_destination(counters.10);
+                }
+                if let Some((at_ms, submitted, game_read)) = input {
+                    telemetry.record_input(super::host_state::InputTimelineEntry {
+                        at_ms, submitted, game_read,
+                        action: action_desc.as_deref().unwrap_or("input_error").chars().take(96).collect(),
+                        page_before: counters.10.into(), page_after: String::new(),
+                        fault_cause: (!submitted).then(|| "input_submit_failed".into()),
+                    });
+                }
                 if let Some(action) = action_desc {
                     // 动作序列日志：PerfTrace 每 60s 才一条，出问题时日志里只剩
                     // 一串“挂机中”什么也看不出——用户实机“依旧不行”时无法判断
@@ -1645,6 +1711,7 @@ fn worker_loop_windows_tick(
                         vision, candidate, change.is_some(), target, adaptive.cpu,
                     ));
                     adaptive.finish(Instant::now(), target, next.is_ok());
+                    if next.is_ok() { load = Default::default(); }
                     match next {
                         Ok(mut replacement) => {
                             replacement.set_stop_flag(Arc::clone(stop));

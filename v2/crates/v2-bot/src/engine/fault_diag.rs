@@ -86,15 +86,23 @@ pub fn classify_fault(input: FaultInputs) -> FaultCause {
     if input.post_input_frame_seen && input.proxy_read_advanced == Some(false) {
         return FaultCause::GameDidNotReadInput;
     }
-    if input.post_input_frame_seen && !input.visual_changed && !input.loop_detected {
-        return FaultCause::GameDidNotReadInput;
-    }
+    // Static pixels alone cannot prove a missed read.
     FaultCause::PageUnchangedAfterInput
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_page_does_not_prove_a_missed_read() {
+        for read in [Some(true), None] {
+            assert_eq!(classify_fault(FaultInputs {
+                actions_sent: 1, post_input_frame_seen: true, proxy_read_advanced: read,
+                ..Default::default()
+            }), FaultCause::PageUnchangedAfterInput);
+        }
+    }
 
     #[test]
     fn classifies_all_six_fault_causes_distinctly() {

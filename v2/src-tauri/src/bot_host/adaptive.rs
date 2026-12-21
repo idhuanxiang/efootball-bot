@@ -126,7 +126,25 @@ pub(super) struct Adaptive {
     pub cpu: [bool; 2],
 }
 
+#[test]
+fn wake_discards_old_load_without_resetting_backend_or_retry_limits() {
+    let mut a = Adaptive::default();
+    a.cpu[0] = true;
+    a.windows[0].retried = true;
+    a.windows[0].pending = true;
+    a.windows[1].failures = 3;
+    a.invalidate_samples();
+    assert!(a.cpu[0] && a.windows[0].retried);
+    assert!(!a.windows[0].pending);
+    assert_eq!(a.windows[1].failures, 0);
+}
+
 impl Adaptive {
+    // Keep chosen backends and retry budgets; discard pre-suspend timings.
+    pub(super) fn invalidate_samples(&mut self) {
+        for window in &mut self.windows { window.clear_samples(); }
+    }
+
     pub fn observe(
         &mut self, now: Instant, samples: [Option<InferenceSample>; 2],
         enabled: [bool; 2], idle: bool,

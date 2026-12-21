@@ -303,6 +303,19 @@ impl BotEngine {
             );
             return BotAction::Wait(150);
         }
+        if !matches!(self.active_scenario_id(), Some("intlstudbuy" | "intlstudtrain"))
+            && PopupBrain::is_replace_dialog(obs)
+        {
+            if !fresh_ocr || obs.evidence_stale || obs.mostly_black {
+                return BotAction::Wait(150);
+            }
+            if !self.active.is_some_and(|i| self.scenarios[i].accepts_item_replacement(&self.cfg)) {
+                self.match_brain.clear_sequence();
+                self.popup.clear_regular_dialog();
+                self.diagnostic_reason("unrequested_item_replace", "没有待购买物品，返回并保留当前效果。");
+                return BotAction::Back.with_wait(1200);
+            }
+        }
         if matches!(page, PageKind::PurchaseDialog | PageKind::HasConfirm)
             && super::menu_labels::spend_prompt(&obs.words)
         {
@@ -328,6 +341,9 @@ impl BotEngine {
             self.wait_watch = Default::default();
         }
         self.last_page = page;
+        if fresh_ocr && !obs.evidence_stale {
+            self.observed_page_seq = self.observed_page_seq.wrapping_add(1);
+        }
         if page == PageKind::InMatch && obs.probes.pitch_like && !obs.probes.mostly_light_page {
             self.steady_in_match_streak = self.steady_in_match_streak.saturating_add(1);
         } else {
@@ -352,7 +368,13 @@ impl BotEngine {
         }
 
         if !self.stopped && !self.cfg.dry_run {
-            match self.progress.observe_frame(page, obs, Instant::now(), fresh_ocr) {
+            let status = self.progress.observe_frame(page, obs, Instant::now(), fresh_ocr);
+            if !matches!(&status, progress::Status::Running) {
+                let cause = self.diagnose_current_fault(obs);
+                self.last_fault_cause = Some(cause);
+                self.diag_logs.push(format!("[进度诊断] 初步判断：{} ({})", cause.label(), cause.code()));
+            }
+            match status {
                 progress::Status::Running => {}
                 progress::Status::Reopen(evidence) => {
                     self.diagnostic_reason("progress_review_reopen", "未观察到菜单推进，已请求复核捕获。");

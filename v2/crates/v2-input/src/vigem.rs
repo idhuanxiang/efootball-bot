@@ -638,7 +638,12 @@ impl VigemPad {
         self.teardown();
     }
 
-    /// 取走自上次取走以来 `submit` 失败的次数（G32，消费一次）。
+    /// Observe failures without consuming the watchdog's counters.
+    #[must_use]
+    pub fn pending_submit_failures(&self) -> u32 {
+        self.submit_failures
+    }
+
     #[must_use]
     pub fn take_submit_failures(&mut self) -> u32 {
         std::mem::take(&mut self.submit_failures)

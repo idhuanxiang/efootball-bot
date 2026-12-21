@@ -1380,16 +1380,51 @@ impl WeeklyScenario {
         Some(hasher.finish())
     }
 
+    // The inbox overlay is translucent. HUD counters, club names and reward
+    // icons underneath it can change every frame without a new dialog.
+    fn focused_inbox_receipt(obs: &Observation) -> bool {
+        let [ok] = obs.popup_buttons.as_slice() else { return false };
+        if ok.label != "ok" || !ok.is_confirm || !verified_footer_notice(obs)
+            || obs.contains_joined("取消")
+            || crate::engine::popup_safety::sensitive_reason(obs).is_some()
+        {
+            return false;
+        }
+        let centered = |word: &crate::Word| (0.40..=0.60).contains(&cx(word));
+        obs.words.iter().any(|word| centered(word) && (0.16..=0.27).contains(&cy(word))
+            && crate::ocr_norm::normalize_text(&word.text) == "活动奖励")
+            && obs.words.iter().any(|word| centered(word) && (0.28..=0.42).contains(&cy(word))
+                && crate::ocr_norm::normalize_text(&word.text) == "奖励已发送至收件箱")
+    }
+
     // Only the inbox receipt has a known optional central ×1. Keep every
     // other label and quantity significant, including multi-button dialogs.
-    fn footer_notice_text(obs: &Observation) -> &str {
-        let text = obs.normalized_joined();
+    fn footer_notice_text(obs: &Observation) -> String {
+        if Self::focused_inbox_receipt(obs) {
+            return "活动奖励奖励已发送至收件箱OK".into();
+        }
+        // Compare the modal, not the performance overlay or background cards.
+        // Only the stability key is cropped. Safety still sees the complete frame.
+        let text = if matches!(obs.popup_buttons.as_slice(), [b] if b.is_confirm)
+            && verified_footer_notice(obs) && !obs.contains_joined("取消")
+            && crate::engine::popup_safety::sensitive_reason(obs).is_none()
+        {
+            let mut body = String::new();
+            for word in crate::perception::grouped_lines(&obs.words).into_iter().flatten() {
+                if cy(word) >= 0.14 && (0.18..=0.82).contains(&cx(word)) {
+                    body.push_str(&word.text);
+                }
+            }
+            crate::ocr_norm::normalize_text(&body)
+        } else {
+            obs.normalized_joined().to_owned()
+        };
         if text == "活动中心奖励奖励已发送至收件箱1OK"
             && matches!(obs.popup_buttons.as_slice(), [ok] if ok.label == "ok")
             && obs.words.iter().any(|w| w.text.trim() == "×1"
                 && (0.42..=0.58).contains(&cx(w)) && (0.48..=0.68).contains(&cy(w)))
         {
-            return "活动中心奖励奖励已发送至收件箱OK";
+            return "活动中心奖励奖励已发送至收件箱OK".into();
         }
         text
     }
@@ -3417,11 +3452,16 @@ impl Scenario for WeeklyScenario {
             && !self.difficulty_modal_submitted && self.difficulty_submit_deadline.is_none()
         {
             let wait = BotAction::Wait(crate::popup_brain::VERIFIED_POPUP_RECHECK_MS);
+            if Self::focused_inbox_receipt(obs) && Self::ordinary_popup_choice(obs, false).0.is_confirm() {
+                self.footer_stall = None;
+                self.note_decision("weekly_inbox_ok", "活动奖励", "已发送至收件箱，确认底部单个 OK。");
+                return self.handle_popup_with_page(obs, Some(raw_wk));
+            }
             let key = Self::footer_notice_text(obs);
             if matches!(obs.popup_buttons.as_slice(), [a, b] if a.is_confirm != b.is_confirm) {
                 // Never queue A behind a direction. The shared pair handler
                 // rechecks the new frame, including missing Cancel and focus.
-                let changed = self.footer_stall.as_ref().is_some_and(|(old, _)| old != key);
+                let changed = self.footer_stall.as_ref().is_some_and(|(old, _)| old != &key);
                 if changed || self.footer_stall.is_none() {
                     self.footer_stall = Some((key.to_owned(), Instant::now()));
                 }
@@ -3432,7 +3472,7 @@ impl Scenario for WeeklyScenario {
                 self.footer_stall = Some((key.to_owned(), Instant::now()));
                 return wait;
             };
-            if key != previous {
+            if &key != previous {
                 self.footer_stall = Some((key.to_owned(), Instant::now()));
                 return wait;
             }
@@ -4167,6 +4207,51 @@ mod tests {
         s.track_confirm.as_mut().unwrap().0 -= Duration::from_secs(2);
         assert_eq!(s.step(&o, &cfg), BotAction::Nothing);
         assert!(s.should_stop());
+    }
+
+    #[test]
+    fn release_replay_activity_inbox_ignores_hud_but_keeps_safety_guards() {
+        let cfg = AppConfig::default();
+        let receipt = |noise: &str, extra: &str| {
+            let mut lines = vec![
+                w(noise, 0.1, 0.06),
+                Word { w: 0.12, h: 0.052, ..w("活动奖励", 0.44, 0.20) },
+                Word { w: 0.14, ..w("奖励已发送至收件箱。", 0.43, 0.30) },
+                w("30,000", 0.37, 0.58), w("OK", 0.45, 0.91),
+            ];
+            if !extra.is_empty() { lines.push(w(extra, 0.45, 0.50)); }
+            let mut o = obs(lines);
+            o.probes.has_pixels = true;
+            o.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&o);
+            o.popup_buttons[0].luma = 255;
+            o
+        };
+        let mut s = WeeklyScenario::new();
+        assert!(s.step(&receipt("Furopcan Clubs", ""), &cfg).is_confirm());
+        assert!(!s.step(&receipt("European Clubs", ""), &cfg).is_confirm());
+        for extra in ["取消", "消耗GP", "支付金币", "覆盖"] {
+            assert!(!WeeklyScenario::new().step(&receipt("FPS", extra), &cfg).is_confirm(), "{extra}");
+        }
+        let mut stale = receipt("GPU", "");
+        stale.evidence_stale = true;
+        assert!(!WeeklyScenario::new().step(&stale, &cfg).is_confirm());
+    }
+
+    #[test]
+    fn verified_single_notice_ignores_hud_only_for_stability() {
+        let notice = |hud: &str, title: &str| {
+            let mut o = obs(vec![w(hud, 0.46, 0.01),
+                Word { w: 0.18, h: 0.07, ..w(title, 0.41, 0.19) },
+                w("OK", 0.45, 0.91)]);
+            o.probes.has_pixels = true;
+            o.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&o);
+            o.popup_buttons[0].luma = 255;
+            WeeklyScenario::footer_notice_text(&o)
+        };
+        let key = notice("FPS120", "比赛结算通知");
+        assert_eq!(key, notice("FPS119", "比赛结算通知"));
+        assert_ne!(key, notice("FPS119", "其他结算通知"));
+        assert_ne!(key, notice("取消", "比赛结算通知"));
     }
 
     #[test]

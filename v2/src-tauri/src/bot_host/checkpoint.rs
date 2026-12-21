@@ -36,7 +36,7 @@ pub struct Offer {
     pub limits: (i32, i32),
 }
 
-fn account() -> Option<u32> {
+pub(super) fn account() -> Option<u32> {
     #[cfg(windows)]
     return crate::steam_rotation::active_user()
         .ok()
@@ -122,6 +122,7 @@ pub fn clear(dir: &Path) {
 #[cfg(windows)]
 pub struct Recorder {
     user: Option<u32>,
+    awaiting_account: bool,
     retry_at: Option<std::time::Instant>,
     previous: (String, u32, u32, Option<(i32, i32)>),
 }
@@ -129,12 +130,30 @@ pub struct Recorder {
 #[cfg(windows)]
 impl Recorder {
     pub fn new(enabled: bool) -> Self {
+        let user = enabled.then(account).flatten();
         Self {
-            user: enabled.then(account).flatten(),
+            user,
+            awaiting_account: enabled && user.is_none(),
             retry_at: None,
             previous: Default::default(),
         }
     }
+
+    // Steam can still be signing in during automatic startup. Do not attach
+    // a newly discovered account to a match that has already started.
+    pub fn retry_initial_account(&mut self, started: bool, read: impl FnOnce() -> Option<u32>) {
+        if !self.awaiting_account { return; }
+        if started {
+            self.awaiting_account = false;
+            return;
+        }
+        if self.retry_at.is_some_and(|at| std::time::Instant::now() < at) { return; }
+        self.user = read().filter(|id| *id != 0);
+        self.awaiting_account = self.user.is_none();
+        self.retry_at = self.awaiting_account.then(|| std::time::Instant::now() + std::time::Duration::from_secs(5));
+    }
+
+    pub fn waiting(&self) -> bool { self.awaiting_account }
 
     // Snapshot under the engine lock, perform all filesystem work after unlocking.
     pub fn snapshot(&mut self, engine: &BotEngine) -> Option<Option<Checkpoint>> {
@@ -199,6 +218,26 @@ impl Recorder {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn delayed_login_may_only_bind_before_the_first_match() {
+        let mut r = super::Recorder::new(false);
+        r.retry_initial_account(false, || panic!("queues must not probe"));
+        r.awaiting_account = true;
+        r.retry_initial_account(false, || None);
+        r.retry_initial_account(false, || panic!("rate limited"));
+        r.retry_at = None;
+        r.retry_initial_account(false, || Some(17));
+        assert_eq!(r.user, Some(17));
+        r.retry_initial_account(false, || panic!("never change identity"));
+
+        let mut late = super::Recorder::new(false);
+        late.awaiting_account = true;
+        late.retry_initial_account(true, || panic!("match already started"));
+        late.retry_initial_account(false, || panic!("cannot attach later"));
+        assert!(late.user.is_none());
+    }
+
     #[test]
     fn offer_only_after_unplanned_interruption() {
         use super::super::StopReason::*;
@@ -226,6 +265,7 @@ mod tests {
         assert!(engine.set_active("intlweekly"));
         let mut recorder = Recorder {
             user: Some(1),
+            awaiting_account: false,
             retry_at: None,
             previous: Default::default(),
         };

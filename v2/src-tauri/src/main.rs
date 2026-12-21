@@ -21,6 +21,8 @@ mod notification;
 mod notifier;
 mod overlay;
 mod parker;
+#[cfg(windows)]
+mod window720;
 mod restart;
 #[cfg(any(windows, test))]
 mod steam_rotation;
@@ -401,6 +403,9 @@ fn main() {
     {
         let outcome = parker::restore_from_record(host.data_dir());
         file_log::write("info", &format!("启动停靠恢复：{}", outcome.message()));
+        if let Err(e) = window720::recover(host.data_dir()) {
+            file_log::write("warn", &format!("启动恢复游戏窗口失败：{e}"));
+        }
     }
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())

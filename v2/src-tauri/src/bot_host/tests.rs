@@ -775,7 +775,12 @@ fn measured_latency_shows_on_target_list_and_counts_servers_only() {
 
 #[test]
 fn net_status_defaults_are_honest() {
-    let host = BotHost::new();
+    // Assert the shipped seed in isolation; other host tests can write targets.
+    let dir = std::env::temp_dir().join(format!("efb-net-defaults-{}-{}",
+        std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut host = BotHost::new();
+    host.data_dir = dir.clone();
     let net = net_status_inner(&host);
     assert!(!net.connected);
     assert!(!net.reason.is_empty());
@@ -796,6 +801,8 @@ fn net_status_defaults_are_honest() {
     assert_eq!(json["game_channel"], "unknown");
     assert_eq!(json["github_channel"], "unknown");
     assert_eq!(json["update_source_channel"], "unknown");
+    drop(host);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

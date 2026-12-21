@@ -838,3 +838,37 @@ fn local_next_footer() {
         }
     }
 }
+
+#[test]
+#[ignore = "WEEKLY_INBOX: fullscreen activity inbox reward screenshot"]
+fn local_inbox_fullscreen() {
+    common::ensure_ort_dylib();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let path = std::env::var("WEEKLY_INBOX").unwrap();
+    let (pixels, width, height) = load_image_bgra(Path::new(&path)).unwrap();
+    let mut misses = Vec::new();
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut cfg = AppConfig::default();
+        cfg.ocr_tier = tier;
+        let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"),
+            default_ep(), VisionOptions { tier, ..Default::default() }).unwrap();
+        for w in [1280, 1600, 1920, 2240, 2560] {
+            let h = w * 9 / 16;
+            let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * height / h * width + x * width / w) * 4) as usize;
+                    bgra.extend_from_slice(&pixels[i..i+4]);
+                }
+            }
+            let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+            let mut e = BotEngine::new(cfg.clone());
+            e.register(Box::new(WeeklyScenario::new()));
+            let o = e.observe(&frame, &mut vision).unwrap();
+            let a = e.tick(&o);
+            eprintln!("{tier:?} {w} {a:?} {:?}", o.words.iter().map(|v| &v.text).collect::<Vec<_>>());
+            if !a.is_confirm() || e.tick(&o).is_confirm() { misses.push((tier, w)); }
+        }
+    }
+    assert!(misses.is_empty(), "{misses:?}");
+}

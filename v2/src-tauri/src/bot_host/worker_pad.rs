@@ -94,6 +94,76 @@ impl WorkerPad<'_> {
     }
 }
 
+// One observation per engine step. Read receipt is positive evidence only:
+// the proxy can overwrite its last sequence before the next poll.
+#[cfg(windows)]
+pub(super) struct InputProbe<'a, 'm> {
+    pad: &'a mut WorkerPad<'m>,
+    pressed: Option<u32>,
+    pub(super) at: Option<i64>,
+    pub(super) failed: bool,
+    pub(super) read: Option<bool>,
+}
+
+#[cfg(windows)]
+impl<'a, 'm> InputProbe<'a, 'm> {
+    pub(super) fn new(pad: &'a mut WorkerPad<'m>) -> Self {
+        Self { pad, pressed: None, at: None, failed: false, read: None }
+    }
+
+    pub(super) fn sample(&mut self) {
+        if let (Some(seq), WorkerPad::Proxy(w)) = (self.pressed, &*self.pad) {
+            let reply = w.proxy_reply();
+            if reply.state_calls != 0 && reply.last_served_seq == seq {
+                self.read = Some(true);
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn proxy_publish_does_not_imply_a_game_read() {
+    use v2_input::{PadWriter, PadState};
+    #[repr(align(8))]
+    struct Buffer([u8; v2_input::pad::STRUCT_SIZE]);
+    let mut buf = Buffer([0; v2_input::pad::STRUCT_SIZE]);
+    let mut writer = PadWriter::new(&mut buf.0).unwrap();
+    writer.init(1234);
+    let mut pad = WorkerPad::Proxy(writer);
+    let mut probe = InputProbe::new(&mut pad);
+    probe.publish(&PadState::neutral());
+    assert!(probe.at.is_none());
+    probe.publish(&PadState::neutral().with_button(1));
+    probe.publish(&PadState::neutral());
+    assert!(probe.at.is_some() && !probe.failed);
+    assert_eq!(probe.read, None);
+}
+
+#[cfg(windows)]
+impl PadSink for InputProbe<'_, '_> {
+    fn publish(&mut self, state: &v2_input::PadState) {
+        self.sample();
+        let active = *state != v2_input::PadState::neutral();
+        if active && self.at.is_none() {
+            self.at = Some(chrono::Utc::now().timestamp_millis());
+        }
+        match &mut *self.pad {
+            WorkerPad::Proxy(w) => {
+                let seq = w.publish(state);
+                self.pressed = active.then_some(seq as u32);
+            }
+            WorkerPad::Vigem(v) => {
+                let before = v.pending_submit_failures();
+                v.publish(state);
+                self.failed |= v.pending_submit_failures() != before;
+            }
+        }
+    }
+    fn heartbeat(&mut self, now_ms: u64) { self.pad.heartbeat(now_ms); }
+    fn panic_release(&mut self) { self.pressed = None; self.pad.panic_release(); }
+}
+
 #[cfg(target_os = "windows")]
 impl PadSink for WorkerPad<'_> {
     fn publish(&mut self, state: &v2_input::PadState) {
