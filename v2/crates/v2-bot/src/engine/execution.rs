@@ -120,12 +120,12 @@ impl BotEngine {
     ) -> Option<(Instant, Duration)> {
         if self.step_interrupted() || !self.input_gap_left(Instant::now()).is_zero() {
             pad.publish(&PadState::neutral());
-            pad.heartbeat(now_ms());
+            pad.heartbeat(pad_tick_ms());
             return None;
         }
         self.progress.note_press(Instant::now());
         pad.publish(&Self::action_to_pad_state(action.clone()));
-        pad.heartbeat(now_ms());
+        pad.heartbeat(pad_tick_ms());
         let hold = self.press_hold_ms(action);
         let interrupted = self.sleep_interruptible(hold);
         pad.publish(&PadState::neutral());
@@ -133,7 +133,7 @@ impl BotEngine {
         // Still retain the minimum gap if a pause interrupts a held key.
         let gap = Duration::from_millis(self.press_gap_ms(action));
         if interrupted {
-            pad.heartbeat(now_ms());
+            pad.heartbeat(pad_tick_ms());
         }
         Some((released_at, gap))
     }
@@ -149,14 +149,14 @@ impl BotEngine {
     pub fn execute(&mut self, action: BotAction, pad: &mut dyn PadSink) {
         if self.step_interrupted() {
             pad.publish(&PadState::neutral());
-            pad.heartbeat(now_ms());
+            pad.heartbeat(pad_tick_ms());
             return;
         }
         // G19：DryRun 拦截全部手柄输出并记日志，同时跳过活性探针计数。
         if self.cfg.dry_run {
             eprintln!("[DryRun] 本应按 {action:?}");
             pad.publish(&PadState::neutral());
-            pad.heartbeat(now_ms());
+            pad.heartbeat(pad_tick_ms());
             return;
         }
         // G10①：按键计入活性探针（同屏文字不变期间的按键数；
@@ -164,34 +164,34 @@ impl BotEngine {
         match action {
             BotAction::Wait(ms) => {
                 pad.publish(&PadState::neutral());
-                pad.heartbeat(now_ms());
+                pad.heartbeat(pad_tick_ms());
                 self.sleep_interruptible(ms);
             }
             BotAction::IdleTap => {
                 if !self.input_gap_left(Instant::now()).is_zero() || !self.idle_tap_due() {
                     pad.publish(&PadState::neutral());
-                    pad.heartbeat(now_ms());
+                    pad.heartbeat(pad_tick_ms());
                     return;
                 }
                 self.progress.note_press(Instant::now());
                 pad.publish(&Self::action_to_pad_state(BotAction::Confirm));
-                pad.heartbeat(now_ms());
+                pad.heartbeat(pad_tick_ms());
                 let hold = self.jitter_ms(self.cfg.timing.tap_hold_ms.max(0) as u64);
                 let interrupted = self.sleep_interruptible(hold);
                 pad.publish(&PadState::neutral());
                 if interrupted {
-                    pad.heartbeat(now_ms());
+                    pad.heartbeat(pad_tick_ms());
                     return;
                 }
                 let gap = self.jitter_ms(self.cfg.timing.tap_gap_ms.max(0) as u64);
                 self.sleep_interruptible(gap);
-                pad.heartbeat(now_ms());
+                pad.heartbeat(pad_tick_ms());
                 self.last_idle_tap_at = Some(Instant::now());
                 self.idle_tap_next_interval_ms = self.next_idle_tap_interval_ms();
             }
             BotAction::Nothing => {
                 pad.publish(&PadState::neutral());
-                pad.heartbeat(now_ms());
+                pad.heartbeat(pad_tick_ms());
             }
             // G03：按键 + 等待（等待可被 stop_flag 中断，切 ≤50ms 片）。
             BotAction::WaitAfter(inner, wait_ms) => {
@@ -211,7 +211,7 @@ impl BotEngine {
     /// 即使本轮无按键——代理侧按心跳判写者存活）。
     pub fn heartbeat(&mut self, pad: &mut dyn PadSink) {
         let _ = self;
-        pad.heartbeat(now_ms());
+        pad.heartbeat(pad_tick_ms());
     }
 
     /// Bind a decision to the current observation before publishing gamepad input.
@@ -233,7 +233,7 @@ impl BotEngine {
             && !self.input_gap_left(Instant::now()).is_zero()
         {
             pad.publish(&PadState::neutral());
-            pad.heartbeat(now_ms());
+            pad.heartbeat(pad_tick_ms());
             return (BotAction::Nothing, Duration::ZERO);
         }
         // A back action from a mis-entered page has the same freshness requirement

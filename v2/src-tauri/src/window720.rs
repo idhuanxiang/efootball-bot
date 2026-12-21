@@ -103,17 +103,11 @@ fn apply(h: HWND, style: i32, target: (i32, i32)) -> Result<(), String> {
             };
             if GetMonitorInfoW(mon, &mut mi).as_bool() {
                 let work = mi.rcWork;
-                if r.left < work.left
-                    || r.top < work.top
-                    || r.left + width > work.right
-                    || r.top + height > work.bottom
-                {
-                    let max_x = (work.right - width).max(work.left);
-                    let max_y = (work.bottom - height).max(work.top);
-                    x = r.left.clamp(work.left, max_x);
-                    y = r.top.clamp(work.top, max_y);
-                    flags = base_flags;
-                }
+                let work_w = work.right - work.left;
+                let work_h = work.bottom - work.top;
+                x = work.left + ((work_w - width) / 2).max(0);
+                y = work.top + ((work_h - height) / 2).max(0);
+                flags = base_flags;
             }
             SetWindowPos(h, None, x, y, width, height, flags).map_err(|e| e.to_string())?;
             thread::sleep(Duration::from_millis(100));

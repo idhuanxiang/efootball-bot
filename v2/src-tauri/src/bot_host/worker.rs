@@ -736,6 +736,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             w.init(std::process::id());
             w.set_targets(v2_input::pad::TARGET_GLOBAL);
             w.set_active(true, false);
+            w.heartbeat(v2_input::shm::tick_ms());
             WorkerPad::Proxy(w)
         }
     };
@@ -1244,8 +1245,23 @@ fn worker_loop_windows_tick(
                     if let (Some(pid), Some((reply, now_ms))) =
                         (game_pid_from_window(), pad.timed_proxy_reply())
                     {
-                        if !reply.fresh(now_ms, PROXY_SEEN_FRESH_MS) {
-                            let (loaded, _) = probe_proxy_module(pid);
+                        let fresh = reply.fresh(now_ms, PROXY_SEEN_FRESH_MS);
+                        let loaded = if fresh { None } else { probe_proxy_module(pid).0 };
+                        {
+                            let mut st = lock(state);
+                            let ph = &mut st.diagnostic_telemetry.pad_health;
+                            ph.backend = "xinput-proxy".to_string();
+                            if loaded.is_some() {
+                                ph.proxy_loaded = loaded;
+                            }
+                            ph.proxy_seen_age_ms = reply.age_ms(now_ms);
+                            ph.proxy_fresh = Some(fresh);
+                            ph.state_calls = reply.state_calls;
+                            ph.query_calls = reply.query_calls;
+                            ph.set_state_calls = reply.set_state_calls;
+                            ph.last_served_seq = reply.last_served_seq;
+                        }
+                        if !fresh {
                             let detail = proxy_diagnostic(reply, now_ms, Some(pid), loaded);
                             let message = format!("[手柄代理] 启动检查未收到近期回报（{detail}）");
                             if loaded == Some(false) {

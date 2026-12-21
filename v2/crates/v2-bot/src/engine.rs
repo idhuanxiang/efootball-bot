@@ -162,7 +162,7 @@ fn capture_with_released_input(
     pad: &mut dyn PadSink,
 ) -> io::Result<Option<(Frame, bool)>> {
     pad.publish(&PadState::neutral());
-    pad.heartbeat(now_ms());
+    pad.heartbeat(pad_tick_ms());
     capturer.next_frame_with_quality(CAPTURE_TIMEOUT_MS)
 }
 
@@ -186,6 +186,19 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// 手柄共享内存心跳时钟：Windows 上与代理 DLL 的 `GetTickCount64()` 同源，
+/// 避免写入 Unix 纪元毫秒被代理判为未来时间戳而拒收。
+pub(super) fn pad_tick_ms() -> u64 {
+    #[cfg(windows)]
+    {
+        v2_input::shm::tick_ms()
+    }
+    #[cfg(not(windows))]
+    {
+        now_ms()
+    }
 }
 
 /// 黑帧等待：单帧黑是过场闪黑，连续 3 帧才判定捕获真的看不见画面
@@ -1717,14 +1730,14 @@ impl BotEngine {
         self.pending_samples = [None; 2];
         if self.step_interrupted() {
             pad.publish(&PadState::neutral());
-            pad.heartbeat(now_ms());
+            pad.heartbeat(pad_tick_ms());
             return Ok(BotAction::Nothing);
         }
         // G13：作息调度门控（非活跃时中性状态 + 慢轮询 2500ms）。
         if !self.scheduler.should_run_now() {
             self.clear_liveness();
             pad.publish(&PadState::neutral());
-            pad.heartbeat(now_ms());
+            pad.heartbeat(pad_tick_ms());
             self.sleep_interruptible(2500);
             return Ok(BotAction::Nothing);
         }

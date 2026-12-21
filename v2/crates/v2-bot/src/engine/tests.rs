@@ -2613,3 +2613,17 @@ fn daily_login_reward_with_coins_and_inbox_coin_receipt_confirm() {
         "expected Confirm for inbox coin reward receipt, got {action2:?}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn pad_tick_ms_matches_win32_tick_clock_not_unix_epoch() {
+    let hb = super::pad_tick_ms();
+    let now = v2_input::shm::tick_ms();
+    assert!(
+        now >= hb && now - hb <= 1000,
+        "expected pad_tick_ms ({hb}) to match Win32 GetTickCount64 ({now})"
+    );
+    let mut snap = v2_input::pad::PadSharedV1::default();
+    snap.heartbeat_ms = hb as i64;
+    assert!(snap.heartbeat_fresh(now, v2_input::pad::HEARTBEAT_TIMEOUT_MS));
+}
