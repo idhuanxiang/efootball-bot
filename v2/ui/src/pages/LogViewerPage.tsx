@@ -182,10 +182,22 @@ export default function LogViewerPage() {
   const [actionBusy, setActionBusy] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<LogFileEntry | null>(null);
 
+  const filesSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadFiles = useCallback(async () => {
+    const seq = ++filesSeqRef.current;
     setLoadingFiles(true);
     try {
       const list = await listLogFiles();
+      if (!mountedRef.current || seq !== filesSeqRef.current) return;
       const sorted = [...list].sort((a, b) =>
         b.created_at.localeCompare(a.created_at),
       );
@@ -196,19 +208,13 @@ export default function LogViewerPage() {
         return sorted[0] ?? null;
       });
     } catch (err) {
+      if (!mountedRef.current || seq !== filesSeqRef.current) return;
       setFilesError(friendlyInvokeError(err));
     } finally {
-      setLoadingFiles(false);
+      if (mountedRef.current && seq === filesSeqRef.current) {
+        setLoadingFiles(false);
+      }
     }
-  }, []);
-
-  const loadSeqRef = useRef(0);
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
   }, []);
 
   const loadLines = useCallback(async (f: LogFileEntry) => {
@@ -235,7 +241,14 @@ export default function LogViewerPage() {
   }, [loadFiles]);
 
   useEffect(() => {
-    if (selected) void loadLines(selected);
+    if (selected) {
+      void loadLines(selected);
+    } else {
+      loadSeqRef.current += 1;
+      setLines([]);
+      setLinesError(null);
+      setLoadingLines(false);
+    }
   }, [selected, loadLines]);
 
   // 关键词过滤 150ms 防抖（与设置搜索同款口径）。

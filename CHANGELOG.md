@@ -3,6 +3,11 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
+## v3.9.2
+
+- **修复日志查看页异步竞态与空列表残留**：为 `LogViewerPage` 的 `loadFiles` 与 `loadLines` 补充请求序号与挂载守卫，并在选中文件变为 `null` 时递增序号并清空 `lines`、`linesError`、`loadingLines`，避免快速切换或删除最后一份日志时出现旧内容覆盖与残留。
+- **修复标题栏监听卸载泄漏**：`TitleBar` 的 `onResized` / `isMaximized` 异步回调补充 `cancelled` 守卫；若组件在监听注册完成前卸载，立即调用返回的 `unlisten` 释放监听。
+
 ## v3.9.1
 
 - **宿主工作循环拆分收尾**：将 `worker_loop_windows_tick` 从 `worker.rs` 完整抽离至独立子模块 `worker/tick.rs`（`worker.rs` 精简至 899 行），并统一 `tick.rs` 内 `super::super::` 路径风格，职责清晰且零行为变更。
