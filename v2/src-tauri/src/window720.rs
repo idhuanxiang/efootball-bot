@@ -89,7 +89,11 @@ fn apply(h: HWND, style: i32) -> Result<(), String> {
             }
         }
     }
-    Err("游戏未接受窗口尺寸，请先在游戏设置中切到窗口模式".into())
+    let actual = size(h)?;
+    Err(format!(
+        "游戏未接受 1280×720，实际客户区 {}×{}。请检查窗口模式和桌面分辨率",
+        actual.0, actual.1
+    ))
 }
 
 pub fn recover(dir: &Path) -> Result<(), String> {
@@ -255,6 +259,19 @@ mod tests {
     }
     #[test]
     fn real_window_normal_stop_and_crash_recovery() {
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        // Model a resizable game and a game with a hard size cap. Default
+        // tracking limits depend on the virtual desktop of the CI runner.
+        unsafe extern "system" fn test_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_GETMINMAXINFO {
+                let limits = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
+                let capped = unsafe { GetWindowLongPtrW(h, GWLP_USERDATA) } != 0;
+                limits.ptMaxTrackSize.x = if capped { 1000 } else { 4096 };
+                limits.ptMaxTrackSize.y = if capped { 650 } else { 4096 };
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(h, msg, wp, lp) }
+        }
         let dir = std::env::temp_dir().join(format!("efb-window-test-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         unsafe {
@@ -274,6 +291,9 @@ mod tests {
                     None,
                 )
                 .unwrap();
+                let original_proc =
+                    SetWindowLongPtrW(h, GWLP_WNDPROC, test_proc as *const () as isize);
+                assert_ne!(original_proc, 0);
                 let old = size(h).unwrap();
                 let style = GetWindowLongW(h, GWL_STYLE);
                 for crash in [false, true] {
@@ -294,6 +314,14 @@ mod tests {
                     assert_eq!(GetWindowLongW(h, GWL_STYLE), style);
                     assert!(!path(&dir).exists());
                 }
+                SetWindowLongPtrW(h, GWLP_USERDATA, 1);
+                let mut capped = Window720::new(&dir);
+                assert!(capped.bind(h.0 as isize).is_err());
+                assert_eq!(size(h).unwrap(), old);
+                assert_eq!(GetWindowLongW(h, GWL_STYLE), style);
+                assert!(!path(&dir).exists());
+                SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+                SetWindowLongPtrW(h, GWLP_WNDPROC, original_proc);
                 DestroyWindow(h).unwrap();
             }
         }
