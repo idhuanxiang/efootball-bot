@@ -14,7 +14,7 @@
 | 捕获与识别 | [v2-vision](v2/crates/v2-vision/) 处理捕获、GoRustOcr 和 YOLO，保留捕获和推理的降级路径。 |
 | 手柄输入 | 默认使用 XInputProxy。[Rust 端](v2/crates/v2-input/src/pad.rs)与[代理端](tools/xinput-proxy/pad_shared.h)的共享数据布局须一致。[VIIPER 后端](v2/crates/v2-input/src/viiper.rs)通过本地服务提供虚拟手柄。 |
 | 配置、队列、恢复 | [v2-core](v2/crates/v2-core/) 管理配置，[bot_host](v2/src-tauri/src/bot_host/) 管理会话、换号和断点。兼容旧配置，识别或设备故障时不静默改写用户设置。 |
-| 界面与系统工具 | 前端通过 [API](v2/ui/src/api/) 调用宿主，[工具](v2/src-tauri/src/tools/) 与挂机流程解耦。沿用现有路由和排版，复用[样式](v2/ui/src/index.css)和[主题变量](v2/ui/src/theme.tsx)，避免硬编码颜色和字号。 |
+| 界面与系统工具 | 前端通过 [API](v2/ui/src/api/) 调用宿主，[工具](v2/src-tauri/src/tools/) 与挂机流程解耦。按[界面设计规范](DESIGN.md)安排导航和排版，复用[共享控件](v2/ui/src/components/ui.tsx)和[主题样式](v2/ui/src/index.css)，避免硬编码颜色和字号。 |
 
 变更架构边界需用户明确授权，并同步相关检查、测试、文档和本文件。
 
@@ -49,4 +49,4 @@ Windows 测试需要 ONNX Runtime 时，先在仓库根目录设置 `$env:ORT_DY
 - 修改差量更新时，对照 [v2-patchgen](v2/crates/v2-patchgen/README.md) 和[客户端补丁逻辑](v2/src-tauri/src/delta_patch.rs)，验证格式兼容与完整下载回退。
 - 保留 [CI](.github/workflows/v2-ci.yml) 和[发布工作流](.github/workflows/v2-release.yml)的必检项。获准发版后，核对目标提交、标签与 [CHANGELOG.md](CHANGELOG.md) 的版本标题。中断时按[发布恢复说明](docs/releases/v2-release-recovery.md)核对原归档，不移动已用标签或覆盖已发布文件。
 
-> **旧 C# 应用**仅在维护、恢复或迁移时参考[模块约定](docs/MODULES.md)第 7、8 节、[架构检查脚本](tools/arch-guard/arch-guard.ps1)和[界面规范](DESIGN.md)。日常 Rust 开发无需重建旧应用工程。
+> **旧 C# 应用**仅在维护、恢复或迁移时参考[模块约定](docs/MODULES.md)第 7、8 节、[架构检查脚本](tools/arch-guard/arch-guard.ps1)和[旧版 WPF 界面规范](https://github.com/idhuanxiang/efootball-bot/blob/b99e108e30ea33feecab38703beb478f1aa14475/DESIGN.md)。日常 Rust 开发无需重建旧应用工程。
