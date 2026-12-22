@@ -845,6 +845,9 @@ fn save_paired_image_at(
             }
         }
     }
+    if matches!(kind, "manual" | "manual-snap") {
+        crate::yolo_lab::notify_sample(data_dir, &path);
+    }
     Some(path)
 }
 
@@ -921,7 +924,7 @@ fn save_image_at(
         data_dir.join("diagnostics").join("unpaired-sampling")
     } else if flow {
         data_dir.to_path_buf()
-    } else if kind == "manual" {
+    } else if matches!(kind, "manual" | "manual-snap") {
         data_dir
             .join("captures")
             .join(now.format("%Y%m%d").to_string())
@@ -983,7 +986,7 @@ fn save_image_at(
         remove_sample(&path);
         return None;
     }
-    if kind != "manual" && !diagnostic && !flow {
+    if !matches!(kind, "manual" | "manual-snap") && !diagnostic && !flow {
         let prompt = dir.join(format!("{}-prompt.md", now.format("%Y%m%d")));
         let line = format!(
             "- {} `{}` {}：{}\n",
@@ -1387,6 +1390,10 @@ mod tests {
             &[detect(4, 0.9, 0.2, 0.1, 0.2, 0.1)], &[], PageKind::MainMenu, at).unwrap();
         let b = save_paired_image_at(&dir, &second, "manual", "second",
             &[detect(4, 0.9, 0.6, 0.1, 0.2, 0.1)], &[], PageKind::MainMenu, at).unwrap();
+        let snap = save_paired_image_at(&dir, &first, "manual-snap", "snap",
+            &[], &[], PageKind::Unknown, at).unwrap();
+        assert_eq!(snap.parent(), a.parent());
+        assert!(!snap.with_extension("txt").exists());
         assert_ne!(a, b);
         assert_eq!(std::fs::read(&a).unwrap(), first.png().unwrap());
         assert_eq!(std::fs::read(&b).unwrap(), second.png().unwrap());

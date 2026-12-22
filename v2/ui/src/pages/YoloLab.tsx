@@ -1,15 +1,20 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
-import { listCaptures, readCapture, saveReview, verifyCandidate, type Catalog, type Frame, type Prediction } from "../api/yoloLab";
+import { pauseAssist, assistBatch, previousLabels, listCaptures, readCapture, saveReview, verifyCandidate, type Catalog, type Frame, type Prediction } from "../api/yoloLab";
 import { friendlyInvokeError } from "../api";
 import { AccentButton, Card, GhostButton, Muted, SectionTitle } from "../components/ui";
 import {
-  box, parse, moveBox, resizeBox, filterSamples, nextPending, history, record, undo, redo,
+  captureTips, differences, mergeProposals, box, parse, moveBox, resizeBox, filterSamples, nextPending, history, record, undo, redo,
   draftKey, decodeDraft, validateRows, applyReview, type Draft, type LabelRow, type Point, type ReviewState, type ReviewReceipt,
 } from "./yoloLabels";
 import "./yoloLab.css";
 
 const names = ["球员卡", "返回", "确认", "货币栏", "主菜单", "物品行", "空技能槽", "升序箭头", "降序箭头",
   "弹窗面板", "焦点按钮", "非焦点按钮", "选中勾", "活动卡片", "已领取", "加载标记"];
+const groups = [
+  { label: "页面和物品", ids: [0,3,4,5,6,9,13] },
+  { label: "按钮和方向", ids: [1,2,7,8] },
+  { label: "焦点和状态", ids: [10,11,12,14,15] },
+];
 const hints = ["列表中的一张球员卡", "返回键图标", "确认操作按钮", "顶部余额区", "主菜单入口", "物品列表整行",
   "未使用的技能槽", "升序排序图标", "降序排序图标", "前景弹窗完整外框", "当前获得焦点的按钮",
   "同组可选但未聚焦的按钮", "当前选项的勾", "活动列表中的一张卡片", "已领取奖励的标志", "加载中的图标或动画区域"];
@@ -47,6 +52,7 @@ function forgetDraft(sha: string, key: string) {
 }
 
 export default function YoloLab() {
+  const [opened, setOpened] = useState(false);
   const [catalog, setCatalog] = useState<Catalog>();
   const [selected, setSelected] = useState("");
   const [retained, setRetained] = useState("");
@@ -106,12 +112,46 @@ export default function YoloLab() {
     return () => { request.current++; pageOpen.current = false; };
   }, []);
 
+  const [working, setWorking] = useState(false);
+  const [progress, setProgress] = useState("");
+  const stop = useRef(false);
+  useEffect(() => () => { stop.current = true; }, []);
+  async function batch() {
+    stop.current = false;
+    setWorking(true);
+    const queue = files.filter(f => !f.reviewed && f.sha && !f.assisted);
+    const totals = [0,0,0,0];
+    const errors: string[] = [];
+    try {
+      for (let i=0; i<queue.length && !stop.current; i+=16) {
+        setProgress("正在生成本机草稿 · " + i + " / " + queue.length);
+        const data = await assistBatch(queue.slice(i,i+16));
+        data.stats.forEach((n,j) => totals[j]+=n);
+        errors.push(...data.errors);
+      }
+      if (!pageOpen.current) return;
+      setProgress((stop.current ? "已暂停" : "完成") + " · " + totals[0] + " 张 · " + totals[1]
+        + " 个候选框 · 低细节 " + totals[2] + " 张 · 无框 " + totals[3] + " 张"
+        + (errors.length ? " · 异常 " + errors.length + " 张，首条 " + errors[0] : ""));
+    } catch (e) { setProgress(friendlyInvokeError(e)); }
+    finally {
+      if (pageOpen.current) { await reload(true); setWorking(false); }
+    }
+  }
   const files = catalog?.items ?? [];
   const dates = Array.from(new Set(files.flatMap(item => item.dates?.length ? item.dates : [item.date]))).sort().reverse();
-  const visible = filterSamples(files, day, classId, state, retained);
+  const [style, setStyle] = useState("");
+  const filtered = filterSamples(files, day, classId, state, retained);
+  const styles = new Map<string,number>();
+  for(const sample of filtered) for(const tag of sample.styles ?? []) {
+    if(classId === null || tag.startsWith(classId + " · ")) styles.set(tag,(styles.get(tag) ?? 0)+1);
+  }
+  const activeStyle = styles.has(style) ? style : "";
+  const visible = activeStyle ? filtered.filter(f=>f.styles?.includes(activeStyle)) : filtered;
   const active = visible.find(item => item.rel_path === selected) ?? visible[0];
   const rel = active?.rel_path ?? "";
   const index = visible.findIndex(item => item.rel_path === rel);
+  const tips = captureTips(files);
   const pending = nextPending(visible, rel);
   const showingSavedOutsideFilter = !!active && active.rel_path === retained
     && filterSamples([active], day, classId, state).length === 0;
@@ -122,17 +162,44 @@ export default function YoloLab() {
       <Card className="space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
-            <SectionTitle>YOLO 标注与验证</SectionTitle>
-            <Muted>正式挂机仍用九类模型。这里的十六类标注、候选模型验证和导出只在本机进行。</Muted>
+            <SectionTitle>建议补拍的画面</SectionTitle>
+            <Muted>只需在「样本采集」抓拍清晰的游戏原图。相同页面优先拍不同样式，无需重复刷图。</Muted>
           </div>
-          <GhostButton small disabled={reading} onClick={() => void reload(true)}>{reading ? "读取中…" : "刷新采样"}</GhostButton>
+          <GhostButton small disabled={working || reading} onClick={() => void reload(true)}>{reading ? "读取中…" : "刷新建议"}</GhostButton>
         </div>
+        {catalog && <>
+          {tips.length ? <ul className="list-disc pl-5 space-y-2">{tips.map(tip => <li key={tip}>{tip}</li>)}</ul>
+            : <p>常见场景已有样本线索，遇到新样式或卡住的页面再拍即可。</p>}
+          <Muted>建议参考本机已复核和预标注的画面，可能有遗漏。无需凑齐 16 类，正式挂机仍使用九类模型。</Muted>
+          <Muted>高清原图 {catalog.total} 张 · 待 AI 复审 {catalog.pending} 张 · 已复核 {catalog.reviewed} 张</Muted>
+        </>}
+        <Muted>{catalog?.paused ? "自动预标注已暂停。" : "空闲时自动预标注。"} 无法判断的图片留待复审，无需你标框或查漏。图片仅保存在本机，不会自动上传。</Muted>
+        {status && <div role="status">{status}</div>}
+      </Card>
+      <details className="yolo-details" onToggle={e => { if (e.currentTarget.open) setOpened(true); }}>
+        <summary>高级工具 · 标注与验证</summary>
+        <Card className="space-y-3">
+        <div className="flex flex-wrap gap-2">
+          {working ? <GhostButton small onClick={()=>{stop.current=true;setProgress("本批处理后暂停…");}}>暂停</GhostButton>
+            : <AccentButton disabled={reading || !files.some(f=>!f.reviewed && !f.assisted)} onClick={()=>void batch()}>立即补扫</AccentButton>}
+          <GhostButton small disabled={working || reading} onClick={() => void reload(true)}>{reading ? "读取中…" : "刷新采样"}</GhostButton>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Muted>{catalog?.paused ? "本次运行已暂停自动预标注。" : "采样后空闲时自动出框，无需操作。"} 草稿留在本机等待 AI 复审，无框或不确定的图片保留为待定。</Muted>
+          <GhostButton small disabled={!catalog || working} onClick={async()=>{
+            try {
+              const next = await pauseAssist(!catalog?.paused);
+              setCatalog(c=>c && {...c,paused:next.paused});
+            } catch(e){setProgress(friendlyInvokeError(e));}
+          }}>{catalog?.paused?"恢复自动处理":"暂停自动处理"}</GhostButton>
+        </div>
+        {progress && <div role="status" className="text-sm break-all">{progress}</div>}
         {catalog && <>
           <dl className="yolo-metrics">
             <div><dt>高清样本</dt><dd>{catalog.total}</dd></div>
-            <div><dt>待复核</dt><dd>{catalog.pending}</dd></div>
+            <div><dt>待 AI 复审</dt><dd>{catalog.pending}</dd></div>
             <div><dt>已复核</dt><dd>{catalog.reviewed}</dd></div>
-            <div><dt>待补类别</dt><dd>{catalog.missing.length} / 16</dd></div>
+            <div><dt>已复核类别</dt><dd>{16-catalog.missing.length}</dd></div>
           </dl>
           {(catalog.skipped ?? 0) > 0 && <Muted>已跳过 {catalog.skipped} 张无法读取或不符合要求的图片。</Muted>}
           {(catalog.review_errors ?? 0) > 0 && <p role="alert" className="yolo-warning text-sm">
@@ -142,9 +209,10 @@ export default function YoloLab() {
             <summary>已复核类别数量（每图每类计一次）</summary>
             <p className="text-sm text-sec mt-2">
               {catalog.missing.length
-                ? "已复核样本尚缺：" + catalog.missing.map(c => names[c]).join("、")
+                ? "本库暂未覆盖（无需凑齐）：" + catalog.missing.map(c => names[c]).join("、")
                 : "16 类均已有复核标注。导出前仍需检查训练集和验证集是否各自覆盖。"}
             </p>
+            <Muted>同一类别可有多种样式。外观分组仅供抽查，样式少的排在前面，不增加模型类别。</Muted>
             <ul className="yolo-counts mt-2">
               {names.map((name, c) => <li key={name}>
                 <span>{c} {name}</span><span className="tabular-nums">{catalog.counts[c] ?? 0}</span>
@@ -158,11 +226,15 @@ export default function YoloLab() {
             </select></label>
             <label>类别<select value={classId ?? ""} onChange={e => { navigate(); setClassId(e.target.value === "" ? null : +e.target.value); }}>
               <option value="">全部类别</option>
-              {names.map((name, c) => <option key={name} value={c}>{c} {name}</option>)}
+              {groups.map(group=><optgroup key={group.label} label={group.label}>{group.ids.map(c=><option key={c} value={c}>{c} {names[c]}</option>)}</optgroup>)}
+            </select></label>
+            <label>外观提示<select value={activeStyle} onChange={e=>{navigate();setStyle(e.target.value);}}>
+              <option value="">全部样式</option>
+              {Array.from(styles).sort((a,b)=>a[1]-b[1]).map(([s,n])=><option key={s} value={s}>{s} · {n} 张</option>)}
             </select></label>
             <label>标注状态<select value={state} onChange={e => { navigate(); setState(e.target.value as ReviewState); }}>
               <option value="any">全部状态</option>
-              <option value="pending">待复核</option>
+              <option value="pending">待 AI 复审</option>
               <option value="reviewed">已复核</option>
             </select></label>
           </div>
@@ -181,10 +253,11 @@ export default function YoloLab() {
         <div role="status" className="text-sm text-sec break-words">
           {status || (!catalog && reading ? "正在读取采样目录…" : catalog && !active
             ? catalog.total ? "没有符合筛选条件的图片，请调整筛选。" : "还没有可标注的高清原图。请先到「样本采集」抓拍游戏。"
-            : active ? (showingSavedOutsideFilter ? "已保存，保留当前图片供核对" : active.reviewed ? "已复核" : "待复核") + " · " + active.width + " × " + active.height : "")}
+            : active ? (showingSavedOutsideFilter ? "已保存，保留当前图片供核对" : active.reviewed ? "已复核" : active.assisted ? "已预标注 · 待 AI 复审" : "待定 · 排队中") + " · " + active.width + " × " + active.height : "")}
         </div>
       </Card>
-      {active && <Editor key={rel + ":" + version} rel={rel} id={id} choose={setId} onSaved={(receipt) => acceptReview(receipt, startedAt)} />}
+      {opened && active && <Editor key={rel + ":" + version} rel={rel} id={id} choose={setId} onSaved={(receipt) => acceptReview(receipt, startedAt)} />}
+      </details>
     </div>
   );
 }
@@ -201,6 +274,7 @@ function Editor({ rel, id, choose, onSaved }: {
   const [editing, setEditing] = useState(false);
   const [edits, setEdits] = useState(() => history(empty()));
   const [selected, setSelected] = useState<number | null>(null);
+  const [previous,setPrevious] = useState(0);
   const [result, setResult] = useState<Prediction>();
   const [busy, setBusy] = useState<"save" | "verify" | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -261,6 +335,8 @@ function Editor({ rel, id, choose, onSaved }: {
       setHistory(history(f.reviewed ? base : saved ?? base));
       setEditing(!f.reviewed);
       setFrame(f);
+      setResult(f.auto ?? undefined);
+      setPrevious(0);
     }).catch(e => {
       if (current) setMsg(friendlyInvokeError(e));
     });
@@ -420,6 +496,14 @@ function Editor({ rel, id, choose, onSaved }: {
     }
   }
 
+  function accept(proposals:number[][]) {
+    try {
+      const next = mergeProposals(rows,proposals);
+      if (next.length === rows.length) { setMsg("没有可新增的框"); return; }
+      update({rows:next,negative:false});
+    } catch(e) {setMsg(friendlyInvokeError(e));}
+  }
+  const diff = result ? differences(rows,result.suggestions) : null;
   const shape = ([, x, y, w, h]: LabelRow) => ({
     left: (x - w / 2) * 100 + "%", top: (y - h / 2) * 100 + "%",
     width: w * 100 + "%", height: h * 100 + "%",
@@ -502,7 +586,7 @@ function Editor({ rel, id, choose, onSaved }: {
           {preview?.index === null && <div className="yolo-box yolo-box-selected" style={shape(preview.row)} />}
           {loaded && result?.suggestions.map(([c, x, y, w, h, confidence], i) =>
             <div key={i} className="yolo-box yolo-prediction" style={shape([c, x, y, w, h])}>
-              <span>候选 · {names[c]} {Math.round(confidence * 100)}%</span>
+              <span>候选 · {names[c]} {Math.round(confidence * 100)}% {result.styles?.[i]}</span>
             </div>)}
         </div>
       </div>
@@ -533,7 +617,28 @@ function Editor({ rel, id, choose, onSaved }: {
         {result && <GhostButton small onClick={() => setResult(undefined)}>隐藏候选框</GhostButton>}
         {(hasConflict || (frame.reviewed && !revision)) && <GhostButton small disabled={!!busy} onClick={() => setLoadVersion(n => n + 1)}>重新读取最新复核</GhostButton>}
       </div>
-      {result && <Muted>{result.spec} · {result.suggestions.length} 个预测框，仅供对照。</Muted>}
+      {frame.auto?.baseline && <GhostButton small onClick={()=>setResult({spec:"九类原始预测",suggestions:frame.auto?.baseline ?? []})}>九类原始框</GhostButton>}
+      {frame.auto && result!==frame.auto && <GhostButton small onClick={()=>setResult(frame.auto ?? undefined)}>查看九类及图像提示</GhostButton>}
+      {result && diff && <>
+        <Muted>{result.spec ?? "九类模型与图像提示"} · {result.suggestions.length} 个候选框
+          {!result.suggestions.length ? " · 待定，未识别到目标" : result.low_detail ? " · 待定，画面细节较少" : ""} · {frame.reviewed && !editing ? "对照已复核框" : "对照当前草稿"}
+          ，多出 {diff.extra.length} 个，未匹配 {diff.missing.length} 个（同类 IoU ≥ 0.5）</Muted>
+        {!readOnly && <div className="flex flex-wrap gap-2">
+          <GhostButton small onClick={()=>accept(result.suggestions.filter(p=>p[5]>=0.8))}>采纳 ≥80% 到草稿</GhostButton>
+          {diff.extra.map((p,i)=><GhostButton small key={i} onClick={()=>accept([p])}>＋ {names[p[0]]} {Math.round(p[5]*100)}%</GhostButton>)}
+        </div>}
+      </>}
+      {editing && frame.reviewed && !!frame.history_count && <div className="flex items-center gap-2">
+        <input type="number" className="bg-transparent w-20" aria-label="历史版本，0 为初版" min={0} max={frame.history_count-1}
+          value={previous} onChange={e=>setPrevious(Number(e.target.value))}/>
+        <GhostButton small disabled={readOnly} onClick={async()=>{
+          setBusy("verify");
+          try {
+            const old=await previousLabels(rel,frame.sha,previous);
+            if(alive.current) update({rows:parse(old.text),negative:false});
+          } catch(e){setMsg(friendlyInvokeError(e));} finally {setBusy(null);}
+        }}>载入历史框到草稿（0 为初版）</GhostButton>
+      </div>}
       <Muted>候选模型文件：data/yolo16/candidate.onnx 和 classes.txt。未标注的修改先存在本机草稿中。</Muted>
       <p role="status" className="text-sm text-sec break-words">{busy === "save" ? "正在保存…" : busy === "verify" ? "正在验证候选模型…" : msg}</p>
     </Card>

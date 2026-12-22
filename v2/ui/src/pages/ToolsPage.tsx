@@ -273,7 +273,7 @@ export default function ToolsPage({
             label="开发者"
             tabs={[
               { id: "capture", name: "样本采集" },
-              { id: "label", name: "标注与验证" },
+              { id: "label", name: "采集建议" },
               { id: "flow", name: "流程采集" },
               { id: "debug", name: "调试与复现" },
             ]}

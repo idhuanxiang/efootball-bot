@@ -11,6 +11,9 @@ use std::{
 use tauri::Manager;
 use v2_vision::{Bgra, Ep, YoloEngine, YOLO_CLASSES_16};
 
+mod assist;
+pub(crate) use assist::{notify_sample, start_assistant};
+
 type Row = [f64; 5];
 
 use std::io::{self, Read};
@@ -104,7 +107,20 @@ fn bounded(root: &Path, path: &Path, max: u64) -> Result<Option<Vec<u8>>, String
 
 fn image_identity(root: &Path, path: &Path) -> Result<(u32, u32, String), String> {
     let file = checked_file(root, path, MAX_IMAGE)?.ok_or("样本已不存在")?;
-    let len = file.metadata().map_err(fail)?.len();
+    let meta = file.metadata().map_err(fail)?;
+    let len = meta.len();
+    // Only the gallery can reuse this fingerprint. Reads, saves and exports verify bytes again.
+    type Index = BTreeMap<PathBuf, (std::time::SystemTime, u64, (u32, u32, String))>;
+    static INDEX: std::sync::Mutex<Index> = std::sync::Mutex::new(BTreeMap::new());
+    let modified = meta.modified().ok();
+    if let Some((_, _, hit)) = INDEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+        .filter(|(time, size, _)| Some(*time) == modified && *size == len)
+    {
+        return Ok(hit.clone());
+    }
     let mut input = file.take(MAX_IMAGE + 1);
     let mut header = [0u8; 24];
     input.read_exact(&mut header).map_err(fail)?;
@@ -129,7 +145,15 @@ fn image_identity(root: &Path, path: &Path) -> Result<(u32, u32, String), String
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    Ok((width, height, digest))
+    let result: (u32, u32, String) = (width, height, digest);
+    if let Some(time) = modified {
+        let mut index = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+        if index.len() >= 16384 {
+            index.pop_first();
+        }
+        index.insert(path.to_owned(), (time, len, result.clone()));
+    }
+    Ok(result)
 }
 
 fn dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
@@ -380,8 +404,60 @@ fn captured_black(root: &Path, path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+// A journal contains the exact validated initial review. Recover only if
+// its corresponding complete PNG was published before interruption.
+fn recover(root: &Path) -> Result<(), String> {
+    let _guard = REVIEW_WRITE_LOCK.lock().map_err(|_| "复核锁异常")?;
+    let Some(dir) = directory(root, &["yolo16", "transactions"], false)? else {
+        return Ok(());
+    };
+    for item in fs::read_dir(dir).map_err(fail)?.flatten() {
+        let path = item.path();
+        let Some((day, sha)) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.split_once('-'))
+        else {
+            continue;
+        };
+        if !day_ok(day) || !hex_sha(sha) || path.extension().is_none_or(|s| s != "json") {
+            continue;
+        }
+        let Ok(Some(raw)) = bounded(root, &path, MAX_TEXT * 2) else {
+            continue;
+        };
+        let Ok((text, checksum)) = serde_json::from_slice::<(String, String)>(&raw) else {
+            continue;
+        };
+        if hash(text.as_bytes()) != checksum || validate_review(text.as_bytes().to_vec()).is_err() {
+            continue;
+        }
+        let archive = root
+            .join("yolo16/originals")
+            .join(day)
+            .join(format!("{sha}.png"));
+        let target = directory(root, &["yolo16", "reviews"], true)?
+            .unwrap()
+            .join(format!("{sha}.txt"));
+        if !target.exists() {
+            match bounded(root, &archive, MAX_IMAGE) {
+                Ok(Some(bytes)) if hash(&bytes) == sha => {
+                    if publish_bytes(&target, text.as_bytes()).is_err() {
+                        continue;
+                    }
+                }
+                Ok(None) => {}
+                _ => continue,
+            }
+        }
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
+}
+
 fn catalog(root: &Path) -> Result<Value, String> {
     let mut skipped = 0usize;
+    recover(root)?;
     let mut rels = catalog_paths(root, &["captures"], &mut skipped)?;
     // A current capture has its original draft/metadata, so prefer it over
     // archive-only copies, with stable newest-first ordering within each group.
@@ -449,10 +525,30 @@ fn catalog(root: &Path) -> Result<Value, String> {
         if entry.archived && review.is_none() {
             continue;
         }
-        let classes = review
+        let assisted = assist::cached(root, &sha);
+        let mut classes = review
             .as_ref()
             .map(|r| class_ids(&r.text))
             .unwrap_or_else(|| class_ids(&draft_text(root, &root.join(&entry.rel))));
+        let mut styles = BTreeSet::new();
+        if let Some(auto) = &assisted {
+            for (i, row) in auto["suggestions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let id = row[0].as_f64().unwrap_or_default() as usize;
+                if review.is_none() && !classes.contains(&id) {
+                    classes.push(id);
+                }
+                if classes.contains(&id) {
+                    if let Some(name) = auto["styles"][i].as_str() {
+                        styles.insert(format!("{id} · {name}"));
+                    }
+                }
+            }
+        }
         if review.is_some() {
             reviewed += 1;
             for &id in &classes {
@@ -461,7 +557,7 @@ fn catalog(root: &Path) -> Result<Value, String> {
         }
         items.push(
             json!({"rel_path":entry.rel,"width":entry.width,"height":entry.height,
-            "sha":sha,"date":entry.date,"dates":entry.dates,"reviewed":review.is_some(),"classes":classes,
+            "sha":sha,"date":entry.date,"dates":entry.dates,"assisted":assisted.is_some(),"styles":styles,"reviewed":review.is_some(),"classes":classes,
             "revision":review.as_ref().map(Review::revision)}),
         );
     }
@@ -478,7 +574,7 @@ fn catalog(root: &Path) -> Result<Value, String> {
         .collect();
     let total = items.len();
     Ok(
-        json!({"items":items,"counts":counts,"pending":total-reviewed,
+        json!({"paused":assist::PAUSED.load(std::sync::atomic::Ordering::Relaxed),"items":items,"counts":counts,"pending":total-reviewed,
         "reviewed":reviewed,"total":total,"missing":missing,"skipped":skipped,"review_errors":review_errors}),
     )
 }
@@ -553,6 +649,10 @@ fn inspect(
     negative: bool,
     revision: Option<&str>,
 ) -> Result<Value, String> {
+    if matches!(action, "pause" | "resume") {
+        assist::PAUSED.store(action == "pause", std::sync::atomic::Ordering::Relaxed);
+        return Ok(json!({"paused":action=="pause"}));
+    }
     if action == "catalog" {
         return catalog(root);
     }
@@ -573,16 +673,37 @@ fn inspect(
     if archived && name.strip_suffix(".png") != Some(&sha) {
         return Err("归档原图与原始文件摘要不一致".into());
     }
+    if action == "previous" {
+        if digest != sha {
+            return Err("原图已变化".into());
+        }
+        let n = revision
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| *v < 100_000_000)
+            .ok_or("无效版本")?;
+        let target = if n == 0 {
+            root.join("yolo16/reviews").join(format!("{sha}.txt"))
+        } else {
+            root.join("yolo16/revisions")
+                .join(&sha)
+                .join(format!("{n:08}.txt"))
+        };
+        return Ok(
+            json!({"text":validate_review(bounded(root,&target,MAX_TEXT)?.ok_or("该版本不存在")?)?}),
+        );
+    }
     if action == "read" {
         let review = active_review(root, &sha, None)?;
         let text = review
             .as_ref()
             .map(|r| r.text.clone())
             .unwrap_or_else(|| draft_text(root, &path));
-        return Ok(json!({"sha":sha,"image":base64_encode(&bytes),"text":text,
+        return Ok(
+            json!({"auto":assist::cached(root,&sha),"sha":sha,"image":base64_encode(&bytes),"text":text,
             "reviewed":review.is_some(),"classes":YOLO_CLASSES_16,
             "revision":review.as_ref().map(Review::revision),
-            "history_count":review.as_ref().map(|r| r.version).unwrap_or(0)}));
+            "history_count":review.as_ref().map(|r| r.version).unwrap_or(0)}),
+        );
     }
     if digest != sha {
         return Err("图片已改变，请刷新后再操作".into());
@@ -618,6 +739,18 @@ fn inspect(
         let archive = directory(root, &["yolo16", "originals", day], true)?
             .unwrap()
             .join(format!("{sha}.png"));
+        let journal = if version == 0 {
+            let path = directory(root, &["yolo16", "transactions"], true)?
+                .unwrap()
+                .join(format!("{day}-{sha}.json"));
+            publish_bytes(
+                &path,
+                &serde_json::to_vec(&(&text, hash(text.as_bytes()))).map_err(|e| e.to_string())?,
+            )?;
+            Some(path)
+        } else {
+            None
+        };
         if let Some(prior) = bounded(root, &archive, MAX_IMAGE)? {
             if prior != bytes {
                 return Err("归档原图已变化，未保存标注".into());
@@ -626,6 +759,9 @@ fn inspect(
             publish_bytes(&archive, &bytes)?;
         }
         publish_bytes(&target, text.as_bytes())?;
+        if let Some(p) = journal {
+            let _ = fs::remove_file(p);
+        }
         return Ok(
             json!({"saved":true,"revision":Review{text,version}.revision(),"history_count":version}),
         );
@@ -677,6 +813,21 @@ fn inspect(
         .map(|d| [d.c as f32, d.x + d.w / 2., d.y + d.h / 2., d.w, d.h, d.s])
         .collect();
     Ok(json!({"spec":engine.model_spec().describe(),"suggestions":suggestions}))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn yolo_assist(
+    app: tauri::AppHandle,
+    items: Vec<(String, String)>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        let root = host.data_dir();
+        let models = crate::bot_host::resolve_models_dir("", root);
+        assist::batch(root, &models, items)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command(rename_all = "snake_case")]

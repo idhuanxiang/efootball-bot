@@ -489,6 +489,7 @@ fn main() {
             let _ = bot_host::setup_ort_dylib();
             #[cfg(target_os = "windows")]
             host.start_inference_calibration();
+            yolo_lab::start_assistant(app.handle().clone());
             #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main") {
                 main_window_dpi::install(&window);
@@ -617,6 +618,7 @@ fn main() {
             tools::open_sampling_dir,
             tools::list_samples,
             yolo_lab::yolo_review,
+            yolo_lab::yolo_assist,
             elevation::get_elevation,
             elevation::park_preflight,
             elevation::relaunch_elevated,

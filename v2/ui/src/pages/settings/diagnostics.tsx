@@ -184,7 +184,7 @@ export function diagnosticsRows({
         <span className="block space-y-1">
           <span className="block"><strong>保存内容：</strong>保留原始分辨率的无损 PNG（最高 2560 宽，兼容 720p / 1080p / 2K，可用于 YOLO 标注与 OCR 回归）及同帧 YOLO/OCR 标注，按日期放到 <code>data\captures\&lt;日期&gt;</code>。</span>
           <span className="block"><strong>自动整理：</strong>过滤黑屏过渡、静止重复帧和误标为返回的「跳过」。未知页面归类后生成识别提示和路径图。</span>
-          <span className="block"><strong>手动采样 / 单帧抓拍：</strong>自行操作游戏，助手只采集画面。自动存帧和手动连续采样共用间隔（最短 800 ms），单帧抓拍不受此设置影响。到「标注与验证」复核原图。</span>
+          <span className="block"><strong>手动采样 / 单帧抓拍：</strong>自行操作游戏，助手只采集画面。自动存帧和手动连续采样共用间隔（最短 800 ms），单帧抓拍不受此设置影响。到「采集建议」查看值得补拍的画面，无需手动标注。</span>
         </span>
       ),
       keywords: "采样 素材 帧 收集 frame dump 开发者 YOLO OCR PNG 路径 黑屏",

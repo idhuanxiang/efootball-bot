@@ -131,3 +131,48 @@ export function decodeDraft(text: string): Draft {
   if (value.negative && rows.length) throw Error("本地负样本草稿包含标注框");
   return { rows, negative: value.negative };
 }
+
+function intersection(a: number[], b: number[]) {
+  const span = (i: number) => Math.max(0, Math.min(a[i]+a[i+2]/2,b[i]+b[i+2]/2)
+    - Math.max(a[i]-a[i+2]/2,b[i]-b[i+2]/2));
+  const area = span(1)*span(2);
+  return area / Math.max(1e-9, a[3]*a[4]+b[3]*b[4]-area);
+}
+
+// One-to-one class-aware matching. Counts are only error metrics against a saved review.
+export function differences(reference: number[][], proposed: number[][]) {
+  const rest = [...reference];
+  const extra = proposed.filter(p => {
+    let score = 0.5, best = -1;
+    rest.forEach((r, i) => {
+      const iou = intersection(r, p);
+      if (r[0] === p[0] && iou >= score) { best = i; score = iou; }
+    });
+    if (best < 0) return true;
+    rest.splice(best, 1);
+    return false;
+  });
+  return { extra, missing: rest };
+}
+
+export function mergeProposals(rows: LabelRow[], proposals: number[][]) {
+  const merged = [...rows];
+  for (const p of proposals) {
+    if (merged.some(r => (r[0] === p[0] || ([10,11].includes(r[0]) && [10,11].includes(p[0])))
+      && intersection(r,p) >= 0.5)) continue;
+    merged.push(validateRows([p.slice(0,5)])[0]);
+  }
+  return validateRows(merged);
+}
+
+export function captureTips(samples: { classes: number[] }[]) {
+  const seen = new Set(samples.flatMap(s => s.classes));
+  return [
+    { ids: [6,7,8], tip: "技能培训 · 空技能槽、升序和降序箭头，切换排序前后各拍一张" },
+    { ids: [5], tip: "联赛物品 · 2×、3×、4× 同屏，或列表滚动后高亮不同物品" },
+    { ids: [1,2,9,10,11], tip: "弹窗 · 单个 OK、双按钮焦点切换、连续奖励，画面稳定后再拍" },
+    { ids: [13,14], tip: "每周活动 · 对阵 AI 和对阵玩家列表，保留已领取与未领取的卡片" },
+    { ids: [12], tip: "赛事等级 · 不同可选档数和选中位置，保留蓝勾" },
+    { ids: [4,0,3], tip: "菜单与球员 · 主菜单、球员列表和顶部余额栏，保留完整画面" },
+  ].filter(group => group.ids.some(id => !seen.has(id))).map(group => group.tip);
+}

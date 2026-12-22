@@ -6,8 +6,8 @@ import { transformWithOxc } from "vite";
 const source = await readFile(new URL("../src/pages/yoloLabels.ts", import.meta.url), "utf8");
 const { code } = await transformWithOxc(source, "labels.ts");
 const {
-  box, parse, moveBox, resizeBox, filterSamples, nextPending, history,
-  record, undo, redo, draftKey, decodeDraft, applyReview,
+  captureTips, box, parse, moveBox, resizeBox, filterSamples, nextPending, history,
+  differences, mergeProposals, record, undo, redo, draftKey, decodeDraft, applyReview,
 } = await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
 
 test("forward and reverse drags use the same normalized box, clipped to the image", () => {
@@ -123,4 +123,19 @@ test("a real higher revision from disk wins over an older in-flight save receipt
   assert.equal(newer.counts[9],1);
   assert.equal(newer.counts[10],0);
   assert.equal(applyReview(catalog,{...older,revision:"mock"}).items[0].revision,"mock");
+});
+test("match once per class and preserve edited focus",()=>{
+  const focus=[10,.5,.5,.3,.1];
+  const button=[2,.5,.5,.3,.1,.9];
+  const rows=mergeProposals([focus],[button,button,[11,...focus.slice(1),.7]]);
+  assert.deepEqual(rows,[focus,button.slice(0,5)]);
+  assert.deepEqual(differences(rows,[button,button]),{extra:[button],missing:[focus]});
+  assert.deepEqual(mergeProposals([],[]),[]);
+});
+
+test("collection hints cover missing views without requiring all sixteen classes", () => {
+  assert.match(captureTips([])[0], /技能培训/);
+  assert.match(captureTips([{ classes: [6,7] }])[0], /降序/);
+  assert.doesNotMatch(captureTips([{ classes: [6,7] }, {classes:[8]}]).join(" "), /技能培训/);
+  assert.deepEqual(captureTips([{classes:Array.from({length:15},(_,i)=>i)}]), []);
 });

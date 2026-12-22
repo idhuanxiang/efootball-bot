@@ -267,10 +267,14 @@ def main():
         name = f"new_{prefix}_{p.stem}.jpg"
         dst = img_dir / name
         if dst.exists(): continue
-        shutil.copy2(p, dst)
         # boxes 是 'class,score,x,y,w,h' 原始串，必须转成 YOLO 'id cx cy w h'（用户 2026-11-23 发现格式错误）
         yolo = [to_yolo_label(b) for b in boxes]
         yolo = [b for b in yolo if b]  # 过滤无法转换的空行
+        # Missing detections are not confirmed hard negatives.
+        if not yolo:
+            print(f"待复核，未写空标签：{rel}")
+            continue
+        shutil.copy2(p, dst)
         (lbl_dir / (dst.stem + ".txt")).write_text(
             "\n".join(yolo) + ("\n" if yolo else ""), encoding="utf-8")
         written += 1

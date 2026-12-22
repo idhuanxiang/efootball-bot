@@ -8,11 +8,14 @@ export type Sample = {
   date: string;
   dates?: string[];
   sha?: string;
+  styles?: string[];
+  assisted?: boolean;
   reviewed: boolean;
   classes: number[];
   revision: string | null;
 };
 export type Catalog = {
+  paused?: boolean;
   items: Sample[];
   counts: number[];
   pending: number;
@@ -23,6 +26,7 @@ export type Catalog = {
   review_errors?: number;
 };
 export type Frame = {
+  auto?: Prediction | null;
   sha: string;
   image: string;
   text: string;
@@ -31,7 +35,7 @@ export type Frame = {
   revision: string | null;
   history_count: number;
 };
-export type Prediction = { spec: string; suggestions: number[][] };
+export type Prediction = { spec?: string; styles?: string[]; low_detail?: boolean; baseline?: number[][]; suggestions: number[][] };
 
 const request = (action: string, rel = "", digest = "") => ({
   action, rel, digest, rows: [], negative: false, revision: null,
@@ -88,4 +92,20 @@ export async function saveReview(
     });
   }
   return result;
+}
+
+export function assistBatch(items: Sample[]) {
+  return call<{stats:number[]; errors:string[]}>("yolo_assist", {
+    items: items.map(i => [i.rel_path, i.sha]),
+  });
+}
+
+export function previousLabels(rel:string, digest:string, version:number) {
+  return call<{text:string}>("yolo_review", {
+    ...request("previous",rel,digest), revision:String(version),
+  });
+}
+
+export function pauseAssist(paused:boolean) {
+  return call<{paused:boolean}>("yolo_review", request(paused ? "pause" : "resume"));
 }

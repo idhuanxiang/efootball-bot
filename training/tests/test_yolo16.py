@@ -137,3 +137,26 @@ class ReviewTests(unittest.TestCase):
             self.add("20261222", "bad", text)
             with self.assertRaises(SystemExit):
                 prepare(self.root, set())
+
+    def test_export_is_atomic_and_can_isolate_orphan(self):
+        self.add("20261221", "train", "1 .5 .5 .1 .1")
+        self.add("20261222", "val", "")
+        self.add("20261222", "lost")
+        raw = (self.root / "captures/20261222/lost.png").read_bytes()
+        dest = self.root / "yolo16/originals/20261222"
+        dest.mkdir(parents=True)
+        (dest / (hashlib.sha256(raw).hexdigest()+".png")).write_bytes(raw)
+        out = self.root / "export"
+        with self.assertRaises(ValueError):
+            prepare(self.root, {"20261222"}, out)
+        self.assertFalse(out.exists())
+        report = prepare(self.root, {"20261222"}, out, skip_invalid=True)
+        self.assertEqual(report["val"], 1)
+        self.assertGreater(report["quarantined"], 0)
+        self.assertTrue((out / "data.yaml").exists())
+
+    def test_cross_midnight_capture_is_not_split(self):
+        for n, day in enumerate(["20261221", "20261222"]):
+            self.add(day, f"000000000000000_1234_{n:016x}", "")
+        with self.assertRaisesRegex(ValueError, "会话"):
+            prepare(self.root, {"20261222"})

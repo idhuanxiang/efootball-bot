@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import stat
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -150,7 +151,22 @@ def captured_black(image):
     except (OSError, ValueError):
         return False
 
-def prepare(data, val_days, out=None, require_ready=False):
+def prepare(data, val_days, out=None, require_ready=False, skip_invalid=False):
+    if not out:
+        return _prepare(data, val_days, None, None, require_ready, skip_invalid)
+    if out.exists() or out.is_symlink():
+        raise FileExistsError(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".efb-export-") as tmp:
+        stage = Path(tmp) / "dataset"
+        stats = _prepare(data, val_days, stage, out, require_ready, skip_invalid)
+        if out.exists() or out.is_symlink():
+            raise FileExistsError(out)
+        stage.rename(out)
+        return stats
+
+
+def _prepare(data, val_days, out, final, require_ready, skip_invalid):
     names = classes()
     archive = data / "yolo16" / "originals"
     if not (data / "captures").is_dir() and not archive.is_dir():
@@ -158,6 +174,11 @@ def prepare(data, val_days, out=None, require_ready=False):
     counts = {"train": Counter(), "val": Counter()}
     stats = Counter()
     seen = {}
+    origins = {}
+    signatures = {}
+    def check_group(key, split, group):
+        if group.setdefault(key, split) != split:
+            raise ValueError("同一采集会话或近似画面跨集合，请将相关日期放入同一集合")
     pending = set()
     represented = set()
     sources = [(p, False) for p in image_paths(data / "captures")]
@@ -182,7 +203,17 @@ def prepare(data, val_days, out=None, require_ready=False):
             raise ValueError("归档原图摘要不匹配")
         if archived and (day, sha) in represented:
             continue
-        label = current_label(data, sha, sha in known_archives)
+        try:
+            label = current_label(data, sha, sha in known_archives)
+            if label is not None:
+                path, snapshot = label
+                ids = snapshot_ids(path, snapshot)
+        except (OSError, ValueError, SystemExit) as exc:
+            if not skip_invalid or require_ready:
+                raise
+            stats["quarantined"] += 1
+            print(f"隔离 {sha}: {exc}", file=sys.stderr)
+            continue
         if label is None:
             if not archived and sha not in seen:
                 pending.add(sha)
@@ -190,13 +221,21 @@ def prepare(data, val_days, out=None, require_ready=False):
         pending.discard(sha)
         represented.add((day, sha))
         split = "val" if day in val_days else "train"
+        # Capture names include the process id. Never split an overnight burst.
+        source = re.match(r"^[0-9]{15}_([0-9]+)_[0-9a-f]{16}", image.stem)
+        if source:
+            check_group(source[1], split, origins)
+        signature = data / "yolo16/proposals-v1" / (sha + ".json")
+        if signature.is_file():
+            info = json.loads(read_snapshot(signature, MAX_LABEL))
+            key = info.get("signature", "")
+            if re.fullmatch("[0-9a-f]{16}", key) and key not in ("0"*16, "f"*16):
+                check_group(key, split, signatures)
         if sha in seen:
             if seen[sha][0] != split:
                 raise ValueError("重复图片跨集合，请将同源日期放入同一集合")
             stats["duplicates"] += 1
             continue
-        path, snapshot = label
-        ids = snapshot_ids(path, snapshot)
         counts[split].update(ids)
         stats[split] += 1
         if not ids:
@@ -228,7 +267,7 @@ def prepare(data, val_days, out=None, require_ready=False):
                 dest.mkdir(parents=True, exist_ok=True)
                 (dest / (sha + ext)).write_bytes(content)
         (out / "classes.txt").write_bytes((HERE / "classes.txt").read_bytes())
-        root = json.dumps(out.resolve().as_posix(), ensure_ascii=False)
+        root = json.dumps(final.resolve().as_posix(), ensure_ascii=False)
         (out / "data.yaml").write_text(f"path: {root}\n" + (HERE / "data.yaml").read_text(), encoding="utf8")
     return stats
 
@@ -238,9 +277,10 @@ if __name__ == "__main__":
     parser.add_argument("data", type=Path)
     parser.add_argument("--val-day", action="append", default=[])
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--skip-invalid", action="store_true", help="隔离复核文件异常，严格验收仍会拒绝")
     parser.add_argument("--require-ready", action="store_true")
     args = parser.parse_args()
     try:
-        prepare(args.data.resolve(), set(args.val_day), args.out, args.require_ready)
+        prepare(args.data.resolve(), set(args.val_day), args.out, args.require_ready, args.skip_invalid)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
