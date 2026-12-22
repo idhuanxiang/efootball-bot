@@ -3,7 +3,11 @@
 EBDP1 is unchanged. Only the offline release generator migrated from C# to Rust;
 the existing consumer implementation and full-download fallback remain the same.
 The fixed table is captured from .NET 10's seeded Random(0x5EED).NextInt64(),
-so the output preserves chunk boundaries, candidate ordering and SHA-256.
+so the legacy baseline preserves chunk boundaries, candidate ordering and SHA-256.
+The default second pass samples bounded old-file anchors and scans only INSERT
+ranges for byte-verified matches. It replaces profitable ranges with COPY
+operations without changing EBDP1. If refinement is not smaller, the exact
+legacy baseline is written instead.
 
 From the repository root:
 

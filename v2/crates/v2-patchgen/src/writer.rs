@@ -1,5 +1,6 @@
 //! The C# generator used content-defined chunking and FNV-1a indexing.
-//! Preserve its boundaries, candidate order, operation layout and SHA-256.
+//! Keep the exact legacy pass as the fallback; refine only its inserted ranges.
+//! Both paths use the same COPY/INSERT format and SHA-256.
 use super::{delta_patch, gear::GEAR};
 use sha2::{Digest, Sha256};
 use std::{
@@ -110,18 +111,159 @@ fn build_ops(old: &[u8], new: &[u8]) -> Vec<Op> {
     ops
 }
 
-fn write_patch(mut out: impl Write, old: &[u8], new: &[u8]) -> io::Result<()> {
+// Secondary fixed-stride anchors only refine byte ranges the legacy pass
+// would otherwise insert. Full byte verification keeps hash collisions harmless.
+const ANCHOR: usize = 24;
+const ANCHOR_BASE: u64 = 257;
+const MIN_MATCH: usize = 128;
+const MAX_ANCHORS: usize = 400_000;
+const MAX_ANCHOR_CANDIDATES: usize = 4;
+
+fn anchor_hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0u64, |h, &b| {
+        h.wrapping_mul(ANCHOR_BASE).wrapping_add(u64::from(b))
+    })
+}
+
+fn emit_copy(ops: &mut Vec<Op>, mut offset: usize, mut len: usize) {
+    while len != 0 {
+        let n = len.min(MAX_CHUNK);
+        ops.push(Op::Copy { offset, len: n });
+        offset += n;
+        len -= n;
+    }
+}
+
+fn encoded_cost(ops: &[Op]) -> usize {
+    ops.iter()
+        .map(|op| match op {
+            Op::Copy { .. } => 13,
+            Op::Insert { len, .. } => 5 + len,
+        })
+        .sum()
+}
+
+fn refine_ops(old: &[u8], new: &[u8], baseline: &[Op]) -> Vec<Op> {
+    let inserted: usize = baseline
+        .iter()
+        .map(|x| match x {
+            Op::Insert { len, .. } => *len,
+            _ => 0,
+        })
+        .sum();
+    if old.len() < MIN_MATCH || inserted < MIN_MATCH {
+        return baseline.to_vec();
+    }
+    let stride = 128.max(old.len().div_ceil(MAX_ANCHORS));
+    let mut index: HashMap<u64, [u32; MAX_ANCHOR_CANDIDATES]> =
+        HashMap::with_capacity(old.len().div_ceil(stride));
+    for pos in (0..=old.len() - ANCHOR).step_by(stride) {
+        let hash = anchor_hash(&old[pos..pos + ANCHOR]);
+        let slots = index
+            .entry(hash)
+            .or_insert([u32::MAX; MAX_ANCHOR_CANDIDATES]);
+        if let Some(slot) = slots.iter_mut().find(|s| **s == u32::MAX) {
+            *slot = pos as u32;
+        }
+    }
+    let power = (0..ANCHOR - 1).fold(1u64, |n, _| n.wrapping_mul(ANCHOR_BASE));
+    let mut result = Vec::with_capacity(baseline.len());
+    for &op in baseline {
+        let Op::Insert { offset, len } = op else {
+            result.push(op);
+            continue;
+        };
+        if len < MIN_MATCH {
+            result.push(op);
+            continue;
+        }
+        let end = offset + len;
+        let mut pending = Some(offset);
+        let mut pos = offset;
+        let mut hash = anchor_hash(&new[pos..pos + ANCHOR]);
+        while pos + ANCHOR <= end {
+            let mut best = None::<(usize, usize, usize)>; // new start, old start, length
+            if let Some(slots) = index.get(&hash) {
+                for &slot in slots {
+                    if slot == u32::MAX {
+                        break;
+                    }
+                    let candidate = slot as usize;
+                    if old[candidate..candidate + ANCHOR] != new[pos..pos + ANCHOR] {
+                        continue;
+                    }
+                    let max_back = (pos - pending.unwrap_or(pos)).min(candidate);
+                    let back = old[candidate - max_back..candidate]
+                        .iter()
+                        .rev()
+                        .zip(new[pos - max_back..pos].iter().rev())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    let max_forward = (old.len() - candidate).min(end - pos);
+                    let tail = old[candidate + ANCHOR..candidate + max_forward]
+                        .iter()
+                        .zip(&new[pos + ANCHOR..pos + max_forward])
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    let total = back + ANCHOR + tail;
+                    if total >= MIN_MATCH && best.is_none_or(|(_, _, n)| total > n) {
+                        best = Some((pos - back, candidate - back, total));
+                    }
+                }
+            }
+            if let Some((start, source, len)) = best {
+                flush_insert(&mut result, &mut pending, start);
+                emit_copy(&mut result, source, len);
+                pos = start + len;
+                pending = Some(pos);
+                if pos + ANCHOR > end {
+                    break;
+                }
+                hash = anchor_hash(&new[pos..pos + ANCHOR]);
+            } else {
+                if pos + ANCHOR == end {
+                    break;
+                }
+                hash = hash
+                    .wrapping_sub(u64::from(new[pos]).wrapping_mul(power))
+                    .wrapping_mul(ANCHOR_BASE)
+                    .wrapping_add(u64::from(new[pos + ANCHOR]));
+                pos += 1;
+            }
+        }
+        flush_insert(&mut result, &mut pending, end);
+        if result.len() > MAX_OPS {
+            return baseline.to_vec();
+        }
+    }
+    if encoded_cost(&result) < encoded_cost(baseline) {
+        result
+    } else {
+        baseline.to_vec()
+    }
+}
+
+fn write_patch(out: impl Write, old: &[u8], new: &[u8], refine: bool) -> io::Result<()> {
     if old.len() as u64 > MAX_FILE || new.len() as u64 > MAX_FILE {
         return Err(invalid("input exceeds EBDP1 size limit"));
     }
-    let ops = build_ops(old, new);
+    let baseline = build_ops(old, new);
+    let ops = if refine {
+        refine_ops(old, new, &baseline)
+    } else {
+        baseline
+    };
+    write_ops(out, new, &ops)
+}
+
+fn write_ops(mut out: impl Write, new: &[u8], ops: &[Op]) -> io::Result<()> {
     if ops.len() > MAX_OPS {
         return Err(invalid("operation count exceeds EBDP1 limit"));
     }
     out.write_all(MAGIC)?;
     out.write_all(&(new.len() as i64).to_le_bytes())?;
     out.write_all(&(ops.len() as i32).to_le_bytes())?;
-    for op in ops {
+    for &op in ops {
         match op {
             Op::Copy { offset, len } => {
                 out.write_all(&[1])?;
@@ -174,7 +316,7 @@ pub fn create_verified(old: &Path, new: &Path, patch: &Path) -> io::Result<(u64,
         .create_new(true)
         .open(patch)?;
     let result = (|| {
-        write_patch(BufWriter::new(file), &old_bytes, &new_bytes)?;
+        write_patch(BufWriter::new(file), &old_bytes, &new_bytes, true)?;
         let new_len = new_bytes.len() as u64;
         drop(old_bytes);
         // Read the reconstructed bytes through the production consumer, which
@@ -230,7 +372,7 @@ mod tests {
         new.extend_from_slice(&old[217_760..]);
         new.extend_from_slice(b"end");
         let mut p = Vec::new();
-        write_patch(&mut p, &old, &new).unwrap();
+        write_patch(&mut p, &old, &new, false).unwrap();
         assert_eq!(p.len(), 66_001);
         // Fixture SHA captured from the prior C# generator on .NET 10.0.404.
         assert_eq!(
@@ -246,12 +388,67 @@ mod tests {
         new.extend_from_slice(b"new");
         new.extend_from_slice(&b"AB".repeat(60_000));
         let mut p = Vec::new();
-        write_patch(&mut p, &old, &new).unwrap();
+        write_patch(&mut p, &old, &new, false).unwrap();
         assert_eq!(p.len(), 154_535);
         assert_eq!(
             digest(&p),
             "c67e36b3ff0c693704aa7fc3f4b781d59f72baab0b2c894db8588e6c1b4b5044"
         );
+    }
+
+    #[test]
+    fn shifted_short_chunks_refine_to_copy_and_decode() {
+        // Below the CDC minimum, one inserted byte defeats the legacy whole-chunk match.
+        let old = rng(1_500);
+        let mut new = vec![42];
+        new.extend_from_slice(&old);
+        new.extend_from_slice(b"trailer");
+        let base = build_ops(&old, &new);
+        let refined = refine_ops(&old, &new, &base);
+        assert!(encoded_cost(&refined) < encoded_cost(&base));
+        let dir = verification_dir().unwrap();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        let patch = dir.join("patch");
+        let out = dir.join("out");
+        fs::write(&a, &old).unwrap();
+        fs::write(&b, &new).unwrap();
+        create_verified(&a, &b, &patch).unwrap();
+        delta_patch::apply(&a, &patch, &out).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), new);
+        for f in [a, b, patch, out] {
+            fs::remove_file(f).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn no_matching_bytes_keep_exact_baseline() {
+        let old = vec![0x11; 32_000];
+        let new = vec![0x22; 32_000];
+        let mut baseline = Vec::new();
+        let mut optimized = Vec::new();
+        write_patch(&mut baseline, &old, &new, false).unwrap();
+        write_patch(&mut optimized, &old, &new, true).unwrap();
+        assert_eq!(baseline, optimized);
+    }
+
+    #[test]
+    fn refinement_is_deterministic_and_never_larger() {
+        let old = rng(80_000);
+        for offset in [0, 1, 127, 128, 129, 4096, 65535] {
+            let mut new = old[..offset].to_vec();
+            new.extend_from_slice(&b"edited".repeat(59));
+            new.extend_from_slice(&old[offset..]);
+            let mut baseline = Vec::new();
+            let mut optimized = Vec::new();
+            let mut repeat = Vec::new();
+            write_patch(&mut baseline, &old, &new, false).unwrap();
+            write_patch(&mut optimized, &old, &new, true).unwrap();
+            write_patch(&mut repeat, &old, &new, true).unwrap();
+            assert!(optimized.len() <= baseline.len());
+            assert_eq!(repeat, optimized);
+        }
     }
 
     #[test]
