@@ -7,4 +7,5 @@ members = [
     "crates/v2-input",
     "crates/v2-bot",
     "crates/v2-net",
+    "crates/v2-patchgen",
 ]

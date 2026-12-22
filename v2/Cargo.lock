@@ -4351,6 +4351,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "v2-patchgen"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "v2-vision"
 version = "0.1.0"
 dependencies = [

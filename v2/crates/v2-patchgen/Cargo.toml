@@ -1,0 +1,9 @@
+[package]
+name = "v2-patchgen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "EBDP1 compatible offline differential release asset generator"
+
+[dependencies]
+sha2 = "0.11"

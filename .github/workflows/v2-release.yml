@@ -66,6 +66,9 @@ jobs:
           workspaces: v2
           key: release-test
 
+      - name: Test Rust EBDP1 patch generator and client decoder compatibility
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-patchgen
+
       - name: Test league difficulty against real screenshots
         env:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
@@ -298,7 +301,7 @@ jobs:
           }
           $patchName = "patch-$prev-to-$cur.bin"
           $stagedPatch = Join-Path $env:RUNNER_TEMP $patchName
-          dotnet run --project tools/PatchGen -c Release -- $basePath "release-v2/EfootballBot-$cur.exe" $stagedPatch
+          cargo run --locked --manifest-path v2/Cargo.toml -p v2-patchgen --release -- $basePath "release-v2/EfootballBot-$cur.exe" $stagedPatch
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagedPatch -PathType Leaf)) {
             throw 'PatchGen did not produce a complete patch'
           }
