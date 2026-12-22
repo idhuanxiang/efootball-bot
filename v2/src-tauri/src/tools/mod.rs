@@ -760,6 +760,16 @@ pub fn manual_sample_status(host: State<'_, BotHost>) -> crate::sampling::Manual
     host.manual_sample_status()
 }
 
+/// 抓拍当前游戏窗口的 1 帧原始分辨率 PNG（最高 2560 宽）。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn manual_sample_snap(app: tauri::AppHandle) -> Result<OkMessage, String> {
+    crate::bot_host::run_blocking(app, |host| {
+        host.manual_sample_snap()
+            .map(|message| OkMessage { ok: true, message })
+    })
+    .await?
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn open_sampling_dir(host: State<'_, BotHost>) -> Result<OkMessage, String> {
     let captures_dir = host.data_dir().join("captures");

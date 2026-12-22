@@ -39,8 +39,11 @@ pub const FUSE_WINDOW: Duration = Duration::from_secs(180);
 pub const FUSE_MAX_REBUILDS: usize = 3;
 /// 熔断：连续重建失败次数上限。
 pub const FUSE_MAX_FAILURES: u32 = 3;
-/// 预览帧最长边（宽）上限：640（预览/诊断/采样共用，省编码与磁盘）。
+/// 预览帧最长边（宽）上限：640（预览/诊断共用，省编码与磁盘）。
 pub const PREVIEW_MAX_WIDTH: u32 = 640;
+
+/// 手动采样与全流程采集原图最长边（宽）上限：2560（保留 720p/1080p/2K 原始分辨率）。
+pub const SAMPLE_MAX_WIDTH: u32 = 2560;
 /// 保存预览快照的最短间隔。
 pub const ENCODE_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -82,6 +85,15 @@ impl LatestFrame {
     pub fn from_capture(frame: &v2_vision::Frame, black: bool) -> Option<Self> {
         let (rgb, w, h) = downsample_rgb(
             &frame.bgra, frame.w, frame.h, frame.stride, PREVIEW_MAX_WIDTH,
+        )?;
+        Some(Self::new(rgb, w, h, black, SystemTime::now()))
+    }
+
+    /// Preserve native capture resolution (up to `SAMPLE_MAX_WIDTH`) for training
+    /// samples, manual snapshots, and OCR regression captures.
+    pub fn from_capture_full(frame: &v2_vision::Frame, black: bool) -> Option<Self> {
+        let (rgb, w, h) = downsample_rgb(
+            &frame.bgra, frame.w, frame.h, frame.stride, SAMPLE_MAX_WIDTH,
         )?;
         Some(Self::new(rgb, w, h, black, SystemTime::now()))
     }
@@ -806,6 +818,36 @@ mod tests {
             "PNG 编码 1280×720→640×360：{} 字节，耗时 {elapsed:?}",
             png.len()
         );
+    }
+
+    #[test]
+    fn from_capture_full_preserves_native_720p_and_1080p_resolution() {
+        let (bgra, stride) = gradient_frame(1280, 720);
+        let frame = v2_vision::Frame {
+            bgra,
+            w: 1280,
+            h: 720,
+            stride,
+            dbg: String::new(),
+        };
+        let full = LatestFrame::from_capture_full(&frame, false).expect("full 720p");
+        assert_eq!((full.width, full.height), (1280, 720));
+        let png = full.png().expect("valid png");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+
+        let preview = LatestFrame::from_capture(&frame, false).expect("preview 640");
+        assert_eq!((preview.width, preview.height), (640, 360));
+
+        let (bgra_1080, stride_1080) = gradient_frame(1920, 1080);
+        let frame_1080 = v2_vision::Frame {
+            bgra: bgra_1080,
+            w: 1920,
+            h: 1080,
+            stride: stride_1080,
+            dbg: String::new(),
+        };
+        let full_1080 = LatestFrame::from_capture_full(&frame_1080, false).expect("full 1080p");
+        assert_eq!((full_1080.width, full_1080.height), (1920, 1080));
     }
 
     #[test]

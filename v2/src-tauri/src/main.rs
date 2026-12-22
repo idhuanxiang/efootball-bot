@@ -610,6 +610,7 @@ fn main() {
             bot_host::collection::collection_status,
             bot_host::collection::collection_cancel,
             tools::manual_sample_stop,
+            tools::manual_sample_snap,
             tools::manual_sample_status,
             tools::open_sampling_dir,
             tools::list_samples,

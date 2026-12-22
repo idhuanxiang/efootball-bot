@@ -3,6 +3,12 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
+## v3.9.6
+
+- **手动采样与全流程采集保留原始分辨率**：新增 `SAMPLE_MAX_WIDTH = 2560` 与 `LatestFrame::from_capture_full`，`save_training_frame`、`save_raw_manual_frame` 与 `save_collection_frame` 改为保存无损原图 PNG（保留 720p / 1080p / 2K 原始分辨率，可用于 YOLO 6/7/8 类小目标标注与 OCR 回归；UI 预览帧仍保持 640 宽不增加开销）。
+- **开发者页新增「抓拍当前 1 帧（原图）」**：新增异步 IPC `manual_sample_snap` 与 `sampling::save_snap_frame`（含跨零点安全滚动计次），不阻塞界面线程即可抓拍当前游戏窗口原图并实时反馈分辨率与文件名。
+- **采样状态与全流程采集卡片优化**：状态胶囊补充 `丢弃` 计数；`FlowCollectionCard` 在空闲时停止每秒轮询（仅在 `running` 时按 1s 轮询，点击开始后自动恢复），并新增完成步骤 / 训练样本 / 复核样本 / 丢弃汇总行。
+
 ## v3.9.5
 
 - **虚拟手柄备用后端**：默认继续使用 XInput 代理，备用后端迁移至 VIIPER 0.10.1；正式包内置 VIIPER 服务本体，仅选择该后端时启动。USB/IP 驱动独立下载，首次使用缺少驱动时弹窗提示，已经安装则无需重复安装。

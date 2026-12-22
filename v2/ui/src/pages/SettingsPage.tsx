@@ -123,6 +123,7 @@ export default function SettingsPage({
   const [samplingMsg, setSamplingMsg] = useState<string | null>(null);
   const [samplingBusy, setSamplingBusy] = useState(false);
   const [manualSampleBusy, setManualSampleBusy] = useState(false);
+  const [snapBusy, setSnapBusy] = useState(false);
   const [manualSampleState, setManualSampleState] = useState<ManualSampleStatus | null>(null);
   // H9 打开日志文件夹
   const [logFolderMsg, setLogFolderMsg] = useState<string | null>(null);
@@ -633,6 +634,7 @@ export default function SettingsPage({
         samplingMsg,
         samplingBusy,
         manualSampleBusy,
+        snapBusy,
         manualSampleStatus: manualSampleState,
         logFolderMsg,
         logFolderBusy,
@@ -640,6 +642,7 @@ export default function SettingsPage({
         onOpenSamplingDir,
         onRefreshManualSampleStatus: refreshManualSampleStatus,
         setManualSampleBusy,
+        setSnapBusy,
         setSamplingMsg,
       }),
       ...updatesRows,
@@ -648,7 +651,7 @@ export default function SettingsPage({
     [
       transfer, hotkeyText, hotkeyInvalid, capturing, captureMsg,
       padStatus, padMsg, padBusy, gameDir,
-      notifyMsg, notifyBusy, samplingMsg, samplingBusy, manualSampleBusy, manualSampleState,
+      notifyMsg, notifyBusy, samplingMsg, samplingBusy, manualSampleBusy, snapBusy, manualSampleState,
       logFolderMsg, logFolderBusy,
     ],
   );

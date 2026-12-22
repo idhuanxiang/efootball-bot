@@ -1,4 +1,4 @@
-import { friendlyInvokeError, manualSampleStart, manualSampleStop } from "../../api";
+import { friendlyInvokeError, manualSampleSnap, manualSampleStart, manualSampleStop } from "../../api";
 import type { ManualSampleStatus } from "../../api";
 import { Checkbox, GhostButton, NumberField, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
@@ -8,6 +8,7 @@ interface Context {
   samplingMsg: string | null;
   samplingBusy: boolean;
   manualSampleBusy: boolean;
+  snapBusy: boolean;
   manualSampleStatus: ManualSampleStatus | null;
   logFolderMsg: string | null;
   logFolderBusy: boolean;
@@ -15,6 +16,7 @@ interface Context {
   onOpenSamplingDir: () => Promise<void>;
   onRefreshManualSampleStatus: () => Promise<void>;
   setManualSampleBusy: (value: boolean) => void;
+  setSnapBusy: (value: boolean) => void;
   setSamplingMsg: (value: string | null) => void;
 }
 
@@ -22,6 +24,7 @@ export function diagnosticsRows({
   samplingMsg,
   samplingBusy,
   manualSampleBusy,
+  snapBusy,
   manualSampleStatus,
   logFolderMsg,
   logFolderBusy,
@@ -29,6 +32,7 @@ export function diagnosticsRows({
   onOpenSamplingDir,
   onRefreshManualSampleStatus,
   setManualSampleBusy,
+  setSnapBusy,
   setSamplingMsg,
 }: Context): RowDef[] {
   return [
@@ -178,9 +182,9 @@ export function diagnosticsRows({
       stack: true,
       desc: (
         <span className="block space-y-1">
-          <span className="block"><strong>保存内容：</strong>无损 PNG 和 YOLO/OCR 标注，按日期放到 <code>data\captures\&lt;日期&gt;</code>。</span>
+          <span className="block"><strong>保存内容：</strong>保留原始分辨率的无损 PNG（最高 2560 宽，兼容 720p / 1080p / 2K，可用于 YOLO 标注与 OCR 回归）及同帧 YOLO/OCR 标注，按日期放到 <code>data\captures\&lt;日期&gt;</code>。</span>
           <span className="block"><strong>自动整理：</strong>过滤黑屏过渡、静止重复帧和误标为返回的「跳过」。未知页面归类后生成识别提示和路径图。</span>
-          <span className="block"><strong>手动采样：</strong>由你操作手柄或键盘，只记录目标画面和跳转路径，不接管手柄，也不自动点击。</span>
+          <span className="block"><strong>手动采样 / 单帧抓拍：</strong>由你操作手柄或键盘，不接管手柄；「抓拍当前 1 帧（原图）」可直接留存当前界面原图。</span>
         </span>
       ),
       keywords: "采样 素材 帧 收集 frame dump 开发者 YOLO OCR PNG 路径 黑屏",
@@ -256,7 +260,22 @@ export function diagnosticsRows({
               {samplingBusy ? "打开中…" : "打开采样目录"}
             </GhostButton>
             <GhostButton
-              disabled={manualSampleBusy || Boolean(manualSampleStatus?.active)}
+              disabled={manualSampleBusy || snapBusy}
+              onClick={() => {
+                setSnapBusy(true);
+                void manualSampleSnap()
+                  .then(async (r) => {
+                    setSamplingMsg(r.message || "已抓拍原图");
+                    await onRefreshManualSampleStatus();
+                  })
+                  .catch((err) => setSamplingMsg(friendlyInvokeError(err)))
+                  .finally(() => setSnapBusy(false));
+              }}
+            >
+              {snapBusy ? "抓拍中…" : "抓拍当前 1 帧（原图）"}
+            </GhostButton>
+            <GhostButton
+              disabled={manualSampleBusy || snapBusy || Boolean(manualSampleStatus?.active)}
               onClick={() => {
                 setManualSampleBusy(true);
                 void manualSampleStart()
@@ -285,7 +304,7 @@ export function diagnosticsRows({
             >
               停止手动采样
             </GhostButton>
-            {manualSampleStatus && (manualSampleStatus.active || manualSampleStatus.saved_today > 0) ? (
+            {manualSampleStatus && (manualSampleStatus.active || manualSampleStatus.saved_today > 0 || manualSampleStatus.dropped_today > 0) ? (
               <span
                 className="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium"
                 style={{
@@ -296,6 +315,7 @@ export function diagnosticsRows({
               >
                 {manualSampleStatus.active ? "采样中" : "未采样"} · 今日已存 {manualSampleStatus.saved_today} 帧
                 {manualSampleStatus.pending > 0 ? ` · 待写 ${manualSampleStatus.pending}` : ""}
+                {manualSampleStatus.dropped_today > 0 ? ` · 丢弃 ${manualSampleStatus.dropped_today}` : ""}
               </span>
             ) : null}
             {samplingMsg ? (

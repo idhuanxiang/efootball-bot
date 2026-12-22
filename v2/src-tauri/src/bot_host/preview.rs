@@ -236,6 +236,58 @@ impl BotHost {
         let mut s = self.sampling.lock().unwrap_or_else(|e| e.into_inner());
         s.status()
     }
+
+    /// 抓拍当前游戏窗口的 1 帧原始分辨率 PNG（最高 2560 宽）到 `data/captures/<日期>/`。
+    pub fn manual_sample_snap(&self) -> Result<String, String> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err("单帧抓拍仅支持 Windows（Linux 上没有游戏画面可采）".to_string())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let hwnd = crate::tools::find_game_window()
+                .ok_or_else(|| "未找到游戏窗口，请先启动 eFootball".to_string())?;
+            let hwnd_isize = hwnd.0 as isize;
+            let cfg = self.load_config();
+            let backend = capture_backend_name(cfg.capture_mode, hwnd_isize);
+            let mut capturer =
+                v2_vision::open_capturer_with_data_dir(backend, hwnd_isize, self.data_dir.clone())
+                    .or_else(|_| {
+                        v2_vision::open_capturer_with_data_dir(
+                            "auto",
+                            hwnd_isize,
+                            self.data_dir.clone(),
+                        )
+                    })
+                    .map_err(|e| format!("打开捕获失败：{e}"))?;
+            let mut fallback_frame: Option<v2_vision::Frame> = None;
+            let mut picked: Option<v2_vision::Frame> = None;
+            for _ in 0..8 {
+                match capturer.next_frame(200) {
+                    Ok(Some(frame)) => {
+                        if !frame.mostly_black() {
+                            picked = Some(frame);
+                            break;
+                        }
+                        if fallback_frame.is_none() {
+                            fallback_frame = Some(frame);
+                        }
+                    }
+                    Ok(None) => continue,
+                    Err(e) => return Err(format!("读取画面失败：{e}")),
+                }
+            }
+            let frame = picked
+                .or(fallback_frame)
+                .ok_or_else(|| "未读取到游戏画面（窗口可能被最小化或未渲染）".to_string())?;
+            let (path, w, h) = sampling::save_snap_frame(&self.sampling, &self.data_dir, frame)?;
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("capture.png");
+            Ok(format!("已抓拍原图 {w}×{h} → {name}"))
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]

@@ -656,12 +656,44 @@ fn enqueue_manual_payload(state: &SharedSampling, ticket: (u64, u32), frame: Man
     }
 }
 
+/// Save one native-resolution manual snapshot synchronously and update `saved_today`.
+pub fn save_snap_frame(
+    state: &SharedSampling,
+    data_dir: &Path,
+    frame: Frame,
+) -> Result<(PathBuf, u32, u32), String> {
+    let mostly_black = frame.mostly_black();
+    let image = LatestFrame::from_capture_full(&frame, mostly_black)
+        .ok_or_else(|| "抓拍帧数据无效或为空".to_string())?;
+    let (w, h) = (image.width, image.height);
+    let at = chrono::Local::now();
+    let day = at.format("%Y%m%d").to_string();
+    let path = save_paired_image_at(
+        data_dir,
+        &image,
+        "manual-snap",
+        "单帧原图抓拍",
+        &[],
+        &[],
+        PageKind::Unknown,
+        at,
+    )
+    .ok_or_else(|| "写入原图 PNG 失败".to_string())?;
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let now_day = chrono::Local::now().format("%Y%m%d").to_string();
+    guard.rollover_to(now_day);
+    if guard.day == day {
+        guard.saved_today = guard.saved_today.saturating_add(1);
+    }
+    Ok((path, w, h))
+}
+
 /// The preview ring is deliberately absent: its newest image can be from another tick.
 fn save_training_frame(data_dir: &Path, sample: TrainingFrame, at: CaptureTime) -> Option<PathBuf> {
     let (frame, obs, screen) = sample.into_parts();
     save_paired_image_at(
         data_dir,
-        &LatestFrame::from_capture(&frame, obs.mostly_black)?,
+        &LatestFrame::from_capture_full(&frame, obs.mostly_black)?,
         "manual",
         "手动采样",
         &obs.detects,
@@ -675,7 +707,7 @@ fn save_raw_manual_frame(data_dir: &Path, frame: Frame, at: CaptureTime) -> Opti
     let mostly_black = frame.mostly_black();
     save_paired_image_at(
         data_dir,
-        &LatestFrame::from_capture(&frame, mostly_black)?,
+        &LatestFrame::from_capture_full(&frame, mostly_black)?,
         "manual",
         "手动采样",
         &[],
@@ -688,7 +720,7 @@ fn save_raw_manual_frame(data_dir: &Path, frame: Frame, at: CaptureTime) -> Opti
 /// Store auto-labels only when the same-frame audit accepts the sample.
 pub fn save_collection_frame(data_dir: &Path, sample: TrainingFrame) -> Option<PathBuf> {
     let (frame, obs, screen) = sample.into_parts();
-    let image = LatestFrame::from_capture(&frame, obs.mostly_black)?;
+    let image = LatestFrame::from_capture_full(&frame, obs.mostly_black)?;
     save_collection_image(data_dir, &image, &obs, screen)
 }
 

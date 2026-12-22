@@ -124,6 +124,11 @@ export async function manualSampleStop(): Promise<OkMessage> {
   return call<OkMessage>("manual_sample_stop");
 }
 
+/** 抓拍当前游戏窗口的 1 帧原始分辨率 PNG（最高 2560 宽）。 */
+export async function manualSampleSnap(): Promise<OkMessage> {
+  return call<OkMessage>("manual_sample_snap");
+}
+
 export interface ManualSampleStatus {
   active: boolean;
   interval_ms: number;
