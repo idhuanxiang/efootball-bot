@@ -152,7 +152,11 @@ jobs:
         run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib
 
       - name: Check Rust workspace
-        run: cargo check --manifest-path v2/Cargo.toml --workspace
+        # Frontend build/tests run in parallel in `frontend-and-python`;
+        # `tauri::generate_context!()` only requires `frontendDist` to exist.
+        run: |
+          New-Item -ItemType Directory -Force v2/ui/dist | Out-Null
+          cargo check --manifest-path v2/Cargo.toml --workspace
 
       - name: Run Rust clippy (informational)
         run: cargo clippy --locked --manifest-path v2/Cargo.toml --workspace --lib
