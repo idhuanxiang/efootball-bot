@@ -19,6 +19,9 @@ on:
       - 'tools/compare_vision.ps1'
       - 'tools/*compare_ocr_matrix.py'
       - 'tools/*publish_v2_release.py'
+      - 'tools/*package_v2_portable.py'
+      - 'tools/package-v2.ps1'
+      - '.github/workflows/v2-packaging-smoke.yml'
   pull_request:
     paths:
       - 'tools/compare_vision.ps1'
@@ -32,6 +35,9 @@ on:
       - '.github/workflows/v2-release.yml'
       - 'tools/run_v2_replay_gate.ps1'
       - 'tools/*publish_v2_release.py'
+      - 'tools/*package_v2_portable.py'
+      - 'tools/package-v2.ps1'
+      - '.github/workflows/v2-packaging-smoke.yml'
   workflow_dispatch:
 
 permissions:
@@ -78,6 +84,9 @@ jobs:
 
       - name: Verify release publish order without publishing
         run: python -B -m unittest discover -s tools -p test_publish_v2_release.py
+
+      - name: Test deterministic portable PE resource packer
+        run: python -B -m unittest discover -s tools -p test_package_v2_portable.py
 
       - name: Test offline feedback archive triage
         run: python -B -m unittest discover -s tools -p test_triage_v2_feedback.py
