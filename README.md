@@ -241,7 +241,7 @@ V2 使用 Rust / Tauri 与 React / TypeScript。入口见 [v2/](v2/)，前端在
 
 国际服 V2 由 **Henry** 主导开发与维护，面向 Steam 国际服。
 
-早期 C 版基于 Dabao#1392 的 [eFootball Bot](https://github.com/abababaaaa/efootball-bot)。V2 沿用或移植的部分保留原项目的来源和署名。
+早期 C 版及 V2 沿用或移植的部分保留原项目的来源和署名，详见 [LICENSE](LICENSE)。
 
 [Codex](https://github.com/codex) 协助完成 GoRustOcr 重构、导航稳定性优化、回归测试与文档整理。
 
@@ -256,7 +256,7 @@ V2 使用 Rust / Tauri 与 React / TypeScript。入口见 [v2/](v2/)，前端在
 - **非官方声明**：本项目为个人独立开源学习作品，与 KONAMI 及 eFootball 官方无任何隶属、合作或授权关系；不提供、不分发、不修改游戏本体。
 - **分辨率建议**：理论上支持多种分辨率，但强烈建议使用 **1280×720 窗口化**，过高分辨率会增加抓帧与 OCR 耗时。
 - **封号风险**：使用自动化工具存在被官方封号的风险，一切后果由使用者自行承担，与作者无关。
-- **授权与禁止事项**：本软件**完全免费**，仅供个人学习交流使用；严禁二次售卖、付费分发、篡改或移除作者信息后重新发布，以及任何未经授权的商业用途。如需转载请保留 **Henry** 的署名与早期项目 **Dabao#1392** 的来源署名并附本仓库链接（[https://github.com/idhuanxiang/efootball-bot](https://github.com/idhuanxiang/efootball-bot)）。
+- **授权与禁止事项**：本软件**完全免费**，仅供个人学习交流使用；严禁二次售卖、付费分发、篡改或移除作者信息后重新发布，以及任何未经授权的商业用途。如需转载请保留 **Henry** 的署名与 [LICENSE](LICENSE) 中的来源署名并附本仓库链接（[https://github.com/idhuanxiang/efootball-bot](https://github.com/idhuanxiang/efootball-bot)）。
 
 ---
 
