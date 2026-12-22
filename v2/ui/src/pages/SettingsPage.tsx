@@ -4,7 +4,8 @@ import type { ReactNode } from "react";
 import {
   friendlyInvokeError,
   getConfig,
-  exportConfigSanitized,
+  exportConfigFile,
+  pickConfigImportFile,
   importConfigJson,
   listLogFiles,
   manualSampleStatus,
@@ -441,13 +442,19 @@ export default function SettingsPage({
     };
     return {
       exportSettings: async () => {
-        await flush();
-        return exportConfigSanitized();
-      },
-      importSettings: async (file: File) => {
         setTransferring(true);
         try {
-          const text = await file.text();
+          await flush();
+          return await exportConfigFile();
+        } finally {
+          setTransferring(false);
+        }
+      },
+      importSettings: async () => {
+        setTransferring(true);
+        try {
+          const text = await pickConfigImportFile();
+          if (text === null) return null;
           await flush();
           const pending = importConfigJson(text);
           // 切页后重新打开设置也要等本次导入完成，再读取配置。

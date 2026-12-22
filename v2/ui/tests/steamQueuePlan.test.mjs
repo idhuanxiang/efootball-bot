@@ -5,7 +5,7 @@ import { transformWithOxc } from "vite";
 
 const source = await readFile(new URL("../src/steamQueuePlan.ts", import.meta.url), "utf8");
 const { code: outputText } = await transformWithOxc(source, "fixture.ts");
-const { checkQueueProgress, resumeLabel, CORE_TASKS, taskOrderLabel, missingTaskGoals, coreKey, moveCard, taskSummary, effectiveAccountOrder, moveQueuedAccount, queueProgress } = await import(
+const { checkQueueProgress, resumeLabel, CORE_TASKS, taskOrderLabel, missingTaskGoals, coreKey, moveCard, queueDropTarget, restoreTaskDisplayOrder, taskSummary, effectiveAccountOrder, moveQueuedAccount, queueProgress } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
@@ -76,4 +76,29 @@ test("late or cancelled queue checks cannot replace the active plan", async t =>
   await Promise.resolve();
   t.mock.timers.tick(8000);
   assert.deepEqual(results, [null, "current"]);
+});
+
+test("captured drag picks the card under the pointer, handles gaps, and rejects release outside", () => {
+  const rows = [
+    {key:"intl",left:20,right:300,top:100,bottom:140},
+    {key:"intlweekly",left:20,right:300,top:148,bottom:202},
+    {key:"intlladder",left:20,right:300,top:210,bottom:260},
+    {key:"stud",left:20,right:300,top:268,bottom:340},
+  ];
+  assert.equal(queueDropTarget(rows,210,150),"intlweekly");
+  assert.equal(queueDropTarget(rows,210,146),"intlweekly");
+  assert.equal(queueDropTarget(rows,210,141),"intl");
+  assert.equal(queueDropTarget(rows,10,150),undefined);
+  assert.equal(queueDropTarget(rows,210,341),undefined);
+  assert.equal(queueDropTarget(rows,210,99),undefined);
+  assert.deepEqual(moveCard(rows.map(r=>r.key),"stud",queueDropTarget(rows,210,150)),
+    ["intl","stud","intlweekly","intlladder"]);
+});
+test("unchecked cards retain local display order without overriding backend execution order", () => {
+  const display = ["stud","intlladder","intl","intlweekly"];
+  assert.deepEqual(restoreTaskDisplayOrder([],display),display);
+  assert.deepEqual(restoreTaskDisplayOrder(["intlweekly","stud"],display),
+    ["intlweekly","intlladder","intl","stud"]);
+  assert.deepEqual(restoreTaskDisplayOrder(["intlweekly","stud"],["missing","stud","stud","intl"]),
+    ["intlweekly","stud","intl","intlladder"]);
 });

@@ -234,7 +234,7 @@ pub(super) fn worker_loop_windows_tick(
                 let manual_ticket = tick.collection.is_none().then(|| {
                     let mut sampling = tick.sampling.lock().unwrap_or_else(|e| e.into_inner());
                     sampling.set_standalone_stop(None);
-                    sampling.interval_ms = e.config().frame_dump.interval_ms as i64;
+                    sampling.interval_ms = sampling::normalized_interval_ms(i64::from(e.config().frame_dump.interval_ms));
                     sampling.manual_ticket(
                         Instant::now(),
                         e.config().learning.max_frames_per_day.max(1) as u32,

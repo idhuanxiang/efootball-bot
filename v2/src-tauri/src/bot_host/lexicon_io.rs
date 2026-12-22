@@ -111,6 +111,62 @@ pub(crate) fn sanitize_config_json(raw: &str) -> Result<String, String> {
     serde_json::to_string_pretty(&val).map_err(|e| format!("序列化脱敏配置失败：{e}"))
 }
 
+// Only files explicitly selected in a native dialog reach these helpers.
+const MAX_CONFIG_TRANSFER_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(super) fn read_config_transfer_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|e| format!("打开配置文件失败：{e}"))?;
+    let meta = file.metadata().map_err(|e| format!("读取配置文件失败：{e}"))?;
+    if !meta.is_file() || meta.len() > MAX_CONFIG_TRANSFER_BYTES {
+        return Err("请选择不超过 16 MiB 的 JSON 配置文件。".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_TRANSFER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取配置文件失败：{e}"))?;
+    if bytes.len() as u64 > MAX_CONFIG_TRANSFER_BYTES {
+        return Err("配置文件超过 16 MiB。".into());
+    }
+    String::from_utf8(bytes).map_err(|e| format!("配置文件不是有效的 UTF-8：{e}"))
+}
+
+pub(super) fn write_config_export(data_dir: &Path, path: &Path, raw: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().ok_or("无效的导出路径。")?;
+    let parent = parent.canonicalize().map_err(|e| format!("无法访问导出目录：{e}"))?;
+    let name = path.file_name().ok_or("无效的导出文件名。")?;
+    let target = parent.join(name);
+    let config = config_path(data_dir);
+    // Do not overwrite the live config or its backup, including aliases.
+    for protected in [config.clone(), config.with_extension("json.bak")] {
+        let protected_name = protected.file_name().unwrap_or_default().to_string_lossy();
+        let same_name = name.to_string_lossy().eq_ignore_ascii_case(&protected_name);
+        if (same_name && protected.parent().and_then(|p| p.canonicalize().ok()) == Some(parent.clone()))
+            || matches!((target.canonicalize(), protected.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        {
+            return Err("不能将脱敏配置覆盖当前配置或其备份，请选择其他文件。".into());
+        }
+    }
+    let sanitized = sanitize_config_json(raw)?;
+    let tmp = parent.join(format!(
+        ".efootball-config-export-{}-{}.tmp",
+        std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::File::options().write(true).create_new(true).open(&tmp)
+        .map_err(|e| format!("创建导出文件失败：{e}"))?;
+    let result = file.write_all(sanitized.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&tmp, &target));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|e| format!("保存配置文件失败：{e}"))
+}
+
 pub(crate) fn import_config_json(data_dir: &Path, raw: &str) -> Result<String, String> {
     // 普通启动允许空配置和未知扩展字段。手动导入还需防止误选其他 JSON。
     let source: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))

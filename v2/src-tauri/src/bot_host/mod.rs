@@ -64,10 +64,10 @@ pub(crate) use proxy_probe::probe_proxy_module;
 use proxy_probe::{check_pad_backend_gate, game_pid_from_window};
 pub(crate) use lexicon_io::{
     ensure_lexicon_override_template, import_config_json, lexicon_sync_urls,
-    sanitize_config_json, sync_lexicon_overrides_from_urls,
+    sync_lexicon_overrides_from_urls,
 };
 #[cfg(test)]
-pub(crate) use lexicon_io::save_and_reload_lexicon_overrides;
+pub(crate) use lexicon_io::{save_and_reload_lexicon_overrides, sanitize_config_json};
 #[cfg(test)]
 use lexicon_io::LEXICON_SYNC_URLS;
 use lexicon_io::merge_config_fields;
@@ -1995,13 +1995,48 @@ pub fn lexicon_overrides_status() -> LexiconOverrideStatus {
 
 /// 导出脱敏后的配置 JSON（清除 WebhookUrl 与 LAN 监控 Token）。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn config_export_sanitized(app: AppHandle) -> Result<String, String> {
+pub async fn config_export_file(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let dialog_app = app.clone();
     run_blocking(app, move |host| {
-        let val = host.config_json();
-        let raw = serde_json::to_string_pretty(&val).map_err(|e| format!("序列化配置失败：{e}"))?;
-        sanitize_config_json(&raw)
+        let mut dialog = dialog_app.dialog().file()
+            .set_title("导出脱敏配置")
+            .set_file_name("efootball-bot-config-sanitized.json")
+            .add_filter("JSON", &["json"]);
+        if let Some(window) = dialog_app.get_webview_window("main") {
+            dialog = dialog.set_parent(&window);
+        }
+        let Some(file) = dialog.blocking_save_file() else {
+            return Ok(None);
+        };
+        let path = file.into_path().map_err(|e| format!("无效的导出路径：{e}"))?;
+        let raw = serde_json::to_string_pretty(&host.config_json())
+            .map_err(|e| format!("序列化配置失败：{e}"))?;
+        lexicon_io::write_config_export(&host.data_dir, &path, &raw)?;
+        Ok(Some(format!("配置已导出：{}", path.display())))
     })
     .await?
+}
+
+/// 只读取用户在原生窗口中选择的配置，取消不会触发导入或覆盖。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn config_pick_import_file(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app.dialog().file()
+            .set_title("导入配置")
+            .add_filter("JSON", &["json"]);
+        if let Some(window) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&window);
+        }
+        let Some(file) = dialog.blocking_pick_file() else {
+            return Ok(None);
+        };
+        let path = file.into_path().map_err(|e| format!("无效的导入路径：{e}"))?;
+        lexicon_io::read_config_transfer_file(&path).map(Some)
+    })
+    .await
+    .map_err(|e| format!("选择配置文件失败：{e}"))?
 }
 
 /// 导入配置 JSON（先校验 schema，自动备份旧配置并保留本机私密字段）。

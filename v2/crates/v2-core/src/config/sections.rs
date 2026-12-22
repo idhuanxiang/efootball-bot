@@ -268,7 +268,7 @@ impl OcrPerfConfig {
 pub struct FrameDumpConfig {
     /// 是否开启自动存帧。
     pub enabled: bool,
-    /// 存帧间隔毫秒（≥2000）。
+    /// 连续存帧间隔（毫秒），运行时最短 800ms；默认 10000ms。
     pub interval_ms: i32,
     /// 未知字段，往返保留。
     #[serde(flatten)]

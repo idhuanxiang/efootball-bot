@@ -1086,6 +1086,46 @@ fn config_export_strips_secrets_and_import_preserves_local_secrets() {
 }
 
 #[test]
+fn native_config_transfer_writes_sanitized_copy_and_protects_live_files() {
+    let dir = std::env::temp_dir().join(format!("v2-cfg-native-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let current = config_path(&dir);
+    let backup = current.with_extension("json.bak");
+    let mut local = AppConfig::default();
+    local.notify.webhook_url = "https://example.com/private".into();
+    local.monitor.token = "private-token".into();
+    local.save_to(&current).unwrap();
+    let before = fs::read(&current).unwrap();
+    let raw = String::from_utf8(before.clone()).unwrap();
+    let copy = dir.join("native-export.json");
+
+    lexicon_io::write_config_export(&dir, &copy, &raw).unwrap();
+    let text = lexicon_io::read_config_transfer_file(&copy).unwrap();
+    assert!(!text.contains("example.com/private"));
+    assert!(!text.contains("private-token"));
+    // A second export may overwrite only the explicitly selected export file.
+    lexicon_io::write_config_export(&dir, &copy, &raw).unwrap();
+    assert!(lexicon_io::write_config_export(&dir, &current, &raw).is_err());
+    assert!(lexicon_io::write_config_export(&dir, &backup, &raw).is_err());
+    assert_eq!(fs::read(&current).unwrap(), before);
+    assert!(!backup.exists());
+
+    import_config_json(&dir, &text).unwrap();
+    let restored = AppConfig::load_from(&current, false).unwrap();
+    assert_eq!(restored.notify.webhook_url, local.notify.webhook_url);
+    assert_eq!(restored.monitor.token, local.monitor.token);
+    assert_eq!(fs::read(&backup).unwrap(), before);
+
+    fs::write(&copy, [0xff, 0xfe]).unwrap();
+    assert!(lexicon_io::read_config_transfer_file(&copy).is_err());
+    fs::File::options().write(true).open(&copy).unwrap().set_len(16 * 1024 * 1024 + 1).unwrap();
+    assert!(lexicon_io::read_config_transfer_file(&copy).is_err());
+    assert!(lexicon_io::read_config_transfer_file(&dir).is_err());
+    for path in [&copy, &backup, &current] { fs::remove_file(path).unwrap(); }
+    fs::remove_dir(&dir).unwrap();
+}
+
+#[test]
 fn missing_game_gate_refuses_only_when_no_game_and_no_bypass() {
     assert!(lifecycle::should_refuse_missing_game(false, false, false, false, false));
     assert!(!lifecycle::should_refuse_missing_game(true, false, false, false, false));

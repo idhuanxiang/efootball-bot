@@ -1,7 +1,7 @@
 //! 采样与自学习（G25，C# `DatasetSampleWriter` 的落盘口径）。
 //!
 //! - 手动采样：`manual_sample_start` 后 worker 每拍按间隔（`FrameDump.IntervalMs`，
-//!   最小 2000ms）把当前推理所用的原帧移交给有界后台队列，存为 PNG 到 `data/captures/<yyyyMMdd>/`；
+//!   最小 800ms）把当前推理所用的原帧移交给有界后台队列，存为 PNG 到 `data/captures/<yyyyMMdd>/`；
 //! - 可疑帧自动收集：`LearningConfig.CollectSuspicious` 开启时，
 //!   识别失败快照按 `ThrottleSeconds` 节流，由后台写入 `data/diagnostics/unpaired-sampling/`；
 //!   这类截图只诊断、不导出训练标签。
@@ -46,6 +46,12 @@ use crate::frame_ring::{FrameRing, LatestFrame};
 
 type CaptureTime = chrono::DateTime<chrono::Local>;
 const MANUAL_QUEUE_CAPACITY: usize = 4;
+const MIN_CONTINUOUS_SAMPLE_INTERVAL_MS: i64 = 800;
+
+/// Continuous manual and automatic sampling share one minimum cadence.
+pub(crate) fn normalized_interval_ms(interval_ms: i64) -> i64 {
+    interval_ms.max(MIN_CONTINUOUS_SAMPLE_INTERVAL_MS)
+}
 
 /// 自动标注接受阈值（C# `AutoLabelGuard.AcceptThreshold` = 0.65）。
 pub const LABEL_ACCEPT_THRESHOLD: f32 = 0.65;
@@ -441,9 +447,20 @@ impl SamplingState {
         self.manual_interval_elapsed(now)
     }
 
+    /// Independent capture can wake at the deadline rather than round up to a polling tick.
+    pub(crate) fn standalone_retry_delay(&self, now: Instant) -> Duration {
+        const POLL: Duration = Duration::from_millis(250);
+        self.last_attempt
+            .map(|last| {
+                Duration::from_millis(normalized_interval_ms(self.interval_ms) as u64)
+                    .saturating_sub(now.saturating_duration_since(last))
+            })
+            .filter(|left| !left.is_zero())
+            .map_or(POLL, |left| left.min(POLL))
+    }
     fn manual_interval_elapsed(&self, now: Instant) -> bool {
         self.last_attempt.is_none_or(|t| {
-            now.saturating_duration_since(t) >= Duration::from_millis(self.interval_ms.max(2000) as u64)
+            now.saturating_duration_since(t) >= Duration::from_millis(normalized_interval_ms(self.interval_ms) as u64)
         })
     }
 
@@ -615,7 +632,7 @@ pub fn start_manual(state: &SharedSampling, data_dir: &Path, interval_ms: i64) -
     if !guard.active {
         guard.epoch = guard.epoch.wrapping_add(1);
     }
-    guard.interval_ms = interval_ms.max(2000);
+    guard.interval_ms = normalized_interval_ms(interval_ms);
     guard.active = true;
     Ok(())
 }
@@ -1311,6 +1328,29 @@ mod tests {
         assert!(!s.manual_due(t0 + Duration::from_secs(10), 4000));
     }
 
+    #[test]
+    fn continuous_sampling_uses_800ms_floor_without_changing_default_or_quota() {
+        assert_eq!(v2_core::config::FrameDumpConfig::default().interval_ms, 10_000);
+        assert_eq!(normalized_interval_ms(10_000), 10_000);
+        for interval in [-1, 0, 799, 800] {
+            assert_eq!(normalized_interval_ms(interval), 800);
+            let mut s = SamplingState::new();
+            s.active = true;
+            s.interval_ms = interval;
+            let now = Instant::now();
+            s.last_attempt = Some(now);
+            assert!(!s.manual_due(now + Duration::from_millis(799), 2));
+            assert_eq!(s.standalone_retry_delay(now), Duration::from_millis(250));
+            assert_eq!(
+                s.standalone_retry_delay(now + Duration::from_millis(799)),
+                Duration::from_millis(1),
+            );
+            assert!(s.manual_due(now + Duration::from_millis(800), 2));
+            s.saved_today = 2;
+            assert!(!s.manual_due(now + Duration::from_millis(800), 2));
+        }
+        assert_eq!(normalized_interval_ms(801), 801);
+    }
     #[test]
     fn manual_pending_reserves_daily_slots_and_stop_keeps_queue() {
         let state = new_sampling();

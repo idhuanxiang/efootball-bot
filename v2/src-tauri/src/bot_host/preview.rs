@@ -187,7 +187,7 @@ impl BotHost {
         #[cfg(target_os = "windows")]
         {
             let cfg = self.load_config();
-            let interval_ms = cfg.frame_dump.interval_ms.max(2000) as i64;
+            let interval_ms = sampling::normalized_interval_ms(i64::from(cfg.frame_dump.interval_ms));
             let bot_running = {
                 let s = lock(&self.state);
                 s.starting || s.worker_live()
@@ -220,7 +220,7 @@ impl BotHost {
                 lock(&self.sampling).set_standalone_stop(None);
             }
             Ok(format!(
-                "手动采样已开始（每 {interval_ms}ms 存一帧 → data/captures/<日期>/）"
+                "手动采样已开始（最短间隔 {interval_ms}ms → data/captures/<日期>/）"
             ))
         }
     }
@@ -322,15 +322,27 @@ fn standalone_manual_sample_loop(
             };
         let mut consecutive_errors = 0u32;
         while !stop.load(Ordering::Acquire) {
-            let ticket = {
+            let (ticket, retry) = {
                 let mut s = lock(&sampling);
                 if !s.active {
                     return;
                 }
-                s.manual_ticket(Instant::now(), max_frames_per_day)
+                let now = Instant::now();
+                let ticket = s.manual_ticket(now, max_frames_per_day);
+                let retry = ticket.is_none().then(|| s.standalone_retry_delay(now));
+                (ticket, retry)
             };
             let Some(ticket) = ticket else {
-                sleep_or_stop(&stop, Duration::from_millis(250));
+                if let Some(delay) = retry {
+                    let until = Instant::now() + delay;
+                    while !stop.load(Ordering::Acquire) {
+                        let left = until.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        thread::sleep(left.min(Duration::from_millis(100)));
+                    }
+                }
                 continue;
             };
             match capturer.next_frame(500) {

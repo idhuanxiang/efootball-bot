@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { friendlyInvokeError, getSteamQueueConfig, steamQueueSave, steamQueueStatus, type AppConfig, type SteamQueueView } from "../api";
 import { useBotStatus } from "../botStatus";
 import { taskPresentation } from "../eta";
 import { ModuleIcon } from "../components/ModuleIcon";
 import { AccentButton, Card, GhostButton, Muted, SectionTitle, Toggle } from "../components/ui";
-import { CORE_TASKS, coreKey, moveCard, taskSummary, type CoreTask, type QueueTask, type StudTask } from "../steamQueuePlan";
+import { CORE_TASKS, coreKey, moveCard, queueDropTarget, restoreTaskDisplayOrder, taskSummary, type CoreTask, type QueueTask, type StudTask } from "../steamQueuePlan";
 
 const initialOrder = CORE_TASKS.map(({ key }) => key);
 const panelBorder = "1px solid var(--border)";
+const taskDisplayOrderKey = "task-queue-display-order";
 
 export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpenTask }: {
   running: boolean;
@@ -27,7 +28,8 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
   const [error, setError] = useState("");
   const [retryPlan, setRetryPlan] = useState(false);
   const [notice, setNotice] = useState("");
-  const dragged = useRef<CoreTask | null>(null);
+  const dragged = useRef<{ key: CoreTask; pointerId: number; x: number; y: number; started: boolean } | null>(null);
+  const list = useRef<HTMLDivElement>(null);
   const savedPlan = useRef("");
   const [dragOver, setDragOver] = useState<CoreTask | null>(null);
   const active = ["preparing", "switching", "running"].includes(view?.phase ?? "");
@@ -46,7 +48,10 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
       setEnabled(data.TaskQueueEnabled ?? false);
       onPlan?.(!!data.TaskQueueEnabled, tasks);
       setSelected(selections);
-      setOrder([...selections, ...initialOrder.filter((key) => !selections.includes(key))]);
+      let stored: unknown;
+      try { stored = JSON.parse(localStorage.getItem(taskDisplayOrderKey) ?? "null"); }
+      catch { /* Missing or invalid UI preference is safe to ignore. */ }
+      setOrder(restoreTaskDisplayOrder(selections, stored));
       setStud(tasks.includes("intlstudbuy") ? "intlstudbuy" : "intlstudtrain");
     }).catch((e) => { if (!gone) setError(friendlyInvokeError(e)); });
     return () => { gone = true; };
@@ -65,6 +70,18 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
     void poll();
     return () => { gone = true; clearTimeout(timer); };
   }, [running]);
+
+  useEffect(() => {
+    if (!cfg) return;
+    try { localStorage.setItem(taskDisplayOrderKey, JSON.stringify(order)); }
+    catch { /* Queue save does not depend on browser storage. */ }
+  }, [cfg, order]);
+
+  useEffect(() => {
+    if (!locked) return;
+    dragged.current = null;
+    setDragOver(null);
+  }, [locked]);
 
   const planKey = JSON.stringify(queueTasks);
   useEffect(() => {
@@ -122,6 +139,42 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
     setNotice("");
     setSelected((list) => checked ? list.includes(key) ? list : [...list, key] : list.filter((x) => x !== key));
   };
+  const dragTarget = (event: PointerEvent<HTMLSpanElement>) => {
+    const rows = [...list.current?.querySelectorAll<HTMLElement>("[data-task-order-row]") ?? []]
+      .map((row) => {
+        const { top, bottom, left, right } = row.getBoundingClientRect();
+        return { key: row.dataset.taskOrderRow as CoreTask, top, bottom, left, right };
+      });
+    return queueDropTarget(rows, event.clientX, event.clientY);
+  };
+
+  const startDrag = (key: CoreTask, event: PointerEvent<HTMLSpanElement>) => {
+    if (locked || dragged.current || !event.isPrimary || event.button !== 0) return;
+    // WebView2 does not reliably deliver HTML draggable/drop over controls.
+    // Keep tracking this pointer locally even after it leaves the narrow grip.
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragged.current = { key, pointerId: event.pointerId, x: event.clientX, y: event.clientY, started: false };
+  };
+
+  const moveDrag = (event: PointerEvent<HTMLSpanElement>) => {
+    const drag = dragged.current;
+    if (!drag || drag.pointerId !== event.pointerId || locked) return;
+    if (!drag.started && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 4) return;
+    drag.started = true;
+    setDragOver(dragTarget(event) ?? null);
+  };
+
+  const finishDrag = (event: PointerEvent<HTMLSpanElement>, commit: boolean) => {
+    const drag = dragged.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    dragged.current = null;
+    setDragOver(null);
+    if (commit && !locked && drag.started) {
+      const target = dragTarget(event);
+      if (target && target !== drag.key) setOrder((items) => moveCard(items, drag.key, target));
+    }
+  };
+
   const policy = cfg?.QueueFailurePolicy ?? "stop";
   const changePolicy = async (value: NonNullable<AppConfig["QueueFailurePolicy"]>) => {
     if (locked || !cfg) return;
@@ -157,7 +210,7 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
             <strong>已选 {orderedTasks.length} 项</strong>
             <Muted>{active ? "停止队列后可调整顺序和目标。" : orderedTasks.length ? "拖动或用箭头排序，点击「设置」调整任务目标。" : "先勾选任务，再开启自动切换。"}</Muted>
           </div>
-          <div className="mt-3 flex flex-col gap-2">
+          <div ref={list} className="mt-3 flex flex-col gap-2">
             {order.map((key, idx) => {
               const meta = CORE_TASKS.find((task) => task.key === key)!;
               const position = orderedTasks.indexOf(key);
@@ -169,15 +222,9 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
               const seconds = showResult ? view?.task_seconds?.[id] : undefined;
               return (
                 <div key={key} className="flex flex-wrap items-center gap-2 rounded-xl px-3 py-2.5"
-                  data-testid={`steam-task-${key}`} draggable={!locked}
-                  style={{ cursor: locked ? undefined : "grab", background: "var(--side-left)",
-                    border: dragOver === key || current ? "1px solid var(--accent)" : panelBorder }}
-                  onDragStart={(e) => { dragged.current = key; e.dataTransfer.setData("text/plain", key); e.dataTransfer.effectAllowed = "move"; }}
-                  onDragOver={(e) => { if (!locked && dragged.current) { e.preventDefault(); setDragOver(key); } }}
-                  onDrop={(e) => { e.preventDefault(); const source = dragged.current;
-                    if (source && !locked) setOrder((list) => moveCard(list, source, key));
-                    dragged.current = null; setDragOver(null); }}
-                  onDragEnd={() => { dragged.current = null; setDragOver(null); }}>
+                  data-testid={"steam-task-" + key} data-task-order-row={key}
+                  style={{ background: "var(--side-left)",
+                    border: (!locked && dragOver === key) || current ? "1px solid var(--accent)" : panelBorder }}>
                   <label className="flex min-w-40 flex-1 items-center gap-2">
                     <input className="size-4 accent-[var(--accent)]" type="checkbox" disabled={locked}
                       checked={position >= 0} onChange={(e) => toggleTask(key, e.target.checked)} />
@@ -198,7 +245,10 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
                   </select>}
                   <GhostButton small onClick={() => onOpenTask(id)}>{current ? "查看运行" : "设置"}</GhostButton>
                   <span aria-hidden="true" data-testid="task-drag-grip" title={locked ? undefined : "按住拖动排序"}
-                    className={`inline-flex size-6 shrink-0 items-center justify-center ${locked ? "opacity-35" : "cursor-grab active:cursor-grabbing"}`}
+                    onPointerDown={(e) => startDrag(key, e)} onPointerMove={moveDrag}
+                    onPointerUp={(e) => finishDrag(e, true)} onPointerCancel={(e) => finishDrag(e, false)}
+                    onLostPointerCapture={(e) => finishDrag(e, false)}
+                    className={`inline-flex size-6 shrink-0 touch-none select-none items-center justify-center ${locked ? "opacity-35" : "cursor-grab active:cursor-grabbing"}`}
                     style={{ color: "var(--text-secondary)" }}>
                     <svg width="14" height="18" viewBox="0 0 14 18" fill="currentColor" focusable="false">
                       <circle cx="5" cy="4" r="1.2" /><circle cx="9" cy="4" r="1.2" />

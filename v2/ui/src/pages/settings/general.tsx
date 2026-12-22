@@ -6,68 +6,42 @@ import type { RowDef } from "./helpers";
 import { DecimalField, Select, TextInput } from "./fields";
 
 interface ConfigTransfer {
-  exportSettings: () => Promise<string>;
-  importSettings: (file: File) => Promise<string>;
+  exportSettings: () => Promise<string | null>;
+  importSettings: () => Promise<string | null>;
 }
 
 function ConfigBackupControl({ exportSettings, importSettings }: ConfigTransfer) {
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const fileRef = useRef<HTMLInputElement>(null);
+  const running = useRef(false);
 
-  const handleExport = async () => {
+  const transfer = async (action: () => Promise<string | null>, kind: string) => {
+    if (running.current) return;
+    running.current = true;
     setBusy(true);
+    setMsg(`正在打开${kind}窗口…`);
     try {
-      const json = await exportSettings();
-      const blob = new Blob([json], { type: "application/json;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "efootball-bot-config-sanitized.json";
-      a.click();
-      URL.revokeObjectURL(url);
-      setMsg("导出文件不含通知地址和局域网监控令牌。");
+      setMsg((await action()) ?? `已取消${kind}。`);
     } catch (err) {
       setMsg(friendlyInvokeError(err));
     } finally {
+      running.current = false;
       setBusy(false);
-    }
-  };
-
-  const handleImport = async (file: File) => {
-    setBusy(true);
-    try {
-      setMsg(await importSettings(file));
-    } catch (err) {
-      setMsg(friendlyInvokeError(err));
-    } finally {
-      setBusy(false);
-      if (fileRef.current) fileRef.current.value = "";
     }
   };
 
   return (
     <span className="flex min-w-0 max-w-full flex-col items-end gap-1.5">
       <span className="flex flex-wrap items-center justify-end gap-2">
-        <GhostButton disabled={busy} onClick={() => void handleExport()}>
+        <GhostButton disabled={busy} onClick={() => void transfer(exportSettings, "导出")}>
           导出脱敏配置
         </GhostButton>
-        <GhostButton disabled={busy} onClick={() => fileRef.current?.click()}>
+        <GhostButton disabled={busy} onClick={() => void transfer(importSettings, "导入")}>
           导入配置
         </GhostButton>
-        <input
-          ref={fileRef}
-          type="file"
-          accept=".json,application/json"
-          className="hidden"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) void handleImport(f);
-          }}
-        />
       </span>
       {msg && (
-        <span className="max-w-xs break-all text-right text-xs" style={{ color: "var(--text-muted)" }}>
+        <span role="status" className="max-w-xs break-all text-right text-xs" style={{ color: "var(--text-muted)" }}>
           {msg}
         </span>
       )}

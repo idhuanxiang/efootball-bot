@@ -65,6 +65,41 @@ export function moveCard<T>(items: readonly T[], from: T, to: T): T[] {
   list.splice(dst, 0, from);
   return list;
 }
+/** Only the four displayed cards are local UI state. The backend's configured
+ * execution order of selected tasks always wins over stale local preferences. */
+export function restoreTaskDisplayOrder(selected: readonly CoreTask[], stored: unknown): CoreTask[] {
+  const defaults = CORE_TASKS.map(({ key }) => key);
+  if (!Array.isArray(stored) || stored.length !== defaults.length
+    || new Set(stored).size !== defaults.length || !stored.every(key => defaults.includes(key))) {
+    return [...selected, ...defaults.filter(key => !selected.includes(key))];
+  }
+  let next = 0;
+  return (stored as CoreTask[]).map(key => selected.includes(key) ? selected[next++] : key);
+}
+
+export type QueueRowBounds<T> = {
+  key: T; top: number; bottom: number; left: number; right: number;
+};
+
+/** Resolve a captured pointer against geometry, not event.target (the handle
+ * owns pointer capture). Neighboring row gaps use the nearest row edge. */
+export function queueDropTarget<T>(
+  rows: readonly QueueRowBounds<T>[], x: number, y: number,
+): T | undefined {
+  if (!rows.length || y < rows[0].top || y > rows[rows.length - 1].bottom) return;
+  let nearest: T | undefined;
+  let best = Infinity;
+  for (const row of rows) {
+    if (x < row.left || x > row.right || row.top >= row.bottom) continue;
+    const distance = Math.max(0, row.top - y, y - row.bottom);
+    if (distance < best) {
+      nearest = row.key;
+      best = distance;
+    }
+  }
+  return nearest;
+}
+
 export function taskSummary(cfg: AppConfig, key: CoreTask, stud: StudTask): string {
   const positive = (n?: number) => (n ?? 0) > 0;
   if (key === "intl") {

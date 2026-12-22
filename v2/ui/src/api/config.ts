@@ -321,8 +321,12 @@ export async function resetLexiconOverrides(): Promise<OkMessage> {
   return call<OkMessage>("lexicon_overrides_reset");
 }
 
-export async function exportConfigSanitized(): Promise<string> {
-  return call<string>("config_export_sanitized");
+export async function exportConfigFile(): Promise<string | null> {
+  return call<string | null>("config_export_file");
+}
+
+export async function pickConfigImportFile(): Promise<string | null> {
+  return call<string | null>("config_pick_import_file");
 }
 
 export async function importConfigJson(rawJson: string): Promise<OkMessage> {
