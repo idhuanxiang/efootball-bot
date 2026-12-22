@@ -115,6 +115,51 @@ def split_manifest(
     return manifest
 
 
+def dataset_readiness(
+    dataset: Path, classes: list[str] | tuple[str, ...], *, legacy: bool = True
+) -> dict:
+    """Read-only retrain readiness audit: class gaps, small-object bins, and split counts."""
+    manifest = split_manifest(dataset, legacy=legacy)
+    areas = {"tiny": 0, "small": 0, "medium_large": 0}
+    total_boxes = 0
+    for split in ("train", "val"):
+        for row in manifest[split]:
+            label_path = dataset / row.get("source_label", row["label"])
+            for line in label_path.read_text(encoding="utf-8-sig").splitlines():
+                parts = line.split()
+                if len(parts) != 5:
+                    continue
+                area = float(parts[3]) * float(parts[4])
+                total_boxes += 1
+                if area < 0.002:
+                    areas["tiny"] += 1
+                elif area < 0.01:
+                    areas["small"] += 1
+                else:
+                    areas["medium_large"] += 1
+    missing = [
+        f"{subset}/{name}"
+        for subset in ("train", "val")
+        for i, name in enumerate(classes)
+        if not manifest["class_boxes"][subset].get(str(i))
+    ]
+    negatives = dataset.parent / "negatives" / "images"
+    hard_negatives = sum(
+        1 for p in negatives.glob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+    ) if negatives.is_dir() else 0
+    return {
+        "ready": bool(classes) and len(manifest["train"]) > 0 and len(manifest["val"]) > 0 and not missing,
+        "train_images": len(manifest["train"]),
+        "val_images": len(manifest["val"]),
+        "excluded_images": len(manifest["excluded"]),
+        "hard_negatives": hard_negatives,
+        "total_boxes": total_boxes,
+        "class_boxes": manifest["class_boxes"],
+        "missing_classes": missing,
+        "object_sizes": areas,
+    }
+
+
 def require_coverage(manifest, classes):
     gaps = [f"{subset}/{name}" for subset, counts in manifest["class_boxes"].items()
             for i, name in enumerate(classes) if not counts.get(str(i))]
@@ -131,8 +176,13 @@ def main() -> None:
     parser.add_argument("dataset", type=Path, nargs="?", default=Path(__file__).parent / "dataset")
     parser.add_argument("--strict", action="store_true", help="Reject even known legacy overlaps")
     parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--readiness", action="store_true", help="Print JSON retrain readiness summary")
     args = parser.parse_args()
     try:
+        if args.readiness:
+            classes = [line.strip() for line in (args.dataset.parent / "label.txt").read_text(encoding="utf-8").splitlines() if line.strip()]
+            print(json.dumps(dataset_readiness(args.dataset, classes, legacy=not args.strict), indent=2, ensure_ascii=False))
+            return
         manifest = split_manifest(args.dataset, legacy=not args.strict)
     except (OSError, ValueError) as ex:
         parser.exit(1, f"{ex}\n")

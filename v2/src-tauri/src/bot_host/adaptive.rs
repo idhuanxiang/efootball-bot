@@ -3,14 +3,19 @@ use v2_bot::engine::InferenceSample;
 
 /// Sample at most once per two seconds. A transient spike or missing counters
 /// cannot slow down navigation. DirectML pressure uses actual inference latency.
+/// Uses hysteresis and a minimum recovery cooldown so load doesn't oscillate.
 #[derive(Default)]
 pub(super) struct Load {
     last: Option<Instant>,
     cpu: Option<(u64, u64)>,
     hot: u8,
+    cool: u8,
+    busy_since: Option<Instant>,
     dml: [u8; 2],
     observed: [Option<Instant>; 2],
 }
+
+const MIN_BUSY_HOLD: Duration = Duration::from_secs(6);
 
 impl Load {
     #[cfg(windows)]
@@ -22,16 +27,47 @@ impl Load {
             let ticks = |v: FILETIME| (u64::from(v.dwHighDateTime) << 32) | u64::from(v.dwLowDateTime);
             // SAFETY: the API writes three non-overlapping stack values synchronously.
             let ok = unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.is_ok();
-            self.record_cpu(ok.then(|| (ticks(idle), ticks(kernel) + ticks(user))));
+            self.record_cpu_at(now, ok.then(|| (ticks(idle), ticks(kernel) + ticks(user))));
         }
         self.busy(now)
     }
 
+    #[cfg(test)]
     fn record_cpu(&mut self, values: Option<(u64, u64)>) {
+        self.record_cpu_at(Instant::now(), values);
+    }
+
+    fn record_cpu_at(&mut self, now: Instant, values: Option<(u64, u64)>) {
+        if values.is_none() {
+            self.cpu = None;
+            self.hot = 0;
+            self.cool = 0;
+            self.busy_since = None;
+            return;
+        }
         let high = self.cpu.zip(values).is_some_and(|((idle, total), (i, t))|
             i >= idle && t > total && (i - idle) <= (t - total) / 10);
         self.cpu = values;
-        self.hot = if high { (self.hot + 1).min(2) } else { 0 };
+        if high {
+            self.hot = (self.hot + 1).min(2);
+            self.cool = 0;
+            if self.hot >= 2 && self.busy_since.is_none() {
+                self.busy_since = Some(now);
+            }
+        } else if self.hot >= 2 {
+            // Hysteresis: require sustained cool samples and minimum cooldown.
+            self.cool = (self.cool + 1).min(2);
+            let held = self.busy_since.is_none_or(|t| now.saturating_duration_since(t) >= MIN_BUSY_HOLD);
+            if self.cool >= 2 && held {
+                self.hot = 0;
+                self.cool = 0;
+                self.busy_since = None;
+            }
+        } else {
+            self.hot = 0;
+            self.cool = 0;
+            self.busy_since = None;
+        }
     }
 
     pub(super) fn record_gpu(&mut self, now: Instant, index: usize, elapsed: Duration) {
@@ -41,9 +77,16 @@ impl Load {
             else if consecutive { (self.dml[index] + 1).min(2) } else { 1 };
     }
 
-    fn busy(&self, now: Instant) -> bool {
-        self.hot >= 2 || (0..2).any(|i| self.dml[i] >= 2
+    pub(super) fn pressure_level(&self, now: Instant) -> u8 {
+        let cpu_hot = u8::from(self.hot >= 2);
+        let gpu_hot = (0..2).filter(|&i| self.dml[i] >= 2
             && self.observed[i].is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(12)))
+            .count() as u8;
+        (cpu_hot + gpu_hot).min(3)
+    }
+
+    fn busy(&self, now: Instant) -> bool {
+        self.pressure_level(now) > 0
     }
 }
 
@@ -120,11 +163,14 @@ impl Window {
     }
 }
 
+const MAX_SWITCH_HISTORY: usize = 16;
+
 #[derive(Default)]
 pub(super) struct Adaptive {
     windows: [Window; 2],
     pub(crate) constrained: bool,
     pub cpu: [bool; 2],
+    switch_history: std::collections::VecDeque<String>,
 }
 
 #[test]
@@ -174,13 +220,23 @@ impl Adaptive {
 
     // The old sessions stay active until the candidate has actually loaded.
     pub fn finish(&mut self, now: Instant, target: [bool; 2], loaded: bool) {
+        self.finish_with_reason(now, target, loaded, "");
+    }
+
+    pub fn finish_with_reason(&mut self, now: Instant, target: [bool; 2], loaded: bool, reason: &str) {
+        let mut events: [Option<String>; 2] = [None, None];
         for (i, w) in self.windows.iter_mut().enumerate() {
             if loaded { w.clear_samples(); }
             if target[i] == self.cpu[i] { continue; }
+            let engine = ["YOLO", "OCR"][i];
             if !loaded {
                 w.disabled = true;
+                events[i] = Some(format!("{engine} 切换失败已锁定（{reason}）"));
                 continue;
             }
+            let from = if self.cpu[i] { "CPU" } else { "GPU" };
+            let to = if target[i] { "CPU" } else { "GPU" };
+            events[i] = Some(format!("{engine} {from}→{to}{}", if reason.is_empty() { String::new() } else { format!("（{}）", reason.trim()) }));
             if target[i] {
                 if !w.retried { w.retry = Some(now + Duration::from_secs(120)); }
             } else {
@@ -189,6 +245,21 @@ impl Adaptive {
             }
             self.cpu[i] = target[i];
         }
+        for event in events.into_iter().flatten() {
+            self.push_history(event);
+        }
+    }
+
+    fn push_history(&mut self, entry: String) {
+        if self.switch_history.len() == MAX_SWITCH_HISTORY {
+            self.switch_history.pop_front();
+        }
+        self.switch_history.push_back(entry);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn switch_history(&self) -> Vec<String> {
+        self.switch_history.iter().cloned().collect()
     }
 }
 
@@ -285,8 +356,29 @@ mod tests {
     }
 }
 
-#[test]
-fn pressure_blocks_gpu_retry_but_permits_failure_recovery() {
+    #[test]
+    fn load_hysteresis_requires_cool_samples_and_cooldown() {
+        let mut load = Load::default();
+        let t0 = Instant::now();
+        load.record_cpu_at(t0, Some((0, 0)));
+        load.record_cpu_at(t0 + Duration::from_secs(2), Some((8, 100)));
+        assert!(!load.busy(t0 + Duration::from_secs(2)));
+        load.record_cpu_at(t0 + Duration::from_secs(4), Some((15, 200)));
+        assert!(load.busy(t0 + Duration::from_secs(4)));
+        assert_eq!(load.pressure_level(t0 + Duration::from_secs(4)), 1);
+        // One cool sample before cooldown expires must stay busy.
+        load.record_cpu_at(t0 + Duration::from_secs(6), Some((100, 300)));
+        assert!(load.busy(t0 + Duration::from_secs(6)));
+        // Second cool sample still inside MIN_BUSY_HOLD (6s after t0+4s) stays busy.
+        load.record_cpu_at(t0 + Duration::from_secs(8), Some((190, 400)));
+        assert!(load.busy(t0 + Duration::from_secs(8)));
+        // After cooldown elapses with sustained cool state, pressure clears.
+        load.record_cpu_at(t0 + Duration::from_secs(11), Some((280, 500)));
+        assert!(!load.busy(t0 + Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn pressure_blocks_gpu_retry_but_permits_failure_recovery() {
     let mut a = Adaptive::default();
     let now = Instant::now();
     a.finish(now, [true, false], true);

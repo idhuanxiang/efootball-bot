@@ -82,6 +82,13 @@ pub struct SessionPerformance {
     pub native_readbacks: Arc<AtomicU64>,
     capture_window: Window,
     ocr_window: Window,
+    ocr_stages: [Window; 5],
+    ocr_cache_hits: AtomicU64,
+    ocr_cache_misses: AtomicU64,
+    ocr_cache_invalidations: AtomicU64,
+    recovery_attempts: AtomicU64,
+    recovery_verified: AtomicU64,
+    switch_events: std::sync::Mutex<std::collections::VecDeque<String>>,
     yolo_window: Window,
     yolo_stages: [Window; 3],
     yolo_rejected: AtomicU64,
@@ -115,6 +122,13 @@ impl Default for SessionPerformance {
     fn default() -> Self {
         Self {
             capture_window: Window::default(), ocr_window: Window::default(), yolo_window: Window::default(),
+            ocr_stages: Default::default(),
+            ocr_cache_hits: AtomicU64::new(0),
+            ocr_cache_misses: AtomicU64::new(0),
+            ocr_cache_invalidations: AtomicU64::new(0),
+            recovery_attempts: AtomicU64::new(0),
+            recovery_verified: AtomicU64::new(0),
+            switch_events: Default::default(),
             native_to_pad: Latency::default(),
             dequeue_to_pad: Latency::default(),
             native_readbacks: Arc::default(), started_at: Instant::now(), provider: OnceLock::new(), latest_provider: Default::default(),
@@ -182,6 +196,33 @@ impl SessionPerformance {
         for (window, ms) in self.yolo_stages.iter().zip(millis) {
             window.record(Duration::from_secs_f64(ms / 1000.0));
         }
+    }
+
+    pub fn ocr_stages(&self, durations: [Duration; 5]) {
+        for (window, d) in self.ocr_stages.iter().zip(durations) {
+            window.record(d);
+        }
+    }
+
+    pub fn ocr_cache(&self, hits: u64, misses: u64, invalidations: u64) {
+        self.ocr_cache_hits.store(hits, Relaxed);
+        self.ocr_cache_misses.store(misses, Relaxed);
+        self.ocr_cache_invalidations.store(invalidations, Relaxed);
+    }
+
+    pub fn record_recovery(&self, verified: bool) {
+        self.recovery_attempts.fetch_add(1, Relaxed);
+        if verified {
+            self.recovery_verified.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub fn record_switch_event(&self, event: String) {
+        let mut ring = self.switch_events.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.len() == 16 {
+            ring.pop_front();
+        }
+        ring.push_back(event);
     }
 
     pub(crate) fn yolo_timeout(&self, escalated: bool) {
@@ -265,8 +306,45 @@ impl SessionPerformance {
                 _ => "长测趋势：OCR 样本不足".to_string(),
             }
         };
+        let ocr_stage_summary = format!(
+            "OCR 阶段预处理 {}\nOCR 阶段检测 {}\nOCR 阶段框提取 {}\nOCR 阶段识别 {}\nOCR 阶段重读 {}",
+            self.ocr_stages[0].summary(),
+            self.ocr_stages[1].summary(),
+            self.ocr_stages[2].summary(),
+            self.ocr_stages[3].summary(),
+            self.ocr_stages[4].summary(),
+        );
+        let cache_hits = self.ocr_cache_hits.load(Relaxed);
+        let cache_misses = self.ocr_cache_misses.load(Relaxed);
+        let cache_inv = self.ocr_cache_invalidations.load(Relaxed);
+        let cache_total = cache_hits.saturating_add(cache_misses);
+        let cache_line = if cache_total > 0 {
+            format!(
+                "OCR 缓存：命中 {cache_hits} / 未命中 {cache_misses}（命中率 {:.1}%），失效 {cache_inv} 次",
+                cache_hits as f64 * 100.0 / cache_total as f64
+            )
+        } else {
+            "OCR 缓存：无菜单缓存采样".to_string()
+        };
+        let rec_attempts = self.recovery_attempts.load(Relaxed);
+        let rec_verified = self.recovery_verified.load(Relaxed);
+        let recovery_line = format!(
+            "恢复统计：重载尝试 {rec_attempts} 次，加载成功 {rec_verified} 次（需新画面验证恢复）"
+        );
+        let switch_line = {
+            let ring = self.switch_events.lock().unwrap_or_else(|e| e.into_inner());
+            if ring.is_empty() {
+                "设备切换/重建记录：无".to_string()
+            } else {
+                format!(
+                    "设备切换/重建记录（最近 {} 条）：{}",
+                    ring.len(),
+                    ring.iter().cloned().collect::<Vec<_>>().join(" | ")
+                )
+            }
+        };
         Some(format!(
-            "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计，平均 {:.2} fps）\n取到的帧：{}\n完成识别流程的帧：{}（稳态跳过推理：{} 帧）\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n{trend_line}\n取帧等待 {}\nOCR {}\nYOLO {}\n{detector}\n原生帧到手柄提交：{}\n取帧返回到手柄提交：{}\n按每次动作最后一次非中立提交计，不代表游戏已响应。\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
+            "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计，平均 {:.2} fps）\n取到的帧：{}\n完成识别流程的帧：{}（稳态跳过推理：{} 帧）\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n{trend_line}\n{cache_line}\n{ocr_stage_summary}\n取帧等待 {}\nOCR {}\nYOLO {}\n{detector}\n{recovery_line}\n{switch_line}\n原生帧到手柄提交：{}\n取帧返回到手柄提交：{}\n按每次动作最后一次非中立提交计，不代表游戏已响应。\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
             self.latest_provider.lock().unwrap_or_else(|e| e.into_inner()).as_deref().or_else(|| self.provider.get().map(String::as_str)).unwrap_or("推理后端：未采到"),
             elapsed_ms as f64 / 1000.0, requests,
             readbacks, fps, self.delivered.load(Relaxed),
@@ -312,6 +390,32 @@ mod tests {
         assert_eq!(p.dequeue_to_pad.samples.load(Relaxed), 3);
         assert_eq!(p.dequeue_to_pad.over_250ms.load(Relaxed), 0);
         assert!(p.render().unwrap().contains("峰值 260.00 ms，超过 250 ms 共 1 次"));
+    }
+
+    #[test]
+    fn bounded_ocr_stages_cache_recovery_and_switch_ring() {
+        let p = SessionPerformance::default();
+        p.capture(Duration::from_millis(2), true);
+        p.ocr_stages([
+            Duration::from_millis(1),
+            Duration::from_millis(9),
+            Duration::from_millis(1),
+            Duration::from_millis(12),
+            Duration::from_millis(0),
+        ]);
+        p.ocr_cache(3, 1, 2);
+        p.record_recovery(false);
+        p.record_recovery(true);
+        for i in 0..20 {
+            p.record_switch_event(format!("ev{i}"));
+        }
+        let text = p.render().unwrap();
+        assert!(text.contains("命中率 75.0%"));
+        assert!(text.contains("失效 2 次"));
+        assert!(text.contains("重载尝试 2 次，加载成功 1 次"));
+        assert!(text.contains("最近 16 条"));
+        assert!(!text.contains("ev0"));
+        assert!(text.contains("ev19"));
     }
 
     #[test]

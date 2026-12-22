@@ -1,6 +1,6 @@
 //! The model filename is a packaging convention, not a decoder selector.
 use super::{
-    commit_session, contract, decoder::decode_yolo_head, dml_adapters, open_session, Detect, Ep,
+    commit_session, contract, decoder::decode_yolo_head_into, dml_adapters, open_session, Detect, Ep,
 };
 use crate::preproc::{Bgra, YoloPreprocess};
 use ort::{session::Session, value::TensorRef};
@@ -79,7 +79,9 @@ pub struct YoloEngine {
     pub classes: Vec<String>,
     input_w: u32,
     input_h: u32,
+    model_spec: contract::ModelSpec,
     preprocess: YoloPreprocess,
+    scratch_dets: Vec<Detect>,
     pub last_ms: f64,
     /// 三阶段耗时（毫秒）：预处理 / 推理 / 后处理（解析 + NMS）
     pub last_prep_ms: f64,
@@ -125,8 +127,8 @@ impl YoloEngine {
                 .collect(),
             None => YOLO_CLASSES.iter().map(|s| (*s).to_owned()).collect(),
         };
-        let (input_w, input_h) = contract::validate(&session, classes.len())?;
-        Ok(YoloEngine {
+        let spec = contract::validate(&session, classes.len())?;
+        let mut engine = YoloEngine {
             session,
             timer: RunTimer::new()?,
             timeout: Duration::from_secs(2),
@@ -136,9 +138,11 @@ impl YoloEngine {
             adapter_name,
             fallback_reason,
             classes,
-            input_w,
-            input_h,
+            input_w: spec.input_w,
+            input_h: spec.input_h,
+            model_spec: spec,
             preprocess: YoloPreprocess::default(),
+            scratch_dets: Vec::new(),
             last_ms: 0.0,
             last_prep_ms: 0.0,
             last_infer_ms: 0.0,
@@ -146,7 +150,31 @@ impl YoloEngine {
             collect_output_diagnostics: true,
             last_dims: Vec::new(),
             last_max_score: 0.0,
-        })
+        };
+        if effective_ep == Ep::Dml {
+            engine.warmup();
+        }
+        Ok(engine)
+    }
+
+    /// Validated model interface descriptor for diagnostics and compatibility checks.
+    #[must_use]
+    pub fn model_spec(&self) -> contract::ModelSpec {
+        self.model_spec
+    }
+
+    /// Run a silent zero-tensor warmup pass on DirectML to compile shaders ahead of live frames.
+    pub fn warmup(&mut self) {
+        let len = 3 * self.input_w as usize * self.input_h as usize;
+        let zeros = vec![0.0f32; len];
+        if let Ok(input) = TensorRef::<f32>::from_array_view((
+            [1usize, 3, self.input_h as usize, self.input_w as usize],
+            zeros.as_slice(),
+        )) {
+            if let Err(err) = self.session.run(ort::inputs![input]) {
+                eprintln!("[vision-svc] DirectML YOLO 预热失败（不影响启动）：{err}");
+            }
+        }
     }
 
     /// The V2 hot path reads timing and detections, not sidecar tensor diagnostics.
@@ -164,10 +192,11 @@ impl YoloEngine {
         if self.reduce_threads {
             if let Some(model) = &self.cpu_fallback {
                 let (replacement, _) = commit_session(Ep::Cpu, 2, model)?;
-                let size = contract::validate(&replacement, self.classes.len())?;
-                if size != (self.input_w, self.input_h) {
+                let spec = contract::validate(&replacement, self.classes.len())?;
+                if (spec.input_w, spec.input_h) != (self.input_w, self.input_h) {
                     return Err("YOLO 重建时模型尺寸改变，请重新加载模型".into());
                 }
+                self.model_spec = spec;
                 self.session = replacement;
                 self.cpu_fallback = None;
             }
@@ -222,7 +251,7 @@ impl YoloEngine {
                 .fold(f32::NEG_INFINITY, f32::max);
         }
         // 两种布局：[1, N, 4+nc] / [1, 4+nc, N] / 端到端 [1, N, 6]
-        let dets = decode_yolo_head(
+        let dets = decode_yolo_head_into(
             decoder_dims,
             data,
             score_thresh,
@@ -230,10 +259,9 @@ impl YoloEngine {
             scale,
             ox,
             oy,
-            iw,
-            ih,
             img,
             self.classes.len(),
+            &mut self.scratch_dets,
         );
         self.last_post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;

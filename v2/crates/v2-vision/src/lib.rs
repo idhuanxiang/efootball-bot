@@ -16,7 +16,7 @@ pub use vision_svc::preproc::Bgra;
 
 pub mod inference_selection;
 mod rust_ocr;
-pub use rust_ocr::OcrTimings;
+pub use rust_ocr::{OcrCacheStats, OcrTimings};
 mod weekly_text;
 
 /// 捕获后端偏好记录（`capture-backend.json`，C# `CaptureBackendMemory` 的 v2 版）。
@@ -889,6 +889,10 @@ impl Vision {
 
     pub fn ocr_timings(&self) -> Option<OcrTimings> {
         self.ocr.as_ref().map(|engine| engine.timings)
+    }
+
+    pub fn ocr_cache_stats(&self) -> Option<OcrCacheStats> {
+        self.ocr.as_ref().map(|engine| engine.cache_stats)
     }
 
     /// A single missing menu card, never used to classify a page.

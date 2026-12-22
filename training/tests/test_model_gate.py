@@ -191,3 +191,11 @@ class GateTests(unittest.TestCase):
                 train_yolo.promote()
             self.assertEqual(old.read_bytes(), b"b")
             self.assertEqual((self.root/("yolo26n_"+report["official"]+".onnx")).read_bytes(), b"a")
+
+    def test_dataset_readiness_flags_missing_classes_and_small_objects(self):
+        self.add(self.data, "train", "tiny", b"t", "0 0.5 0.5 0.02 0.02\n1 0.5 0.5 0.08 0.08\n2 0.5 0.5 0.2 0.2")
+        report = ds.dataset_readiness(self.data, [f"c{i}" for i in range(9)])
+        self.assertFalse(report["ready"])
+        self.assertEqual(report["object_sizes"], {"tiny": 1, "small": 1, "medium_large": 1})
+        self.assertIn("train/c6", report["missing_classes"])
+        self.assertIn("val/c8", report["missing_classes"])

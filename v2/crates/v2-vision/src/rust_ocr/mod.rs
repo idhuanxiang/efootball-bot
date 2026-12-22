@@ -10,6 +10,35 @@ mod digits;
 use recognition::{Recognition, recognize_parallel};
 use std::time::{Duration, Instant};
 
+/// Bounded counters for OCR menu cache efficiency and invalidation reasons.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct OcrCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub invalidations_layout: u64,
+    pub invalidations_pixel: u64,
+    pub invalidations_mode: u64,
+    pub invalidations_idle: u64,
+}
+
+impl OcrCacheStats {
+    /// Total invalidations across all tracked reasons.
+    #[must_use]
+    pub fn total_invalidations(&self) -> u64 {
+        self.invalidations_layout
+            .saturating_add(self.invalidations_pixel)
+            .saturating_add(self.invalidations_mode)
+            .saturating_add(self.invalidations_idle)
+    }
+
+    /// Cache hit rate in `[0.0, 1.0]`, or `None` when no lookups occurred.
+    #[must_use]
+    pub fn hit_rate(&self) -> Option<f64> {
+        let total = self.hits.saturating_add(self.misses);
+        (total > 0).then(|| self.hits as f64 / total as f64)
+    }
+}
+
 /// Wall times for the last successful full OCR request, excluding image capture.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct OcrTimings {
@@ -65,6 +94,19 @@ fn ocr_timings_breakdown_matches_total() {
     assert_eq!(t.total(), Duration::from_millis(36));
 }
 
+#[test]
+fn ocr_cache_stats_tracks_hit_rate_and_invalidations() {
+    let mut s = OcrCacheStats::default();
+    assert_eq!(s.hit_rate(), None);
+    assert_eq!(s.total_invalidations(), 0);
+    s.hits = 3;
+    s.misses = 1;
+    s.invalidations_pixel = 1;
+    s.invalidations_mode = 2;
+    assert_eq!(s.hit_rate(), Some(0.75));
+    assert_eq!(s.total_invalidations(), 3);
+}
+
 mod text;
 
 use std::{error::Error, fs, path::Path, sync::Arc};
@@ -93,7 +135,7 @@ impl LineProfile {
         if tiny {
             Self { direct_batches: true, parallel_resize: true, max_width: 320, bucket_width: 48, batch_size: 16 }
         } else {
-            Self { direct_batches: false, parallel_resize: false, max_width: 640, bucket_width: 32, batch_size: 4 }
+            Self { direct_batches: true, parallel_resize: false, max_width: 640, bucket_width: 32, batch_size: 4 }
         }
     }
 }
@@ -143,6 +185,7 @@ struct MenuResult {
 
 pub(crate) struct RustOcr {
     pub(super) timings: OcrTimings,
+    pub(super) cache_stats: OcrCacheStats,
     pool: Option<rayon::ThreadPool>,
     cache: reuse::MenuCache,
     prior: reuse::MenuCache,
@@ -278,8 +321,9 @@ impl RustOcr {
         if pool.is_none() {
             parallel_recognition.clear();
         }
-        Ok(Self {
+        let mut ocr = Self {
             timings: OcrTimings::default(),
+            cache_stats: OcrCacheStats::default(),
             pool,
             cache: reuse::MenuCache::default(),
             prior: reuse::MenuCache::default(),
@@ -309,7 +353,26 @@ impl RustOcr {
             components: Components::for_tier(tiny),
             boxes: Vec::new(),
             lines: Vec::new(),
-        })
+        };
+        if ep == vision_svc::infer::Ep::Dml {
+            ocr.warmup_dml_detector();
+        }
+        Ok(ocr)
+    }
+
+    /// Run a single silent 16:9 forward pass on DirectML so shader compilation
+    /// happens at session creation instead of stalling the first live frame.
+    fn warmup_dml_detector(&mut self) {
+        let iw = self.limit.next_multiple_of(32).clamp(320, 1536);
+        let ih = ((iw * 9) / 16).next_multiple_of(32).clamp(192, 960);
+        let len = 3 * iw * ih;
+        let tensor = tensor_view(&mut self.tensor, len);
+        tensor.fill(0.0);
+        if let Ok(input) = TensorRef::from_array_view(([1, 3, ih, iw], &*tensor)) {
+            if let Err(err) = self.detector.run(ort::inputs![input]) {
+                eprintln!("[v2-vision] DirectML OCR 检测器预热失败（不影响启动）：{err}");
+            }
+        }
     }
 
     pub(crate) fn recognize(&mut self, frame: &Bgra<'_>, mode: ReadMode) -> Result<Vec<Word>, Box<dyn Error>> {
@@ -329,6 +392,7 @@ impl RustOcr {
                 self.cache = reuse::MenuCache::default();
                 self.prior = reuse::MenuCache::default();
                 self.scratch = reuse::Scratch::default();
+                self.cache_stats.invalidations_idle = self.cache_stats.invalidations_idle.saturating_add(1);
             }
         }
         let start = Instant::now();
@@ -363,8 +427,18 @@ impl RustOcr {
                 times.cached = times.lines;
                 self.menu_layout = previous;
                 self.timings = times;
+                self.cache_stats.hits = self.cache_stats.hits.saturating_add(1);
                 return Ok(saved.words.clone());
             }
+        } else if incremental {
+            if previous.is_some() && previous != Some(layout) {
+                self.cache_stats.invalidations_layout = self.cache_stats.invalidations_layout.saturating_add(1);
+            } else if previous == Some(layout) {
+                self.cache_stats.invalidations_pixel = self.cache_stats.invalidations_pixel.saturating_add(1);
+            }
+            self.cache_stats.misses = self.cache_stats.misses.saturating_add(1);
+        } else if previous.is_some() {
+            self.cache_stats.invalidations_mode = self.cache_stats.invalidations_mode.saturating_add(1);
         }
         // Keep the old snapshot only for a single changed, packed menu.
         // Forced reads, padded frames and layout changes break the chain.

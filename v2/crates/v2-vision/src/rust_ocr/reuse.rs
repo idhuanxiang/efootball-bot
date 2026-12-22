@@ -32,6 +32,7 @@ pub(super) struct MenuCache {
     entries: Vec<Entry>,
     // One bit per line. Collisions still require exact geometry and source pixels.
     buckets: [u128; 32],
+    indexed: bool,
     bytes: Vec<u8>,
 }
 struct Entry {
@@ -74,6 +75,12 @@ fn bucket(key: [u32; 4]) -> usize {
 
 impl MenuCache {
     fn matching_index(&self, frame: &Bgra<'_>, line: &Line) -> Option<usize> {
+        if !self.indexed {
+            return self
+                .entries
+                .iter()
+                .position(|entry| self.lookup(frame, line, entry).is_some());
+        }
         let mut bits = self.buckets[bucket(bounds(line))];
         while bits != 0 {
             let index = bits.trailing_zeros() as usize;
@@ -241,9 +248,12 @@ impl MenuCache {
             }
         }
         self.entries.truncate(used);
-        self.buckets.fill(0);
-        for (index, entry) in self.entries.iter().enumerate() {
-            self.buckets[bucket(entry.bounds)] |= 1u128 << index;
+        self.indexed = self.entries.len() > 8;
+        if self.indexed {
+            self.buckets.fill(0);
+            for (index, entry) in self.entries.iter().enumerate() {
+                self.buckets[bucket(entry.bounds)] |= 1u128 << index;
+            }
         }
     }
 }
@@ -287,6 +297,7 @@ fn changed_neighbour_padding_shape_and_blank_results() {
     cache.store(&frame(&data), &lines, &[word(""), word("比赛")], 4);
     // A hash collision must not change the first exact hit, even after a shrink.
     cache.buckets.fill(3);
+    cache.indexed = true;
     assert_eq!(cache.matching_index(&frame(&data), &lines[1]), Some(1));
     cache.store(&frame(&data), &lines[..1], &[word("")], 4);
     assert_eq!(cache.matching_index(&frame(&data), &lines[1]), None);

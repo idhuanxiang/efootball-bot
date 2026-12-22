@@ -39,8 +39,11 @@ pub const FUSE_WINDOW: Duration = Duration::from_secs(180);
 pub const FUSE_MAX_REBUILDS: usize = 3;
 /// 熔断：连续重建失败次数上限。
 pub const FUSE_MAX_FAILURES: u32 = 3;
-/// 预览帧最长边（宽）上限：640（预览/诊断共用，省编码与磁盘）。
+/// 预览帧最长边（宽）上限：640（实时预览用，省编码与磁盘）。
 pub const PREVIEW_MAX_WIDTH: u32 = 640;
+
+/// 关键故障与动作前后反馈帧的高清最长边（宽）上限：1280（仅限 WGC 窗口帧，懒编码 PNG）。
+pub const FEEDBACK_HD_MAX_WIDTH: u32 = 1280;
 
 /// 手动采样与全流程采集原图最长边（宽）上限：2560（保留 720p/1080p/2K 原始分辨率）。
 pub const SAMPLE_MAX_WIDTH: u32 = 2560;
@@ -104,7 +107,7 @@ impl LatestFrame {
         if !window || !matched || !unchanged || frame.w <= PREVIEW_MAX_WIDTH {
             return None;
         }
-        let (rgb, w, h) = downsample_rgb(&frame.bgra, frame.w, frame.h, frame.stride, 1280)?;
+        let (rgb, w, h) = downsample_rgb(&frame.bgra, frame.w, frame.h, frame.stride, FEEDBACK_HD_MAX_WIDTH)?;
         let mut result = Self::new(rgb, w, h, false, SystemTime::now());
         result.feedback_window_only = true;
         Some(result)

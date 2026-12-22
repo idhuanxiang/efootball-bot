@@ -10,11 +10,24 @@ pub fn parse(s: &str) -> (Ep, Option<i32>) {
     (Ep::from_name(s), None)
 }
 
-pub fn eligible_adapters() -> Vec<super::DmlAdapter> {
-    let mut adapters = super::dml_adapters();
+pub fn deduplicate_adapters(mut adapters: Vec<super::DmlAdapter>) -> Vec<super::DmlAdapter> {
     adapters.retain(|a| !matches!(a.kind, "virtual" | "software"));
     adapters.sort_by_key(|a| (a.kind != "dedicated", a.index));
+    let mut seen = Vec::<(String, &'static str)>::new();
+    adapters.retain(|a| {
+        let key = (a.name.trim().to_ascii_lowercase(), a.kind);
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
     adapters
+}
+
+pub fn eligible_adapters() -> Vec<super::DmlAdapter> {
+    deduplicate_adapters(super::dml_adapters())
 }
 
 /// No screen capture or input required during application startup.
@@ -154,5 +167,17 @@ mod tests {
         assert_eq!(parse("dml:2"), (Ep::Dml, Some(2)));
         assert_eq!(parse("dml:-1"), (Ep::Cpu, None));
         assert_eq!(parse("auto"), (Ep::Cpu, None));
+    }
+
+    #[test]
+    fn deduplicate_adapters_keeps_first_dedicated_and_drops_duplicates() {
+        let list = vec![
+            super::super::DmlAdapter { index: 1, name: "Intel(R) Graphics".into(), kind: "integrated" },
+            super::super::DmlAdapter { index: 0, name: "NVIDIA GeForce RTX 5060".into(), kind: "dedicated" },
+            super::super::DmlAdapter { index: 2, name: "nvidia geforce rtx 5060 ".into(), kind: "dedicated" },
+            super::super::DmlAdapter { index: 3, name: "Microsoft Basic Render Driver".into(), kind: "software" },
+        ];
+        let out = deduplicate_adapters(list);
+        assert_eq!(out.iter().map(|a| a.index).collect::<Vec<_>>(), vec![0, 1]);
     }
 }

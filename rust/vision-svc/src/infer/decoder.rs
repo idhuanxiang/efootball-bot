@@ -8,7 +8,7 @@ use super::{Bgra, Detect};
 ///   未指定类别文件时由调用方提供内置类别。
 /// - 数据不足一行时直接零检出，不越界读。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn decode_yolo_head(
+pub(super) fn decode_yolo_head_into(
     dims: &[usize],
     data: &[f32],
     score_thresh: f32,
@@ -16,21 +16,20 @@ pub(super) fn decode_yolo_head(
     scale: f32,
     ox: u32,
     oy: u32,
-    _iw: u32,
-    _ih: u32,
     img: &Bgra<'_>,
     num_classes: usize,
+    scratch: &mut Vec<Detect>,
 ) -> Vec<Detect> {
-    let mut dets = Vec::new();
+    scratch.clear();
     if dims.len() != 3 || dims[0] != 1 || data.is_empty() {
-        return dets;
+        return Vec::new();
     }
     let (d1, d2) = (dims[1], dims[2]);
     if d1 == 6 || d2 == 6 {
         let rows_first = d1 == 6;
         let n = if rows_first { d2 } else { d1 };
         if data.len() < n * 6 {
-            return dets;
+            return Vec::new();
         }
         for i in 0..n {
             let (x0, y0, x1, y1, s, cls) = if rows_first {
@@ -56,7 +55,7 @@ pub(super) fn decode_yolo_head(
             if !(s >= score_thresh) {
                 continue;
             }
-            dets.push(map_box_xyxy(x0, y0, x1, y1, s, cls, scale, ox, oy));
+            scratch.push(map_box_xyxy(x0, y0, x1, y1, s, cls, scale, ox, oy));
         }
     } else {
         // Prefer the explicit attribute dimension, including small proposal counts.
@@ -67,7 +66,7 @@ pub(super) fn decode_yolo_head(
             (d1, d2, false)
         };
         if data.len() < rows * cols {
-            return dets;
+            return Vec::new();
         }
         let at = |r: usize, c: usize| -> f32 {
             if transposed {
@@ -110,7 +109,7 @@ pub(super) fn decode_yolo_head(
             if !(best_s >= score_thresh) {
                 continue;
             }
-            dets.push(map_box(
+            scratch.push(map_box(
                 at(0, c),
                 at(1, c),
                 at(2, c),
@@ -123,17 +122,42 @@ pub(super) fn decode_yolo_head(
             ));
         }
     }
+    if scratch.is_empty() {
+        return Vec::new();
+    }
     // C# 的 NMS 使用原帧坐标（允许框延伸到帧外），最后才归一化并钳制。
-    nms(dets, iou_thresh)
-        .into_iter()
+    let kept = nms_in_place(scratch, iou_thresh);
+    let inv_w = 1.0 / img.w as f32;
+    let inv_h = 1.0 / img.h as f32;
+    scratch[..kept]
+        .iter()
         .map(|d| Detect {
-            x: (d.x / img.w as f32).clamp(0.0, 1.0),
-            y: (d.y / img.h as f32).clamp(0.0, 1.0),
-            w: (d.w / img.w as f32).clamp(0.0, 1.0),
-            h: (d.h / img.h as f32).clamp(0.0, 1.0),
-            ..d
+            x: (d.x * inv_w).clamp(0.0, 1.0),
+            y: (d.y * inv_h).clamp(0.0, 1.0),
+            w: (d.w * inv_w).clamp(0.0, 1.0),
+            h: (d.h * inv_h).clamp(0.0, 1.0),
+            ..*d
         })
         .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_yolo_head(
+    dims: &[usize],
+    data: &[f32],
+    score_thresh: f32,
+    iou_thresh: f32,
+    scale: f32,
+    ox: u32,
+    oy: u32,
+    _iw: u32,
+    _ih: u32,
+    img: &Bgra<'_>,
+    num_classes: usize,
+) -> Vec<Detect> {
+    let mut scratch = Vec::new();
+    decode_yolo_head_into(dims, data, score_thresh, iou_thresh, scale, ox, oy, img, num_classes, &mut scratch)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -180,7 +204,7 @@ fn map_box(
     }
 }
 
-fn nms(mut dets: Vec<Detect>, iou_thresh: f32) -> Vec<Detect> {
+fn nms_in_place(dets: &mut [Detect], iou_thresh: f32) -> usize {
     dets.sort_by(|a, b| b.s.total_cmp(&a.s));
     let mut kept = 0;
     for i in 0..dets.len() {
@@ -208,6 +232,36 @@ fn nms(mut dets: Vec<Detect>, iou_thresh: f32) -> Vec<Detect> {
             kept += 1;
         }
     }
-    dets.truncate(kept);
-    dets
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_empty_and_both_head_layouts() {
+        let blank = Bgra { data: &[], w: 640, h: 360, stride: 2560 };
+        let mut scratch = Vec::new();
+        assert!(decode_yolo_head_into(&[1, 300, 6], &[], 0.25, 0.45, 1.0, 0, 0, &blank, 9, &mut scratch).is_empty());
+
+        let e2e = [10.0, 20.0, 110.0, 120.0, 0.9, 4.0];
+        let out = decode_yolo_head_into(&[1, 1, 6], &e2e, 0.25, 0.45, 1.0, 0, 0, &blank, 9, &mut scratch);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].c, 4);
+
+        let e2e_rf = [10.0, 20.0, 110.0, 120.0, 0.85, 2.0];
+        let out_rf = decode_yolo_head_into(&[1, 6, 1], &e2e_rf, 0.25, 0.45, 1.0, 0, 0, &blank, 9, &mut scratch);
+        assert_eq!(out_rf.len(), 1);
+        assert_eq!(out_rf[0].c, 2);
+
+        let mut conv = vec![0.0f32; 13];
+        conv[0] = 60.0; conv[1] = 60.0; conv[2] = 40.0; conv[3] = 40.0; conv[4 + 3] = 0.8;
+        let out_c = decode_yolo_head_into(&[1, 13, 1], &conv, 0.25, 0.45, 1.0, 0, 0, &blank, 9, &mut scratch);
+        assert_eq!(out_c.len(), 1);
+        assert_eq!(out_c[0].c, 3);
+        let out_ct = decode_yolo_head_into(&[1, 1, 13], &conv, 0.25, 0.45, 1.0, 0, 0, &blank, 9, &mut scratch);
+        assert_eq!(out_ct.len(), 1);
+        assert_eq!(out_ct[0].c, 3);
+    }
 }

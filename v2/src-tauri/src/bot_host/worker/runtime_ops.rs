@@ -209,8 +209,14 @@ pub(super) fn reload_or_schedule_vision(
     }
     // No held input or engine/state lock while ORT constructs new sessions.
     pad.publish(&v2_input::PadState::neutral());
+    let reason_text = change.as_ref().map(|(_, r)| r.as_str()).unwrap_or("连续推理失败重载");
     let target = if let Some((target, reason)) = &change {
-        lock(state).push_log("info", format!("[自动调度] 尝试切换{reason}"));
+        let note = if reload_requested {
+            format!("[自动调度] 合并重载并尝试切换{reason}")
+        } else {
+            format!("[自动调度] 尝试切换{reason}")
+        };
+        lock(state).push_log("info", note);
         *target
     } else {
         lock(state).push_log(
@@ -228,7 +234,7 @@ pub(super) fn reload_or_schedule_vision(
     let next = next.and_then(|candidate| {
         plan.validate_replacement(vision, candidate, change.is_some(), target, adaptive.cpu)
     });
-    adaptive.finish(Instant::now(), target, next.is_ok());
+    adaptive.finish_with_reason(Instant::now(), target, next.is_ok(), reason_text);
     if next.is_ok() {
         *load = Default::default();
     }
@@ -239,7 +245,15 @@ pub(super) fn reload_or_schedule_vision(
             if let Some(e) = lock(engine).as_mut() {
                 e.vision_reloaded(vision.ep_diagnostic());
             }
+            if let Ok(ring) = tick.ring.lock() {
+                if let Some(perf) = &ring.performance {
+                    perf.record_recovery(true);
+                    perf.record_switch_event(format!("vision_ok:{reason_text}"));
+                }
+            }
             let mut st = lock(state);
+            st.diagnostic_telemetry
+                .record_recovery("vision", true, reason_text);
             super::super::calibration::publish(&mut st, vision, adaptive.cpu);
             st.push_log(
                 "info",
@@ -255,7 +269,16 @@ pub(super) fn reload_or_schedule_vision(
                     e.vision_reload_failed();
                 }
             }
-            lock(state).push_log("warn", format!("视觉模型重载失败，保留原会话：{err}"));
+            if let Ok(ring) = tick.ring.lock() {
+                if let Some(perf) = &ring.performance {
+                    perf.record_recovery(false);
+                    perf.record_switch_event(format!("vision_err:{reason_text}"));
+                }
+            }
+            let mut st = lock(state);
+            st.diagnostic_telemetry
+                .record_recovery("vision", false, &err);
+            st.push_log("warn", format!("视觉模型重载失败，保留原会话：{err}"));
         }
     }
     None
