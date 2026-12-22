@@ -4,11 +4,15 @@
 
 面向 Windows 上的 eFootball Steam 国际服。支持我的联赛、周活动、AI 天梯和球员培训，使用本地画面识别推进比赛、领取奖励和切换任务。
 
-[![version](https://img.shields.io/github/v/release/idhuanxiang/efootball-bot?label=version&color=2ea44f)](https://github.com/idhuanxiang/efootball-bot/releases/latest)
-![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4)
-![V2](https://img.shields.io/badge/V2-Rust%20%2B%20Tauri-de6a39)
-[![C 版](https://img.shields.io/badge/C%20版-C%23%20%2F%20WPF-512bd4)](https://github.com/idhuanxiang/efootball-bot/tree/c-legacy)
-![license](https://img.shields.io/badge/license-%E5%85%8D%E8%B4%B9%E4%B8%AA%E4%BA%BA%E4%BD%BF%E7%94%A8-lightgrey)
+[![Build](https://github.com/idhuanxiang/efootball-bot/actions/workflows/v2-ci.yml/badge.svg?branch=main)](https://github.com/idhuanxiang/efootball-bot/actions/workflows/v2-ci.yml)
+[![Release](https://img.shields.io/github/v/release/idhuanxiang/efootball-bot?label=release&color=2ea44f)](https://github.com/idhuanxiang/efootball-bot/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/idhuanxiang/efootball-bot/total?label=downloads)](https://github.com/idhuanxiang/efootball-bot/releases)
+[![License](https://img.shields.io/badge/license-%E5%85%8D%E8%B4%B9%E4%B8%AA%E4%BA%BA%E4%BD%BF%E7%94%A8-lightgrey)](LICENSE)
+
+![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078d4?logo=windows)
+[![Rust](https://img.shields.io/badge/Rust-native-de6a39?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Tauri](https://img.shields.io/badge/Tauri-2.x-24c8db?logo=tauri&logoColor=white)](https://tauri.app/)
+[![React](https://img.shields.io/badge/React-19-149eca?logo=react&logoColor=white)](https://react.dev/)
 
 **[下载最新正式版](https://github.com/idhuanxiang/efootball-bot/releases/latest)** · [更新日志](CHANGELOG.md) · [提交问题](https://github.com/idhuanxiang/efootball-bot/issues)
 
