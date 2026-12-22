@@ -51,10 +51,71 @@ pub fn ensure_extracted() -> Result<Option<PathBuf>, String> {
         let _ = EXTRACTED_DIR.set(target.clone());
         Ok(Some(target))
     }
-    #[cfg(not(feature = "embed-resources"))]
+    #[cfg(all(not(feature = "embed-resources"), windows))]
+    {
+        let Some(resource) = portable_pe_resource()? else { return Ok(None) };
+        let (zip, hash) = parse_portable_resource(resource)?;
+        let target = ensure_extracted_from_bytes(zip, &hash)?;
+        let _ = EXTRACTED_DIR.set(target.clone());
+        Ok(Some(target))
+    }
+    #[cfg(all(not(feature = "embed-resources"), not(windows)))]
     {
         Ok(None)
     }
+}
+
+/// Portable packaging writes the deterministic ZIP to a named PE RCDATA
+/// resource after the normal build. Installed EXEs do not contain that resource.
+#[cfg(all(windows, not(feature = "embed-resources")))]
+fn portable_pe_resource() -> Result<Option<&'static [u8]>, String> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn FindResourceW(module: *mut c_void, name: *const u16, kind: *const u16) -> *mut c_void;
+        fn SizeofResource(module: *mut c_void, resource: *mut c_void) -> u32;
+        fn LoadResource(module: *mut c_void, resource: *mut c_void) -> *mut c_void;
+        fn LockResource(resource: *mut c_void) -> *mut c_void;
+        fn GetLastError() -> u32;
+    }
+    let name: Vec<u16> = "EFOOTBALL_BUNDLE_V1".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        if module.is_null() { return Err(format!("GetModuleHandleW: {}", GetLastError())); }
+        let resource = FindResourceW(module, name.as_ptr(), 10usize as *const u16);
+        if resource.is_null() {
+            let code = GetLastError();
+            // ERROR_RESOURCE_TYPE_NOT_FOUND, NAME_NOT_FOUND, LANG_NOT_FOUND:
+            // ordinary NSIS-installed binary has no embedded resource.
+            if matches!(code, 1812 | 1813 | 1814 | 1815) { return Ok(None); }
+            return Err(format!("FindResourceW: {code}"));
+        }
+        let size = SizeofResource(module, resource) as usize;
+        if size <= 40 || size > 512 * 1024 * 1024 + 40 {
+            return Err("Invalid portable PE resource length".into());
+        }
+        let handle = LoadResource(module, resource);
+        if handle.is_null() { return Err(format!("LoadResource: {}", GetLastError())); }
+        let bytes = LockResource(handle).cast::<u8>();
+        if bytes.is_null() { return Err("LockResource failed".into()); }
+        // The main executable is mapped for the complete process lifetime.
+        Ok(Some(std::slice::from_raw_parts(bytes, size)))
+    }
+}
+
+#[cfg(any(all(windows, not(feature = "embed-resources")), test))]
+fn parse_portable_resource(data: &[u8]) -> Result<(&[u8], String), String> {
+    use sha2::{Digest, Sha256};
+    if data.len() <= 40 || data.len() > 512 * 1024 * 1024 + 40 || &data[..8] != b"EFBZIP1\0" {
+        return Err("Invalid portable PE resource header".into());
+    }
+    let zip = &data[40..];
+    let hash = Sha256::digest(zip);
+    if hash[..] != data[8..40] {
+        return Err("Portable PE resource SHA-256 mismatch".into());
+    }
+    Ok((zip, hash.iter().map(|byte| format!("{byte:02x}")).collect()))
 }
 
 #[cfg_attr(not(feature = "embed-resources"), allow(dead_code))]
@@ -303,4 +364,19 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+    #[test]
+    fn portable_resource_header_verifies_exact_zip() {
+        use sha2::{Digest, Sha256};
+        let zip = b"synthetic ZIP";
+        let mut resource = b"EFBZIP1\0".to_vec();
+        resource.extend_from_slice(&Sha256::digest(zip));
+        resource.extend_from_slice(zip);
+        let (payload, hex) = parse_portable_resource(&resource).unwrap();
+        assert_eq!(payload, zip);
+        assert_eq!(hex.len(), 64);
+        resource[40] ^= 1;
+        assert!(parse_portable_resource(&resource).is_err());
+        assert!(parse_portable_resource(b"short").is_err());
+    }
+
 }

@@ -19,6 +19,11 @@ on:
       - 'tools/compare_vision.ps1'
       - 'tools/*compare_ocr_matrix.py'
       - 'tools/*publish_v2_release.py'
+      - 'tools/*package_v2_portable.py'
+      - 'tools/package-v2.ps1'
+      - '.github/workflows/v2-packaging-smoke.yml'
+      - '.github/actions/v2-release-gate/**'
+      - 'tools/*reuse_v2_ci.py'
   pull_request:
     paths:
       - 'tools/compare_vision.ps1'
@@ -32,6 +37,11 @@ on:
       - '.github/workflows/v2-release.yml'
       - 'tools/run_v2_replay_gate.ps1'
       - 'tools/*publish_v2_release.py'
+      - 'tools/*package_v2_portable.py'
+      - 'tools/package-v2.ps1'
+      - '.github/workflows/v2-packaging-smoke.yml'
+      - '.github/actions/v2-release-gate/**'
+      - 'tools/*reuse_v2_ci.py'
   workflow_dispatch:
 
 permissions:
@@ -65,6 +75,15 @@ jobs:
         run: node --test
         working-directory: v2/ui
 
+      - name: Archive tested frontend
+        uses: actions/upload-artifact@v7
+        with:
+          name: v2-tested-frontend-${{ github.run_id }}
+          path: v2/ui/dist/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -79,6 +98,12 @@ jobs:
       - name: Verify release publish order without publishing
         run: python -B -m unittest discover -s tools -p test_publish_v2_release.py
 
+      - name: Test same-commit CI reuse evidence and fallback
+        run: python -B -m unittest discover -s tools -p test_reuse_v2_ci.py
+
+      - name: Test deterministic portable PE resource packer
+        run: python -B -m unittest discover -s tools -p test_package_v2_portable.py
+
       - name: Test offline feedback archive triage
         run: python -B -m unittest discover -s tools -p test_triage_v2_feedback.py
 
@@ -86,9 +111,16 @@ jobs:
         run: python -B -m unittest discover -s tools -p test_compare_ocr_matrix.py
 
   check:
+    needs: frontend-and-python
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+
+      - name: Restore tested frontend
+        uses: actions/download-artifact@v8
+        with:
+          name: v2-tested-frontend-${{ github.run_id }}
+          path: v2/ui/dist
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -99,14 +131,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: v2
-
-      - name: Test Rust EBDP1 patch generator and client decoder compatibility
-        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-patchgen
-
-      - name: Test league difficulty against real screenshots
-        env:
-          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test league_difficulty
 
       - name: Verify Tiny and Small OCR against full-frame references
         timeout-minutes: 12
@@ -141,48 +165,34 @@ jobs:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
         run: cargo test --locked --manifest-path rust/Cargo.toml -p vision-svc --lib yolo
 
-      - name: Test in-process Rust OCR and capture unit tests
-        env:
-          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib
-
       - name: Check Rust workspace
-        # Frontend build/tests run in parallel in `frontend-and-python`;
-        # `tauri::generate_context!()` only requires `frontendDist` to exist.
-        run: |
-          New-Item -ItemType Directory -Force v2/ui/dist | Out-Null
-          cargo check --manifest-path v2/Cargo.toml --workspace
+        run: cargo check --locked --manifest-path v2/Cargo.toml --workspace
 
       - name: Run Rust clippy (informational)
         run: cargo clippy --locked --manifest-path v2/Cargo.toml --workspace --lib
 
-      - name: Core, network and input unit and integration tests
-        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-core -p v2-net -p v2-input --lib --tests
+      - name: Run shared release regression gate
+        uses: ./.github/actions/v2-release-gate
 
-      - name: Offline match action replay gate
+      - name: Additional CI-only regressions previously excluded from release
+        shell: pwsh
         env:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: ./tools/run_v2_replay_gate.ps1
-
-      - name: Bot unit and integration tests
-        # 损坏模型用例需要更新的 ORT；继续运行同一目标内的弹窗和引擎回归。
-        env:
-          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib --test match_brain --test popup_engine --test scenario_integration --test side_channels --test fault_recovery_sequences -- --skip load_vision_with_corrupt_model_reports_vision_missing --skip probe_cost_stays_within_heartbeat_budget --skip release_replay_
-
-      # Keep the hard wall-clock budget, but do not compete with model inference tests.
-      - name: Check capture probe timing in isolation
-        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib probes::tests::probe_cost_stays_within_heartbeat_budget -- --exact --test-threads=1
-
-      - name: Scenario tests including repository real-frame fixtures
-        env:
-          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --test-threads=2
-
-      - name: Host unit tests
-        env:
-          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot
+        run: |
+          foreach ($case in 'single_ocr_failure_still_reuses_last_words_once', 'ocr_failures_reuse_stale_words_only_up_to_cap_then_error') {
+            $out = @(cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib $case -- --format pretty)
+            $code = $LASTEXITCODE
+            $out | Write-Host
+            if ($code -ne 0) { exit $code }
+            if (@($out -cmatch ('^test .*::' + [regex]::Escape($case) + ' \.\.\. ok\s*$')).Count -ne 1) { throw "Missing CI-only test: $case" }
+          }
+          foreach ($case in 'cleanup_expired_only_deletes_old_files', 'cleanup_removes_old_and_excess_files') {
+            $out = @(cargo test --locked --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot $case -- --format pretty)
+            $code = $LASTEXITCODE
+            $out | Write-Host
+            if ($code -ne 0) { exit $code }
+            if (@($out -cmatch ('^test .*::' + [regex]::Escape($case) + ' \.\.\. ok\s*$')).Count -ne 1) { throw "Missing CI-only test: $case" }
+          }
 
   vision-comparison:
     # Timing is advisory, output parity is mandatory.

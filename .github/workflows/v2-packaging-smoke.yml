@@ -1,0 +1,152 @@
+name: v2 Packaging Smoke (no publication)
+on:
+  push:
+    branches: ['test/release-packaging-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26.15.1'
+          cache: npm
+          cache-dependency-path: v2/ui/package-lock.json
+
+      - name: Pin npm 12
+        run: npm install --global npm@12.2.3 --no-fund --no-audit
+
+      - name: Install frontend deps
+        run: npm ci
+        working-directory: v2/ui
+
+      - name: Run frontend unit tests
+        run: node --test tests/*.test.mjs
+        working-directory: v2/ui
+
+      - name: Type-check and build frontend
+        run: npm run build
+        working-directory: v2/ui
+
+      - name: Archive tested frontend
+        uses: actions/upload-artifact@v7
+        with:
+          name: v2-tested-frontend-${{ github.run_id }}
+          path: v2/ui/dist/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  packaging-smoke:
+    needs: frontend
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26.15.1'
+          cache: npm
+          cache-dependency-path: v2/ui/package-lock.json
+
+      - name: Pin npm 12
+        run: npm install --global npm@12.2.3 --no-fund --no-audit
+
+      - name: Install frontend deps
+        run: npm ci
+        working-directory: v2/ui
+
+      - name: Restore tested frontend
+        uses: actions/download-artifact@v8
+        with:
+          name: v2-tested-frontend-${{ github.run_id }}
+          path: v2/ui/dist
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+
+      - name: Setup MinGW for the V2 proxy DLL
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: Build and verify the bundled V2 proxy DLLs
+        shell: msys2 {0}
+        working-directory: tools/xinput-proxy
+        run: |
+          set -e
+          gcc -shared -O2 -Wall -o xinput1_3.dll xinput1_3.c xinput1_3.def -lkernel32 -luser32 -static-libgcc
+          gcc -shared -O2 -Wall -o xinput1_4.dll xinput1_3.c xinput1_4.def -lkernel32 -luser32 -static-libgcc
+          gcc -O2 -Wall -static-libgcc -o pad-proxy-ci-selftest.exe tests/selftest.c -lkernel32 -luser32
+
+      - name: Verify DLL exports
+        shell: pwsh
+        working-directory: tools/xinput-proxy
+        run: |
+          ./verify-dll.ps1 -Path ./xinput1_3.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./verify-dll.ps1 -Path ./xinput1_4.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test DLL telemetry in an isolated harness
+        shell: pwsh
+        working-directory: tools/xinput-proxy
+        run: ./tests/run-selftest.ps1 -HarnessExe ./pad-proxy-ci-selftest.exe
+
+      - name: Stage official DirectML runtime
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force v2/vendor/dml-release | Out-Null
+          ./tools/stage-directml.ps1 -Vendor v2/vendor/dml-release
+          Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_BUNDLE_DML=1"
+
+      - name: Stage verified official VIIPER (USB/IP driver excluded)
+        shell: pwsh
+        run: |
+          ./tools/stage-viiper.ps1
+          Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_BUNDLE_VIIPER=1"
+
+      - name: Smoke-test packaged runtime on CPU
+        shell: pwsh
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\dml-release\onnxruntime.dll
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-vision --test offline_samples
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Compile once, verify portable and bundle NSIS
+        shell: pwsh
+        run: |
+          $ver = (Get-Content v2/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          ./tools/package-v2.ps1 -Version $ver -AssetsDir release-v2
+
+      - name: Save smoke artifacts (never publish)
+        uses: actions/upload-artifact@v7
+        with:
+          name: packaging-smoke-${{ github.run_id }}
+          path: release-v2/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3

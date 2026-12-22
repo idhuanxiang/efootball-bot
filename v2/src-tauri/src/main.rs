@@ -324,6 +324,16 @@ fn run_pad_restore_job(data_dir: &std::path::Path) -> i32 {
 }
 
 fn main() {
+    // Packaging smoke check: validate and extract portable resources without
+    // opening the UI, acquiring a game session or sending controller input.
+    if std::env::args().nth(1).as_deref() == Some("--verify-embedded-resources") {
+        let code = match embedded_assets::ensure_extracted() {
+            Ok(Some(_)) => 0,
+            Ok(None) => 2,
+            Err(err) => { eprintln!("{err}"); 1 }
+        };
+        std::process::exit(code);
+    }
     std::env::set_var("ORT_DISABLE_TELEMETRY", "1");
     // `--pad-config` 任务模式先拦截：提权子进程不建窗口、不跑前端。
     #[cfg(target_os = "windows")]
