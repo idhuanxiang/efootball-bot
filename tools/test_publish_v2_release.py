@@ -360,6 +360,29 @@ class ArchiveTests(unittest.TestCase):
                 self.assertEqual(p_allow.plan_pointer("v2/latest.json", False), ("--if-match", '"etag-305"'))
                 self.assertEqual(p_allow.plan_pointer("v2/latest-pre.json", True), ("--if-match", '"etag-305"'))
 
+    def test_v2_plus_major_versions_and_legacy_rejection(self):
+        for tag in ("v4.0.0", "v4.0.1-beta.1", "v10.0.0"):
+            identity = release_identity({
+                "GITHUB_REF_NAME": tag,
+                "GITHUB_SHA": "a" * 40,
+                "GITHUB_REPOSITORY": "idhuanxiang/efootball-bot",
+            })
+            self.assertEqual(identity["tag"], tag)
+            version_key(tag[1:])
+        self.assertLess(version_key("3.9.4"), version_key("4.0.0"))
+        self.assertLess(version_key("4.0.0"), version_key("10.0.0"))
+        self.assertEqual(
+            previous_release_tag("4.0.0", [{"tagName": "v3.9.4", "isDraft": False, "isPrerelease": False}]),
+            "v3.9.4",
+        )
+        for bad_tag in ("v1.9.9", "v0.9.0", "v04.0.0"):
+            with self.assertRaises(ValueError):
+                release_identity({
+                    "GITHUB_REF_NAME": bad_tag,
+                    "GITHUB_SHA": "a" * 40,
+                    "GITHUB_REPOSITORY": "idhuanxiang/efootball-bot",
+                })
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@ name: v2 Build & Release
 
 on:
   push:
-    tags: ['v2.*', 'v3.*']
+    tags: ['v[2-9].*', 'v[1-9][0-9].*']
   workflow_dispatch:
     inputs:
       allow_downgrade:
@@ -21,7 +21,7 @@ permissions:
 jobs:
   test:
     # Separate Windows runner; the isolated timing gate remains sequential here.
-    if: startsWith(github.ref, 'refs/tags/v2.') || startsWith(github.ref, 'refs/tags/v3.')
+    if: startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v0.') && !startsWith(github.ref, 'refs/tags/v1.')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -31,8 +31,8 @@ jobs:
       - name: Verify release tag format
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_NAME -cnotmatch '^v[23]\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
-            throw 'Expected a valid v2/v3 release tag'
+          if ($env:GITHUB_REF_NAME -cnotmatch '^v([2-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+            throw 'Expected a valid v2+ release tag (major >= 2)'
           }
 
       - name: Setup Node
@@ -115,7 +115,7 @@ jobs:
 
   build:
     # Never replace the original byte snapshot when re-running an existing run.
-    if: (startsWith(github.ref, 'refs/tags/v2.') || startsWith(github.ref, 'refs/tags/v3.')) && github.run_attempt == '1'
+    if: startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v0.') && !startsWith(github.ref, 'refs/tags/v1.') && github.run_attempt == '1'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -125,8 +125,8 @@ jobs:
       - name: Verify release tag format
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_NAME -cnotmatch '^v[23]\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
-            throw 'Expected a valid v2/v3 release tag'
+          if ($env:GITHUB_REF_NAME -cnotmatch '^v([2-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+            throw 'Expected a valid v2+ release tag (major >= 2)'
           }
 
       - name: Setup Node
@@ -206,7 +206,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
-          if ($tag -like 'v2.*' -or $tag -like 'v3.*') {
+          if ($tag -cmatch '^v([2-9]|[1-9][0-9]+)\.') {
             $appVer = $tag.TrimStart('v')
             $env:EFOOTBALL_APP_VERSION = $appVer
             $env:TAURI_CONFIG = @{ version = $appVer } | ConvertTo-Json -Compress
@@ -255,7 +255,7 @@ jobs:
       - name: Build delta patch from previous v2 release
         id: delta
         timeout-minutes: 5
-        if: startsWith(github.ref, 'refs/tags/v2.') || startsWith(github.ref, 'refs/tags/v3.')
+        if: startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v0.') && !startsWith(github.ref, 'refs/tags/v1.')
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -357,7 +357,7 @@ jobs:
     # On retry github.run_id stays the same. A missing archive must fail
     # at download, never triggering a new build here.
     if: >-
-      ${{ always() && !cancelled() && (startsWith(github.ref, 'refs/tags/v2.') || startsWith(github.ref, 'refs/tags/v3.'))
+      ${{ always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v0.') && !startsWith(github.ref, 'refs/tags/v1.')
           && needs.test.result == 'success'
           && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
