@@ -9,7 +9,7 @@ const RETIRED: &[u8] = b"' EfootballBot: missing legacy launcher retired. Origin
 fn target(bytes: &[u8], mode: &str) -> Option<PathBuf> {
     let text = if let Some(raw) = bytes.strip_prefix(&[0xff, 0xfe]) {
         if raw.len() % 2 != 0 { return None; }
-        let units: Vec<_> = raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        let units: Vec<_> = raw.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
         String::from_utf16(&units).ok()?
     } else {
         std::str::from_utf8(bytes).ok()?.trim_start_matches('\u{feff}').to_owned()

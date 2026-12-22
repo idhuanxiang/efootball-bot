@@ -37,14 +37,13 @@ fn first_foreground(mask: &[u8]) -> Option<usize> {
         if block != [0u8; 64] { break; }
         skipped += 64;
     }
-    let mut blocks = mask[skipped..].chunks_exact(8);
-    for (i, block) in blocks.by_ref().enumerate() {
-        let bits = u64::from_le_bytes(block.try_into().unwrap());
+    let (blocks, tail) = mask[skipped..].as_chunks::<8>();
+    for (i, block) in blocks.iter().enumerate() {
+        let bits = u64::from_le_bytes(*block);
         if bits != 0 {
             return Some(skipped + i * 8 + bits.trailing_zeros() as usize / 8);
         }
     }
-    let tail = blocks.remainder();
     tail.iter().position(|&v| v != 0).map(|i| mask.len() - tail.len() + i)
 }
 
@@ -249,8 +248,8 @@ unsafe fn argmax_avx2(row: &[f32]) -> (usize, f32) {
     let mut indexes = _mm256_setzero_si256();
     let mut positions = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     let stride = _mm256_set1_epi32(8);
-    let mut chunks = row.chunks_exact(8);
-    for block in &mut chunks {
+    let (chunks, remainder) = row.as_chunks::<8>();
+    for block in chunks {
         let values = _mm256_loadu_ps(block.as_ptr());
         let better = _mm256_cmp_ps::<_CMP_GT_OQ>(values, best);
         best = _mm256_blendv_ps(best, values, better);
@@ -267,7 +266,7 @@ unsafe fn argmax_avx2(row: &[f32]) -> (usize, f32) {
             max = v;
         }
     }
-    scalar_max(chunks.remainder(), row.len() / 8 * 8, index, max)
+    scalar_max(remainder, row.len() / 8 * 8, index, max)
 }
 #[cfg(test)]
 mod tests {

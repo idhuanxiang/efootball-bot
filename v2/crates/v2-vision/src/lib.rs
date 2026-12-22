@@ -493,6 +493,7 @@ pub struct Vision {
 /// 优先启用；det int8 是静态量化、对 DBNet 概率图敏感（实测大面积漏检），
 /// 只在文件存在时试一级，失败即下一级。
 /// 返回 `(引擎, 是否用了 int8)`；fp32 文件缺失时直接返回 `(None, false)`。
+#[allow(clippy::too_many_arguments)]
 fn load_ocr_with_int8_ladder(
     paths: &ModelPaths,
     dir: &Path,

@@ -517,7 +517,7 @@ impl MatchBrain {
         {
             return PageKind::LeagueSquadPage;
         }
-        if match_start_from_text(obs, &contains_text, |label| {
+        if match_start_from_text(obs, contains_text, |label| {
             lines.iter().any(|line| line.center_y > 0.80 && line.text.contains(label))
         }) {
             return PageKind::MatchStartPage;

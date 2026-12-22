@@ -101,9 +101,11 @@ fn set_visible(window: &str, visible: bool) {
     let guard = lock_state();
     let Some(attached) = guard.get(window) else { return };
     unsafe {
-        let mut props = DWM_THUMBNAIL_PROPERTIES::default();
-        props.dwFlags = DWM_TNP_VISIBLE;
-        props.fVisible = visible.into();
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_VISIBLE,
+            fVisible: visible.into(),
+            ..Default::default()
+        };
         let _ = DwmUpdateThumbnailProperties(attached.thumb, &props);
     }
 }
@@ -169,17 +171,21 @@ fn sync(window: &str, dest: isize, rect: DwmRect) -> Result<DwmSyncInfo, String>
     let (sw, sh) = unsafe {
         let thumb = DwmRegisterThumbnail(HWND(dest as _), src)
             .map_err(|e| format!("DwmRegisterThumbnail 失败（{e}）"))?;
-        let mut props = DWM_THUMBNAIL_PROPERTIES::default();
-        props.dwFlags =
-            DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY | DWM_TNP_OPACITY;
         // letterbox：只按源客户区等比缩放并居中（C# 版 UpdatePlacement 同口径）。
         let size = source_size(thumb, src_hwnd);
-        props.rcDestination = dest_rect(size, rect);
-        props.opacity = 255;
-        props.fVisible = true.into();
-        // 关键：只取客户区。置 false 时 DWM 会把窗口边框/标题栏和外围阴影一起搬过来，
-        // 阴影是半透明的，会透出目标窗口背后的桌面与其它应用——就是“读到外部应用”。
-        props.fSourceClientAreaOnly = true.into();
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION
+                | DWM_TNP_VISIBLE
+                | DWM_TNP_SOURCECLIENTAREAONLY
+                | DWM_TNP_OPACITY,
+            rcDestination: dest_rect(size, rect),
+            opacity: 255,
+            fVisible: true.into(),
+            // 关键：只取客户区。置 false 时 DWM 会把窗口边框/标题栏和外围阴影一起搬过来，
+            // 阴影是半透明的，会透出目标窗口背后的桌面与其它应用——就是“读到外部应用”。
+            fSourceClientAreaOnly: true.into(),
+            ..Default::default()
+        };
         if let Err(e) = DwmUpdateThumbnailProperties(thumb, &props) {
             let _ = DwmUnregisterThumbnail(thumb);
             return Err(format!("DwmUpdateThumbnailProperties 失败（{e}）"));
@@ -199,11 +205,13 @@ fn sync(window: &str, dest: isize, rect: DwmRect) -> Result<DwmSyncInfo, String>
 fn update(thumb: isize, src: isize, rect: DwmRect) -> Result<(i32, i32), String> {
     let size = source_size(thumb, src);
     unsafe {
-        let mut props = DWM_THUMBNAIL_PROPERTIES::default();
-        props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY;
-        props.rcDestination = dest_rect(size, rect);
-        props.fVisible = true.into();
-        props.fSourceClientAreaOnly = true.into();
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: dest_rect(size, rect),
+            fVisible: true.into(),
+            fSourceClientAreaOnly: true.into(),
+            ..Default::default()
+        };
         DwmUpdateThumbnailProperties(thumb, &props)
             .map_err(|e| format!("更新缩略图位置失败（{e}）"))?;
     }

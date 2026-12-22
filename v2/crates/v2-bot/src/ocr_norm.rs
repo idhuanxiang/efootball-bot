@@ -482,7 +482,7 @@ pub fn is_window_titlebar_word(text: &str, x: f32, y: f32, w: f32, h: f32) -> bo
         return true;
     }
     // 左上角窗口图标：C# 只认至多 2 个 ASCII 字符的小词块。
-    if x < 0.055 && w < 0.055 && norm.chars().count() <= 2 && norm.chars().all(|c| c.is_ascii()) {
+    if x < 0.055 && w < 0.055 && norm.chars().count() <= 2 && norm.is_ascii() {
         return true;
     }
     // 右上角窗口控制按钮（关闭/最小化/最大化）。

@@ -611,6 +611,7 @@ mod runner {
             st.push_log("info", format!("[Steam 换号] {msg}"));
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn run_queue(
             &self,
             mut current: Option<u32>,

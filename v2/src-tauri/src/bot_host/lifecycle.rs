@@ -134,10 +134,10 @@ impl BotHost {
         };
         check_cancel(&lock(&self.state))?;
         let mut cfg = self.load_config();
-        if lock(&self.state).rotation_owner.is_some() {
-            if cfg.load_failed || cfg.dry_run || !(cfg.steam_rotation_enabled || cfg.task_queue_enabled) {
-                return Err("任务队列已关闭，或影子模式／配置错误阻止了启动".into());
-            }
+        if lock(&self.state).rotation_owner.is_some()
+            && (cfg.load_failed || cfg.dry_run || !(cfg.steam_rotation_enabled || cfg.task_queue_enabled))
+        {
+            return Err("任务队列已关闭，或影子模式／配置错误阻止了启动".into());
         }
         let saved = if resume {
             let cp = lock(&self.state).resume_checkpoint.clone();
@@ -247,7 +247,7 @@ impl BotHost {
                 match DailyStatsWriter::new(&daily_stats_path(&self.data_dir)) {
                     Ok(writer) => Some(writer),
                     Err(err) => {
-                        self.log("warn", &format!("无法启动每日统计写盘线程：{err}"));
+                        self.log("warn", format!("无法启动每日统计写盘线程：{err}"));
                         None
                     }
                 }

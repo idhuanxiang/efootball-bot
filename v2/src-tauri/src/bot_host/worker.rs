@@ -52,6 +52,7 @@ struct LoopDeps {
 /// 后台线程入口：Windows 走真机循环，Linux 走降级循环。
 /// 降级循环本身不分平台（Windows 上外设装配失败时也退到它），
 /// 只是失败原因不同：Linux 是捕获不可用，Windows 是装配中某步失败。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn worker_loop(
     engine: Arc<Mutex<Option<BotEngine>>>,
     state: Arc<Mutex<HostState>>,

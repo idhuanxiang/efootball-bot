@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { startVisibilityInterval } from "../visibilityInterval";
 import type { ReactNode } from "react";
 import {
   friendlyInvokeError,
@@ -561,11 +562,7 @@ export default function SettingsPage({
 
   useEffect(() => {
     if (!showDeveloperSection) return;
-    void refreshManualSampleStatus();
-    const timer = window.setInterval(() => {
-      void refreshManualSampleStatus();
-    }, 2000);
-    return () => window.clearInterval(timer);
+    return startVisibilityInterval(() => void refreshManualSampleStatus(), 2000);
   }, [showDeveloperSection, refreshManualSampleStatus]);
 
   const onOpenSamplingDir = async () => {

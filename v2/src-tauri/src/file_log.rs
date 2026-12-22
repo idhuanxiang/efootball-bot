@@ -117,8 +117,6 @@ pub const SESSION_START_MARKER: &str = "=== 会话开始";
 /// 会话结束行的标记（`finish_worker` / `BotHost::drop` 写）。
 pub const SESSION_END_MARKER: &str = "=== 会话结束";
 
-/// 本程序版本（`src-tauri` 的 `Cargo.toml`，写进会话头与会话开始行）。
-
 const LEVELS: [(&str, u8); 4] = [("debug", 0), ("info", 1), ("warn", 2), ("error", 3)];
 
 fn level_rank(level: &str) -> u8 {

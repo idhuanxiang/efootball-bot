@@ -150,7 +150,7 @@ use v2_input::physical_pad::{
 use v2_input::vigem::{VigemPad, IDENTITY_CODE};
 #[cfg(target_os = "windows")]
 use v2_input::PadSharedMapping;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 use v2_input::PadSink;
 
 /// 日志环形缓冲上限（条）。只记生命周期事件，不记每节拍。

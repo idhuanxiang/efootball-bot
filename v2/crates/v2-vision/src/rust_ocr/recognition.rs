@@ -110,6 +110,7 @@ impl Recognition {
 
 /// Give the largest batches to separate workers first. Put results back in
 /// batch order so equal-position ties keep the same reading order.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn recognize_parallel(
     pool: &rayon::ThreadPool,
     frame: &Bgra<'_>,
