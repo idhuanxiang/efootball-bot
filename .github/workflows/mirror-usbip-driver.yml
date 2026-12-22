@@ -1,0 +1,41 @@
+name: Mirror official USB/IP driver to R2
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/mirror-usbip-driver.yml'
+      - 'tools/mirror_usbip_driver.py'
+      - 'tools/test_mirror_usbip_driver.py'
+      - 'legal/USBIP-WIN2-LICENSE.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: usbip-win2-0.9.8.1-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Test immutable mirror behavior
+        run: python -m unittest discover -s tools -p test_mirror_usbip_driver.py
+      - name: Verify official driver and mirror immutable binary and license
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE: https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev
+        run: python tools/mirror_usbip_driver.py
