@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { viiperSetupIssue, shouldShowViiperSetup, VIIPER_SETUP_EVENT } from "../viiperSetup";
 
 /**
  * v2 M3 — 全部 Tauri 命令集中在这里，页面只调 api.ts，不直接散写 invoke。
@@ -29,14 +30,22 @@ export interface OkMessage {
 /** 把 invoke 失败翻译成一句人话；调用方直接展示。 */
 export function friendlyInvokeError(err: unknown): string {
   if (!isTauri()) return "未在 Tauri 内运行（纯浏览器打开，后端命令不可用）";
-  const msg = err instanceof Error ? err.message : String(err);
+  const msg = viiperSetupIssue(err)?.message ?? (err instanceof Error ? err.message : String(err));
   if (/not found|no command|unknown/i.test(msg))
     return "后端命令尚未接入（M3 后端接线中）";
   return `后端调用失败：${msg}`;
 }
 
 export async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  return invoke<T>(cmd, args);
+  try {
+    return await invoke<T>(cmd, args);
+  } catch (err) {
+    const setup = shouldShowViiperSetup(cmd, err);
+    if (setup && typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(VIIPER_SETUP_EVENT, { detail: setup }));
+    }
+    throw err;
+  }
 }
 
 /**

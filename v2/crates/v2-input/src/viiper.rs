@@ -82,18 +82,52 @@ fn driver_present() -> bool {
     }
 }
 
-pub fn readiness() -> Result<(), InputError> {
-    #[cfg(windows)]
-    if !driver_present() {
-        return Err(failure(
-            "未发现 USB/IP 虚拟主控制器；请安装 usbip-win2 正式签名驱动",
-        ));
+/// Missing prerequisites are distinguished so the frontend can present the
+/// right remediation without telling an already-installed user to reinstall.
+#[derive(Debug)]
+pub enum SetupIssue {
+    DriverMissing,
+    ServiceUnavailable(InputError),
+}
+
+impl SetupIssue {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::DriverMissing => "driver",
+            Self::ServiceUnavailable(_) => "service",
+        }
     }
-    check_server(ENDPOINT).map_err(|e| {
-        failure(format!(
-            "{e}；请先安装 VIIPER 0.10.1 和签名 USB/IP 驱动，并按设置提示启动本地服务"
-        ))
-    })
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::DriverMissing =>
+                "未发现 USB/IP 虚拟主控制器；请安装或检查 usbip-win2 正式签名驱动。".into(),
+            Self::ServiceUnavailable(e) =>
+                format!("USB/IP 驱动已检测到；VIIPER 0.10.1 本地服务未就绪。已安装时只需启动服务，不需要重新安装驱动。详细原因：{e}"),
+        }
+    }
+}
+
+fn check_setup(
+    driver: bool,
+    service: impl FnOnce() -> Result<(), InputError>,
+) -> Result<(), SetupIssue> {
+    if !driver {
+        return Err(SetupIssue::DriverMissing);
+    }
+    service().map_err(SetupIssue::ServiceUnavailable)
+}
+
+pub fn setup_readiness() -> Result<(), SetupIssue> {
+    #[cfg(windows)]
+    let driver = driver_present();
+    #[cfg(not(windows))]
+    let driver = true; // Only unit-test builds call this on Linux.
+    check_setup(driver, || check_server(ENDPOINT))
+}
+
+pub fn readiness() -> Result<(), InputError> {
+    setup_readiness().map_err(|issue| failure(issue.message()))
 }
 
 // The report is 20 bytes, not the 12-byte ViGEm XUSB_REPORT.
@@ -443,5 +477,16 @@ mod tests {
         pad.submit(&PadState::neutral()).unwrap();
         pad.disconnect();
         assert_eq!(request(addr, "bus/list").unwrap(), before);
+    }
+
+    #[test]
+    fn setup_reminder_only_when_a_prerequisite_is_missing() {
+        let missing =
+            check_setup(false, || panic!("Must not probe service without driver")).unwrap_err();
+        assert_eq!(missing.code(), "driver");
+        let missing = check_setup(true, || Err(failure("connection refused"))).unwrap_err();
+        assert_eq!(missing.code(), "service");
+        assert!(missing.message().contains("不需要重新安装驱动"));
+        assert!(check_setup(true, || Ok(())).is_ok());
     }
 }

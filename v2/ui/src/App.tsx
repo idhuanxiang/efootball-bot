@@ -21,6 +21,8 @@ import {
   startupUpdateCheck,
 } from "./api";
 import { ProxyUpdateDialog, type ProxyUpdatePrompt } from "./components/ProxyUpdateDialog";
+import { ViiperSetupDialog } from "./components/ViiperSetupDialog";
+import { VIIPER_SETUP_EVENT, type ViiperSetupPrompt } from "./viiperSetup";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { RunBar } from "./components/RunBar";
 import { StatusBar } from "./components/StatusBar";
@@ -513,6 +515,12 @@ function Shell() {
   const [updateTab, setUpdateTab] = useState<UpdateTab>("auto");
   const [themeOpen, setThemeOpen] = useState(false);
   const [proxyUpdatePrompt, setProxyUpdatePrompt] = useState<ProxyUpdatePrompt | null>(null);
+  const [viiperPrompt, setViiperPrompt] = useState<ViiperSetupPrompt | null>(null);
+  useEffect(() => {
+    const onSetup = (event: Event) => setViiperPrompt((event as CustomEvent<ViiperSetupPrompt>).detail);
+    window.addEventListener(VIIPER_SETUP_EVENT, onSetup);
+    return () => window.removeEventListener(VIIPER_SETUP_EVENT, onSetup);
+  }, []);
   const proxyCheckedRef = useRef(false);
   const { reduced } = useMotion();
   const { status, updateStatus } = useBotStatus();
@@ -737,11 +745,14 @@ function Shell() {
       {/* A7：底部状态栏 */}
       <StatusBar onGoUpdate={goUpdate} onFeedback={() => goTools("feedback")} />
       {themeOpen ? <ThemeDialog onClose={() => setThemeOpen(false)} /> : null}
-      {!themeOpen && proxyUpdatePrompt ? (
+      {!themeOpen && !viiperPrompt && proxyUpdatePrompt ? (
         <ProxyUpdateDialog
           {...proxyUpdatePrompt}
           onClose={() => setProxyUpdatePrompt(null)}
         />
+      ) : null}
+      {viiperPrompt ? (
+        <ViiperSetupDialog issue={viiperPrompt} onClose={() => setViiperPrompt(null)} />
       ) : null}
     </div>
     </ToastProvider>
