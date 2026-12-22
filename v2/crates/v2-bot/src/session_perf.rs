@@ -86,6 +86,10 @@ pub struct SessionPerformance {
     ocr_cache_hits: AtomicU64,
     ocr_cache_misses: AtomicU64,
     ocr_cache_invalidations: AtomicU64,
+    cache_previous: std::sync::Mutex<[u64; 3]>,
+    recovery_stage: std::sync::atomic::AtomicU8,
+    recovery_read: AtomicU64,
+    recovery_progress: AtomicU64,
     recovery_attempts: AtomicU64,
     recovery_verified: AtomicU64,
     switch_events: std::sync::Mutex<std::collections::VecDeque<String>>,
@@ -126,6 +130,10 @@ impl Default for SessionPerformance {
             ocr_cache_hits: AtomicU64::new(0),
             ocr_cache_misses: AtomicU64::new(0),
             ocr_cache_invalidations: AtomicU64::new(0),
+            cache_previous: Default::default(),
+            recovery_stage: Default::default(),
+            recovery_read: AtomicU64::new(0),
+            recovery_progress: AtomicU64::new(0),
             recovery_attempts: AtomicU64::new(0),
             recovery_verified: AtomicU64::new(0),
             switch_events: Default::default(),
@@ -205,14 +213,35 @@ impl SessionPerformance {
     }
 
     pub fn ocr_cache(&self, hits: u64, misses: u64, invalidations: u64) {
-        self.ocr_cache_hits.store(hits, Relaxed);
-        self.ocr_cache_misses.store(misses, Relaxed);
-        self.ocr_cache_invalidations.store(invalidations, Relaxed);
+        let mut last = self.cache_previous.lock().unwrap_or_else(|e| e.into_inner());
+        for ((total, old), now) in [&self.ocr_cache_hits, &self.ocr_cache_misses, &self.ocr_cache_invalidations]
+            .into_iter().zip(last.iter_mut()).zip([hits, misses, invalidations]) {
+            total.fetch_add(now.checked_sub(*old).unwrap_or(now), Relaxed);
+            *old = now;
+        }
     }
 
-    pub fn record_recovery(&self, verified: bool) {
+    // Only the engine worker writes stages. A new replacement supersedes an
+    // unfinished check. Cached/black/stale frames cannot complete either step.
+    pub(crate) fn recovery_pending(&self) -> bool { self.recovery_stage.load(Relaxed) != 0 }
+
+    pub(crate) fn recovery_frame(&self, fresh: bool, progressed: bool) {
+        if !fresh { return; }
+        if self.recovery_stage.load(Relaxed) == 1 {
+            self.recovery_read.fetch_add(1, Relaxed);
+            self.recovery_stage.store(2, Relaxed);
+        }
+        if progressed && self.recovery_stage.load(Relaxed) == 2 {
+            self.recovery_progress.fetch_add(1, Relaxed);
+            self.recovery_stage.store(0, Relaxed);
+        }
+    }
+
+    pub fn record_recovery(&self, loaded: bool) {
         self.recovery_attempts.fetch_add(1, Relaxed);
-        if verified {
+        if loaded {
+            *self.cache_previous.lock().unwrap_or_else(|e| e.into_inner()) = [0; 3];
+            self.recovery_stage.store(1, Relaxed);
             self.recovery_verified.fetch_add(1, Relaxed);
         }
     }
@@ -329,7 +358,8 @@ impl SessionPerformance {
         let rec_attempts = self.recovery_attempts.load(Relaxed);
         let rec_verified = self.recovery_verified.load(Relaxed);
         let recovery_line = format!(
-            "恢复统计：重载尝试 {rec_attempts} 次，加载成功 {rec_verified} 次（需新画面验证恢复）"
+            "恢复统计：重载尝试 {rec_attempts} 次，加载成功 {rec_verified} 次，有效新帧 {} 次，按键后页面或焦点推进 {} 次（含主动切换，未推进不等于失败）",
+            self.recovery_read.load(Relaxed), self.recovery_progress.load(Relaxed)
         );
         let switch_line = {
             let ring = self.switch_events.lock().unwrap_or_else(|e| e.into_inner());
@@ -390,6 +420,27 @@ mod tests {
         assert_eq!(p.dequeue_to_pad.samples.load(Relaxed), 3);
         assert_eq!(p.dequeue_to_pad.over_250ms.load(Relaxed), 0);
         assert!(p.render().unwrap().contains("峰值 260.00 ms，超过 250 ms 共 1 次"));
+    }
+
+    #[test]
+    fn reload_preserves_totals_and_needs_fresh_progress() {
+        let p = SessionPerformance::default();
+        p.ocr_cache(2, 1, 0);
+        p.ocr_cache(2, 1, 0);
+        p.record_recovery(false);
+        p.ocr_cache(3, 1, 0);
+        p.record_recovery(true);
+        p.ocr_cache(4, 2, 1);
+        assert_eq!(p.ocr_cache_hits.load(Relaxed), 7);
+        assert_eq!(p.ocr_cache_misses.load(Relaxed), 3);
+        p.recovery_frame(false, true);
+        assert_eq!(p.recovery_read.load(Relaxed), 0);
+        p.recovery_frame(true, false);
+        assert_eq!(p.recovery_progress.load(Relaxed), 0);
+        p.recovery_frame(true, true);
+        p.recovery_frame(true, true);
+        assert_eq!(p.recovery_read.load(Relaxed), 1);
+        assert_eq!(p.recovery_progress.load(Relaxed), 1);
     }
 
     #[test]

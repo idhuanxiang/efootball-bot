@@ -14,6 +14,20 @@ from prepare_dataset import validate_label, sha256
 
 
 class GateTests(unittest.TestCase):
+    def test_readiness_exit_code_is_opt_in(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "label.txt").write_text("a", encoding="utf-8")
+            for ready, flag in [(False, "--readiness"), (False, "--require-ready"), (True, "--require-ready")]:
+                with patch.object(sys, "argv", ["split", str(Path(folder) / "dataset"), flag]), \
+                     patch.object(ds, "dataset_readiness", return_value={"ready": ready}), \
+                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    if not ready and flag == "--require-ready":
+                        with self.assertRaises(SystemExit) as stopped:
+                            ds.main()
+                        self.assertEqual(stopped.exception.code, 2)
+                    else:
+                        ds.main()
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

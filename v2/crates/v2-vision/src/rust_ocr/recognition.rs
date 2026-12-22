@@ -12,6 +12,16 @@ pub(super) struct Recognition {
 type RecognitionJob<'a> = (&'a [Line], &'a mut Vec<Word>);
 
 impl Recognition {
+    pub(super) fn warmup(&mut self, rows: usize, width: usize, scratch: &mut Vec<f32>) {
+        let pixels = super::tensor_view(scratch, rows * 3 * LINE_HEIGHT * width);
+        pixels.fill(0.0);
+        if let Ok(input) = TensorRef::from_array_view(([rows, 3, LINE_HEIGHT, width], &*pixels)) {
+            if let Err(err) = self.session.run(ort::inputs![input]) {
+                eprintln!("[v2-vision] OCR 文字识别预热失败，保留正常识别：{err}");
+            }
+        }
+    }
+
     fn run_jobs(
         &mut self,
         frame: &Bgra<'_>,

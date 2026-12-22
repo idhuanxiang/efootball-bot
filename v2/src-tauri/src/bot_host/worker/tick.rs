@@ -217,7 +217,7 @@ pub(super) fn worker_loop_windows_tick(
                 let mut guard = lock(engine);
                 let e = guard.as_mut()?;
                 apply_pending_controls(e, state);
-                e.set_inference_pressure(constrained);
+                e.set_pressure_level(if constrained { load.pressure_level(Instant::now()) } else { 0 });
                 lock(&tick.ring).configure_history(e.config().learning.diagnostic_replay);
                 // G-教学：每拍同步游戏窗口是否前台（录制门）。
                 e.set_teaching_foreground(is_game_foreground(tick.hwnd));
@@ -265,7 +265,9 @@ pub(super) fn worker_loop_windows_tick(
                 if tick.collection.is_none() && !e.is_stopped() && !e.is_paused() {
                     let idle = step.as_ref().is_ok_and(|action| matches!(action.inner(), v2_bot::BotAction::Wait(_) | v2_bot::BotAction::Nothing));
                     let failed = matches!(&step, Err(v2_bot::engine::EngineError::Inference(_)));
-                    if idle && plan.poll() {
+                    // Leave the calibration result pending during load spikes.
+                    // The fallback path still observes failures and can return to CPU.
+                    if idle && !constrained && plan.poll() {
                         change = Some(([false; 2], "启动测速已完成".to_owned()));
                     } else {
                         let actual = [vision.yolo_ep, vision.ocr_ep];

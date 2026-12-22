@@ -60,9 +60,21 @@ def measure(path):
         return width, height, stats.mean[0], stats.stddev[0], edges_stat.mean[0], blur_score, compute_dhash(gray)
 
 
+def review_reasons(data, labels):
+    # Explicit flags only. A low confidence box is not a confirmed misclassification.
+    reasons = []
+    if labels.get("ocr_hard"):
+        reasons.append("ocr_review")
+    if labels.get("review") or labels.get("rejected") or labels.get("needs_review"):
+        reasons.append("detection_review")
+    if data.get("navigation_result") == "no_change_seen" or data.get("unchanged_focus") is True:
+        reasons.append("navigation_review")
+    return reasons
+
+
 def audit(root, budget, measure_image=measure):
     seen = {}
-    dhashes = []
+    dhashes = {}
     for path in sorted(root.rglob("*.png")):
         if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
             continue
@@ -85,6 +97,7 @@ def audit(root, budget, measure_image=measure):
             if not meta.is_symlink() and meta.is_file() and meta.stat().st_size <= 1_048_576:
                 data = json.loads(meta.read_text(encoding="utf-8-sig"))
             labels = data.get("labels") or {}
+            entry["review_reasons"] = review_reasons(data, labels)
             label = path.with_suffix(".txt")
             verdict = labels.get("verdict")
             if label.is_symlink() or not label.is_file() or not label.stat().st_size or labels.get("needs_review"):
@@ -96,8 +109,10 @@ def audit(root, budget, measure_image=measure):
             if blur_score is not None:
                 entry["blur_score"] = round(blur_score, 2)
             near_match = None
+            # Different sessions or review types can share a nearly identical screen.
+            key = (group, role, tuple(entry["review_reasons"]))
             if phash is not None:
-                for prev_file, prev_hash in dhashes:
+                for prev_file, prev_hash in dhashes.get(key, ()):
                     dist = (prev_hash ^ phash).bit_count()
                     if dist <= NEAR_DHASH_MAX_DIST:
                         near_match = (prev_file, dist)
@@ -112,7 +127,7 @@ def audit(root, budget, measure_image=measure):
                     budget -= size
                     seen[digest] = entry["file"]
                     if phash is not None:
-                        dhashes.append((entry["file"], phash))
+                        dhashes.setdefault(key, []).append((entry["file"], phash))
                     entry["selected"] = True
                 else:
                     entry["over_budget"] = True
@@ -134,10 +149,12 @@ def main():
         print(json.dumps(row, ensure_ascii=False))
     if args.export_candidates:
         candidates = [r for r in rows if r.get("selected")]
-        args.export_candidates.write_text(
-            json.dumps({"count": len(candidates), "candidates": candidates}, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        try:
+            with args.export_candidates.open("x", encoding="utf-8") as stream:
+                json.dump({"count": len(candidates), "candidates": candidates}, stream, indent=2, ensure_ascii=False)
+                stream.write("\n")
+        except FileExistsError:
+            parser.error("choose a new manifest path to avoid overwriting existing data")
 
 
 if __name__ == "__main__":

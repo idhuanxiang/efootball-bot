@@ -246,6 +246,7 @@ pub struct FeedbackFrameHint {
     pub input_submitted: bool,
     pub observed_input: Option<u64>,
     pub visible_progress: bool,
+    pub inference_fault: bool,
     pub unchanged_focus: bool,
     pub black: bool,
 }

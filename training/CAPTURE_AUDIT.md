@@ -2,6 +2,12 @@
 
 在开发者页用「抓拍当前 1 帧（原图）」留存待标注画面，或用全流程采集保留同一帧的候选标注。采样图最宽 2560 像素。预览截图和反馈图用于排障，不能代替完整训练样本。
 
+## 复核和训练条件
+
+运行 `python training/dataset_split.py --readiness` 查看报告。自动化训练前使用 `--require-ready`，缺正样本时保留 JSON 并返回 2，解析错误返回 1。已有正式模型继续可用。
+
+`review_reasons` 只依据元数据标记 OCR 难例、标注疑点和焦点未变化。后者需要提供 `navigation_result=no_change_seen` 或布尔字段 `unchanged_focus`。这些提示需要人工核验。近似去重按来源目录、用途与复核类型分组。导出清单须使用新文件名。
+
 ## 筛选
 
 安装 Pillow 后，在仓库根目录用 PowerShell 运行。将路径换成本地采集目录，输出留在仓库外。

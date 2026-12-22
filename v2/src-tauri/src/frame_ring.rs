@@ -101,10 +101,9 @@ impl LatestFrame {
         Some(Self::new(rgb, w, h, black, SystemTime::now()))
     }
 
-    // Only upgrade a matched, unchanged-focus observation. Never open another
-    // capture session or promote a desktop capture. PNG stays lazy.
-    fn feedback_detail(frame: &v2_vision::Frame, window: bool, matched: bool, unchanged: bool) -> Option<Self> {
-        if !window || !matched || !unchanged || frame.w <= PREVIEW_MAX_WIDTH {
+    // Only the window source can contribute action or fault details.
+    fn feedback_detail(frame: &v2_vision::Frame, window: bool, critical: bool, black: bool) -> Option<Self> {
+        if !window || !critical || black || frame.w <= PREVIEW_MAX_WIDTH {
             return None;
         }
         let (rgb, w, h) = downsample_rgb(&frame.bgra, frame.w, frame.h, frame.stride, FEEDBACK_HD_MAX_WIDTH)?;
@@ -152,6 +151,7 @@ pub struct FrameBuffer {
 
 #[derive(Default)]
 struct FeedbackFrames {
+    fault: Option<Arc<LatestFrame>>,
     unchanged: Option<[Arc<LatestFrame>; 2]>,
     progress: Option<Arc<LatestFrame>>,
     pending: Option<(u64, Arc<LatestFrame>)>,
@@ -205,7 +205,7 @@ impl FrameBuffer {
             hint.observed_input.is_some_and(|sequence| {
                 self.feedback.pending.as_ref().is_some_and(|(frame, _)| *frame == sequence)
             }),
-            sampled || self.feedback.latest.is_none(),
+            sampled || self.feedback.latest.is_none() || hint.inference_fault,
         ]
     }
 
@@ -221,6 +221,7 @@ impl FrameBuffer {
                 feedback_window_only: true, feedback_role: Some(role),
             })
         };
+        if hint.inference_fault { self.feedback.fault = Some(frame("inference_fault")); }
         if progress { self.feedback.progress = Some(frame("last_progress")); }
         // Commit a pair only when the observation refers to our exact earlier
         // decision. A new submission in this same frame belongs to the next pair.
@@ -252,7 +253,7 @@ impl FrameBuffer {
         let frames = [
             self.feedback.progress.as_ref(), self.feedback.before.as_ref(),
             self.feedback.after.as_ref(), self.feedback.pending.as_ref().map(|(_, f)| f),
-            self.feedback.latest.as_ref(),
+            self.feedback.latest.as_ref(), self.feedback.fault.as_ref(),
         ];
         let mut retained = frames.into_iter().flatten().cloned().collect::<Vec<_>>();
         if let Some(pair) = &self.feedback.unchanged { retained.extend(pair.iter().cloned()); }
@@ -626,15 +627,15 @@ impl v2_vision::Capturer for TappingCapturer {
         let keep_image = self.ring.lock().ok().and_then(|ring| {
             (ring.session_generation == self.session_generation).then(|| {
                 let roles = ring.feedback_roles(hint, recent);
-                (window_only && !hint.black && roles.into_iter().any(|role| role), roles[2])
+                (window_only && !hint.black && roles.into_iter().any(|role| role), roles[1] || roles[2] || hint.inference_fault)
             })
         });
-        let Some((keep_image, matched)) = keep_image else { return; };
+        let Some((keep_image, critical)) = keep_image else { return; };
         if !keep_image && !recent && !hint.input_submitted && hint.observed_input.is_none() { return; }
         let text = build();
         // Reuse sampled pixels from this exact capture; otherwise shrink only
         // critical frames, without any additional capture or PNG encoding.
-        let image = keep_image.then(|| LatestFrame::feedback_detail(frame, window_only, matched, hint.unchanged_focus)
+        let image = keep_image.then(|| LatestFrame::feedback_detail(frame, window_only, critical, hint.black)
             .map(Arc::new).or_else(|| sampled.as_ref().cloned()).or_else(|| {
             let mut image = LatestFrame::from_capture(frame, false)?;
             image.feedback_window_only = true;
@@ -717,6 +718,11 @@ mod tests {
         let pair = buffer.feedback.unchanged.as_ref().unwrap();
         assert_eq!(pair[0].decision.get().unwrap(), "decision-3");
         assert_eq!(pair[1].decision.get().unwrap(), "decision-5");
+        buffer.retain_feedback(H { frame: 7, inference_fault: true, ..H::default() },
+            false, &frame(7, 7), "fault-7");
+        buffer.retain_feedback(H { frame: 8, ..H::default() }, true, &frame(8, 8), "normal-8");
+        assert!(buffer.feedback_frames().1.iter().any(|f| f.feedback_role == Some("inference_fault")
+            && f.decision.get().unwrap() == "fault-7"));
         for i in 0..30 { buffer.record_feedback_decision(&i.to_string()); }
         assert_eq!(buffer.feedback_frames().2.len(), 24);
         buffer.begin_session(18, true);
@@ -859,10 +865,10 @@ mod tests {
             stride,
             dbg: String::new(),
         };
-        for args in [(false,true,true), (true,false,true), (true,true,false)] {
+        for args in [(false,true,false), (true,false,false), (true,true,true)] {
             assert!(LatestFrame::feedback_detail(&frame,args.0,args.1,args.2).is_none());
         }
-        let detail = LatestFrame::feedback_detail(&frame,true,true,true).unwrap();
+        let detail = LatestFrame::feedback_detail(&frame,true,true,false).unwrap();
         assert!(detail.feedback_window_only);
         assert_eq!((detail.width,detail.height),(1280,720));
         let full = LatestFrame::from_capture_full(&frame, false).expect("full 720p");

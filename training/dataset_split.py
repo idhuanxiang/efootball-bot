@@ -177,11 +177,16 @@ def main() -> None:
     parser.add_argument("--strict", action="store_true", help="Reject even known legacy overlaps")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--readiness", action="store_true", help="Print JSON retrain readiness summary")
+    parser.add_argument("--require-ready", action="store_true",
+                        help="Print readiness and exit 2 when either split lacks positives")
     args = parser.parse_args()
     try:
-        if args.readiness:
+        if args.readiness or args.require_ready:
             classes = [line.strip() for line in (args.dataset.parent / "label.txt").read_text(encoding="utf-8").splitlines() if line.strip()]
-            print(json.dumps(dataset_readiness(args.dataset, classes, legacy=not args.strict), indent=2, ensure_ascii=False))
+            report = dataset_readiness(args.dataset, classes, legacy=not args.strict)
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            if args.require_ready and not report["ready"]:
+                parser.exit(2, "Insufficient positive examples for retraining.\n")
             return
         manifest = split_manifest(args.dataset, legacy=not args.strict)
     except (OSError, ValueError) as ex:

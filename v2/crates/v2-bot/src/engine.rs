@@ -806,7 +806,7 @@ pub struct BotEngine {
     teaching: TeachingController,
     /// 连续平稳处于 InMatch + 球场绿的拍数（≥4 拍跳过 YOLO 并将 OCR 降频至 4s）。
     pitch_pressure: u8,
-    inference_pressure: bool,
+    inference_pressure: u8,
     steady_in_match_streak: u32,
     /// This frame intentionally did not enter inference or decision; do not
     /// report routine low-load ticks as a stalled OCR or YOLO backend.
@@ -967,7 +967,7 @@ impl BotEngine {
             timestamps: MatchTimestamps::default(),
             teaching,
             pitch_pressure: 0,
-            inference_pressure: false,
+            inference_pressure: 0,
             steady_in_match_streak: 0,
             steady_observation_skipped: false,
             diag_logs: Vec::new(),
@@ -1692,6 +1692,11 @@ impl BotEngine {
                 self.navigation_events.push(event);
             }
         }
+        if let Some(perf) = &self.session_performance {
+            perf.recovery_frame(perf.recovery_pending() && (fresh_ocr || fresh_yolo) && !obs.evidence_stale && !obs.mostly_black
+                && !obs.yolo_timed_out && !matches!(frame_page.get(&self.match_brain), PageKind::Unknown | PageKind::Black),
+                feedback_progress);
+        }
         let observation_done = Instant::now();
         let obs_ms = observation_done.duration_since(t_obs).as_millis();
         if let Some(trace) = self.page_transition.trace.as_ref() {
@@ -1840,6 +1845,7 @@ impl BotEngine {
                 "small_line_nonempty": reviews.1.saturating_sub(review_start.1),
                 "ocr_ms": self.costs.ocr.map(|t| t.as_millis()),
                 "yolo_ms": self.costs.yolo.map(|t| t.as_millis()),
+                "boxes": obs.detects.iter().take(12).map(|d| [d.c as f32, d.s, d.x, d.y, d.w, d.h]).collect::<Vec<_>>(),
                 "detections": obs.detects.len(), "stale": obs.evidence_stale,
                 "pre_match": self.pre_match_status(),
             }).to_string()
@@ -1852,6 +1858,7 @@ impl BotEngine {
             input_submitted: self.last_feedback_submitted,
             observed_input: feedback_observation.map(|(prior, _)| prior),
             visible_progress: feedback_progress,
+            inference_fault: obs.yolo_timed_out || self.ocr_stale_failures > 0,
             unchanged_focus: matches!(feedback_observation, Some((_, "no_change_seen"))) && !obs.evidence_stale,
             black: obs.mostly_black,
         }, &build);

@@ -9,6 +9,18 @@ spec.loader.exec_module(audit)
 
 
 class CaptureAudit(unittest.TestCase):
+    def test_reasons_and_different_sessions_survive_near_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i, name in enumerate(("a/one", "a/two", "b/one")):
+                path = root / (name + ".png")
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(bytes([i]))
+            (root / "a/one.meta.json").write_text('{"labels":{"ocr_hard":["a"],"review":1},"unchanged_focus":true}')
+            rows = list(audit.audit(root, 3, lambda _: (1280,720,88,22,10,100,7)))
+            self.assertTrue(all(row["selected"] for row in rows))
+            self.assertEqual(rows[0]["review_reasons"], ["ocr_review","detection_review","navigation_review"])
+
     def test_quality(self):
         for width, mean, contrast, edges, blur, expected in [
             (1280, 0, 0, 0, 0, "black"),

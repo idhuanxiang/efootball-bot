@@ -1,0 +1,53 @@
+# Read private screenshots locally. Do not stage, upload or rewrite fixtures.
+param([Parameter(Mandatory)][string]$Root, [switch]$RequireAll)
+$ErrorActionPreference = 'Stop'
+$rootPath = (Resolve-Path -LiteralPath $Root).Path
+$cases = [ordered]@{
+    restricted_five_row_key_match = @{KEY_DIFFICULTY_FRAME='key.png'}
+    local_weekly_reward_chain = @{WEEKLY_POINTS='points.png'; WEEKLY_REWARD='reward.png'; WEEKLY_TRACK='track.png'}
+    local_weekly_settings = @{WEEKLY_FRAMES=@('difficulty.png','expanded.png','auto.png','flexible.png')}
+    local_weekly_routes = @{WEEKLY_FRAMES=@('intro.png','team.png','contract.png','missions.png')}
+    local_next_footer = @{WEEKLY_FRAMES='track.png'}
+    local_plan_notice = @{PLAN_NOTICE='plan.png'}
+    local_inbox_fullscreen = @{WEEKLY_INBOX='inbox.png'}
+    local_league_purchase_then_replace = @{LEAGUE_PURCHASE_WINDOW='purchase.png';LEAGUE_REPLACE_WINDOW='replace.png'}
+    local_popup_matrix = @{LEAGUE_PURCHASE_WINDOW='purchase.png';LEAGUE_REPLACE_WINDOW='replace.png';WEEKLY_INBOX='inbox.png'}
+    r1_real_weekly_event_main_reward_done_tiny_and_small = @{EFB_WEEKLY_SAMPLE='home.png'}
+    league_item_scroll = @{ITEM_FRAMES=@('first.png','three.png','four.png')}
+    delayed_scroll_does_not_repeat_the_direction_or_confirm_3x = @{ITEM_FRAMES=@('first.png','three.png','four.png')}
+}
+$missing = @()
+$passed = 0
+foreach ($test in $cases.Keys) {
+    $saved = @{}
+    try {
+        $absent = @()
+        foreach ($key in $cases[$test].Keys) {
+            $paths = foreach ($file in $cases[$test][$key]) {
+                $path = Join-Path $rootPath $file
+                if (!(Test-Path -LiteralPath $path -PathType Leaf)) { $absent += $file }
+                $path
+            }
+            $saved[$key] = [Environment]::GetEnvironmentVariable($key)
+            $value = if ($key -eq 'ITEM_FRAMES') { $rootPath } else { $paths -join [IO.Path]::PathSeparator }
+            [Environment]::SetEnvironmentVariable($key, $value)
+        }
+        if ($absent.Count) {
+            $missing += $test
+            Write-Warning "Skipped $test ($($absent -join ', '))"
+            continue
+        }
+        $log = cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib --tests -- --ignored --test-threads=1 $test
+        $hits = @($log | Select-String "^test (?:.*::)?$test \.\.\. ok$")
+        if ($LASTEXITCODE -ne 0 -or !$hits.Count) {
+            $log | Select-Object -Last 20 | Write-Host
+            throw "Failed or missing private replay $test"
+        }
+        $passed += $hits.Count
+        Write-Host "PASS $test ($($hits.Count))"
+    } finally {
+        foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
+    }
+}
+Write-Host "Passed $passed. Missing groups $($missing.Count)."
+if (!$passed -or ($RequireAll -and $missing.Count)) { throw "Incomplete private replay" }

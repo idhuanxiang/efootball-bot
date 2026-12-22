@@ -2,7 +2,11 @@ use super::*;
 
 impl BotEngine {
     pub fn set_inference_pressure(&mut self, constrained: bool) {
-        self.inference_pressure = constrained;
+        self.set_pressure_level(u8::from(constrained));
+    }
+
+    pub fn set_pressure_level(&mut self, level: u8) {
+        self.inference_pressure = level.min(3);
     }
 
     // ---- 运行外壳：捕获 + 推理 + 决策 + 执行 ----
@@ -173,7 +177,7 @@ impl BotEngine {
             self.steady_in_match_streak = 0;
             self.pitch_pressure = 0;
         }
-        let pressure = if self.inference_pressure { self.pitch_pressure.max(2) } else { self.pitch_pressure };
+        let pressure = self.pitch_pressure.max(match self.inference_pressure { 0 => 0, 1 => 2, _ => 3 });
         let interval = policy.interval(base_interval, pressure);
         let periodic = self.last_ocr_at.is_none_or(|t| t.elapsed().as_millis() >= interval);
         // IdleTap can actually press A. Refresh before a due tap instead of

@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$Baseline,
     [Parameter(Mandatory)][string]$Candidate,
-    [Parameter(Mandatory)][string]$OutputDirectory
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [ValidateRange(0,1000)][double]$MaxRegressionPercent = 0
 )
 $ErrorActionPreference = 'Stop'
 $paths = @{base=(Resolve-Path $Baseline).Path; new=(Resolve-Path $Candidate).Path}
@@ -53,10 +54,36 @@ foreach ($model in 'tiny','small','yolo') {
             $results += [pscustomobject]@{
                 model=$model; mode=$group.Name; version=$role; frames=$v.Count
                 mean_ms=[math]::Round(($v | Measure-Object -Average).Average,3)
+                p50_ms=$v[[math]::Ceiling($v.Count * 0.50) - 1]
+                p99_ms=$v[[math]::Ceiling($v.Count * 0.99) - 1]
                 p95_ms=$v[[math]::Ceiling($v.Count * 0.95) - 1]
             }
         }
     }
 }
-$results | Export-Csv (Join-Path $dir 'summary.csv') -NoTypeInformation
+$results | Export-Csv (Join-Path $dir 'summary.csv')
 $results | Format-Table
+# A threshold is opt-in so noisy runs can still be used for investigation.
+$deltas = foreach ($new in $results | Where-Object version -eq 'new') {
+    $base = $results | Where-Object { $_.version -eq 'base' -and $_.mode -eq $new.mode -and $_.model -eq $new.model }
+    foreach ($metric in 'mean_ms','p95_ms','p99_ms') {
+        if ($base.$metric -le 0) { continue }
+        $change = 100 * ($new.$metric / $base.$metric - 1)
+        [pscustomobject]@{model=$new.model;mode=$new.mode;metric=$metric;change_pct=[math]::Round($change,2)
+            regression=($MaxRegressionPercent -gt 0 -and $new.frames -ge 20 -and $change -gt $MaxRegressionPercent)}
+    }
+}
+$deltas | Export-Csv (Join-Path $dir 'deltas.csv')
+if ($env:GITHUB_STEP_SUMMARY) {
+    $report = @('### Vision comparison', '', '| Model | Mode | Mean change | P95 change | P99 change |', '|---|---|---:|---:|---:|')
+    foreach ($new in $results | Where-Object version -eq 'new') {
+        $row = @($deltas | Where-Object { $_.model -eq $new.model -and $_.mode -eq $new.mode })
+        if ($row.Count -ne 3) { continue }
+        $report += "| $($new.model) | $($new.mode) | $($row[0].change_pct)% | $($row[1].change_pct)% | $($row[2].change_pct)% |"
+        if ($new.frames -ge 20 -and ($row[0].change_pct -gt 10 -or $row[1].change_pct -gt 10)) {
+            Write-Warning "Check $($new.model)/$($new.mode) latency against the baseline on the same host."
+        }
+    }
+    $report | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+}
+if ($deltas | Where-Object regression) { throw "Performance regression: inspect $dir/deltas.csv" }

@@ -110,15 +110,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let det_limit = args.get(3).map_or(Ok(0u32), |s| s.parse())?;
-    if args.len() > 6 || (det_limit != 0 && !(320..=1536).contains(&det_limit)) {
-        return Err("expected tier passes mode [det_limit [threads [models_dir]]]".into());
+    if args.len() > 7 || (det_limit != 0 && !(320..=1536).contains(&det_limit)) {
+        return Err("expected tier passes mode [det_limit [threads [models_dir [cpu|dml|dml:N]]]]".into());
     }
     let dir = args.get(5).map_or_else(|| root.join("src/EfootballBot/models"), Into::into);
-    let options = VisionOptions { tier, det_limit, ..Default::default() };
+    let (ocr_ep, ocr_device) = match args.get(6).map(String::as_str).unwrap_or("cpu") {
+        "cpu" => (Ep::Cpu, None),
+        "dml" => (Ep::Dml, None),
+        s if s.starts_with("dml:") => (Ep::Dml, Some(i32::try_from(s[4..].parse::<u32>()?)?)),
+        _ => return Err("expected cpu, dml or dml:N".into()),
+    };
+    let options = VisionOptions { tier, det_limit, ocr_ep, ocr_device, ..Default::default() };
+    let loading = std::time::Instant::now();
     let mut vision = match args.get(4) {
         Some(n) => Vision::from_models_dir_with_threads(dir, Ep::Cpu, options, n.parse()?)?,
         None => Vision::from_models_dir(dir, Ep::Cpu, options)?,
     };
+    eprintln!("vision_init_ms={} OCR={:?} adapter={:?}", loading.elapsed().as_millis(), vision.ocr_ep, vision.ocr_adapter_name);
+    if vision.ocr_ep != Some(ocr_ep) { return Err("unexpected OCR backend fallback".into()); }
+    let mut first = true;
     if !vision.has_ocr() || vision.ocr_tier() != tier {
         return Err("requested model unavailable".into());
     }
@@ -153,7 +163,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 h,
                 stride: w * 4,
             };
-            let reference = format!("{:?}", vision.recognize_frame(&img, false)?);
+            let start = std::time::Instant::now();
+            let words = vision.recognize_frame(&img, false)?;
+            if first {
+                eprintln!("first_live_ocr_us={}", start.elapsed().as_micros());
+                first = false;
+            }
+            let reference = format!("{words:?}");
             frames.push((file, labels, pixels, w, h, reference));
         }
         for pass in 0..=passes {

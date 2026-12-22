@@ -10,9 +10,9 @@ The following ignored integration tests require real, private game-window screen
 | `weekly_ocr::local_weekly_routes` | `WEEKLY_FRAMES` | Tour intro, team, contract, missions |
 | `weekly_ocr::local_next_footer` | `WEEKLY_FRAMES` | Campaign game window with bottom-right Next |
 | `weekly_ocr::local_plan_notice` | `PLAN_NOTICE` | Weekly entry game-window screenshot |
-| `weekly_ocr::local_weekly_inbox` | `WEEKLY_INBOX` | Fullscreen activity inbox reward screenshot |
+| `weekly_ocr::local_inbox_fullscreen` | `WEEKLY_INBOX` | Fullscreen activity inbox reward screenshot |
 | `item_scroll` / `shop_pad_replay` | `ITEM_FRAMES` | Directory containing `first.png`, `three.png`, `four.png` |
 | `local_annotated` | (local corpus) | Local annotated screenshot corpus |
 
-Store private fixtures in a stable local directory (never `%TEMP%`) and pass the corresponding environment variables when running `cargo test -p v2-bot -- --ignored`.
+Store private fixtures in a stable local directory (never `%TEMP%`) and pass the corresponding environment variables when running individual ignored tests. The three WEEKLY_FRAMES groups require different file lists. Run `tools/run_private_replay.ps1 -Root <private-directory>` from the repository root to isolate their inputs. Use `-RequireAll` to fail on missing groups.
 User originals under `%LOCALAPPDATA%\eFootball Bot\data` are strictly read-only and must never be auto-deleted or uploaded.

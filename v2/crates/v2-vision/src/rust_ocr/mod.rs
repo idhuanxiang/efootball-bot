@@ -356,6 +356,13 @@ impl RustOcr {
         };
         if ep == vision_svc::infer::Ep::Dml {
             ocr.warmup_dml_detector();
+            // Dynamic recognition stays on CPU even when detection runs on DML.
+            // Exercise the real workers without populating the text cache.
+            let bucket = ocr.profile.bucket_width;
+            ocr.recognizer.warmup(1, bucket * 2, &mut ocr.tensor);
+            for (worker, scratch) in &mut ocr.parallel_recognition {
+                worker.warmup(2, bucket * 4, scratch);
+            }
         }
         Ok(ocr)
     }

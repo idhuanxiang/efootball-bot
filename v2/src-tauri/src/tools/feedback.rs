@@ -14,6 +14,27 @@ use std::{
 };
 use v2_bot::engine::NavigationEvent;
 
+// Smooth short-lived allocations with disjoint three-sample windows.
+// Working set is not a leak diagnosis. Do not extrapolate across a restart.
+fn working_set_delta(samples: &[(u64, u64)]) -> Option<i128> {
+    if samples.len() < 6 || samples.windows(2).any(|w| w[1].0 <= w[0].0) { return None; }
+    let median = |s: &[(u64,u64)]| {
+        let mut v = [s[0].1, s[1].1, s[2].1];
+        v.sort_unstable();
+        i128::from(v[1])
+    };
+    Some(median(&samples[samples.len()-3..]) - median(samples))
+}
+
+#[test]
+fn memory_trend_ignores_spikes_and_restarts() {
+    let mut points = [(0,20), (300,100), (600,21), (900,23), (1200,24), (1500,300)];
+    assert_eq!(working_set_delta(&points), Some(3));
+    assert_eq!(working_set_delta(&points[..5]), None);
+    points[3].0 = 0;
+    assert_eq!(working_set_delta(&points), None);
+}
+
 /// Return `(working_set_mb, peak_working_set_mb)` for the current process on Windows.
 #[cfg(target_os = "windows")]
 pub(crate) fn process_memory_mb() -> Option<(f64, f64)> {
@@ -183,7 +204,7 @@ impl Snapshot {
                 .filter(|frame| frame.feedback_role.is_some()).collect();
             if frames.is_empty() { frames.extend(self.preview.iter()); }
             frames.sort_by_key(|frame| std::cmp::Reverse(frame.at));
-            let members = ["screenshot.png", "before-1.png", "before-2.png", "before-3.png", "before-4.png", "before-5.png", "before-6.png"];
+            let members = ["screenshot.png", "before-1.png", "before-2.png", "before-3.png", "before-4.png", "before-5.png", "before-6.png", "before-7.png"];
             for frame in frames {
                 let Some(&member) = members.get(self.images.len()) else { break; };
                 let Some(bytes) = frame.png().filter(|b| !b.is_empty()) else { continue; };
@@ -284,6 +305,7 @@ impl Snapshot {
             "last_progress" => "最近一次可见推进",
             "unchanged_before" => "焦点未变化 · 按键前",
             "unchanged_after" => "焦点未变化 · 首次观察（可能仍在切页）",
+            "inference_fault" => "识别异常 · 最近一次异常帧",
             "before_input" => "按键前",
             "after_input" => "按键后观察",
             "last_decision" => "最近一次决策",
@@ -575,6 +597,11 @@ impl Snapshot {
             || "未采到".to_string(),
             |(cur, peak)| format!("当前 {cur:.1} MB / 峰值 {peak:.1} MB"),
         );
+        let delta = working_set_delta(&self.memory_samples);
+        let mem_label = match delta {
+            Some(mb) => format!("{mem_label}，首尾各三次工作集中位数变化 {mb:+} MB"),
+            None => mem_label,
+        };
         let visit_count = visit.len();
         let guide = format!("{public}\n本段导航共 {visit_count} 次，待观测 {pending} 次，忽略 {ignored} 帧，末尾连续焦点未变 {unchanged} 次。\n最近页面或焦点变化：{last_change}\n首个异常分歧帧：{first_divergence_line}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n运行配置：停靠 {} · 桌面流畅优先 {} · 推理 {inference_label} · 内存 {mem_label}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。只按相同帧号关联画面与决策；独立预览不能用来推断按键。分享前请检查隐私。",
             note.unwrap_or("无"), status.stop_reason.as_deref().unwrap_or("无"), status.matches_done,
@@ -599,6 +626,7 @@ impl Snapshot {
         let timeline = redactor.config(json!({
             "yolo_file_sha256_at_report": model_sha,
             "schema":1, "group_id":group, "last_change_frame":progress.map(|n| n.frame),
+            "working_set_median_delta_mb": delta,
             "worker_elapsed_sec_working_set_mb": &self.memory_samples,
             "recovery_events": recovery,
             "navigation_summary": {
