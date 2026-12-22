@@ -19,8 +19,7 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    # Separate Windows runner; the isolated timing gate remains sequential here.
+  frontend:
     if: startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v0.') && !startsWith(github.ref, 'refs/tags/v1.')
     runs-on: windows-latest
     steps:
@@ -57,24 +56,66 @@ jobs:
         run: npm run build
         working-directory: v2/ui
 
+      - name: Archive tested frontend
+        uses: actions/upload-artifact@v7
+        with:
+          name: v2-tested-frontend-${{ github.run_id }}
+          path: v2/ui/dist/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  test:
+    # Reuse only a proven same-commit main CI pass; otherwise execute every release gate.
+    needs: frontend
+    if: startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v0.') && !startsWith(github.ref, 'refs/tags/v1.')
+    runs-on: windows-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify release tag format
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -cnotmatch '^v([2-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+            throw 'Expected a valid v2+ release tag (major >= 2)'
+          }
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Verify prior main CI evidence
+        id: reuse
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/reuse_v2_ci.py
+
+      - name: Restore tested frontend
+        if: steps.reuse.outputs.reuse != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: v2-tested-frontend-${{ github.run_id }}
+          path: v2/ui/dist
+
       - name: Setup Rust
+        if: steps.reuse.outputs.reuse != 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo
+        if: steps.reuse.outputs.reuse != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: v2
           key: release-test
 
-      - name: Test Rust EBDP1 patch generator and client decoder compatibility
-        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-patchgen
-
-      - name: Test league difficulty against real screenshots
-        env:
-          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test league_difficulty
-
       - name: Verify Tiny and Small OCR against full-frame references
+        if: steps.reuse.outputs.reuse != 'true'
         timeout-minutes: 12
         shell: pwsh
         env:
@@ -87,36 +128,13 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
 
-      - name: Test in-process Rust OCR
-        env:
-          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib
+      - name: Run shared release regression gate
+        if: steps.reuse.outputs.reuse != 'true'
+        uses: ./.github/actions/v2-release-gate
 
-      - name: Offline match action replay gate
-        env:
-          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: ./tools/run_v2_replay_gate.ps1
-
-      # Use the same isolated 50 ms performance gate as regular CI.
-      - name: Check capture probe timing in isolation
-        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib probes::tests::probe_cost_stays_within_heartbeat_budget -- --exact --test-threads=1
-
-      - name: Run v2 test gate
-        env:
-          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: |
-          cargo test --manifest-path v2/Cargo.toml -p v2-core -p v2-input -p v2-net --lib --tests
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib -- --skip single_ocr_failure_still_reuses_last_words_once --skip detect_is_throttled_and_cache_reused_between_detect_ticks --skip ocr_failures_reuse_stale_words_only_up_to_cap_then_error --skip release_replay_ --skip probe_cost_stays_within_heartbeat_budget
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --manifest-path v2/Cargo.toml -p v2-bot --test match_brain --test popup_engine --test scenario_integration --test side_channels --test fault_recovery_sequences -- --skip load_vision_with_corrupt_model_reports_vision_missing
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --test-threads=2
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot -- --skip cleanup_expired_only_deletes_old_files --skip cleanup_removes_old_and_excess_files
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build:
+    needs: frontend
     # Never replace the original byte snapshot when re-running an existing run.
     if: startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v0.') && !startsWith(github.ref, 'refs/tags/v1.') && github.run_attempt == '1'
     runs-on: windows-latest
@@ -146,13 +164,11 @@ jobs:
         run: npm ci
         working-directory: v2/ui
 
-      - name: Run frontend unit tests
-        run: node --test tests/*.test.mjs
-        working-directory: v2/ui
-
-      - name: Type-check and build frontend
-        run: npm run build
-        working-directory: v2/ui
+      - name: Restore tested frontend
+        uses: actions/download-artifact@v8
+        with:
+          name: v2-tested-frontend-${{ github.run_id }}
+          path: v2/ui/dist
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -319,12 +335,12 @@ jobs:
           retention-days: 30
 
   publish:
-    needs: [test, build]
+    needs: [frontend, test, build]
     # On retry github.run_id stays the same. A missing archive must fail
     # at download, never triggering a new build here.
     if: >-
       ${{ always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v0.') && !startsWith(github.ref, 'refs/tags/v1.')
-          && needs.test.result == 'success'
+          && needs.frontend.result == 'success' && needs.test.result == 'success'
           && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:

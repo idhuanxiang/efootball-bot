@@ -1,0 +1,47 @@
+name: V2 Windows release regression gate
+description: Shared exact Rust regression suite for main CI and tagged release
+runs:
+  using: composite
+  steps:
+    - name: Test Rust EBDP1 patch generator and client decoder compatibility
+      shell: pwsh
+      run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-patchgen
+
+    - name: Test league difficulty against real screenshots
+      shell: pwsh
+      env:
+        ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+      run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test league_difficulty
+
+    - name: Test in-process Rust OCR
+      shell: pwsh
+      env:
+        ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+      run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-vision --lib
+
+    - name: Offline match action replay gate
+      shell: pwsh
+      env:
+        ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+      run: ./tools/run_v2_replay_gate.ps1
+
+    # Use the same isolated 50 ms performance gate as regular CI.
+    - name: Check capture probe timing in isolation
+      shell: pwsh
+      run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib probes::tests::probe_cost_stays_within_heartbeat_budget -- --exact --test-threads=1
+
+    - name: Run v2 test gate
+      shell: pwsh
+      env:
+        ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+      run: |
+        cargo test --locked --manifest-path v2/Cargo.toml -p v2-core -p v2-input -p v2-net --lib --tests
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib -- --skip single_ocr_failure_still_reuses_last_words_once --skip ocr_failures_reuse_stale_words_only_up_to_cap_then_error --skip release_replay_ --skip probe_cost_stays_within_heartbeat_budget
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test match_brain --test popup_engine --test scenario_integration --test side_channels --test fault_recovery_sequences -- --skip load_vision_with_corrupt_model_reports_vision_missing
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --test-threads=2
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo test --locked --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot -- --skip cleanup_expired_only_deletes_old_files --skip cleanup_removes_old_and_excess_files
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
