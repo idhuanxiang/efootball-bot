@@ -11,8 +11,8 @@
 
 ![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078d4?logo=windows)
 [![Rust](https://img.shields.io/badge/Rust-native-de6a39?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Tauri](https://img.shields.io/badge/Tauri-2.x-24c8db?logo=tauri&logoColor=white)](https://tauri.app/)
-[![React](https://img.shields.io/badge/React-19-149eca?logo=react&logoColor=white)](https://react.dev/)
+[![Tauri](https://img.shields.io/badge/Tauri-2.13.1-24c8db?logo=tauri&logoColor=white)](https://tauri.app/)
+[![React](https://img.shields.io/badge/React-19.3.1-149eca?logo=react&logoColor=white)](https://react.dev/)
 
 **[下载最新正式版](https://github.com/idhuanxiang/efootball-bot/releases/latest)** · [更新日志](CHANGELOG.md) · [提交问题](https://github.com/idhuanxiang/efootball-bot/issues)
 
