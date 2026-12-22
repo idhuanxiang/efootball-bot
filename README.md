@@ -27,6 +27,8 @@
 
 > [!NOTE]
 > **当前主线为 V2**，使用 Rust、Tauri 和 React。旧 C# / WPF 版的源码和使用说明保留在 [c-legacy 分支](https://github.com/idhuanxiang/efootball-bot/tree/c-legacy)。
+>
+> [![C 版](https://img.shields.io/badge/C%20版-C%23%20%2F%20WPF-512bd4)](https://github.com/idhuanxiang/efootball-bot/tree/c-legacy)
 
 ## 功能总览
 
