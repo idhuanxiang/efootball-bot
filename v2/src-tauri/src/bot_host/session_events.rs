@@ -109,7 +109,7 @@ pub(super) enum StopReason {
     WorkerPanic,
     /// 装配失败降级后退出（降级循环因 stop 标志退出，但 `last_error` 非空）。
     DegradedExit,
-    /// 手柄绑定硬失败（ViGEm 连接失败）：不再退降级循环空转，
+    /// 手柄绑定硬失败（VIIPER 连接失败）：不再退降级循环空转，
     /// 直接结束会话（复验 3 任务 3：`running=true` 空转到用户手动停，
     /// 状态栏与日志都不一致）。
     /// 只在 Windows 上构造（`worker_loop_windows`）；Linux 上无调用方，

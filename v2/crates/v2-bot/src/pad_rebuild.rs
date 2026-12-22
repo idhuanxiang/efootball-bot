@@ -10,14 +10,14 @@
 //!   （`reconnect_fails` 不清零——它只在重建成功时清零）；
 //! - `fail_streak >= 3` → 重建；重建成功 → 两计数清零；
 //!   重建失败 → `reconnect_fails + 1`，≥ 2 次 → 放弃挂机
-//!   （`StopWithError("虚拟手柄重建失败，请检查 ViGEmBus 驱动后重试")`）；
+//!   （`StopWithError("虚拟手柄重建失败，请检查 VIIPER 驱动后重试")`）；
 //! - 提交失败本身不走指数退避（那是通用异常分支的 1s→8s）；失败 <3 次
 //!   时 C# 等 1000ms、重建失败后等 2000ms——v2 工作循环本身约 200ms
 //!   一拍，重建节流（2s 内不重复重建）由宿主做，不进本模块。
 //!
 //! 本模块不知道手柄后端：信号（每拍至多一次失败事件）与重建动作
-//! 都由宿主（`bot_host` 工作循环）提供；`VigemPad` 的提交失败计数
-//! 见 `v2_input::VigemPad::take_submit_failures`，代理后端的信号是
+//! 都由宿主（`bot_host` 工作循环）提供；`ViiperPad` 的提交失败计数
+//! 见 `v2_input::ViiperPad::take_submit_failures`，代理后端的信号是
 //! `proxy_seen` 周期性陈旧。
 
 /// `PadRebuildTracker::note_pad_submit_failure` /
@@ -26,7 +26,7 @@
 pub enum PadRebuildAction {
     /// 无动作（失败未满 3 次，或重建成功）。
     None,
-    /// 连续失败满 3 次：宿主应重建手柄（ViGEm 断开重连 / 代理夺回映射）。
+    /// 连续失败满 3 次：宿主应重建手柄（VIIPER 断开重连 / 代理夺回映射）。
     Rebuild,
     /// 重建连续失败 2 次：宿主应记错误并停机。
     GiveUp,

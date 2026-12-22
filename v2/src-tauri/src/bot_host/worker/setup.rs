@@ -63,7 +63,7 @@ pub(super) fn should_hide_physical_pads(
     hide_physical: bool,
     pad_backend: v2_core::config::PadBackendKind,
 ) -> bool {
-    hide_physical && matches!(pad_backend, v2_core::config::PadBackendKind::Vigem)
+    hide_physical && matches!(pad_backend, v2_core::config::PadBackendKind::Viiper)
 }
 
 pub(super) fn error_backoff_ms(consecutive_errors: u32) -> u64 {
@@ -93,8 +93,8 @@ mod worker_stability_tests {
 
     #[test]
     fn hide_physical_pads_only_runs_for_vigem_backend() {
-        assert!(should_hide_physical_pads(true, PadBackendKind::Vigem));
-        assert!(!should_hide_physical_pads(false, PadBackendKind::Vigem));
+        assert!(should_hide_physical_pads(true, PadBackendKind::Viiper));
+        assert!(!should_hide_physical_pads(false, PadBackendKind::Viiper));
         assert!(!should_hide_physical_pads(true, PadBackendKind::XInputProxy));
         assert!(!should_hide_physical_pads(true, PadBackendKind::Unknown(99)));
     }

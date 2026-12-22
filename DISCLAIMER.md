@@ -48,7 +48,7 @@ V2 面向 Steam 国际服，OCR 引擎为独立维护的 [GoRustOcr](https://git
 
 ## 六、系统权限与数据
 
-本项目需要以管理员身份运行，以便捕获游戏窗口画面并模拟手柄或键盘输入。V2 支持 WGC / DXGI 捕获、XInputProxy 输入及可选 ViGEmBus。防火墙规则与 hosts 等网络增强功能按需手动开启，默认关闭，并提供还原入口。
+本项目需要以管理员身份运行，以便捕获游戏窗口画面并模拟手柄或键盘输入。V2 支持 WGC / DXGI 捕获、XInputProxy 输入及可选 VIIPER (USB/IP)。防火墙规则与 hosts 等网络增强功能按需手动开启，默认关闭，并提供还原入口。
 
 程序产生的配置、日志、截图与采样帧存储于本地数据目录。自动更新、Webhook 推送、局域网监控、GitHub 访问加速等联网功能的数据流向由实际配置及启用功能决定。项目不会主动向维护者发送诊断反馈包。
 
@@ -56,7 +56,7 @@ V2 面向 Steam 国际服，OCR 引擎为独立维护的 [GoRustOcr](https://git
 
 ## 七、第三方组件
 
-本项目使用了若干开源组件与第三方二进制（如 Rust/Tauri、React、ONNX Runtime、ort、Rayon、GoRustOcr、ViGEmBus、可选 Npcap、FastGithub 内核、PP-OCRv6 与 YOLO26n 模型等），其版权与许可归各自项目所有，遵循其原始许可协议。若你所在地区的法律不允许本项目的部分功能（例如强制 P2P 匹配涉及的防火墙规则修改），请勿使用该部分功能——合规使用是使用者的责任。
+本项目使用了若干开源组件与第三方二进制（如 Rust/Tauri、React、ONNX Runtime、ort、Rayon、GoRustOcr、VIIPER (USB/IP)、可选 Npcap、FastGithub 内核、PP-OCRv6 与 YOLO26n 模型等），其版权与许可归各自项目所有，遵循其原始许可协议。若你所在地区的法律不允许本项目的部分功能（例如强制 P2P 匹配涉及的防火墙规则修改），请勿使用该部分功能——合规使用是使用者的责任。
 
 ## 八、条款变更
 

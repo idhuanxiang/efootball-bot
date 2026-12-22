@@ -238,7 +238,6 @@ pub(crate) use proxy::ensure_proxy_ini;
 use proxy::proxy_source;
 use proxy::{
     pad_backend_status_inner, proxy_install_inner, proxy_remove_inner,
-    vigem_install_driver_inner,
 };
 #[cfg(test)]
 use proxy::{
@@ -522,24 +521,6 @@ pub async fn proxy_install(
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<BotHost>();
         proxy_install_inner(host.inner(), &app, game_dir.as_deref(), force_backup.unwrap_or(false))
-    })
-    .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
-}
-
-
-/// 安装 ViGEmBus 驱动（P2-6：`v2-input::vigem::install_driver` 的 Tauri 接线）。
-/// 安装包随包提供（仓库 `assets/ViGEmBusSetup.exe` → build.rs 暂存 →
-/// `tauri.conf.json` resources）；调用前先按 `VIGEM_INSTALLER_SHA256` 校验
-/// （`install_driver` 的文档要求调用方先校验，`v2-input` 自身无 sha2 依赖）。
-/// 安装器需管理员授权时弹一次 UAC（由安装器自身提权），本进程不必提权；
-/// 最长等 5 分钟（命令是同步阻塞调用，跑在 Tauri 的阻塞线程池上，UI 侧应转圈等待）。
-/// 安装日志写 `data/tmp/vigembus_install.log`（C# `DriverInstaller` 同款位置）。
-#[tauri::command(rename_all = "snake_case")]
-pub async fn vigem_install_driver(app: AppHandle) -> Result<OkMessage, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let host = app.state::<BotHost>();
-        vigem_install_driver_inner(host.inner(), &app)
     })
     .await
     .map_err(|e| format!("后台任务失败：{e}"))?

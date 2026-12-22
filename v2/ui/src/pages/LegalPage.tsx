@@ -79,10 +79,10 @@ export default function LegalPage() {
         <SectionTitle>第三方组件与许可</SectionTitle>
         <div className="mt-3 flex flex-col gap-3">
           <Block title="开源组件">
-            本项目使用 Tauri、React、ONNX Runtime、PP-OCR、YOLO、ViGEmBus 等开源组件与模型。其版权与许可归各自项目所有，遵循原始许可协议，完整许可见各上游仓库。
+            本项目使用 Tauri、React、ONNX Runtime、PP-OCR、YOLO、VIIPER 等开源组件与模型。其版权与许可归各自项目所有，遵循原始许可协议，完整许可见各上游仓库。
           </Block>
           <Block title="游戏本体">
-            本项目不提供、不分发、不修改游戏本体及其资源文件；ViGEmBus 驱动由内置官方安装器按需安装。
+            本项目不提供、不分发、不修改游戏本体及其资源文件；VIIPER 服务和签名 USB/IP 驱动由使用者按上游许可独立安装，程序只通过本机 TCP 协议连接。
           </Block>
           <Block title="合规使用">
             如果你的所在地法律不允许本项目的部分功能（例如修改防火墙规则），请勿启用该功能；合规使用是使用者的责任。

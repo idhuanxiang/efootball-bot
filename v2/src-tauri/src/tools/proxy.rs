@@ -178,9 +178,9 @@ pub(super) fn pad_backend_status_inner(host: &BotHost, app: &AppHandle) -> PadBa
     let cfg = host.load_config();
     use v2_core::config::PadBackendKind;
     let backend = match cfg.pad.backend {
-        PadBackendKind::Vigem => "Vigem".to_string(),
+        PadBackendKind::Viiper => "Viiper".to_string(),
         PadBackendKind::XInputProxy => "XInputProxy".to_string(),
-        _ => "Vigem".to_string(),
+        _ => "Viiper".to_string(),
     };
     let bin = locate_game_bin_dir(host);
     let proxy_path = bin.as_ref().map(|d| d.join(PROXY_DLLS[0]));
@@ -212,11 +212,18 @@ pub(super) fn pad_backend_status_inner(host: &BotHost, app: &AppHandle) -> PadBa
             }
         }
     }
+    #[cfg(windows)]
+    if backend == "Viiper" {
+        message = match v2_input::viiper::readiness() {
+            Ok(()) => "VIIPER 本地服务与 USB/IP 控制器已就绪；开始挂机时验证玩家 1".to_string(),
+            Err(e) => e.to_string(),
+        };
+    }
     // G1：4 行状态块（与 C# `MainWindow.Settings.cs` 的 `RefreshPadBackendState`
     // 同款文案；`backend_display` 用 `PadBackendInfo.DisplayName` 的原版展示名）。
     let backend_display = match cfg.pad.backend {
         PadBackendKind::XInputProxy => "进程内代理（不占设备）".to_string(),
-        _ => "ViGEmBus 接管".to_string(),
+        _ => "VIIPER 虚拟手柄".to_string(),
     };
     let program_proxy = {
         #[cfg(target_os = "windows")]
@@ -506,42 +513,6 @@ dir = dir.display()
                 }
             ),
         })
-    }
-}
-
-
-pub(super) fn vigem_install_driver_inner(host: &BotHost, app: &AppHandle) -> Result<OkMessage, String> {
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (host, app);
-        Err("安装 ViGEmBus 驱动仅支持 Windows".to_string())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use v2_input::vigem::{install_driver, DriverInstallResult, VIGEM_INSTALLER_SHA256};
-        let payload = proxy_source("ViGEmBusSetup.exe", Some(app)).ok_or(
-            "找不到 ViGEmBus 安装包：安装目录里没有 ViGEmBusSetup.exe。\
-这通常意味着安装包不完整（resources 未解出），请重新安装；\
-临时可用：从 https://github.com/nefarius/ViGEmBus/releases 下载安装包放到本程序目录"
-                .to_string(),
-        )?;
-        verify_sha256(&payload, VIGEM_INSTALLER_SHA256, "ViGEmBusSetup.exe")?;
-        let log_path = host.data_dir().join("tmp").join("vigembus_install.log");
-        if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let result = install_driver(&payload, &log_path, &|msg| {
-            eprintln!("[vigem-install] {msg}");
-        });
-        match result {
-            DriverInstallResult::Failed(reason) => {
-                Err(format!("ViGEmBus 驱动安装失败：{reason}"))
-            }
-            other => Ok(OkMessage {
-                ok: true,
-                message: other.message(),
-            }),
-        }
     }
 }
 

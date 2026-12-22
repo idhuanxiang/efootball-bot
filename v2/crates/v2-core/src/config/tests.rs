@@ -355,7 +355,7 @@
         let cfg = AppConfig::from_json(r#"{"OcrEngine": 99, "Pad": {"Backend": 7}}"#).unwrap();
         // Pad.Backend 7 在加载时被 Normalize 归到 Vigem；OcrEngine 99 保留。
         assert_eq!(cfg.ocr_engine, OcrEngineKind::Unknown(99));
-        assert_eq!(cfg.pad.backend, PadBackendKind::Vigem);
+        assert_eq!(cfg.pad.backend, PadBackendKind::Viiper);
         let json = cfg.to_json_pretty().unwrap();
         assert!(json.contains("\"OcrEngine\": 99"));
         assert!(json.contains("\"Backend\": 0"));

@@ -37,11 +37,11 @@ const RULES: { match: RegExp; hint: TriageHint }[] = [
     },
   },
   {
-    match: /焦点未移动|手柄无响应|按键未生效|InputNotResponding|手柄驱动|ViGEm/i,
+    match: /焦点未移动|手柄无响应|按键未生效|InputNotResponding|手柄驱动|ViGEm|VIIPER/i,
     hint: {
       title: "焦点未移动或手柄输入未生效",
       advice:
-        "请确认本程序以管理员身份运行，并在「设置 → 手柄与输入」检查进程内代理或 ViGEmBus 驱动连接；若使用实体手柄请先开启 HidHide。",
+        "请确认本程序以管理员身份运行，并在「设置 → 手柄与输入」检查进程内代理或 VIIPER 本地服务及 USB/IP 驱动连接；若使用实体手柄请先开启 HidHide。",
     },
   },
   {

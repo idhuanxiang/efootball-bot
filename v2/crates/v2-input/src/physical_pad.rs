@@ -954,11 +954,12 @@ pub fn is_virtual_bus_child(dev_inst: u32) -> bool {
     {
         use win::*;
         let mut cur = dev_inst;
-        for _ in 0..=4 {
+        for _ in 0..=12 {
             let Some(id) = device_id(cur) else {
                 return true; // 节点查询失败：按虚拟兜底
             };
-            if id.starts_with("ViGEmBus") || id.to_ascii_uppercase().starts_with("ROOT\\SYSTEM\\") {
+            let upper = id.to_ascii_uppercase();
+            if upper.starts_with("VIGEMBUS") || upper.starts_with("ROOT\\SYSTEM\\") || upper.contains("USBIP_WIN2") || upper.contains("USBIP2_UDE") {
                 return true;
             }
             match parent_of(cur) {
@@ -966,7 +967,7 @@ pub fn is_virtual_bus_child(dev_inst: u32) -> bool {
                 None => return false, // 到达树根：整链查清，非虚拟
             }
         }
-        false // 深度用尽未见虚拟特征：按物理
+        true // 深度用尽，祖先未查清：不要禁用不明设备
     }
 }
 
