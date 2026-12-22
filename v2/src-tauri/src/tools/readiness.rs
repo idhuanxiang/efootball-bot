@@ -64,13 +64,13 @@ pub(super) fn readiness_inner(
     let game_found = game_exe.is_some();
     let mut notes: Vec<String> = Vec::new();
 
-    // 手柄：Vigem 看驱动是否安装；XInputProxy 看游戏目录里是否已有代理 DLL
+    // 手柄：Viiper 看驱动是否安装；XInputProxy 看游戏目录里是否已有代理 DLL
     //（或程序目录有可投放的源）。Linux 无法检测。
     #[cfg(target_os = "windows")]
     let pad_ok = {
         use v2_core::config::PadBackendKind;
         match cfg.pad.backend {
-            PadBackendKind::Vigem => v2_input::VigemPad::is_driver_installed(),
+            PadBackendKind::Viiper => match v2_input::viiper::readiness() { Ok(()) => true, Err(e) => { notes.push(e.to_string()); false } },
             PadBackendKind::XInputProxy => {
                 // R1-①：只认“代理 DLL 已在游戏目录里”——程序目录旁边的源文件
                 // 游戏加载不到，之前把它也算 OK 是复验 §六-1 里“手柄驱动绿点

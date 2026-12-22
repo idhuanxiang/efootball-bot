@@ -2,21 +2,6 @@
 
 use super::*;
 
-/// ViGEmBus 服务是否真的在运行（`is_driver_installed` 只查注册表键）。
-/// 用 `sc query`：输出是本地代码页，但状态词 "RUNNING" 是 ASCII，直接匹配即可；
-/// 查不到（sc 不在/被裁剪）时按"在运行"处理，避免误拦。
-#[cfg(target_os = "windows")]
-fn vigem_bus_running() -> bool {
-    std::process::Command::new("sc")
-        .args(["query", "ViGEmBus"])
-        .output()
-        .map(|o| {
-            let out = String::from_utf8_lossy(&o.stdout);
-            out.contains("RUNNING")
-        })
-        .unwrap_or(true)
-}
-
 /// 游戏窗口对应的进程 id（`find_game_window` + `GetWindowThreadProcessId`；
 /// 窗口找不到/最小化时返回 `None`，调用方按“未知”处理，不阻断）。
 #[cfg(target_os = "windows")]
@@ -160,26 +145,8 @@ pub(super) fn check_pad_backend_gate(
     backend: PadBackendKind,
 ) -> Result<Option<String>, String> {
     match backend {
-        PadBackendKind::Vigem => {
-            if !VigemPad::is_driver_installed() {
-                return Err("手柄后端 ViGEm 不可用：未检测到 ViGEmBus 驱动，请安装 ViGEmBus，或把手柄后端切回 XInputProxy"
-                    .to_string());
-            }
-            // is_driver_installed 只查注册表键（驱动"装过"），不代表驱动正在运行。
-            // 服务停着时连接必然返回 0x20000000，旧版放行后工作循环才失败，
-            // 用户只看到"手柄绑定失败"一句话，根本不知道该 sc start。
-            if !vigem_bus_running() {
-                return Err("手柄后端 ViGEm 不可用：ViGEmBus 驱动已安装但服务没在运行（连接会返回 0x20000000）。\
-请重启电脑让它自动启动，或用管理员命令 `sc start ViGEmBus`；也可以把手柄后端切回 XInputProxy（代理 DLL 无需驱动）"
-                    .to_string());
-            }
-            // ViGEmBus 设备只有管理员才能打开：asInvoker 下连接必然失败，
-            // 驱动装没装与此无关（实机上表现为 vigem_connect 返回 0x20000000）。
-            // 启动前直接拦下，别放行后空转。
-            if !is_elevated() {
-                return Err("手柄后端 ViGEm 需要管理员权限：ViGEmBus 设备（\\\\.\\ViGEmBus）只有管理员才能打开，当前以普通权限运行，连接会失败（0x20000000）——这不是驱动没装。请以管理员身份运行本程序，或把手柄后端切回 XInputProxy"
-                    .to_string());
-            }
+        PadBackendKind::Viiper => {
+            v2_input::viiper::readiness().map_err(|e| e.to_string())?;
             Ok(None)
         }
         PadBackendKind::XInputProxy | PadBackendKind::Unknown(_) => {

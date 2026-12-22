@@ -140,7 +140,7 @@ pub(super) struct WindowsTickState {
     pub(super) backend_wgc: bool,
     pub(super) proxy_watch: ProxyWatch,
     pub(super) pad_last_rebuild_attempt: Option<Instant>,
-    /// G32：会话是否配了隐藏物理手柄（ViGEm 重建时按 C# 口径重藏一次）。
+    /// G32：会话是否配了隐藏物理手柄（VIIPER 重建时按 C# 口径重藏一次）。
     pub(super) hide_physical: bool,
 }
 
@@ -154,7 +154,7 @@ use super::worker_pad::{
 /// Windows 真机循环：装配捕获器 + 视觉管线 + 手柄共享内存后，
 /// 每轮调 `run_step`（200ms 节拍）再调 `poll_side_channels`。
 /// 任一步装配失败 → 记错误后退到降级循环（与 Linux 同款空转，不崩）；
-/// 唯一例外是 ViGEm 绑定硬失败：直接结束会话（`PadBindFailed`），
+/// 唯一例外是 VIIPER 绑定硬失败：直接结束会话（`PadBindFailed`），
 /// 不降级空转（见该分支注释）。
 #[cfg(target_os = "windows")]
 fn worker_loop_windows(deps: LoopDeps) {
@@ -469,9 +469,9 @@ fn worker_loop_windows(deps: LoopDeps) {
         }
     }
     // W3-B(b)：按 `AppConfig.Pad.Backend` 选手柄后端（旧版无视配置、永远走代理
-    // 共享内存，配了 ViGEm 也白配）。装配失败时先把刚禁的手柄恢复了再降级，
+    // 共享内存，配了 VIIPER 也白配）。装配失败时先把刚禁的手柄恢复了再降级，
     // 否则用户连手动玩都玩不了。
-    // 代理后端先建映射（ViGEm 不走共享内存）：映射必须比 writer 活得久，
+    // 代理后端先建映射（VIIPER 不走共享内存）：映射必须比 writer 活得久，
     // 所以它单独一个绑定，不能塞进下面那个返回 `WorkerPad` 的 match 里。
     let mut mapping = match pad_backend {
         PadBackendKind::XInputProxy | PadBackendKind::Unknown(_) => {
@@ -486,15 +486,15 @@ fn worker_loop_windows(deps: LoopDeps) {
                 }
             }
         }
-        PadBackendKind::Vigem => None,
+        PadBackendKind::Viiper => None,
     };
     let mut pad: WorkerPad = match pad_backend {
-        PadBackendKind::Vigem => match VigemPad::connect() {
-            Ok(mut vigem_pad) => {
+        PadBackendKind::Viiper => match ViiperPad::connect() {
+            Ok(mut viiper_pad) => {
                 // G10-②：连接后立刻做微码见证：虚拟手柄落在 slot0，游戏才会响应。
                 let mut witness_blocked = false;
                 let witness = if let Some(session) = steam_input.as_ref() {
-                    let pad_ref = std::cell::RefCell::new(&mut vigem_pad);
+                    let pad_ref = std::cell::RefCell::new(&mut viiper_pad);
                     v2_input::pad_probe::witness(
                         IDENTITY_CODE,
                         |lx, ly| {
@@ -512,12 +512,12 @@ fn worker_loop_windows(deps: LoopDeps) {
                         || v2_input::pad_probe::try_read_slot(0),
                     )
                 } else {
-                    witness_with_pad(&mut vigem_pad, IDENTITY_CODE)
+                    witness_with_pad(&mut viiper_pad, IDENTITY_CODE)
                 };
                 let cancelled = stop.load(Ordering::Acquire);
                 if cancelled || witness_blocked || steam_input.as_ref().is_some_and(|session| !session.verified()) {
-                    vigem_pad.panic_release();
-                    drop(vigem_pad);
+                    viiper_pad.panic_release();
+                    drop(viiper_pad);
                     restore_pads_logged(&state, &data_dir, "启动中止时");
                     let reason = if cancelled && !witness_blocked {
                         StopReason::UserStop
@@ -531,7 +531,7 @@ fn worker_loop_windows(deps: LoopDeps) {
                 let desc = describe_slot(
                     witness.slot0_occupied,
                     witness.virtual_in_slot0,
-                    vigem_pad.is_connected(),
+                    viiper_pad.is_connected(),
                 );
                 lock(&state).push_log_full(
                     "info",
@@ -548,20 +548,24 @@ fn worker_loop_windows(deps: LoopDeps) {
                     ),
                 );
                 if !witness.virtual_in_slot0 {
-                    lock(&state)
-                        .note_error(format!("虚拟手柄未落在玩家 1：{desc}，游戏不响应 bot 输入"));
+                    viiper_pad.panic_release();
+                    drop(viiper_pad);
+                    restore_pads_logged(&state, &data_dir, "玩家 1 探测失败");
+                    lock(&state).note_error(format!("虚拟手柄未落在玩家 1：{desc}，停止挂机"));
+                    finish_worker(&state, &stop, StopReason::PadBindFailed);
+                    return;
                 }
-                WorkerPad::Vigem(vigem_pad)
+                WorkerPad::Viiper(viiper_pad)
             }
             Err(err) => {
-                // 复验 3 任务 3：ViGEm 绑定硬失败不再退降级循环空转——
+                // 复验 3 任务 3：VIIPER 绑定硬失败不再退降级循环空转——
                 // 降级循环要等用户手动停才退出，期间状态栏显示“运行中”，
                 // 与“手柄根本没连上”的事实不符。先把刚禁的手柄恢复了，
                 // 再记错误、直接结束会话（`finish_worker` 落 `running=false`
                 // + 终态行“原因=手柄绑定失败 · 最后错误：…”）。
                 restore_pads_logged(&state, &data_dir, "Worker 断开时");
                 let msg = format!(
-                    "虚拟手柄（ViGEm）连接失败：{err}；请按上述原因处理，或把手柄后端切回 XInputProxy"
+                    "虚拟手柄（VIIPER）连接失败：{err}；请按上述原因处理，或把手柄后端切回 XInputProxy"
                 );
                 lock(&state).note_error(msg);
                 finish_worker(&state, &stop, StopReason::PadBindFailed);
@@ -711,7 +715,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     }
     // N15：pad 的所有权在工作循环内——无论正常停机、panic 捕获后
     // 还是 stop 超时后线程自行退出，循环结束时都调 `panic_release()`
-    //（代理：拉 PANIC 总闸 + 发布一次中性状态；ViGEm：发一次中性状态），
+    //（代理：拉 PANIC 总闸 + 发布一次中性状态；VIIPER：发一次中性状态），
     // 不让手柄停在半按状态。
     // N3：每拍包 `catch_unwind`，panic 后记日志并退出循环（不再静默死亡）。
     {

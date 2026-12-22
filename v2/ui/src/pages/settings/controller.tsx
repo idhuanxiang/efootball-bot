@@ -1,4 +1,4 @@
-import { friendlyInvokeError, pickDir } from "../../api";
+import { friendlyInvokeError, openUrl, pickDir } from "../../api";
 import type { PadBackendStatus } from "../../api";
 import { GhostButton, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
@@ -36,8 +36,8 @@ export function controllerRows({
       section: "手柄",
       title: "手柄输入方式",
       stack: true,
-      desc: "进程内代理只向 eFootball 发送按键，需要先在游戏目录安装代理文件。ViGEmBus 会创建虚拟 Xbox 360 手柄，占用玩家 1。切换后下次挂机生效。",
-      keywords: "手柄 后端 代理 vigem xinput pad",
+      desc: "进程内代理只向 eFootball 发送按键，需要先在游戏目录安装代理文件。VIIPER 会通过已安装的本地 USB/IP 服务创建虚拟 Xbox 360 手柄，占用玩家 1。切换后下次挂机生效。",
+      keywords: "手柄 后端 代理 viiper xinput pad",
       paths: ["Pad.Backend"],
       render: (d, p) => (
         <span className="flex w-full min-w-0 max-w-[56rem] flex-col items-start gap-2">
@@ -46,7 +46,7 @@ export function controllerRows({
             ariaLabel="手柄输入方式"
             options={[
               { value: 1, label: "进程内代理（不占设备）" },
-              { value: 0, label: "ViGEmBus 接管" },
+              { value: 0, label: "VIIPER 接管" },
             ]}
             onChange={(v) =>
               p((c) => {
@@ -54,6 +54,18 @@ export function controllerRows({
               })
             }
           />
+          {(d.Pad?.Backend ?? 1) === 0 ? (
+            <span className="surface-stat text-sec w-full rounded-lg px-3 py-2 text-xs leading-5 [overflow-wrap:anywhere]">
+              安装 VIIPER 0.10.1 和官方签名 USB/IP 驱动后，仅在本机地址启动服务：
+              <code className="block break-all select-all">viiper server --api.addr=127.0.0.1:3242 --usb.addr=127.0.0.1:3241</code>
+              服务需要能连接 USB/IP 驱动；未连接时停止并提示，不会自动安装驱动。
+              <span className="flex flex-wrap gap-2 mt-2">
+                <GhostButton onClick={() => void openUrl("https://github.com/Alia5/VIIPER/releases/tag/v0.10.1").catch((e) => setPadMsg(friendlyInvokeError(e)))}>下载 VIIPER</GhostButton>
+                <GhostButton onClick={() => void openUrl("https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1").catch((e) => setPadMsg(friendlyInvokeError(e)))}>下载 USB/IP 驱动</GhostButton>
+                <GhostButton onClick={() => void loadPadStatus()}>刷新状态</GhostButton>
+              </span>
+            </span>
+          ) : null}
           {padStatus ? (
             <span
               className="surface-stat text-sec w-full rounded-lg px-3 py-2 text-left text-xs leading-5 [overflow-wrap:anywhere]"
@@ -61,7 +73,8 @@ export function controllerRows({
               <span className="block">
                 当前后端：{padStatus.backend_display}（切换后下次开始挂机生效）
               </span>
-              <span className="block">程序目录代理：{padStatus.program_proxy}</span>
+              {padStatus.backend === "Viiper" ? <span className="block">{padStatus.message}</span> :
+                <span className="block">程序目录代理：{padStatus.program_proxy}</span>}
               {padStatus.game_running ? (
                 <span className="block">
                   游戏正在运行：投放/替换代理后需要重启游戏才会加载新的 xinput1_3.dll
@@ -158,7 +171,7 @@ export function controllerRows({
       id: "pad-takeover",
       section: "手柄",
       title: "手柄接管",
-      desc: "仅对 ViGEmBus 生效。挂机时暂时禁用实体手柄，让虚拟手柄使用玩家 1。停止挂机后会尝试恢复实体手柄，异常退出后会在下次启动时重试。",
+      desc: "仅对 VIIPER 生效。挂机时暂时禁用实体手柄，让虚拟手柄使用玩家 1。停止挂机后会尝试恢复实体手柄，异常退出后会在下次启动时重试。",
       warn: "首次启用需要管理员授权一次",
       keywords: "手柄 接管 真实手柄 禁用 hide pad takeover",
       paths: ["HidHide.HidePhysicalGamepad"],

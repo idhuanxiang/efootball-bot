@@ -178,10 +178,10 @@ int_enum!(
 );
 
 int_enum!(
-    /// 虚拟手柄后端，对应 C# `PadBackendKind`：`Vigem = 0`，`XInputProxy = 1`。
+    /// 虚拟手柄后端，保留历史配置数值：原 ViGEm 的 0 现在映射 VIIPER；XInputProxy = 1。
     PadBackendKind,
     XInputProxy,
-    Vigem = 0,
+    Viiper = 0,
     XInputProxy = 1,
 );
 
@@ -189,16 +189,16 @@ impl PadBackendKind {
     /// 编译期急停位：C# `PadBackendInfo.ProxyBackendEnabled`，v6.5 起恒为 true。
     pub const PROXY_BACKEND_ENABLED: bool = true;
 
-    /// 对应 `PadBackendInfo.Normalize`：未知值一律归 `Vigem`；
-    /// 急停位关闭时代理也归 `Vigem`。
+    /// 对应 `PadBackendInfo.Normalize`：未知值一律归 `Viiper`；
+    /// 急停位关闭时代理也归 `Viiper`。
     #[must_use]
     pub fn normalize(kind: Self) -> Self {
         if kind == Self::XInputProxy && !Self::PROXY_BACKEND_ENABLED {
-            return Self::Vigem;
+            return Self::Viiper;
         }
         match kind {
-            Self::Vigem | Self::XInputProxy => kind,
-            Self::Unknown(_) => Self::Vigem,
+            Self::Viiper | Self::XInputProxy => kind,
+            Self::Unknown(_) => Self::Viiper,
         }
     }
 }
@@ -484,7 +484,7 @@ impl AppConfig {
     /// 5. [`AppConfig::migrate_schema`]（v1→v2、v2→v3 均无结构变更，只升版本号）；
     /// 6. 老版本升级时：`Timing` 旧默认 1~10s 收紧为 1~4s，
     ///    `HidHide.HidePhysicalGamepad` 一律翻回 true；
-    /// 7. `Pad` 后端归一化（无条件执行，未知值 → `Vigem`）。
+    /// 7. `Pad` 后端归一化（无条件执行，未知值 → `Viiper`）。
     /// 8. 主题名归一化（无条件执行，见 [`canonical_theme_name`]）：中文旧名
     ///    → 规范英文名；未知取值原样保留。
     ///

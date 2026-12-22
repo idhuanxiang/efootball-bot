@@ -3,7 +3,7 @@
 //! 背景：XInput 按设备给槽位，程序无法直接问“0 号槽是谁”；eFootball 只认
 //! 玩家 1（slot0）。真实手柄占着 slot0 时虚拟手柄只能落到 slot1，bot 按键
 //! 全部被游戏无视。判定手法（零副作用）：让虚拟手柄在左摇杆上打一个只有
-//! 我们知道的微码（[`crate::vigem::IDENTITY_CODE`]），再在 slot0 读回来——
+//! 我们知道的微码（[`crate::viiper::IDENTITY_CODE`]），再在 slot0 读回来——
 //! 读回 = 微码 → slot0 就是我们的虚拟手柄；否则是别的设备。
 //! 不用“按一下真键”探测：那会真的触发游戏操作。
 //!
@@ -148,7 +148,7 @@ pub fn should_exit_hide_wait(
 /// 先读基线，再打微码并多次轮询读回（40ms 间隔，最长 480ms），
 /// 一旦确认在 slot0 立即返回，最后把摇杆打回中位（`clear` 在任何路径下都执行）。
 /// `stomp`/`clear`/`read` 由调用方注入：Windows 上 `stomp`/`clear` 调
-/// `VigemPad::submit`，`read` 调 [`try_read_slot`]；单测可注入假实现。
+/// `ViiperPad::submit`，`read` 调 [`try_read_slot`]；单测可注入假实现。
 pub fn witness(
     code: i16,
     mut stomp: impl FnMut(i16, i16),
@@ -194,10 +194,10 @@ pub fn witness(
     }
 }
 
-/// 用已连接的 ViGEm 手柄做一次性微码探测（Windows-only；见 [`witness`]）。
+/// 用已连接的 VIIPER 手柄做一次性微码探测（Windows-only；见 [`witness`]）。
 /// 失败时返回“未确认在 slot0”的结果，不抛错（调用方按结果决策）。
 #[cfg(target_os = "windows")]
-pub fn witness_with_pad(pad: &mut crate::vigem::VigemPad, code: i16) -> WitnessResult {
+pub fn witness_with_pad(pad: &mut crate::viiper::ViiperPad, code: i16) -> WitnessResult {
     use crate::pad::PadState;
     // 两个闭包都要可变借用同一块手柄：包一层 `RefCell` 共享（提交本身是串行的）。
     let pad = std::cell::RefCell::new(pad);
@@ -216,7 +216,7 @@ pub fn witness_with_pad(pad: &mut crate::vigem::VigemPad, code: i16) -> WitnessR
     )
 }
 
-/// slot0 被占用时等待释放（ViGEm 连接前的宽限，与 C# `Connect` 里的循环一致）：
+/// slot0 被占用时等待释放（VIIPER 连接前的宽限，与 C# `Connect` 里的循环一致）：
 /// 每 150ms 查一次，最长 `grace_ms`；超时返回 [`InputError::SlotZeroOccupied`]。
 /// Linux 上直接返回占用错误（无 XInput 可查，宿主侧不得在 Linux 上调它）。
 pub fn wait_slot0_free(grace_ms: u64) -> Result<(), InputError> {

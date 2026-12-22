@@ -13,7 +13,7 @@ pub(super) const PROXY_SEEN_CHECK_DELAY: Duration = Duration::from_secs(30);
 pub(super) const PROXY_SEEN_FRESH_MS: u64 = 5_000;
 
 /// Session-scoped timers. A wake must not evaluate an outstanding reclaim
-/// against pre-suspend evidence or start polling a ViGEm device.
+/// against pre-suspend evidence or start polling a VIIPER device.
 #[cfg(windows)]
 #[derive(Default)]
 pub(super) struct ProxyWatch {
@@ -86,8 +86,8 @@ fn wake_and_restart_respect_backend_and_pending_reclaim() {
 pub(super) enum WorkerPad<'m> {
     /// XInputProxy：写共享内存，游戏目录里的代理 DLL 消费。
     Proxy(v2_input::PadWriter<'m>),
-    /// ViGEmBus：直连虚拟手柄驱动。
-    Vigem(VigemPad),
+    /// VIIPER：直连虚拟手柄驱动。
+    Viiper(ViiperPad),
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -139,16 +139,16 @@ impl WorkerPad<'_> {
     pub(super) fn timed_proxy_reply(&self) -> Option<(v2_input::pad::ProxyReply, u64)> {
         match self {
             Self::Proxy(w) => Some(sample_proxy_reply(|| w.proxy_reply(), v2_input::shm::tick_ms)),
-            Self::Vigem(_) => None,
+            Self::Viiper(_) => None,
         }
     }
 
-    /// G32：取走本拍 ViGEm 提交失败次数（宿主按拍折叠成一次失败事件
+    /// G32：取走本拍 VIIPER 提交失败次数（宿主按拍折叠成一次失败事件
     /// 喂给 `PadRebuildTracker`）；代理提交永不失败，恒 0。
     pub(super) fn take_pad_submit_failures(&mut self) -> u32 {
         match self {
             Self::Proxy(_) => 0,
-            Self::Vigem(v) => v.take_submit_failures(),
+            Self::Viiper(v) => v.take_submit_failures(),
         }
     }
 
@@ -157,7 +157,7 @@ impl WorkerPad<'_> {
     pub(super) fn last_pad_submit_error(&self) -> Option<String> {
         match self {
             Self::Proxy(_) => None,
-            Self::Vigem(v) => v.last_submit_error_text(),
+            Self::Viiper(v) => v.last_submit_error_text(),
         }
     }
 }
@@ -221,7 +221,7 @@ impl PadSink for InputProbe<'_, '_> {
                 let seq = w.publish(state);
                 self.pressed = active.then_some(seq as u32);
             }
-            WorkerPad::Vigem(v) => {
+            WorkerPad::Viiper(v) => {
                 let before = v.pending_submit_failures();
                 v.publish(state);
                 self.failed |= v.pending_submit_failures() != before;
@@ -239,19 +239,19 @@ impl PadSink for WorkerPad<'_> {
             Self::Proxy(w) => {
                 let _ = w.publish(state);
             }
-            Self::Vigem(v) => v.publish(state),
+            Self::Viiper(v) => v.publish(state),
         }
     }
     fn heartbeat(&mut self, now_ms: u64) {
         match self {
             Self::Proxy(w) => w.heartbeat(now_ms),
-            Self::Vigem(v) => v.heartbeat(now_ms),
+            Self::Viiper(v) => v.heartbeat(now_ms),
         }
     }
     fn panic_release(&mut self) {
         match self {
             Self::Proxy(w) => w.panic_release(),
-            Self::Vigem(v) => v.panic_release(),
+            Self::Viiper(v) => v.panic_release(),
         }
     }
 }
@@ -345,11 +345,11 @@ pub(super) fn restore_pads_logged(state: &Arc<Mutex<HostState>>, data_dir: &Path
     }
 }
 
-/// G32：一次重建尝试的结果。ViGEm 当场可判（`IsConnected`）；代理
+/// G32：一次重建尝试的结果。VIIPER 当场可判（`IsConnected`）；代理
 /// `reclaim` 无返回值，裁决延迟到下次 `proxy_seen` 周期检查。
 #[cfg(target_os = "windows")]
 enum PadRebuildOutcome {
-    /// ViGEm 重建已出结果（`true` = 已重连且 `IsConnected`）。
+    /// VIIPER 重建已出结果（`true` = 已重连且 `IsConnected`）。
     Rebuilt(bool),
     /// 代理夺回已发出，待下次 `proxy_seen` 检查裁决。
     VerdictPending,
@@ -357,34 +357,49 @@ enum PadRebuildOutcome {
 
 /// G32：按 C# `BotEngine.ReconnectPadAsync`（`:1592`）重建手柄。
 ///
-/// - ViGEm：`Disconnect` → 配了隐藏物理手柄则重藏一次（+300ms）
-///   → 等 500ms → `Connect`，`IsConnected` 真即成功；
-///   （C# 只判 `IsConnected`，不重做 slot0 见证——与原版同口径；
-///   阻塞约 500–800ms，节拍顺延一拍，C# 异步等待同理。）
+/// - VIIPER：`Disconnect` → 配了隐藏物理手柄则重藏一次（+300ms）
+///   → 等 500ms → `Connect`，再做玩家 1 见证；重建期间不改变场景逻辑。
 /// - 代理：`PadWriter::reclaim` 夺回映射（写头 + 发布中性状态），
 ///   返回 [`PadRebuildOutcome::VerdictPending`]。
 #[cfg(target_os = "windows")]
-fn rebuild_pad(pad: &mut WorkerPad, hide_physical: bool, data_dir: &Path) -> PadRebuildOutcome {
+fn rebuild_pad(pad: &mut WorkerPad, hide_physical: bool, data_dir: &Path,
+    steam_input: Option<&crate::steam_rotation::SteamInputSession>, stop: &AtomicBool) -> PadRebuildOutcome {
     match pad {
-        WorkerPad::Vigem(_) => {
-            if let WorkerPad::Vigem(old) = pad {
+        WorkerPad::Viiper(_) => {
+            if let WorkerPad::Viiper(old) = pad {
                 old.disconnect();
             }
             if hide_physical {
                 if let Err(e) = hide_physical_pads(data_dir) {
-                    eprintln!("[v2-input] ViGEm 重建时重藏物理手柄失败：{e}");
+                    eprintln!("[v2-input] VIIPER 重建时重藏物理手柄失败：{e}");
                 }
                 std::thread::sleep(Duration::from_millis(300));
             }
             std::thread::sleep(Duration::from_millis(500));
-            match VigemPad::connect() {
-                Ok(new_pad) => {
-                    let ok = new_pad.is_connected();
-                    *pad = WorkerPad::Vigem(new_pad);
+            match ViiperPad::connect() {
+                Ok(mut new_pad) => {
+                    let allowed = || !stop.load(Ordering::Acquire) && steam_input.is_none_or(|s| s.verified());
+                    let pad_ref = std::cell::RefCell::new(&mut new_pad);
+                    let witness = v2_input::pad_probe::witness(
+                        IDENTITY_CODE,
+                        |lx, ly| {
+                            if allowed() {
+                                let mut state = v2_input::PadState::neutral();
+                                state.thumb_lx = lx;
+                                state.thumb_ly = ly;
+                                let _ = pad_ref.borrow_mut().submit(&state);
+                            }
+                        },
+                        || { let _ = pad_ref.borrow_mut().submit(&v2_input::PadState::neutral()); },
+                        || v2_input::pad_probe::try_read_slot(0),
+                    );
+                    let ok = allowed() && new_pad.is_connected() && witness.virtual_in_slot0;
+                    if !ok { new_pad.disconnect(); }
+                    *pad = WorkerPad::Viiper(new_pad);
                     PadRebuildOutcome::Rebuilt(ok)
                 }
                 Err(e) => {
-                    eprintln!("[v2-input] ViGEm 重建连接失败：{e}");
+                    eprintln!("[v2-input] VIIPER 重建连接失败：{e}");
                     PadRebuildOutcome::Rebuilt(false)
                 }
             }
@@ -431,7 +446,7 @@ pub(super) fn proxy_diagnostic(
 
 /// G32：每拍的手柄提交失败处理（C# 提交失败分支 `:929` 的宿主侧）。
 ///
-/// 信号源：ViGEm 每拍取走的提交失败计数（已折叠成一拍一次事件）；
+/// 信号源：VIIPER 每拍取走的提交失败计数（已折叠成一拍一次事件）；
 /// 代理每 30s 的 `proxy_seen` 周期检查（陈旧 = 一次失败事件，
 /// fresh = 成功复位；待裁决的重建由本次检查判胜负）。
 /// 返回 `true` = 重建连续失败 2 次，调用方应记错并停机。
@@ -442,6 +457,7 @@ pub(super) fn handle_pad_rebuild(
     pad: &mut WorkerPad,
     tick: &mut WindowsTickState,
     now: Instant,
+    stop: &AtomicBool,
 ) -> bool {
     let uses_proxy = matches!(pad, WorkerPad::Proxy(_));
     let give_up = |action: PadRebuildAction, state: &Arc<Mutex<HostState>>| -> bool {
@@ -449,7 +465,7 @@ pub(super) fn handle_pad_rebuild(
             let message = if uses_proxy {
                 "手柄代理重建失败，请查看最近的代理诊断后重试"
             } else {
-                "虚拟手柄重建失败，请检查 ViGEmBus 驱动后重试"
+                "虚拟手柄重建失败，请检查 VIIPER 驱动后重试"
             };
             lock(state).note_error(message.to_string());
             true
@@ -560,7 +576,7 @@ pub(super) fn handle_pad_rebuild(
         }
     }
     if failures == 0 {
-        if matches!(pad, WorkerPad::Vigem(_)) {
+        if matches!(pad, WorkerPad::Viiper(_)) {
             if let Some(e) = lock(engine).as_mut() {
                 e.note_pad_submit_ok();
             }
@@ -600,7 +616,7 @@ pub(super) fn handle_pad_rebuild(
                 "warn",
                 "虚拟手柄提交连续失败或玩家 1 归属漂移，正在重建控制器自愈…",
             );
-            match rebuild_pad(pad, tick.hide_physical, &tick.data_dir) {
+            match rebuild_pad(pad, tick.hide_physical, &tick.data_dir, tick.steam_input.as_ref(), stop) {
                 PadRebuildOutcome::Rebuilt(ok) => {
                     let action = lock(engine)
                         .as_mut()

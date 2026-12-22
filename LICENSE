@@ -113,7 +113,7 @@
   由于游戏客户端通常以较高权限运行，本项目需以管理员身份启动，方能
   正常捕获游戏窗口画面并发送模拟输入。默认情况下，程序优先使用内置
   的进程内手柄代理（XInputProxy）模拟 Xbox 控制器输入，也可在设置中
-  切换为可选的 ViGEmBus 虚拟手柄驱动；V2 画面捕获支持窗口捕获 WGC
+  切换为可选的 VIIPER (USB/IP) 虚拟手柄驱动；V2 画面捕获支持窗口捕获 WGC
   与屏幕捕获 DXGI，视觉识别采用 Rust 进程内推理。修改 Windows 防火墙规则
   与 hosts 文件等网络增强功能默认处于关闭状态，仅在用户手动启用时
   生效，且均提供一键还原能力。
@@ -132,7 +132,7 @@
   界面与运行时     Rust、Tauri 2、React、TypeScript、WebView2
   OCR 与视觉推理   GoRustOcr、ONNX Runtime、ort、Rayon、PP-OCRv6、
                    YOLO26n、CPU 与可选 DirectML / CUDA 推理后端
-  输入与画面捕获   XInputProxy、ViGEmBus、Windows WGC / DXGI
+  输入与画面捕获   XInputProxy、VIIPER (USB/IP)、Windows WGC / DXGI
   网络抓包与加速   Npcap（可选）、FastGithub 内核、
                    Cloudflare R2、GitHub API 与镜像站点
 
@@ -178,7 +178,7 @@
 
   The software automates gameplay through screen recognition and
   simulated controller/keyboard input (via built-in XInputProxy or
-  optional ViGEmBus, with WGC/DXGI capture and in-process Rust OCR). Such automation may violate the game's Terms of Service
+  optional VIIPER (USB/IP), with WGC/DXGI capture and in-process Rust OCR). Such automation may violate the game's Terms of Service
   and result in account warnings, bans, or data removal. You assume
   all risk. Do not use it on primary, paid, or loss-sensitive accounts.
   No appeals assistance or compensation is provided.

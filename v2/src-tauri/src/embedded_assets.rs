@@ -2,7 +2,7 @@
 //!
 //! 发布便携单文件 `EfootballBot-<ver>.exe` 时，build.rs 会把全部运行时资源
 //! （`models/v6/*`、`models/v6_tiny/*`、`models/yolo/*`、`onnxruntime.dll`、
-//! `vigem_client.dll`、`xinput1_3.dll`、`xinput1_4.dll`、`ViGEmBusSetup.exe`、
+//! `xinput1_3.dll`、`xinput1_4.dll`、
 //! `CHANGELOG.md`）打进 `embedded_resources.zip`。
 //! Extract each resource bundle under an independent cache directory.
 //! A newer executable never overwrites runtime files mapped by an older one.
@@ -27,10 +27,8 @@ const SENTINELS: &[&str] = &[
     "DirectML.dll",
     #[cfg(bundled_directml)]
     "onnxruntime_providers_shared.dll",
-    "vigem_client.dll",
     "xinput1_3.dll",
     "xinput1_4.dll",
-    "ViGEmBusSetup.exe",
     "CHANGELOG.md",
 ];
 

@@ -143,11 +143,11 @@ use crate::virtual_display;
 use v2_input::pad_probe::{describe_slot, witness_with_pad};
 #[cfg(target_os = "windows")]
 use v2_input::physical_pad::{
-    has_disabled_gamepad, has_pending_restore, hide_physical_pads, is_elevated,
+    has_disabled_gamepad, has_pending_restore, hide_physical_pads,
     restore_physical_pads,
 };
 #[cfg(target_os = "windows")]
-use v2_input::vigem::{VigemPad, IDENTITY_CODE};
+use v2_input::viiper::{ViiperPad, IDENTITY_CODE};
 #[cfg(target_os = "windows")]
 use v2_input::PadSharedMapping;
 #[cfg(any(target_os = "windows", test))]
@@ -1626,13 +1626,7 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
 ///   与代理源码不符，真正的原因是游戏目录里没有代理 DLL——用户 2026-12-04
 ///   为修实体手柄故障把游戏目录的代理 DLL 撤掉了（恢复 .bak），此后 bot
 ///   写共享内存无人读，游戏收不到任何输入，只能靠“场次一直是 0”发现。
-/// - ViGEm 校验两项（复验 3 任务 3）：驱动是否已装（`is_driver_installed`，
-///   读注册表服务项）+ 当前进程是否已提权。`\\.\ViGEmBus` 只有管理员才能
-///   打开，asInvoker 下 `vigem_connect` 必然因拒绝访问失败（实机观测
-///   0x20000000），驱动本身可能是好的——未提权必须在启动前直接拦下并明说
-///   “以管理员身份运行”，不得放行后让工作循环去撞 0x20000000 再降级空转。
-///   门禁里不重复连一次（将来 worker 里再连一次会造成虚拟手柄闪断重建；
-///   真正的连接失败由工作循环直接结束会话，不再退降级循环，见下）。
+/// - VIIPER 预检本地服务；实际连通和玩家 1 由 Worker 验证。
 /// - 游戏目录定位不到时不硬拦：游戏可能装在自定义位置，门禁无法核实；
 ///   此时只警告，启动后另有工作循环里的 `proxy_seen` 看门狗兜底。
 /// 模块清单（`id / display_name / summary / handoff_eligible`）。

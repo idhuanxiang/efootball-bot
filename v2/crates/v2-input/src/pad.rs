@@ -250,17 +250,17 @@ unsafe fn write_u32(base: *mut u8, off: usize, v: u32) {
 
 /// 手柄输出的统一写口（W3-B(b)）：引擎只认这个 trait，不认具体后端。
 /// 代理后端（`PadWriter`）写共享内存，游戏目录里的 xinput 代理 DLL 消费；
-/// ViGEm 后端（`VigemPad`）直连虚拟手柄驱动。
+/// VIIPER 后端（`ViiperPad`）直连虚拟手柄驱动。
 /// 两个后端语义相同：`publish` 发一次完整状态，`heartbeat` 保活，
 /// `panic_release` 全松手（停机/异常收尾时调用一次）。
-/// `publish` 不返回错误：代理写内存不会失败；ViGEm 提交失败时由实现方
+/// `publish` 不返回错误：代理写内存不会失败；VIIPER 提交失败时由实现方
 /// 记一次去重日志，引擎侧不因单次提交失败丢整拍（与代理侧同口径）。
 pub trait PadSink {
     /// 发布一次完整手柄状态。
     fn publish(&mut self, state: &PadState);
-    /// 写心跳（代理后端用；ViGEm 无心跳概念，实现为空操作）。
+    /// 写心跳（代理后端用；VIIPER 无心跳概念，实现为空操作）。
     fn heartbeat(&mut self, now_ms: u64);
-    /// 紧急全松手：发布一次中性状态（ViGEm 不断开，只松手）。
+    /// 紧急全松手：发布一次中性状态（VIIPER 不断开，只松手）。
     fn panic_release(&mut self);
 }
 

@@ -497,7 +497,7 @@ pub(super) fn worker_loop_windows_tick(
                 }
                 // G32：虚拟手柄提交失败计数与重建（3 次失败重建，
                 // 2 次重建失败记错停机；返回 true = 已放弃）。
-                if handle_pad_rebuild(engine, state, pad, tick, now) {
+                if handle_pad_rebuild(engine, state, pad, tick, now, stop) {
                     break StopReason::EngineStop;
                 }
                 // G11：场景请求重启 → 在 worker 循环内执行重启编排。

@@ -88,10 +88,8 @@ const REQUIRED_RESOURCES: &[(&str, &str)] = &[
     ("src/EfootballBot/models/yolo/yolo26n.onnx", "models/yolo/yolo26n.onnx"),
     ("src/EfootballBot/models/yolo/classes.txt", "models/yolo/classes.txt"),
     ("v2/vendor/onnxruntime.dll", "onnxruntime.dll"),
-    ("v2/vendor/vigem_client.dll", "vigem_client.dll"),
     ("tools/xinput-proxy/xinput1_3.dll", "xinput1_3.dll"),
     ("tools/xinput-proxy/xinput1_4.dll", "xinput1_4.dll"),
-    ("assets/ViGEmBusSetup.exe", "ViGEmBusSetup.exe"),
 ];
 const DML_RESOURCES: &[(&str, &str)] = &[
     ("v2/vendor/dml-release/onnxruntime.dll", "onnxruntime.dll"),
@@ -234,14 +232,10 @@ fn stage_resources() {
         &stage.join("models/yolo"),
     );
 
-    // 运行时 DLL：ORT / ViGEm 走 v2 自己的 vendor，手柄代理走 tools。
+    // 运行时 DLL：ORT 走 v2 自己的 vendor，手柄代理走 tools。
     stage_file(
         &v2.join("vendor/onnxruntime.dll"),
         &stage.join("onnxruntime.dll"),
-    );
-    stage_file(
-        &v2.join("vendor/vigem_client.dll"),
-        &stage.join("vigem_client.dll"),
     );
     stage_file(
         &repo.join("tools/xinput-proxy/xinput1_3.dll"),
@@ -250,12 +244,6 @@ fn stage_resources() {
     stage_file(
         &repo.join("tools/xinput-proxy/xinput1_4.dll"),
         &stage.join("xinput1_4.dll"),
-    );
-    // P2-6：ViGEmBus 驱动安装包（仓库 `assets/` 里有文件，随包提供；
-    // `tools::vigem_install_driver` 命令用它调 `v2-input::install_driver`）。
-    stage_file(
-        &repo.join("assets/ViGEmBusSetup.exe"),
-        &stage.join("ViGEmBusSetup.exe"),
     );
 }
 
@@ -340,6 +328,8 @@ fn pack_embedded_resources(stage: &Path, changelog: Option<&Path>, out_dir: &Pat
         !rel.starts_with("simd-paddle/")
             && !rel.starts_with("models/v5/")
             && !rel.eq_ignore_ascii_case("vision-svc.exe")
+            && !rel.eq_ignore_ascii_case("vigem_client.dll")
+            && !rel.eq_ignore_ascii_case("ViGEmBusSetup.exe")
     });
     if let Some(cl) = changelog {
         println!("cargo:rerun-if-changed={}", cl.display());
