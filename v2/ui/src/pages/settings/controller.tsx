@@ -104,6 +104,7 @@ function Panel({
             <div>{status.proxy_installed ? "已投放代理" : "未投放代理"}
               {status.proxy_loaded === true ? " · 已被游戏加载" : status.proxy_loaded === false ? " · 尚未被游戏加载" : ""}
             </div>
+            {status.message ? <div>{status.message}</div> : null}
             {status.proxy_outdated_reason ? <div>{status.proxy_outdated_reason}</div> : null}
             {status.game_running ? <div>投放或替换后需重启游戏才会加载新代理。</div> : null}
           </>

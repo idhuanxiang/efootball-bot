@@ -4,7 +4,7 @@ import { friendlyInvokeError } from "../api";
 import { AccentButton, Card, GhostButton, Muted, SectionTitle } from "../components/ui";
 import {
   box, parse, moveBox, resizeBox, filterSamples, nextPending, history, record, undo, redo,
-  draftKey, decodeDraft, type Draft, type LabelRow, type Point, type ReviewState,
+  draftKey, decodeDraft, validateRows, applyReview, type Draft, type LabelRow, type Point, type ReviewState, type ReviewReceipt,
 } from "./yoloLabels";
 import "./yoloLab.css";
 
@@ -49,6 +49,7 @@ function forgetDraft(sha: string, key: string) {
 export default function YoloLab() {
   const [catalog, setCatalog] = useState<Catalog>();
   const [selected, setSelected] = useState("");
+  const [retained, setRetained] = useState("");
   const [day, setDay] = useState("");
   const [classId, setClassId] = useState<number | null>(null);
   const [state, setState] = useState<ReviewState>("any");
@@ -57,34 +58,64 @@ export default function YoloLab() {
   const [status, setStatus] = useState("");
   const [version, setVersion] = useState(0);
   const request = useRef(0);
+  const navigation = useRef(0);
+  const receiptsDuringRead = useRef<Map<string, ReviewReceipt> | null>(null);
+  const pageOpen = useRef(false);
+
+  function navigate(path?: string) {
+    navigation.current++;
+    setRetained("");
+    if (path !== undefined) setSelected(path);
+  }
+
+  function acceptReview(receipt: ReviewReceipt, startedAt: number) {
+    if (!pageOpen.current) return;
+    // A scan started before this write can still return the previous revision.
+    // Merge only receipts acknowledged during that scan, not historical ones.
+    receiptsDuringRead.current?.set(receipt.sha, receipt);
+    setCatalog(previous => previous ? applyReview(previous, receipt) : previous);
+    if (startedAt === navigation.current) {
+      setSelected(receipt.rel_path);
+      setRetained(receipt.rel_path);
+    }
+  }
 
   async function reload(remount = false) {
     const seq = ++request.current;
+    receiptsDuringRead.current = new Map();
     setReading(true);
     setStatus("");
     try {
-      const next = await listCaptures();
+      const { catalog: next, receipts } = await listCaptures();
       if (seq !== request.current) return;
-      setCatalog(next);
-      if (remount) setVersion(n => n + 1);
+      const newer = receipts.concat([...receiptsDuringRead.current?.values() ?? []]);
+      setCatalog(newer.reduce(applyReview, next));
+      if (remount && newer.length === 0) setVersion(n => n + 1);
     } catch (e) {
       if (seq === request.current) setStatus(friendlyInvokeError(e));
     } finally {
-      if (seq === request.current) setReading(false);
+      if (seq === request.current) {
+        receiptsDuringRead.current = null;
+        setReading(false);
+      }
     }
   }
   useEffect(() => {
+    pageOpen.current = true;
     void reload();
-    return () => { request.current++; };
+    return () => { request.current++; pageOpen.current = false; };
   }, []);
 
   const files = catalog?.items ?? [];
-  const dates = Array.from(new Set(files.map(item => item.date))).sort().reverse();
-  const visible = filterSamples(files, day, classId, state);
+  const dates = Array.from(new Set(files.flatMap(item => item.dates?.length ? item.dates : [item.date]))).sort().reverse();
+  const visible = filterSamples(files, day, classId, state, retained);
   const active = visible.find(item => item.rel_path === selected) ?? visible[0];
   const rel = active?.rel_path ?? "";
   const index = visible.findIndex(item => item.rel_path === rel);
   const pending = nextPending(visible, rel);
+  const showingSavedOutsideFilter = !!active && active.rel_path === retained
+    && filterSamples([active], day, classId, state).length === 0;
+  const startedAt = navigation.current;
 
   return (
     <div className="yolo-lab space-y-3">
@@ -104,8 +135,11 @@ export default function YoloLab() {
             <div><dt>待补类别</dt><dd>{catalog.missing.length} / 16</dd></div>
           </dl>
           {(catalog.skipped ?? 0) > 0 && <Muted>已跳过 {catalog.skipped} 张无法读取或不符合要求的图片。</Muted>}
+          {(catalog.review_errors ?? 0) > 0 && <p role="alert" className="yolo-warning text-sm">
+            跳过 {catalog.review_errors} 条异常复核记录；没有将它们改成待复核。请检查本地标注文件后再刷新。
+          </p>}
           <details className="yolo-details">
-            <summary>类别数量与缺类提醒</summary>
+            <summary>已复核类别数量（每图每类计一次）</summary>
             <p className="text-sm text-sec mt-2">
               {catalog.missing.length
                 ? "已复核样本尚缺：" + catalog.missing.map(c => names[c]).join("、")
@@ -118,39 +152,39 @@ export default function YoloLab() {
             </ul>
           </details>
           <div className="yolo-filters">
-            <label>采集日期<select value={day} onChange={e => setDay(e.target.value)}>
+            <label>采集日期<select value={day} onChange={e => { navigate(); setDay(e.target.value); }}>
               <option value="">全部日期</option>
               {dates.map(d => <option value={d} key={d}>{dateLabel(d)}</option>)}
             </select></label>
-            <label>类别<select value={classId ?? ""} onChange={e => setClassId(e.target.value === "" ? null : +e.target.value)}>
+            <label>类别<select value={classId ?? ""} onChange={e => { navigate(); setClassId(e.target.value === "" ? null : +e.target.value); }}>
               <option value="">全部类别</option>
               {names.map((name, c) => <option key={name} value={c}>{c} {name}</option>)}
             </select></label>
-            <label>标注状态<select value={state} onChange={e => setState(e.target.value as ReviewState)}>
+            <label>标注状态<select value={state} onChange={e => { navigate(); setState(e.target.value as ReviewState); }}>
               <option value="any">全部状态</option>
               <option value="pending">待复核</option>
               <option value="reviewed">已复核</option>
             </select></label>
           </div>
           <div className="yolo-navigation">
-            <GhostButton small disabled={index <= 0} onClick={() => setSelected(visible[index - 1].rel_path)}>上一张</GhostButton>
-            {active && <select aria-label="采样图片" value={rel} onChange={e => setSelected(e.target.value)}>
+            <GhostButton small disabled={index <= 0} onClick={() => navigate(visible[index - 1].rel_path)}>上一张</GhostButton>
+            {active && <select aria-label="采样图片" value={rel} onChange={e => navigate(e.target.value)}>
               {visible.map((f, i) => <option value={f.rel_path} key={f.rel_path}>
-                {i + 1}/{visible.length} · {dateLabel(f.date)} · {f.rel_path.split("/").at(-1)}
+                {i + 1}/{visible.length} · {dateLabel(day || f.date)} · {f.rel_path.split("/").at(-1)}{showingSavedOutsideFilter && f.rel_path === rel ? "（已保存）" : ""}
               </option>)}
             </select>}
             <GhostButton small disabled={index < 0 || index >= visible.length - 1}
-              onClick={() => setSelected(visible[index + 1].rel_path)}>下一张</GhostButton>
-            <GhostButton small disabled={!pending} onClick={() => pending && setSelected(pending.rel_path)}>下一张待标注</GhostButton>
+              onClick={() => navigate(visible[index + 1].rel_path)}>下一张</GhostButton>
+            <GhostButton small disabled={!pending} onClick={() => pending && navigate(pending.rel_path)}>下一张待标注</GhostButton>
           </div>
         </>}
         <div role="status" className="text-sm text-sec break-words">
           {status || (!catalog && reading ? "正在读取采样目录…" : catalog && !active
             ? catalog.total ? "没有符合筛选条件的图片，请调整筛选。" : "还没有可标注的高清原图。请先到「样本采集」抓拍游戏。"
-            : active ? (active.reviewed ? "已复核" : "待复核") + " · " + active.width + " × " + active.height : "")}
+            : active ? (showingSavedOutsideFilter ? "已保存，保留当前图片供核对" : active.reviewed ? "已复核" : "待复核") + " · " + active.width + " × " + active.height : "")}
         </div>
       </Card>
-      {active && <Editor key={rel + ":" + version} rel={rel} id={id} choose={setId} onSaved={() => void reload()} />}
+      {active && <Editor key={rel + ":" + version} rel={rel} id={id} choose={setId} onSaved={(receipt) => acceptReview(receipt, startedAt)} />}
     </div>
   );
 }
@@ -161,7 +195,7 @@ type Overlay = { row: LabelRow; index: number | null };
 type ScreenMode = "fit" | number;
 
 function Editor({ rel, id, choose, onSaved }: {
-  rel: string; id: number; choose: (id: number) => void; onSaved: () => void;
+  rel: string; id: number; choose: (id: number) => void; onSaved: (receipt: ReviewReceipt) => void;
 }) {
   const [frame, setFrame] = useState<Frame>();
   const [editing, setEditing] = useState(false);
@@ -246,6 +280,7 @@ function Editor({ rel, id, choose, onSaved }: {
 
   function update(next: Draft) {
     if (busy || !editing) return;
+    try { validateRows(next.rows); } catch (e) { setMsg(e instanceof Error ? e.message : "标注无效"); return; }
     persist(record(stateRef.current, next));
   }
 
@@ -290,6 +325,7 @@ function Editor({ rel, id, choose, onSaved }: {
         const saved = await saveReview(rel, frame.sha, rows, negative, revision);
         if (!saved.saved) throw Error("未收到复核保存回执，请先刷新核对。");
         forgetDraft(frame.sha, key);
+        onSaved({ rel_path: rel, sha: frame.sha, revision: saved.revision ?? null, classes: rows.map(row => row[0]) });
         if (!alive.current) return;
         setSelected(null);
         setWarning("");
@@ -302,7 +338,6 @@ function Editor({ rel, id, choose, onSaved }: {
           history_count: saved.history_count ?? (frame.history_count ?? 0) + (frame.reviewed ? 1 : 0),
         });
         setHistory(history({ rows, negative }));
-        onSaved();
         setMsg(frame.reviewed ? "修订已保存，上一版已保留。" : "已保存人工复核结果。");
         if (!saved.revision) {
           try {

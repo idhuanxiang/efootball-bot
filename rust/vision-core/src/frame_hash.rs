@@ -1,20 +1,21 @@
 //! Stable frame hashing with optional ignored regions, reused from the retired IPC sidecar.
 
-pub fn fnv1a_frame_hash(
-    data: &[u8],
-    w: u32,
-    h: u32,
-    stride: u32,
-    masks: &[[f32; 4]],
-) -> u64 {
+pub fn fnv1a_frame_hash(data: &[u8], w: u32, h: u32, stride: u32, masks: &[[f32; 4]]) -> u64 {
     const OFFSET: u64 = 14695981039346656037;
     const PRIME: u64 = 1099511628211;
-    if data.len() < 8 || (data.len() & 3) != 0 || w == 0 || h == 0 {
-        return OFFSET ^ data.len() as u64;
-    }
+    let fallback = OFFSET ^ data.len() as u64;
     let w_us = w as usize;
-    let rows = ((data.len() / 4) / w_us).min(h as usize).max(1);
-    let mut hash = OFFSET ^ data.len() as u64;
+    let Some(row_bytes) = w_us.checked_mul(4) else {
+        return fallback;
+    };
+    let stride = stride as usize;
+    if row_bytes == 0 || h == 0 || stride < row_bytes || data.len() < row_bytes {
+        return fallback;
+    }
+    // Only complete visible rows count. The last row need not include
+    // its trailing padding, and padding bytes never contribute to the hash.
+    let rows = (1 + (data.len() - row_bytes) / stride).min(h as usize);
+    let mut hash = OFFSET ^ (rows * row_bytes) as u64;
 
     let clipped: Vec<(usize, usize, usize, usize)> = masks
         .iter()
@@ -28,26 +29,21 @@ pub fn fnv1a_frame_hash(
         })
         .collect();
 
-    let stride = stride as usize;
-    let mut y = 0usize;
-    while y < rows {
+    for y in (0..rows).step_by(2) {
+        // Bounded by the complete-row calculation above.
         let row_base = y * stride;
-        for x in 0..w_us {
+        let row = &data[row_base..row_base + row_bytes];
+        for (x, px) in row.chunks_exact(4).enumerate() {
             if clipped
                 .iter()
                 .any(|&(x0, y0, x1, y1)| y >= y0 && y < y1 && x >= x0 && x < x1)
             {
                 continue;
             }
-            let i = row_base + x * 4;
-            if i + 4 > data.len() {
-                break;
-            }
-            let px = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+            let px = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
             hash ^= px as u64;
             hash = hash.wrapping_mul(PRIME);
         }
-        y += 2;
     }
     hash
 }
@@ -76,7 +72,50 @@ mod tests {
         // 遮罩内任改一像素不影响指纹；不遮罩时则会变
         let mut changed = fx.clone();
         changed[0] = changed[0].wrapping_add(1);
-        assert_eq!(all, fnv1a_frame_hash(&changed, w, h, stride, &[[0.0, 0.0, 1.0, 1.0]]));
+        assert_eq!(
+            all,
+            fnv1a_frame_hash(&changed, w, h, stride, &[[0.0, 0.0, 1.0, 1.0]])
+        );
         assert_ne!(a, fnv1a_frame_hash(&changed, w, h, stride, &[]));
+    }
+
+    #[test]
+    fn frame_hash_uses_visible_pixels_not_stride_padding() {
+        let packed: Vec<u8> = (0..36).collect();
+        let mut padded = vec![255; 46];
+        let stride = 17;
+        for y in 0..3 {
+            padded[y * stride..y * stride + 12].copy_from_slice(&packed[y * 12..(y + 1) * 12]);
+        }
+        let masks = [[0.0, 0.0, 0.3, 1.0]];
+        for mask in [&[][..], &masks[..]] {
+            let expected = fnv1a_frame_hash(&packed, 3, 3, 12, mask);
+            assert_eq!(expected, fnv1a_frame_hash(&padded, 3, 3, 17, mask));
+            padded[13] = padded[13].wrapping_add(1);
+            assert_eq!(expected, fnv1a_frame_hash(&padded, 3, 3, 17, mask));
+        }
+        let before = fnv1a_frame_hash(&padded, 3, 3, 17, &[]);
+        padded[2 * stride + 8] ^= 1;
+        assert_ne!(before, fnv1a_frame_hash(&padded, 3, 3, 17, &[]));
+    }
+
+    #[test]
+    fn frame_hash_ignores_partial_rows_and_rejects_invalid_stride() {
+        let data = [73; 25];
+        let masks = [[0.0, 0.5, 1.0, 1.0]];
+        assert_eq!(
+            fnv1a_frame_hash(&data, 3, 100, 16, &masks),
+            fnv1a_frame_hash(&data[..12], 3, 1, 12, &masks)
+        );
+        let invalid = 14695981039346656037u64 ^ data.len() as u64;
+        for (w, h, stride) in [
+            (3, 5, 0),
+            (3, 5, 11),
+            (u32::MAX, u32::MAX, u32::MAX),
+            (0, 5, 16),
+            (3, 0, 16),
+        ] {
+            assert_eq!(fnv1a_frame_hash(&data, w, h, stride, &[]), invalid);
+        }
     }
 }

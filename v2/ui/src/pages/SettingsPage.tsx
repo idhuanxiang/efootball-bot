@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { startVisibilityInterval } from "../visibilityInterval";
 import type { ReactNode } from "react";
 import {
@@ -210,7 +210,7 @@ export default function SettingsPage({
   const showPadSettings = (!onlyRowIds || onlyRowIds.includes("pad-backend"))
     && !excludeRowIds?.includes("pad-backend")
     && (!onlySections || onlySections.includes("手柄"));
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!hasDraft || !showPadSettings) return;
     setPadStatus(null);
     setPadMsg(null);
@@ -497,33 +497,27 @@ export default function SettingsPage({
     [patch],
   );
 
-  const onProxyInstall = async () => {
-    setPadBusy("install");
+  const runProxyAction = async (action: "install" | "remove") => {
+    if (selectedPadBackend !== "XInputProxy") return;
+    const request = ++padRequest.current;
+    const isCurrent = () => request === padRequest.current;
+    setPadBusy(action);
     setPadMsg(null);
     try {
-      const r = await proxyInstall(gameDir.trim() ? gameDir : undefined);
-      setPadMsg(r.message);
+      const result = action === "install"
+        ? await proxyInstall(gameDir.trim() || undefined)
+        : await proxyRemove();
+      if (!isCurrent()) return;
+      setPadMsg(result.message);
       await loadPadStatus();
     } catch (err) {
-      setPadMsg(friendlyInvokeError(err));
+      if (isCurrent()) setPadMsg(friendlyInvokeError(err));
     } finally {
       setPadBusy(null);
     }
   };
-
-  const onProxyRemove = async () => {
-    setPadBusy("remove");
-    setPadMsg(null);
-    try {
-      const r = await proxyRemove();
-      setPadMsg(r.message);
-      await loadPadStatus();
-    } catch (err) {
-      setPadMsg(friendlyInvokeError(err));
-    } finally {
-      setPadBusy(null);
-    }
-  };
+  const onProxyInstall = () => runProxyAction("install");
+  const onProxyRemove = () => runProxyAction("remove");
 
   const onNotifyTest = async (d: AppConfig) => {
     const url = d.Notify?.WebhookUrl?.trim() ?? "";

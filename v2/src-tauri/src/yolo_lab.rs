@@ -3,6 +3,7 @@ use crate::bot_host::{base64_encode, BotHost};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -15,6 +16,10 @@ type Row = [f64; 5];
 use std::io::{self, Read};
 const MAX_IMAGE: u64 = 32 * 1024 * 1024;
 const MAX_TEXT: u64 = 65536;
+const MAX_MODEL: u64 = 128 * 1024 * 1024;
+const MAX_CLASSES: u64 = 16 * 1024;
+// At most one candidate ORT session; release after each validation.
+static CANDIDATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static REVIEW_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn fail(e: io::Error) -> String {
@@ -26,7 +31,10 @@ fn day_ok(day: &str) -> bool {
 }
 
 fn hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn hex_sha(s: &str) -> bool {
@@ -57,7 +65,7 @@ fn source_parts(rel: &str) -> Result<(&str, &str, bool), String> {
     Ok((day, name, archived))
 }
 
-fn bounded(root: &Path, path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
+fn checked_file(root: &Path, path: &Path, max: u64) -> Result<Option<fs::File>, String> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -73,20 +81,63 @@ fn bounded(root: &Path, path: &Path, max: u64) -> Result<Option<Vec<u8>>, String
     {
         return Err("样本文件无效、超限或路径被重定向".into());
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    fs::File::open(path)
-        .map_err(fail)?
-        .take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(fail)?;
-    if bytes.len() as u64 > max {
-        return Err("样本文件超过大小限制".into());
+    let file = fs::File::open(path).map_err(fail)?;
+    let opened = file.metadata().map_err(fail)?;
+    if !opened.is_file() || opened.len() > max || opened.len() != meta.len() {
+        return Err("样本文件已变化或超过大小限制".into());
+    }
+    Ok(Some(file))
+}
+
+fn bounded(root: &Path, path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
+    let Some(file) = checked_file(root, path, max)? else {
+        return Ok(None);
+    };
+    let len = file.metadata().map_err(fail)?.len();
+    let mut bytes = Vec::with_capacity(len.min(max) as usize);
+    file.take(max + 1).read_to_end(&mut bytes).map_err(fail)?;
+    if bytes.len() as u64 != len || len > max {
+        return Err("样本文件已变化或超过大小限制".into());
     }
     Ok(Some(bytes))
 }
 
+fn image_identity(root: &Path, path: &Path) -> Result<(u32, u32, String), String> {
+    let file = checked_file(root, path, MAX_IMAGE)?.ok_or("样本已不存在")?;
+    let len = file.metadata().map_err(fail)?.len();
+    let mut input = file.take(MAX_IMAGE + 1);
+    let mut header = [0u8; 24];
+    input.read_exact(&mut header).map_err(fail)?;
+    let (width, height) = dimensions(&header)?;
+    let mut sha = Sha256::new();
+    sha.update(header);
+    let mut buf = [0u8; 32 * 1024];
+    let mut total = 24;
+    loop {
+        let n = input.read(&mut buf).map_err(fail)?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+        total += n as u64;
+    }
+    if total != len || total > MAX_IMAGE {
+        return Err("样本文件已变化或超过大小限制".into());
+    }
+    let digest = sha
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok((width, height, digest))
+}
+
 fn dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.len() < 24
+        || bytes[8..12] != 13u32.to_be_bytes()
+        || &bytes[12..16] != b"IHDR"
+    {
         return Err("需要 PNG 原图".into());
     }
     let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
@@ -153,15 +204,87 @@ impl Review {
     }
 }
 
-fn active_review(root: &Path, sha: &str) -> Result<Option<Review>, String> {
-    let Some(dir) = directory(root, &["yolo16", "reviews"], false)? else {
+fn validate_review(data: Vec<u8>) -> Result<String, String> {
+    let text = String::from_utf8(data).map_err(|_| "复核文件编码无效")?;
+    if text.is_empty() {
+        return Ok(text); // Explicit zero-byte negative, not a blank draft.
+    }
+    let mut rows = Vec::new();
+    for line in text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+    {
+        let mut fields = line.split_whitespace();
+        let id = fields
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|id| *id < 16)
+            .ok_or("复核标注类别无效")?;
+        let mut row = [0.0; 5];
+        row[0] = id as f64;
+        for value in &mut row[1..] {
+            *value = fields
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+                .ok_or("复核标注坐标无效")?;
+        }
+        if fields.next().is_some() || rows.len() >= 300 {
+            return Err("复核标注字段或数量无效".into());
+        }
+        rows.push(row);
+    }
+    labels(&rows, false)?;
+    Ok(text)
+}
+
+fn has_archived_sample(root: &Path, sha: &str) -> Result<bool, String> {
+    let Some(dir) = directory(root, &["yolo16", "originals"], false)? else {
+        return Ok(false);
+    };
+    let name = format!("{sha}.png");
+    for day in fs::read_dir(dir).map_err(fail)? {
+        let day = day.map_err(fail)?;
+        let Some(date) = day.file_name().into_string().ok().filter(|s| day_ok(s)) else {
+            continue;
+        };
+        let Some(dir) = directory(root, &["yolo16", "originals", &date], false)? else {
+            continue;
+        };
+        match fs::symlink_metadata(dir.join(&name)) {
+            Ok(_) => return Ok(true), // Even damaged archive is evidence of a prior review attempt.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(fail(e)),
+        }
+    }
+    Ok(false)
+}
+fn active_review(
+    root: &Path,
+    sha: &str,
+    archive_known: Option<bool>,
+) -> Result<Option<Review>, String> {
+    let base = root.join("yolo16/reviews").join(format!("{sha}.txt"));
+    let revisions = directory(root, &["yolo16", "revisions", sha], false)?;
+    let found = if directory(root, &["yolo16", "reviews"], false)?.is_some() {
+        bounded(root, &base, MAX_TEXT)?
+    } else {
+        None
+    };
+    let Some(found) = found else {
+        // A known history without its immutable base is damaged, never eligible for save.
+        if revisions.is_some()
+            || match archive_known {
+                Some(known) => known,
+                None => has_archived_sample(root, sha)?,
+            }
+        {
+            return Err("复核初版已丢失，不能创建或覆盖复核".into());
+        }
         return Ok(None);
     };
-    let Some(found) = bounded(root, &dir.join(format!("{sha}.txt")), MAX_TEXT)? else {
-        return Ok(None);
-    };
-    let mut newest = (0, found);
-    if let Some(dir) = directory(root, &["yolo16", "revisions", sha], false)? {
+    let mut newest = (0, validate_review(found)?);
+    if let Some(dir) = revisions {
         // Commits are append-only. No active pointer is separately updated.
         let max = fs::read_dir(&dir)
             .map_err(fail)?
@@ -179,11 +302,14 @@ fn active_review(root: &Path, sha: &str) -> Result<Option<Review>, String> {
             let Some(data) = bounded(root, &dir.join(format!("{n:08}.txt")), MAX_TEXT)? else {
                 return Err("复核历史正在变更，请刷新后重试".into());
             };
-            newest = (n, data);
+            newest = (n, validate_review(data)?);
         }
     }
+    if !fs::symlink_metadata(&base).map_err(fail)?.is_file() {
+        return Err("复核初版正在变更，请刷新后重试".into());
+    }
     Ok(Some(Review {
-        text: String::from_utf8(newest.1).map_err(|_| "复核文件编码无效")?,
+        text: newest.1,
         version: newest.0,
     }))
 }
@@ -213,74 +339,131 @@ fn draft_text(root: &Path, path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn catalog(root: &Path) -> Result<Value, String> {
-    let mut rels: Vec<_> = crate::sampling::list_samples(
-        root,
-        &crate::sampling::SampleFilter {
-            source: "manual".to_string(),
-            ..Default::default()
-        },
-    )
-    .into_iter()
-    .filter(|it| !it.black && (it.width == 0 || it.width > 640))
-    .map(|it| it.rel_path)
-    .collect();
-    if let Some(dir) = directory(root, &["yolo16", "originals"], false)? {
-        for day in fs::read_dir(dir).map_err(fail)?.flatten() {
-            let Some(date) = day.file_name().into_string().ok().filter(|s| day_ok(s)) else {
-                continue;
-            };
-            if let Some(dir) = directory(root, &["yolo16", "originals", &date], false)? {
-                for file in fs::read_dir(dir).map_err(fail)?.flatten() {
-                    if let Ok(name) = file.file_name().into_string() {
-                        rels.push(format!("yolo16/originals/{date}/{name}"));
-                    }
+fn catalog_paths(root: &Path, parts: &[&str], skipped: &mut usize) -> Result<Vec<String>, String> {
+    let Some(dir) = directory(root, parts, false)? else {
+        return Ok(Vec::new());
+    };
+    let prefix = parts.join("/");
+    let mut rels = Vec::new();
+    for day in fs::read_dir(dir).map_err(fail)?.flatten() {
+        let Some(date) = day.file_name().into_string().ok().filter(|s| day_ok(s)) else {
+            continue;
+        };
+        let mut day_parts = parts.to_vec();
+        day_parts.push(&date);
+        let Ok(Some(dir)) = directory(root, &day_parts, false) else {
+            *skipped += 1;
+            continue;
+        };
+        let Ok(files) = fs::read_dir(dir) else {
+            *skipped += 1;
+            continue;
+        };
+        for file in files.flatten() {
+            if let Ok(name) = file.file_name().into_string() {
+                if name.ends_with(".png") {
+                    rels.push(format!("{prefix}/{date}/{name}"));
                 }
             }
         }
     }
-    let mut items = Vec::new();
-    let mut counts = [0usize; 16];
-    let mut reviewed = 0usize;
+    rels.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(rels)
+}
+
+fn captured_black(root: &Path, path: &Path) -> bool {
+    bounded(root, &path.with_extension("meta.json"), MAX_TEXT)
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|meta| meta["black"].as_bool())
+        .unwrap_or(false)
+}
+
+fn catalog(root: &Path) -> Result<Value, String> {
     let mut skipped = 0usize;
-    let mut reviewed_date = std::collections::HashSet::new();
+    let mut rels = catalog_paths(root, &["captures"], &mut skipped)?;
+    // A current capture has its original draft/metadata, so prefer it over
+    // archive-only copies, with stable newest-first ordering within each group.
+    rels.extend(catalog_paths(root, &["yolo16", "originals"], &mut skipped)?);
+    struct Entry {
+        rel: String,
+        date: String,
+        dates: BTreeSet<String>,
+        width: u32,
+        height: u32,
+        archived: bool,
+    }
+    let mut by_sha = BTreeMap::<String, Entry>::new();
+    let mut known_archives = BTreeSet::new();
     for rel in rels {
         let Ok((date, name, archived)) = source_parts(&rel) else {
             continue;
         };
+        if archived {
+            known_archives.insert(name.trim_end_matches(".png").to_owned());
+        }
         let path = root.join(&rel);
-        let Ok(Some(bytes)) = bounded(root, &path, MAX_IMAGE) else {
-            skipped += 1;
-            continue;
-        };
-        let Ok((width, height)) = dimensions(&bytes) else {
-            skipped += 1;
-            continue;
-        };
-        let sha = hash(&bytes);
-        if archived && name.strip_suffix(".png") != Some(&sha) {
+        if !archived && captured_black(root, &path) {
             skipped += 1;
             continue;
         }
-        let review = active_review(root, &sha)?;
-        if archived && review.is_none() {
+        let Ok((width, height, sha)) = image_identity(root, &path) else {
+            skipped += 1;
             continue;
-        } // Failed/interrupted save is not a review.
-        if review.is_some() && !reviewed_date.insert((sha, date.to_string())) {
+        };
+        if archived && name.strip_suffix(".png") != Some(sha.as_str()) {
+            skipped += 1;
+            continue;
+        }
+        let date = date.to_owned();
+        by_sha
+            .entry(sha)
+            .and_modify(|e| {
+                e.dates.insert(date.clone());
+            })
+            .or_insert_with(|| Entry {
+                rel,
+                date: date.clone(),
+                dates: BTreeSet::from([date]),
+                width,
+                height,
+                archived,
+            });
+    }
+
+    let mut items = Vec::new();
+    let mut counts = [0usize; 16];
+    let mut reviewed = 0usize;
+    let mut review_errors = 0usize;
+    for (sha, entry) in by_sha {
+        let review = match active_review(root, &sha, Some(known_archives.contains(&sha))) {
+            Ok(value) => value,
+            Err(_) => {
+                // Corrupt, redirected or concurrently removed review: quarantine it in
+                // the overview, rather than presenting a writable "pending" draft.
+                review_errors += 1;
+                continue;
+            }
+        };
+        if entry.archived && review.is_none() {
             continue;
         }
         let classes = review
             .as_ref()
             .map(|r| class_ids(&r.text))
-            .unwrap_or_else(|| class_ids(&draft_text(root, &path)));
+            .unwrap_or_else(|| class_ids(&draft_text(root, &root.join(&entry.rel))));
         if review.is_some() {
             reviewed += 1;
             for &id in &classes {
                 counts[id] += 1;
             }
         }
-        items.push(json!({"rel_path":rel,"width":width,"height":height,"date":date,
-            "reviewed":review.is_some(),"classes":classes,"revision":review.as_ref().map(Review::revision)}));
+        items.push(
+            json!({"rel_path":entry.rel,"width":entry.width,"height":entry.height,
+            "sha":sha,"date":entry.date,"dates":entry.dates,"reviewed":review.is_some(),"classes":classes,
+            "revision":review.as_ref().map(Review::revision)}),
+        );
     }
     items.sort_by(|a, b| {
         b["date"]
@@ -296,7 +479,7 @@ fn catalog(root: &Path) -> Result<Value, String> {
     let total = items.len();
     Ok(
         json!({"items":items,"counts":counts,"pending":total-reviewed,
-        "reviewed":reviewed,"total":total,"missing":missing,"skipped":skipped}),
+        "reviewed":reviewed,"total":total,"missing":missing,"skipped":skipped,"review_errors":review_errors}),
     )
 }
 
@@ -373,6 +556,15 @@ fn inspect(
     if action == "catalog" {
         return catalog(root);
     }
+    let _candidate = if action == "verify" {
+        Some(
+            CANDIDATE_LOCK
+                .try_lock()
+                .map_err(|_| "已有候选模型验证正在运行，请稍后重试")?,
+        )
+    } else {
+        None
+    };
     let (day, name, archived) = source_parts(rel)?;
     let path = root.join(rel);
     let bytes = bounded(root, &path, MAX_IMAGE)?.ok_or("采样原图已不存在，请刷新列表")?;
@@ -382,7 +574,7 @@ fn inspect(
         return Err("归档原图与原始文件摘要不一致".into());
     }
     if action == "read" {
-        let review = active_review(root, &sha)?;
+        let review = active_review(root, &sha, None)?;
         let text = review
             .as_ref()
             .map(|r| r.text.clone())
@@ -402,7 +594,7 @@ fn inspect(
         let _lock = REVIEW_WRITE_LOCK
             .lock()
             .map_err(|_| "复核锁异常，请重新打开应用")?;
-        let current = active_review(root, &sha)?;
+        let current = active_review(root, &sha, None)?;
         let (version, target) = match (action, current) {
             ("save", None) if !archived => {
                 let dir = directory(root, &["yolo16", "reviews"], true)?.unwrap();
@@ -445,12 +637,19 @@ fn inspect(
     let dir = directory(root, &["yolo16"], false)?.ok_or("请先放入候选模型")?;
     let model = dir.join("candidate.onnx");
     let classes = dir.join("classes.txt");
-    if !model.is_file()
-        || !classes.is_file()
-        || model.canonicalize().ok() != dir.canonicalize().ok().map(|p| p.join("candidate.onnx"))
-        || classes.canonicalize().ok() != dir.canonicalize().ok().map(|p| p.join("classes.txt"))
+    let _model = checked_file(root, &model, MAX_MODEL)?
+        .ok_or("请在 data/yolo16 放入 candidate.onnx（大小不超过 128 MiB）")?;
+    let class_bytes = bounded(root, &classes, MAX_CLASSES)?
+        .ok_or("请在 data/yolo16 放入十六类 classes.txt（大小不超过 16 KiB）")?;
+    let class_text = std::str::from_utf8(&class_bytes).map_err(|_| "类别文件必须是 UTF-8")?;
+    if !class_text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .eq(YOLO_CLASSES_16.iter().copied())
     {
-        return Err("请在 data/yolo16 放入 candidate.onnx 和十六类 classes.txt".into());
+        return Err("候选模型类别文件必须严格使用十六类固定顺序".into());
     }
     let mut engine = YoloEngine::new(
         model.to_str().ok_or("模型路径无效")?,
@@ -592,10 +791,121 @@ fn review_is_bound_to_original_and_never_replaces_legacy_or_reviewed_labels() {
         Some(second),
     )
     .unwrap();
-    assert_eq!(active_review(&root, sha).unwrap().unwrap().version, 2);
+    assert_eq!(active_review(&root, sha, None).unwrap().unwrap().version, 2);
     assert_eq!(
         fs::read(root.join("yolo16/revisions").join(sha).join("00000001.txt")).unwrap(),
         b""
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn catalog_counts_each_sha_once_across_pending_dates_and_archives() {
+    let root = std::env::temp_dir().join(format!(
+        "catalog-sha-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let raw = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/EfootballBot.Tests/TestData/match_start_page.png"),
+    )
+    .unwrap();
+    let sha = hash(&raw);
+    let first = "captures/20261220/a.png";
+    let second = "captures/20261222/b.png";
+    for rel in [first, second] {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, &raw).unwrap();
+    }
+    let pending = catalog(&root).unwrap();
+    assert_eq!(pending["total"], 1);
+    assert_eq!(pending["pending"], 1);
+    assert_eq!(pending["items"][0]["sha"], sha);
+    assert_eq!(
+        pending["items"][0]["dates"],
+        json!(["20261220", "20261222"])
+    );
+
+    inspect(
+        &root,
+        first,
+        "save",
+        &sha,
+        &[[14., 0.5, 0.5, 0.1, 0.1]],
+        false,
+        None,
+    )
+    .unwrap();
+    fs::remove_file(root.join(first)).unwrap();
+    let reviewed = catalog(&root).unwrap();
+    assert_eq!(reviewed["total"], 1);
+    assert_eq!(reviewed["reviewed"], 1);
+    assert_eq!(reviewed["pending"], 0);
+    assert_eq!(reviewed["counts"][14], 1);
+    assert_eq!(
+        reviewed["items"][0]["dates"],
+        json!(["20261220", "20261222"])
+    );
+    assert_eq!(reviewed["items"][0]["rel_path"], second);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn catalog_quarantines_corrupt_reviews_without_enabling_first_save() {
+    let root = std::env::temp_dir().join(format!(
+        "catalog-corrupt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/EfootballBot.Tests/TestData/match_start_page.png");
+    let raw = fs::read(fixture).unwrap();
+    let bad_rel = "captures/20261222/bad.png";
+    let bad_path = root.join(bad_rel);
+    fs::create_dir_all(bad_path.parent().unwrap()).unwrap();
+    fs::write(&bad_path, &raw).unwrap();
+    // Keep another valid-header candidate in the catalog to detect a whole-scan failure.
+    let mut second = raw.clone();
+    second.push(0);
+    fs::write(root.join("captures/20261222/good.png"), second).unwrap();
+    let sha = hash(&raw);
+    let dir = root.join("yolo16/reviews");
+    fs::create_dir_all(&dir).unwrap();
+    let label = dir.join(format!("{sha}.txt"));
+    for corrupt in [
+        vec![0xff],
+        vec![b'x'; MAX_TEXT as usize + 1],
+        b" \r\n".to_vec(),
+        b"16 .5 .5 .1 .1".to_vec(),
+        b"0 .02 .5 .3 .3".to_vec(),
+        b"0 .5 .5 .1 .1\n0 .5 .5 .1 .1".to_vec(),
+    ] {
+        fs::write(&label, &corrupt).unwrap();
+        let index = catalog(&root).unwrap();
+        assert_eq!(index["review_errors"], 1);
+        assert_eq!(index["pending"], 1);
+        assert_eq!(index["items"][0]["rel_path"], "captures/20261222/good.png");
+        assert!(inspect(&root, bad_rel, "read", "", &[], false, None).is_err());
+        assert!(inspect(&root, bad_rel, "save", &sha, &[], true, None).is_err());
+        assert_eq!(fs::read(&label).unwrap(), corrupt);
+    }
+    fs::remove_file(&label).unwrap();
+    let archive = root.join("yolo16/originals/20261221");
+    fs::create_dir_all(&archive).unwrap();
+    fs::write(archive.join(format!("{sha}.png")), &raw).unwrap();
+    assert_eq!(catalog(&root).unwrap()["review_errors"], 1);
+    assert!(inspect(&root, bad_rel, "save", &sha, &[], true, None).is_err());
+    fs::create_dir_all(root.join("yolo16/revisions").join(&sha)).unwrap();
+    assert_eq!(catalog(&root).unwrap()["review_errors"], 1);
+    assert!(inspect(&root, bad_rel, "save", &sha, &[], true, None).is_err());
+    assert!(!label.exists());
     fs::remove_dir_all(root).unwrap();
 }

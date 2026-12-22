@@ -112,6 +112,7 @@ impl SetupIssue {
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn check_setup(
     driver: bool,
     service: impl FnOnce() -> Result<(), InputError>,
@@ -124,10 +125,14 @@ fn check_setup(
 
 pub fn setup_readiness() -> Result<(), SetupIssue> {
     #[cfg(windows)]
-    let driver = driver_present();
+    {
+        service_readiness(None).map(|_| ())
+    }
     #[cfg(not(windows))]
-    let driver = true; // Only unit-test builds call this on Linux.
-    check_setup(driver, || check_server(ENDPOINT))
+    {
+        // Only unit-test builds call this on Linux.
+        check_setup(true, || check_server(ENDPOINT))
+    }
 }
 
 pub fn readiness() -> Result<(), InputError> {
@@ -152,7 +157,12 @@ fn loopback_listeners(table: &[u32]) -> (bool, bool) {
     let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
     let mut api = false;
     let mut usb = false;
-    for row in table.get(1..).unwrap_or_default().chunks_exact(5).take(count) {
+    for row in table
+        .get(1..)
+        .unwrap_or_default()
+        .chunks_exact(5)
+        .take(count)
+    {
         if row[0] != 2 || (row[1] != 0 && row[1] != loopback) {
             continue; // MIB_TCP_STATE_LISTEN
         }
@@ -165,49 +175,154 @@ fn loopback_listeners(table: &[u32]) -> (bool, bool) {
     (api, usb)
 }
 
+// MIB_TCP6ROW has a DWORD state, two 16-byte IN6_ADDRs and four DWORDs.
+// The largest field alignment is 4 bytes, so the first row follows the count.
+#[cfg(any(windows, test))]
+fn loopback_v6_listeners(table: &[u32]) -> [(bool, bool); 2] {
+    // Per port: possible dual stack (wildcard or mapped address), IPv6-only (::1).
+    let count = table.first().copied().unwrap_or_default() as usize;
+    let mut result = [(false, false); 2];
+    for row in table
+        .get(1..)
+        .unwrap_or_default()
+        .chunks_exact(13)
+        .take(count)
+    {
+        if row[0] != 2 {
+            continue;
+        }
+        let i = match u16::from_be((row[6] & 0xffff) as u16) {
+            3242 => 0,
+            3241 => 1,
+            _ => continue,
+        };
+        if row[1..5] == [0, 0, 0, 0]
+            || row[1..5]
+                == [
+                    0,
+                    0,
+                    u32::from_ne_bytes([0, 0, 255, 255]),
+                    u32::from_ne_bytes([127, 0, 0, 1]),
+                ]
+        {
+            result[i].0 = true;
+        } else if row[1..5] == [0, 0, 0, u32::from_ne_bytes([0, 0, 0, 1])] {
+            result[i].1 = true;
+        }
+    }
+    result
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(windows, test))]
+enum EndpointListener {
+    Absent,
+    Ipv4,
+    Ipv6Only,
+}
+
+#[cfg(any(windows, test))]
+fn endpoint_listener(
+    ipv4: bool,
+    ipv6: (bool, bool),
+    ipv4_probe: impl FnOnce() -> bool,
+) -> EndpointListener {
+    if ipv4 || (ipv6.0 && ipv4_probe()) {
+        EndpointListener::Ipv4
+    } else if ipv6.0 || ipv6.1 {
+        EndpointListener::Ipv6Only
+    } else {
+        EndpointListener::Absent
+    }
+}
+
 #[cfg(windows)]
-fn local_listeners() -> Result<(bool, bool), InputError> {
+fn local_listeners() -> Result<(EndpointListener, EndpointListener), InputError> {
     #[link(name = "iphlpapi")]
     extern "system" {
         fn GetTcpTable(table: *mut u32, size: *mut u32, order: i32) -> u32;
+        fn GetTcp6Table(table: *mut u32, size: *mut u32, order: i32) -> u32;
     }
-    // DWORD-aligned storage. The table can grow between sizing and reading.
-    let mut table = vec![0_u32; 1024];
-    for _ in 0..3 {
-        let mut bytes = (table.len() * 4) as u32;
-        // SAFETY: table has bytes writable bytes, and size is in/out.
-        match unsafe { GetTcpTable(table.as_mut_ptr(), &mut bytes, 0) } {
-            0 if (4..=(table.len() * 4) as u32).contains(&bytes) =>
-                return Ok(loopback_listeners(&table[..(bytes / 4) as usize])),
-            122 if bytes <= 16 * 1024 * 1024 => table.resize(bytes.div_ceil(4) as usize, 0),
-            error => return Err(failure(format!("无法读取 Windows TCP 状态（错误 {error}）"))),
+    fn read_table(
+        get: unsafe extern "system" fn(*mut u32, *mut u32, i32) -> u32,
+        family: &str,
+    ) -> Result<Vec<u32>, InputError> {
+        let mut table = vec![0_u32; 1024];
+        for _ in 0..3 {
+            let mut bytes = (table.len() * 4) as u32;
+            // SAFETY: the DWORD-aligned buffer has bytes writable bytes, and size is in/out.
+            match unsafe { get(table.as_mut_ptr(), &mut bytes, 0) } {
+                0 if (4..=(table.len() * 4) as u32).contains(&bytes) => {
+                    table.truncate((bytes / 4) as usize);
+                    return Ok(table);
+                }
+                122 if bytes <= 16 * 1024 * 1024 => table.resize(bytes.div_ceil(4) as usize, 0),
+                // On a system with the IPv6 stack disabled there are no IPv6 listeners.
+                50 if family == "IPv6" => return Ok(Vec::new()),
+                error => {
+                    return Err(failure(format!(
+                        "无法读取 Windows {family} TCP 状态（错误 {error}）"
+                    )))
+                }
+            }
         }
+        Err(failure(format!("无法取得稳定的 Windows {family} TCP 状态")))
     }
-    Err(failure("无法取得稳定的 Windows TCP 状态"))
+    let (api, usb) = loopback_listeners(&read_table(GetTcpTable, "IPv4")?);
+    let [api6, usb6] = loopback_v6_listeners(&read_table(GetTcp6Table, "IPv6")?);
+    // A wildcard IPv6 row does not expose IPV6_V6ONLY. Verify IPv4 reachability
+    // only for that ambiguity, never probe when the endpoint is idle.
+    let ipv4_probe = |port| {
+        TcpStream::connect_timeout(
+            &SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            Duration::from_millis(150),
+        )
+        .is_ok()
+    };
+    Ok((
+        endpoint_listener(api, api6, || ipv4_probe(3242)),
+        endpoint_listener(usb, usb6, || ipv4_probe(3241)),
+    ))
+}
+
+#[cfg(any(windows, test))]
+fn listeners_issue(api: EndpointListener, usb: EndpointListener) -> String {
+    let describe = |listener| match listener {
+        EndpointListener::Absent => "未监听",
+        EndpointListener::Ipv4 => "已监听",
+        EndpointListener::Ipv6Only => "检测到 IPv6 监听，但 IPv4 不可达",
+    };
+    format!(
+        "管理端口 3242{}；USB/IP 端口 3241{}",
+        describe(api),
+        describe(usb)
+    )
 }
 
 #[cfg(any(windows, test))]
 fn observe_service(
     driver: bool,
     bundled: bool,
-    listeners: impl FnOnce() -> Result<(bool, bool), InputError>,
+    listeners: impl FnOnce() -> Result<(EndpointListener, EndpointListener), InputError>,
     ping: impl FnOnce() -> Result<(), InputError>,
 ) -> Result<ServiceReadiness, SetupIssue> {
     if !driver {
         return Err(SetupIssue::DriverMissing);
     }
     let (api, usb) = listeners().map_err(SetupIssue::ServiceUnavailable)?;
-    if api {
+    use EndpointListener::{Absent, Ipv4};
+    if api == Ipv4 && usb == Ipv4 {
         // Probe only an actual listener; Windows may time out (rather than
         // return ConnectionRefused) if the idle loopback port is unbound.
         return ping()
             .map(|()| ServiceReadiness::Ready)
             .map_err(SetupIssue::ServiceUnavailable);
     }
-    if usb {
-        return Err(SetupIssue::ServiceUnavailable(failure(
-            "本机 USB/IP 端口 3241 已被监听，管理端口 3242 未监听；请检查占用端口的程序",
-        )));
+    if api != Absent || usb != Absent {
+        return Err(SetupIssue::ServiceUnavailable(failure(format!(
+            "{}；请检查 VIIPER 配置或占用端口的程序",
+            listeners_issue(api, usb),
+        ))));
     }
     if bundled {
         return Ok(ServiceReadiness::OnDemand);
@@ -342,7 +457,7 @@ fn launch_bundled(path: &std::path::Path) -> Result<OwnedServer, InputError> {
             )));
         }
         match local_listeners() {
-            Ok((true, _)) => match check_server(ENDPOINT) {
+            Ok((EndpointListener::Ipv4, EndpointListener::Ipv4)) => match check_server(ENDPOINT) {
                 Ok(()) => {
                     // Ensure the child did not exit while a different server started.
                     thread::sleep(Duration::from_millis(50));
@@ -352,14 +467,16 @@ fn launch_bundled(path: &std::path::Path) -> Result<OwnedServer, InputError> {
                 }
                 Err(err) => last_detail = Some(err.to_string()),
             },
-            Ok((false, _)) => {}
+            Ok((api, usb)) => last_detail = Some(listeners_issue(api, usb)),
             Err(err) => last_detail = Some(err.to_string()),
         }
         thread::sleep(Duration::from_millis(100));
     }
     Err(failure(format!(
         "内置 VIIPER 未能开启本地服务：{}（检查端口 3241/3242 与 USB/IP 驱动）",
-        last_detail.as_deref().unwrap_or("管理端口 3242 未开始监听"),
+        last_detail
+            .as_deref()
+            .unwrap_or("管理端口 3242 与 USB/IP 端口 3241 未就绪"),
     )))
 }
 
@@ -738,22 +855,53 @@ mod tests {
     }
     #[test]
     fn idle_service_does_not_ping_and_known_listener_never_launches_another() {
-        let nobody = || Ok((false, false));
+        use EndpointListener::{Absent, Ipv4, Ipv6Only};
+        let nobody = || Ok((Absent, Absent));
         let no_probe = || panic!("idle ports must not be connected to");
-        assert_eq!(observe_service(true, true, nobody, no_probe).unwrap(), ServiceReadiness::OnDemand);
-        assert!(matches!(observe_service(true, false, nobody, no_probe), Err(SetupIssue::BundledMissing)));
-        assert!(matches!(observe_service(false, true, || panic!("no driver"), no_probe), Err(SetupIssue::DriverMissing)));
-        assert!(matches!(observe_service(true, true, || Ok((false, true)), no_probe), Err(SetupIssue::ServiceUnavailable(_))));
-        assert_eq!(observe_service(true, false, || Ok((true, true)), || Ok(())).unwrap(), ServiceReadiness::Ready);
-        let error = observe_service(true, true, || Ok((true, true)), || Err(failure("ping timed out"))).unwrap_err();
+        assert_eq!(
+            observe_service(true, true, nobody, no_probe).unwrap(),
+            ServiceReadiness::OnDemand
+        );
+        assert!(matches!(
+            observe_service(true, false, nobody, no_probe),
+            Err(SetupIssue::BundledMissing)
+        ));
+        assert!(matches!(
+            observe_service(false, true, || panic!("no driver"), no_probe),
+            Err(SetupIssue::DriverMissing)
+        ));
+        assert!(matches!(
+            observe_service(true, true, || Ok((Absent, Ipv4)), no_probe),
+            Err(SetupIssue::ServiceUnavailable(_))
+        ));
+        assert_eq!(
+            observe_service(true, false, || Ok((Ipv4, Ipv4)), || Ok(())).unwrap(),
+            ServiceReadiness::Ready
+        );
+        let error = observe_service(
+            true,
+            true,
+            || Ok((Ipv4, Ipv4)),
+            || Err(failure("ping timed out")),
+        )
+        .unwrap_err();
         assert!(error.message().contains("ping timed out"));
-        assert!(observe_service(true, true, || Err(failure("table unavailable")), no_probe).is_err());
+        let api_only = observe_service(true, true, || Ok((Ipv4, Absent)), no_probe).unwrap_err();
+        assert!(api_only.message().contains("3241未监听"));
+        let ipv6_only = observe_service(true, true, || Ok((Ipv4, Ipv6Only)), no_probe).unwrap_err();
+        assert!(ipv6_only.message().contains("IPv4 不可达"));
+        assert!(
+            observe_service(true, true, || Err(failure("table unavailable")), no_probe).is_err()
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn native_listener_probe_reads_windows_tcp_table_without_starting_service() {
-        assert!(local_listeners().is_ok(), "Windows TCP table should be readable");
+        assert!(
+            local_listeners().is_ok(),
+            "Windows TCP table should be readable"
+        );
     }
 
     #[test]
@@ -762,13 +910,69 @@ mod tests {
         let port = |p: u16| u32::from(p.to_be());
         let table = [
             4, // count
-            5, ip([127, 0, 0, 1]), port(3241), 0, 0, // established
-            2, ip([192, 168, 1, 2]), port(3241), 0, 0, // different IP
-            2, 0, port(3242), 0, 0, // wildcard listener
-            2, ip([127, 0, 0, 1]), port(3241), 0, 0,
+            5,
+            ip([127, 0, 0, 1]),
+            port(3241),
+            0,
+            0, // established
+            2,
+            ip([192, 168, 1, 2]),
+            port(3241),
+            0,
+            0, // different IP
+            2,
+            0,
+            port(3242),
+            0,
+            0, // wildcard listener
+            2,
+            ip([127, 0, 0, 1]),
+            port(3241),
+            0,
+            0,
         ];
         assert_eq!(loopback_listeners(&table[..16]), (true, false));
         assert_eq!(loopback_listeners(&table), (true, true));
         assert_eq!(loopback_listeners(&[]), (false, false));
+    }
+    #[test]
+    fn ipv6_listener_requires_verified_ipv4_reachability() {
+        let port = |p: u16| u32::from(p.to_be());
+        let mut table = vec![2_u32];
+        table.extend([2, 0, 0, 0, 0, 0, port(3242), 0, 0, 0, 0, 0, 0]);
+        table.extend([
+            2,
+            0,
+            0,
+            0,
+            u32::from_ne_bytes([0, 0, 0, 1]),
+            0,
+            port(3241),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        let [api, usb] = loopback_v6_listeners(&table);
+        assert_eq!(api, (true, false));
+        assert_eq!(usb, (false, true));
+        assert_eq!(
+            endpoint_listener(false, api, || true),
+            EndpointListener::Ipv4
+        );
+        assert_eq!(
+            endpoint_listener(false, api, || false),
+            EndpointListener::Ipv6Only
+        );
+        assert_eq!(
+            endpoint_listener(false, usb, || panic!("::1 cannot accept IPv4")),
+            EndpointListener::Ipv6Only
+        );
+        assert_eq!(
+            endpoint_listener(false, (false, false), || panic!("idle")),
+            EndpointListener::Absent
+        );
     }
 }

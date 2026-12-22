@@ -629,6 +629,26 @@ mod onnx_contract_tests {
     }
 
     #[test]
+    fn only_complete_canonical_class_profiles_can_load() {
+        let data = model(&[1, 1, 6], &[2.0, 3.0, 10.0, 11.0, 0.9, 8.0], &[]);
+        let mut swapped = YOLO_CLASSES;
+        swapped.swap(0, 1);
+        for classes in [
+            &YOLO_CLASSES[..8],
+            &swapped[..],
+            &YOLO_CLASSES_16[..10],
+            &YOLO_CLASSES_16[..15],
+        ] {
+            let fixture = Fixture::new(classes);
+            let err = fixture
+                .engine(&data, 2)
+                .err()
+                .expect("noncanonical classes must fail");
+            assert!(err.to_string().contains("顺序"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
     fn old_nine_class_onnx_without_names_keeps_cpu_timeout_recovery() {
         let fixture = Fixture::new(&YOLO_CLASSES);
         let boxes = [2.0, 3.0, 10.0, 11.0, 0.9, 8.0];

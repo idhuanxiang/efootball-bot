@@ -22,7 +22,7 @@ pub(super) fn decode_yolo_head_into(
     layout: Option<HeadLayout>,
 ) -> Vec<Detect> {
     scratch.clear();
-    if dims.len() != 3 || dims[0] != 1 || data.is_empty() {
+    if dims.len() != 3 || dims[0] != 1 || data.is_empty() || img.w == 0 || img.h == 0 {
         return Vec::new();
     }
     let (d1, d2) = (dims[1], dims[2]);
@@ -31,9 +31,7 @@ pub(super) fn decode_yolo_head_into(
     }
     let extended = num_classes == 16;
     if extended
-        && (img.w == 0
-            || img.h == 0
-            || !scale.is_finite()
+        && (!scale.is_finite()
             || scale <= 0.0
             || !score_thresh.is_finite()
             || !iou_thresh.is_finite())
@@ -364,6 +362,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nine_class_decoder_rejects_zero_sized_frames() {
+        let box_row = [1.0, 1.0, 4.0, 4.0, 0.9, 2.0];
+        for (w, h) in [(0, 8), (8, 0), (0, 0)] {
+            let image = Bgra {
+                data: &[],
+                w,
+                h,
+                stride: 0,
+            };
+            let out = decode_yolo_head_into(
+                &[1, 1, 6],
+                &box_row,
+                0.25,
+                0.45,
+                1.0,
+                0,
+                0,
+                &image,
+                9,
+                &mut Vec::new(),
+                None,
+            );
+            assert!(
+                out.is_empty(),
+                "zero-sized frame {w}x{h} must not return a box"
+            );
+        }
+    }
     #[test]
     fn decode_empty_and_both_head_layouts() {
         let blank = Bgra {

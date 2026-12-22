@@ -7,7 +7,7 @@ const source = await readFile(new URL("../src/pages/yoloLabels.ts", import.meta.
 const { code } = await transformWithOxc(source, "labels.ts");
 const {
   box, parse, moveBox, resizeBox, filterSamples, nextPending, history,
-  record, undo, redo, draftKey, decodeDraft,
+  record, undo, redo, draftKey, decodeDraft, applyReview,
 } = await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
 
 test("forward and reverse drags use the same normalized box, clipped to the image", () => {
@@ -66,4 +66,61 @@ test("drafts keep explicit negatives and are scoped to the verified source and r
   assert.notEqual(draftKey("image", "rev1"), draftKey("other", "rev1"));
   assert.deepEqual(decodeDraft('{"rows":[],"negative":true}'), { rows: [], negative: true });
   assert.throws(() => decodeDraft('{"rows":[[9,.5,.5,.5,.5]],"negative":true}'.replaceAll(".5","0.5")));
+});
+
+test("legacy text refuses duplicates and malformed numbers, preserving valid normalized rows", () => {
+  assert.throws(() => parse("9 .5 .5 .2 .2\n9 0.500 .50 2e-1 .20"), /重复/);
+  assert.throws(() => parse("9 0x1 .5 .4 .2"));
+  assert.throws(() => parse("1.0 .5 .5 .4 .2"));
+  assert.throws(() => parse("9 .95 .5 .4 .2"));
+  assert.doesNotThrow(() => parse("9 .5 5E-1 .4 .2\n10 .5 .5 .4 .2"));
+});
+
+test("drafts reject repeated labels, strings, booleans, nested objects and invalid top-level shapes", () => {
+  const valid = [9,.5,.5,.4,.2];
+  for (const malformed of [
+    JSON.stringify({rows:[valid,valid],negative:false}), "null", "[]",
+    '{"rows":[[9,"0.5",0.5,0.4,0.2]],"negative":false}',
+    '{"rows":[[9,true,0.5,0.4,0.2]],"negative":false}',
+    '{"rows":[[9,{},0.5,0.4,0.2]],"negative":false}',
+    '{"rows":[[9,0.9,0.5,0.4,0.2]],"negative":false}',
+  ]) assert.throws(() => decodeDraft(malformed));
+  assert.deepEqual(decodeDraft(JSON.stringify({rows:[valid],negative:false})), {rows:[valid],negative:false});
+});
+
+test("save updates the one SHA record, metrics and unique classes; revisions do not decrement pending", () => {
+  const a = {rel_path:"captures/day/a",sha:"a",date:"d1",dates:["d1","d0"],reviewed:false,classes:[9],revision:null};
+  const b = {rel_path:"captures/day/b",sha:"b",date:"d0",reviewed:false,classes:[],revision:null};
+  const original = {items:[a,b], reviewed:0, pending:2, total:2, counts:Array(16).fill(0), missing:Array.from({length:16},(_,i)=>i)};
+  const saved = applyReview(original, {rel_path:"yolo16/archive/a",sha:"a",revision:"v1",classes:[9,9,10]});
+  assert.deepEqual(saved.items.map(i=>i.rel_path), [a.rel_path,b.rel_path]);
+  assert.equal(saved.items[0].revision,"v1");
+  assert.equal(saved.counts[9],1);
+  assert.equal(saved.counts[10],1);
+  assert.deepEqual([saved.reviewed,saved.pending,saved.total], [1,1,2]);
+  assert.equal(original.items[0].reviewed,false);
+  assert.deepEqual(filterSamples(saved.items,"d0",9,"reviewed").map(i=>i.sha), ["a"]);
+  const pinned = filterSamples(saved.items,"",null,"pending",a.rel_path);
+  assert.deepEqual(pinned.map(i=>i.sha), ["a","b"]);
+  assert.equal(nextPending(pinned,a.rel_path).sha,"b");
+  assert.deepEqual(filterSamples(saved.items,"",null,"pending").map(i=>i.sha), ["b"]);
+  const revised = applyReview(saved,{rel_path:a.rel_path,sha:"a",revision:"v2",classes:[]});
+  assert.deepEqual([revised.reviewed,revised.pending,revised.total], [1,1,2]);
+  assert.equal(revised.counts[9],0);
+  assert.ok(revised.missing.includes(10));
+});
+test("a real higher revision from disk wins over an older in-flight save receipt", () => {
+  const rev = (version, digit) => String(version).padStart(8, "0") + "-" + digit.repeat(64);
+  const path = "captures/day/a";
+  const record = { rel_path:path, sha:"a", date:"d1", reviewed:true, classes:[10], revision:rev(2,"a") };
+  const counts = Array(16).fill(0);
+  counts[10] = 1;
+  const catalog = { items:[record], counts, reviewed:1, pending:0, missing:counts.flatMap((n,i)=>n?[]:[i]) };
+  const older = { rel_path:path, sha:"a", revision:rev(1,"b"), classes:[9] };
+  assert.strictEqual(applyReview(catalog,older),catalog);
+  const newer = applyReview(catalog,{...older,revision:rev(3,"c")});
+  assert.equal(newer.items[0].revision, rev(3,"c"));
+  assert.equal(newer.counts[9],1);
+  assert.equal(newer.counts[10],0);
+  assert.equal(applyReview(catalog,{...older,revision:"mock"}).items[0].revision,"mock");
 });
