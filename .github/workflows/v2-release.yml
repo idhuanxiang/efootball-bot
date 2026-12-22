@@ -66,10 +66,10 @@ jobs:
           workspaces: v2
           key: release-test
 
-      - name: Test weekly and league difficulty against real screenshots
+      - name: Test league difficulty against real screenshots
         env:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test weekly_ocr --test league_difficulty
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test league_difficulty
 
       - name: Verify Tiny and Small OCR against full-frame references
         timeout-minutes: 12
@@ -106,7 +106,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib -- --skip single_ocr_failure_still_reuses_last_words_once --skip detect_is_throttled_and_cache_reused_between_detect_ticks --skip ocr_failures_reuse_stale_words_only_up_to_cap_then_error --skip release_replay_ --skip probe_cost_stays_within_heartbeat_budget
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --manifest-path v2/Cargo.toml -p v2-bot --test match_brain --test popup_engine --test scenario_integration --test side_channels -- --skip load_vision_with_corrupt_model_reports_vision_missing
+          cargo test --manifest-path v2/Cargo.toml -p v2-bot --test match_brain --test popup_engine --test scenario_integration --test side_channels --test fault_recovery_sequences -- --skip load_vision_with_corrupt_model_reports_vision_missing
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test scenarios -- --test-threads=2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

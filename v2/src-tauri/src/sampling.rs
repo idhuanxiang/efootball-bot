@@ -581,7 +581,7 @@ pub fn new_sampling() -> SharedSampling {
 }
 
 enum ManualSamplePayload {
-    Trained(TrainingFrame),
+    Trained(Box<TrainingFrame>),
     Raw(Frame),
 }
 
@@ -602,7 +602,7 @@ pub fn start_manual(state: &SharedSampling, data_dir: &Path, interval_ms: i64) -
         std::thread::Builder::new().name("manual-samples".into()).spawn(move || {
             for ManualSample { frame, at, day } in recv {
                 let saved = match frame {
-                    ManualSamplePayload::Trained(frame) => save_training_frame(&data_dir, frame, at).is_some(),
+                    ManualSamplePayload::Trained(frame) => save_training_frame(&data_dir, *frame, at).is_some(),
                     ManualSamplePayload::Raw(frame) => save_raw_manual_frame(&data_dir, frame, at).is_some(),
                 };
                 if let Some(state) = state.upgrade() {
@@ -621,7 +621,7 @@ pub fn start_manual(state: &SharedSampling, data_dir: &Path, interval_ms: i64) -
 }
 
 pub fn enqueue_manual(state: &SharedSampling, ticket: (u64, u32), frame: TrainingFrame) {
-    enqueue_manual_payload(state, ticket, ManualSamplePayload::Trained(frame));
+    enqueue_manual_payload(state, ticket, ManualSamplePayload::Trained(Box::new(frame)));
 }
 
 pub fn enqueue_raw_manual(state: &SharedSampling, ticket: (u64, u32), frame: Frame) {

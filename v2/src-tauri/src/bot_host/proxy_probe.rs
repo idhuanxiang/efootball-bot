@@ -51,6 +51,7 @@ fn wide_to_path(buf: &[u16]) -> Option<PathBuf> {
 ///   不掩盖真故障）；比对完整路径（系统目录的同名 DLL 不算）；
 /// - `deployed_after_start`：代理 DLL 写盘时间是否晚于游戏进程启动
 ///   （1s 余量，C# 同款；任一信息取不到时为 false）。
+///
 /// 游戏目录取进程主模块（exe）所在目录（C# `MainModule` 同款口径）。
 #[cfg(target_os = "windows")]
 pub(crate) fn probe_proxy_module(pid: u32) -> (Option<bool>, bool) {
@@ -112,7 +113,7 @@ fn proxy_deployed_after_game_start(pid: u32, game_dir: &Path) -> bool {
     for name in ["xinput1_3.dll", "xinput1_4.dll"] {
         if let Ok(m) = std::fs::metadata(game_dir.join(name)) {
             if let Ok(t) = m.modified() {
-                if written.map_or(true, |w| t > w) {
+                if written.is_none_or(|w| t > w) {
                     written = Some(t);
                 }
             }

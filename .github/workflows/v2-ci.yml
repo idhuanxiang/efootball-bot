@@ -6,7 +6,7 @@ name: v2 CI
 # 用 windows-latest：v2-vision 的捕获层、热键与手柄都是 Windows-only。
 on:
   push:
-    branches: [main, v2-tauri]
+    branches: [main]
     paths:
       - 'v2/**'
       - 'rust/vision-svc/src/**'
@@ -38,8 +38,8 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    runs-on: windows-latest
+  frontend-and-python:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
@@ -74,7 +74,6 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           python -m unittest discover -s training/tests
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python training/prepare_dataset.py --dry-run
 
       - name: Verify release publish order without publishing
@@ -82,6 +81,14 @@ jobs:
 
       - name: Test offline feedback archive triage
         run: python -B -m unittest discover -s tools -p test_triage_v2_feedback.py
+
+      - name: Test OCR matrix comparison helper
+        run: python -B -m unittest discover -s tools -p test_compare_ocr_matrix.py
+
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
 
       - name: Setup .NET for the offline differential patch generator
         uses: actions/setup-dotnet@v6
@@ -93,16 +100,18 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: v2
 
-      - name: Test weekly and league difficulty against real screenshots
+      - name: Test league difficulty against real screenshots
         env:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test weekly_ocr --test league_difficulty
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test league_difficulty
 
       - name: Verify Tiny and Small OCR against full-frame references
         timeout-minutes: 12
@@ -131,26 +140,25 @@ jobs:
             & ./v2/target/debug/examples/ocr_matrix.exe $tier 1 all
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          python -m unittest discover -s tools -p 'test_compare_ocr_matrix.py'
 
       - name: Check YOLO preprocessing parity and box decoding
         env:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
         run: cargo test --locked --manifest-path rust/Cargo.toml -p vision-svc --lib yolo
 
-      - name: Test in-process Rust OCR
+      - name: Test in-process Rust OCR and capture unit tests
         env:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
         run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib
 
-      - name: Verify capture recovery and window diagnosis
-        run: cargo test --manifest-path v2/Cargo.toml -p v2-vision --lib capture
-
       - name: Check Rust workspace
         run: cargo check --manifest-path v2/Cargo.toml --workspace
 
-      - name: Core, network and input unit tests
-        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-core -p v2-net -p v2-input --lib
+      - name: Run Rust clippy (informational)
+        run: cargo clippy --locked --manifest-path v2/Cargo.toml --workspace --lib
+
+      - name: Core, network and input unit and integration tests
+        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-core -p v2-net -p v2-input --lib --tests
 
       - name: Offline match action replay gate
         env:
@@ -161,7 +169,7 @@ jobs:
         # 损坏模型用例需要更新的 ORT；继续运行同一目标内的弹窗和引擎回归。
         env:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib --test match_brain --test popup_engine --test scenario_integration --test side_channels -- --skip load_vision_with_corrupt_model_reports_vision_missing --skip probe_cost_stays_within_heartbeat_budget --skip release_replay_
+        run: cargo test --manifest-path v2/Cargo.toml -p v2-bot --lib --test match_brain --test popup_engine --test scenario_integration --test side_channels --test fault_recovery_sequences -- --skip load_vision_with_corrupt_model_reports_vision_missing --skip probe_cost_stays_within_heartbeat_budget --skip release_replay_
 
       # Keep the hard wall-clock budget, but do not compete with model inference tests.
       - name: Check capture probe timing in isolation
@@ -191,6 +199,13 @@ jobs:
           ref: 0cbf0d09b6ff30abda7cf1af19fd29a24a87f513
           path: baseline-355
           persist-credentials: false
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+          key: vision-comparison
       - name: Compare Tiny, Small and YOLO with v3.5.5
         shell: pwsh
         env:

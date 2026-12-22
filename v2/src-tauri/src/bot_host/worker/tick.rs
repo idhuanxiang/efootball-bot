@@ -89,7 +89,7 @@ pub(super) fn worker_loop_windows_tick(
         // 「无新帧 → 停止」那条链走不到；不额外判存活就会继续对着桌面
         // 按键（C# `GameWindow.IsGameWindowAlive` 就是为这个加的）。
         // 用进程表而不是 `find_game_window`：后者排除最小化与屏外停靠。
-        if tick.last_game_check.map_or(true, |t| t.elapsed() >= GAME_CHECK_INTERVAL) {
+        if tick.last_game_check.is_none_or(|t| t.elapsed() >= GAME_CHECK_INTERVAL) {
             tick.last_game_check = Some(Instant::now());
             if game_process_gone(
                 &mut tick.game_gone_since,

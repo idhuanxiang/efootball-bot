@@ -38,6 +38,7 @@ import {
 } from "../components/ui";
 import { Modal } from "../components/Modal";
 import { createGuardedPolling, createPollLane, waitForPoll } from "../guardedPolling";
+import { startVisibilityInterval } from "../visibilityInterval";
 
 /**
  * 网络页（M4）：net_status 真实数据，1 秒轮询；目标表 CRUD、监控启停、
@@ -320,12 +321,14 @@ export default function NetworkPage({
       void loadStatus();
       void loadTargets();
       void loadOverlay();
-      const statusTimer = window.setInterval(() => void loadStatus(false), 1000);
+      cleanups.push(
+        startVisibilityInterval(() => void loadStatus(false), 1000, { immediate: false }),
+      );
       // 空表可能还在懒加载播种；有结果后不再每 5 秒重复拉。
       const targetsTimer = window.setInterval(() => {
         if (!document.hidden && targetsCountRef.current === 0) void loadTargets(false);
       }, 5000);
-      cleanups.push(() => window.clearInterval(statusTimer), () => window.clearInterval(targetsTimer));
+      cleanups.push(() => window.clearInterval(targetsTimer));
     }
     if (view === "all" || view === "monitor") {
       cleanups.push(readers.matches.connect());

@@ -12,16 +12,14 @@ fn candidate(obs: &Observation) -> Option<(u16, f32)> {
         return None;
     }
     let merged = obs.merged_words();
-    let Some(next_reward) = obs.words.iter().chain(&merged).find(|w| {
+    let next_reward = obs.words.iter().chain(&merged).find(|w| {
         (0.64..=0.71).contains(&w.x) && (0.39..=0.47).contains(&cy(w))
             && {
                 let line = norm(&w.text);
                 line.starts_with("距离下个奖励")
                     || (line.starts_with("距离下个奖助还差") && line.ends_with("点积分"))
             }
-    }) else {
-        return None;
-    };
+    })?;
     let mut row: Vec<_> = obs.words.iter().filter(|w| {
         crate::perception::is_finite_word(w)
             && (0.715..=0.89).contains(&w.x)

@@ -1,0 +1,1734 @@
+    use super::*;
+    use crate::Word;
+
+    #[test]
+    fn launch_rechecks_focus_before_confirming_on_the_same_event_home() {
+        let mut scenario = WeeklyScenario::new();
+        let mut home = obs(vec![w("前往比赛", 0.10, 0.23), w("总活动积分", 0.6, 0.54)]);
+        home.probes.has_pixels = true;
+        let cfg = AppConfig::default();
+        scenario.set_phase(WkPhase::LaunchReady);
+        scenario.launch_nudge = 1;
+        assert_eq!(scenario.step(&home, &cfg), BotAction::DpadUp);
+        assert!(scenario.wants_fresh_ocr());
+        assert_eq!(scenario.step(&home, &cfg), BotAction::Wait(350));
+        assert_eq!(scenario.step(&home, &cfg), BotAction::DpadUp);
+        home.probes.league_go_match_focused = true;
+        assert_eq!(scenario.step(&home, &cfg), BotAction::Confirm);
+    }
+
+    #[test]
+    fn foreign_skill_dialog_never_enters_the_team_confirmation_route() {
+        let item = obs(vec![w("选择要使用的物品", 0.42, 0.32),
+            w("选择", 0.40, 0.55), w("取消", 0.45, 0.66)]);
+        assert!(!is_team_confirm_popup(&item));
+        let mut scenario = WeeklyScenario::new();
+        scenario.set_phase(WkPhase::IntroPopups);
+        assert_eq!(scenario.step(&item, &AppConfig::default()), BotAction::Nothing);
+        assert!(scenario.should_stop());
+    }
+
+    #[test]
+    fn weekly_confirmation_ignores_same_and_unreadable_frames_then_proceeds_on_known_destination() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        scenario.set_phase(WkPhase::IntroPopups);
+        let modal = obs(vec![w("球员卡限制", 0.42, 0.33), w("OK", 0.45, 0.66)]);
+        assert_eq!(scenario.step(&modal, &cfg), BotAction::Confirm);
+        assert!(matches!(scenario.step(&modal, &cfg), BotAction::Wait(_)));
+        assert!(matches!(scenario.step(&Observation::default(), &cfg), BotAction::Wait(_)));
+        let mut next = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83)]);
+        next.probes.weekly_intro_focus = crate::probes::WeeklyIntroFocus::Enter;
+        assert_eq!(scenario.step(&next, &cfg), BotAction::Confirm.with_wait(INTRO_RECHECK_MS));
+        assert!(scenario.popup_submitted.is_none());
+    }
+
+    #[test]
+    fn launch_ready_routes_verified_receipt_before_queued_navigation() {
+        let cfg = AppConfig::default();
+        let mut receipt = obs(vec![
+            w("前往比赛", 0.15, 0.25), w("胜场积分", 0.76, 0.25),
+            Word { w: 0.27, h: 0.20, ..w("2030", 0.36, 0.25) },
+            Word { w: 0.20, h: 0.06, ..w("获得的活动积分", 0.40, 0.50) },
+            w("OK", 0.45, 0.71),
+            w("返回", 0.09, 0.93),
+        ]);
+        receipt.probes.has_pixels = true;
+        receipt.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&receipt);
+        receipt.popup_buttons[0].luma = 255;
+        assert!(is_verified_activity_points_award(&receipt));
+
+        let mut s = WeeklyScenario::new();
+        s.set_phase(WkPhase::LaunchReady);
+        s.seq.push(BotAction::DpadUp);
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
+        assert!(s.seq.is_empty());
+        assert!(s.popup_submitted.is_some_and(|popup| popup.id.activity_points_award));
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Wait(220));
+        let mut stale = receipt.clone();
+        stale.evidence_stale = true;
+        s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(2);
+        assert_eq!(s.step(&stale, &cfg), BotAction::Wait(220));
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
+    }
+
+    #[test]
+    fn release_replay_delayed_and_consecutive_notices() {
+        let cfg = AppConfig::default();
+        let mut s = WeeklyScenario::new();
+        let home = obs(vec![w("前往比赛", 0.1, 0.23), w("总活动积分", 0.6, 0.54)]);
+        s.step(&home, &cfg);
+        s.step(&home, &cfg);
+        let notice = |title: &str, label: &str| {
+            let mut o = obs(vec![
+                w("前往比赛", 0.1, 0.23), w("总活动积分", 0.6, 0.54),
+                Word { w: 0.24, h: 0.06, ..w(title, 0.38, 0.32) },
+                w(label, 0.46, 0.64),
+            ]);
+            o.probes.has_pixels = true;
+            o.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&o);
+            o
+        };
+        let first = notice("本周比赛说明", "OK");
+        assert!(s.step(&first, &cfg).is_confirm());
+        for (title, label) in [("任务完成通知", "确定"), ("新奖励到账", "继续"), ("奖励领取成功", "确认")] {
+            let o = notice(title, label);
+            assert!(matches!(s.step(&o, &cfg), BotAction::Wait(_)));
+            assert!(s.step(&o, &cfg).is_confirm(), "{title}");
+            assert!(matches!(s.step(&o, &cfg), BotAction::Wait(_)));
+        }
+        let danger = notice("确认购买物品", "确认");
+        for _ in 0..4 { assert!(!s.step(&danger, &cfg).is_confirm()); }
+        assert!(!s.should_stop());
+    }
+
+    #[test]
+    fn release_replay_weekly_delayed_setup_over_contract_reward() {
+        for reward in ["球品合约×]", "球员合约 ×1"] {
+            let make = |extra: Vec<Word>| {
+                let mut words = vec![
+                    w("赛事等级奖励", 0.53, 0.20), w("前往比赛", 0.1, 0.23),
+                    Word { w: 0.23, ..w("设置专用比赛计划", 0.38, 0.36) },
+                    Word { w: 0.03, ..w("OK", 0.48, 0.58) },
+                    w(reward, 0.78, 0.65), w("返回", 0.08, 0.94),
+                ];
+                words.extend(extra);
+                let mut modal = obs(words);
+                modal.probes.has_pixels = true;
+                modal.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&modal);
+                modal.popup_buttons[0].luma = 145;
+                modal.popup_buttons[0].accent = 0.78;
+                modal
+            };
+            let modal = make(vec![]);
+            let mut scenario = WeeklyScenario::new();
+            scenario.set_phase(WkPhase::AtHome);
+            assert_eq!(scenario.step(&modal, &AppConfig::default()), BotAction::Confirm);
+            for text in ["购买", "签订合约", "消耗", "取消"] {
+                assert!(!verified_home_notice(&make(vec![w(text, 0.45, 0.46)])));
+            }
+            for tab in ["对阵AI", "对阵玩家"] {
+                assert!(!home_notice(&make(vec![w(tab, 0.15, 0.06)])));
+            }
+        }
+    }
+
+    #[test]
+    fn release_replay_weekly_home_ok_preempts_background_back() {
+        let cfg = AppConfig::default();
+        let mut modal = obs(vec![
+            w("赛事等级奖励", 0.52, 0.2), w("前往比赛", 0.1, 0.23),
+            Word { w: 0.22, h: 0.05, ..w("设置专用比赛计划", 0.39, 0.38) },
+            Word { w: 0.03, ..w("OK", 0.48, 0.58) }, w("返回", 0.08, 0.94),
+        ]);
+        modal.probes.has_pixels = true;
+        modal.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&modal);
+        modal.popup_buttons[0].luma = 141;
+        modal.popup_buttons[0].accent = 0.89;
+        for phase in [WkPhase::AtHome, WkPhase::LaunchReady, WkPhase::Settings] {
+            let mut s = WeeklyScenario::new();
+            s.set_phase(phase);
+            let mut ambiguous = modal.clone();
+            ambiguous.probes.unlabelled_popup_button = true;
+            assert!(matches!(s.step(&ambiguous, &cfg), BotAction::Wait(_)));
+            assert_eq!(s.step(&modal, &cfg), BotAction::Confirm);
+            assert!(s.wants_fresh_ocr());
+            for _ in 0..24 { assert_eq!(s.step(&modal, &cfg), BotAction::Wait(220)); }
+            for i in 0..3 {
+                let p = s.popup_submitted.as_mut().unwrap();
+                p.receipt_last_a_at = Some(Instant::now() - Duration::from_secs(3));
+                assert_eq!(s.step(&ambiguous, &cfg), BotAction::Wait(220));
+                assert_eq!(s.step(&modal, &cfg), if i < 2 { BotAction::Confirm } else { BotAction::Wait(220) });
+            }
+            s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(9);
+            assert_eq!(s.step(&modal, &cfg), BotAction::Nothing);
+            assert!(s.should_stop());
+        }
+    }
+
+    #[test]
+    fn at_home_routes_verified_receipt_after_a_brief_glimpse_of_home() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let home = obs(vec![w("前往比赛", 0.10, 0.23), w("总活动积分", 0.6, 0.54)]);
+        assert_eq!(s.step(&home, &cfg), BotAction::Wait(800));
+        assert_eq!(s.step(&home, &cfg), BotAction::Wait(600));
+        assert_eq!(s.phase, WkPhase::AtHome);
+        let mut receipt = obs(vec![
+            w("前往比赛", 0.15, 0.25), w("胜场积分", 0.76, 0.25),
+            Word { w: 0.27, h: 0.20, ..w("2030", 0.36, 0.25) },
+            Word { w: 0.20, h: 0.06, ..w("获得的活动积分", 0.40, 0.50) },
+            w("OK", 0.45, 0.71),
+        ]);
+        receipt.probes.has_pixels = true;
+        receipt.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&receipt);
+        receipt.popup_buttons[0].luma = 255;
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Wait(220));
+    }
+
+    #[test]
+    fn unknown_after_popup_only_tries_one_stable_safe_hint() {
+        let cfg = AppConfig::default();
+        for label in ["OK", "确认", "确定", "返回", "下一步"] {
+            let mut s = WeeklyScenario::new();
+            let old = obs(vec![w("球员卡限制", 0.42, 0.33), w("OK", 0.45, 0.66)]);
+            assert_eq!(s.step(&old, &cfg), BotAction::Confirm);
+            s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(3);
+            let (x, y) = match label {
+                "返回" => (0.05, 0.91),
+                "下一步" => (0.83, 0.91),
+                _ => (0.45, 0.67),
+            };
+            let mut page = obs(vec![w("赛后信息通知", 0.42, 0.32), w(label, x, y)]);
+            page.probes.has_pixels = true;
+            page.probes.blue_advance_button = label == "下一步";
+            if y < 0.8 {
+                page.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&page);
+                page.popup_buttons[0].luma = 255;
+            }
+            let mut danger = obs(page.words.clone());
+            danger.words.push(w("购买", 0.4, 0.4));
+            danger.probes = page.probes.clone();
+            danger.popup_buttons = page.popup_buttons.clone();
+            assert!(WeeklyScenario::unknown_exit(&danger, s.popup_submitted.unwrap()).is_none());
+            assert_eq!(s.step(&page, &cfg), BotAction::Wait(220), "{label}");
+            s.popup_submitted.as_mut().unwrap().escape_candidate.as_mut().expect(label).2 -= Duration::from_secs(1);
+            let action = if label == "返回" { BotAction::Back } else { BotAction::Confirm };
+            assert_eq!(s.step(&page, &cfg), action.with_wait(650), "{label}");
+            assert_eq!(s.step(&page, &cfg), BotAction::Wait(220));
+            s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(6);
+            assert_eq!(s.step(&page, &cfg), BotAction::Nothing);
+            assert!(s.should_stop());
+        }
+    }
+
+    #[test]
+    fn reward_track_uses_opposite_corners_without_reading_cards() {
+        for label in ["下一步", "下一步 A", "下一步a"] {
+            let mut o = obs(vec![w("奖励", 0.76, 0.06), w(label, 0.85, 0.91)]);
+            o.probes.has_pixels = true;
+            assert_eq!(classify_weekly(&o), WkScreen::RewardTrack);
+            let mut s = WeeklyScenario::new();
+            assert_eq!(s.step(&o, &AppConfig::default()), BotAction::Confirm);
+        }
+        for case in 0..7 {
+            let mut o = obs(vec![w("奖励", 0.76, 0.06), w("下一步", 0.85, 0.91)]);
+            o.probes.has_pixels = true;
+            match case {
+                0 => o.words[0].y = 0.55,
+                1 => o.words[1].x = 0.45,
+                2 => o.words[0].text = "奖励详情".into(),
+                3 => o.words.push(w("付款确认", 0.43, 0.33)),
+                4 => o.evidence_stale = true,
+                5 => o.words.push(w("当前位置", 0.30, 0.93)),
+                _ => o.probes.dialog_panel_on_black = true,
+            }
+            assert!(!is_reward_track(&o), "case {case}");
+        }
+    }
+
+    #[test]
+    fn reward_track_accepts_changed_campaign_and_card_labels_only_with_progress() {
+        let mut o = obs(vec![
+            w("新赛季特别活动", 0.08, 0.07),
+            w("距离下一档奖励还差5", 0.40, 0.23),
+            w("主要奖励剩余23", 0.69, 0.23),
+            w("球员训练券", 0.40, 0.65),
+            w("详情", 0.38, 0.92),
+            w("下一步", 0.86, 0.92),
+        ]);
+        o.probes.has_pixels = true;
+        assert_eq!(classify_weekly(&o), WkScreen::RewardTrack);
+        let mut same_column = obs(o.words.clone());
+        same_column.probes.has_pixels = true;
+        same_column.words[2].x = 0.42;
+        assert!(!is_reward_track(&same_column));
+        let mut cards_only = obs(o.words.clone());
+        cards_only.probes.has_pixels = true;
+        cards_only.words[1].y = 0.60;
+        cards_only.words[2].y = 0.60;
+        assert!(!is_reward_track(&cards_only));
+    }
+
+    #[test]
+    fn reward_track_completes_popup_only_with_fresh_unambiguous_next() {
+        let cfg = AppConfig::default();
+        let track = || {
+            let mut o = obs(vec![
+                w("进行一场比赛即可前进1格子", 0.08, 0.30),
+                w("距离下一个主要奖励的格子数:55", 0.65, 0.26),
+                w("机会交易", 0.41, 0.32),
+                w("详情", 0.38, 0.92),
+                w("下一步", 0.86, 0.92),
+            ]);
+            o.probes.has_pixels = true;
+            o
+        };
+        let mut s = WeeklyScenario::new();
+        let modal = obs(vec![w("球员卡限制", 0.42, 0.33), w("OK", 0.45, 0.66)]);
+        assert_eq!(s.step(&modal, &cfg), BotAction::Confirm);
+        for case in 0..7 {
+            let mut bad = track();
+            match case {
+                0 => bad.evidence_stale = true,
+                1 => bad.mostly_black = true,
+                2 => bad.words.push(w("取消", 0.40, 0.58)),
+                3 => bad.words.push(w("消耗", 0.40, 0.58)),
+                4 => bad.words[4].x = 0.45,
+                5 => bad.probes.unlabelled_popup_button = true,
+                _ => bad.words.push(w("购买", 0.45, 0.5)),
+            }
+            assert!(!is_reward_track(&bad));
+            assert!(!s.ui_transition_reached(&bad));
+        }
+        let o = track();
+        assert!(s.ui_transition_reached(&o));
+        assert_eq!(s.step(&o, &cfg), BotAction::Confirm);
+        assert!(s.pending_ui_transition().is_none());
+        for _ in 0..2 {
+            assert_eq!(s.step(&o, &cfg), BotAction::Wait(220));
+            s.track_confirm.as_mut().unwrap().0 -= Duration::from_secs(2);
+            assert_eq!(s.step(&o, &cfg), BotAction::Confirm);
+        }
+        s.track_confirm.as_mut().unwrap().0 -= Duration::from_secs(2);
+        assert_eq!(s.step(&o, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+    }
+
+    #[test]
+    fn release_replay_activity_inbox_ignores_hud_but_keeps_safety_guards() {
+        let cfg = AppConfig::default();
+        let receipt = |noise: &str, extra: &str| {
+            let mut lines = vec![
+                w(noise, 0.1, 0.06),
+                Word { w: 0.12, h: 0.052, ..w("活动奖励", 0.44, 0.20) },
+                Word { w: 0.14, ..w("奖励已发送至收件箱。", 0.43, 0.30) },
+                w("30,000", 0.37, 0.58), w("OK", 0.45, 0.91),
+            ];
+            if !extra.is_empty() { lines.push(w(extra, 0.45, 0.50)); }
+            let mut o = obs(lines);
+            o.probes.has_pixels = true;
+            o.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&o);
+            o.popup_buttons[0].luma = 255;
+            o
+        };
+        let mut s = WeeklyScenario::new();
+        assert!(s.step(&receipt("Furopcan Clubs", ""), &cfg).is_confirm());
+        assert!(!s.step(&receipt("European Clubs", ""), &cfg).is_confirm());
+        for extra in ["取消", "消耗GP", "支付金币", "覆盖"] {
+            assert!(!WeeklyScenario::new().step(&receipt("FPS", extra), &cfg).is_confirm(), "{extra}");
+        }
+        let mut stale = receipt("GPU", "");
+        stale.evidence_stale = true;
+        assert!(!WeeklyScenario::new().step(&stale, &cfg).is_confirm());
+    }
+
+    #[test]
+    fn verified_single_notice_ignores_hud_only_for_stability() {
+        let notice = |hud: &str, title: &str| {
+            let mut o = obs(vec![w(hud, 0.46, 0.01),
+                Word { w: 0.18, h: 0.07, ..w(title, 0.41, 0.19) },
+                w("OK", 0.45, 0.91)]);
+            o.probes.has_pixels = true;
+            o.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&o);
+            o.popup_buttons[0].luma = 255;
+            WeeklyScenario::footer_notice_text(&o)
+        };
+        let key = notice("FPS120", "比赛结算通知");
+        assert_eq!(key, notice("FPS119", "比赛结算通知"));
+        assert_ne!(key, notice("FPS119", "其他结算通知"));
+        assert_ne!(key, notice("取消", "比赛结算通知"));
+    }
+
+    #[test]
+    fn inbox_reward_ignores_flickering_quantity_but_not_changed_title() {
+        let cfg = AppConfig::default();
+        let reward = |title: &str, qty: bool| {
+            let mut lines = vec![
+                Word { w: 0.18, h: 0.07, ..w(title, 0.41, 0.19) },
+                Word { w: 0.14, ..w("奖励已发送至收件箱。", 0.43, 0.30) },
+                w("OK", 0.455, 0.91),
+            ];
+            if qty { lines.push(w("×1", 0.48, 0.58)); }
+            let mut o = obs(lines);
+            o.probes.has_pixels = true;
+            o.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&o);
+            o.popup_buttons[0].luma = 255;
+            o
+        };
+        let first = reward("活动中心奖励", false);
+        let second = reward("活动中心奖励", true);
+        let mut s = WeeklyScenario::new();
+        assert_eq!(s.step(&first, &cfg), BotAction::Wait(220));
+        s.footer_stall.as_mut().unwrap().1 -= Duration::from_secs(1);
+        assert_eq!(s.step(&second, &cfg), BotAction::Confirm);
+        s.popup_submitted.as_mut().unwrap().footer_retry.as_mut().unwrap().1 -= Duration::from_secs(2);
+        assert_eq!(s.step(&reward("其他通知标题", false), &cfg), BotAction::Wait(220));
+        assert_eq!(s.step(&first, &cfg), BotAction::Confirm);
+    }
+
+    fn weekly_points_receipt() -> Observation {
+        let mut receipt = obs(vec![
+            w("前往比赛", 0.15, 0.25), w("胜场积分", 0.76, 0.25),
+            Word { w: 0.27, h: 0.20, ..w("2030", 0.36, 0.25) },
+            Word { w: 0.20, h: 0.06, ..w("获得的活动积分", 0.40, 0.50) },
+            w("OK", 0.45, 0.71),
+            Word { w: 0.095, h: 0.07, ..w("2,030", 0.82, 0.24) },
+        ]);
+        receipt.probes.has_pixels = true;
+        receipt.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&receipt);
+        assert_eq!(receipt.popup_buttons.len(), 1);
+        receipt.popup_buttons[0].luma = 255;
+        assert!(is_verified_activity_points_award(&receipt));
+
+        receipt
+    }
+
+    #[test]
+    fn same_weekly_points_receipt_stops_after_three_retries_and_keeps_the_original_deadline() {
+        let cfg = AppConfig::default();
+        let receipt = weekly_points_receipt();
+        let mut s = WeeklyScenario::new();
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Wait(220));
+        let first = Instant::now() - Duration::from_millis(2100);
+        s.popup_submitted.as_mut().unwrap().since = first;
+        for case in 0..7 {
+            let mut candidate = receipt.clone();
+            match case {
+                0 => { candidate.words.remove(3); } // missing title
+                1 => candidate.evidence_stale = true,
+                2 => candidate.mostly_black = true,
+                3 => candidate.probes.unlabelled_popup_button = true,
+                4 => candidate.popup_buttons[0].luma = 30,
+                5 => candidate.popup_buttons.push(candidate.popup_buttons[0].clone()),
+                6 => {
+                    candidate.words.truncate(4);
+                    candidate.popup_buttons.clear();
+                    assert!(!s.ui_transition_reached(&candidate));
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(s.step(&candidate, &cfg), BotAction::Wait(220), "case {case}");
+        }
+        let mut same = receipt.clone();
+        same.words[2].text = "２，７１６".into();
+        assert_eq!(s.step(&same, &cfg), BotAction::Confirm);
+        assert_eq!(s.popup_submitted.unwrap().since, first);
+        for expected in 2..=3 {
+            assert_eq!(s.step(&receipt, &cfg), BotAction::Wait(220));
+            s.popup_submitted.as_mut().unwrap().receipt_last_a_at = Some(Instant::now() - Duration::from_secs(2));
+            assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
+            assert_eq!(s.popup_submitted.unwrap().receipt_retries, expected);
+        }
+        s.popup_submitted.as_mut().unwrap().receipt_last_a_at = Some(Instant::now() - Duration::from_secs(2));
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Wait(220));
+        s.popup_submitted.as_mut().unwrap().since = Instant::now() - Duration::from_secs(8);
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+    }
+
+    #[test]
+    fn second_weekly_receipt_retries_on_title_and_ok_without_reading_the_score() {
+        let cfg = AppConfig::default();
+        let receipt = weekly_points_receipt();
+        let home = obs(vec![w("前往比赛", 0.15, 0.25), w("胜场积分", 0.76, 0.25)]);
+        let mut second = weekly_points_receipt();
+        let mut words = second.words.clone();
+        words[2].text = "2716".into();
+        second.replace_words(words);
+        let mut no_score = second.clone();
+        let mut words = no_score.words.clone();
+        words.remove(2);
+        no_score.replace_words(words);
+        assert!(is_verified_activity_points_award(&no_score));
+
+        let mut s = WeeklyScenario::new();
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
+        assert!(s.ui_transition_reached(&home));
+        assert_eq!(s.step(&home, &cfg), BotAction::Wait(800));
+        assert!(s.popup_submitted.is_none());
+
+        assert_eq!(s.step(&second, &cfg), BotAction::Confirm);
+        assert_eq!(s.popup_submitted.unwrap().receipt_retries, 0);
+        assert_eq!(s.step(&no_score, &cfg), BotAction::Wait(220));
+        s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(2);
+        assert_eq!(s.step(&no_score, &cfg), BotAction::Confirm);
+        assert_eq!(s.popup_submitted.unwrap().receipt_retries, 1);
+        assert_eq!(s.step(&home, &cfg), BotAction::Wait(800));
+        assert!(s.popup_submitted.is_none());
+    }
+
+    #[test]
+    fn same_weekly_popup_has_one_retry_one_reposition_and_one_back() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let modal = obs(vec![w("球员卡限制", 0.42, 0.33), w("OK", 0.45, 0.66)]);
+        assert_eq!(s.step(&modal, &cfg), BotAction::Confirm);
+        for (age, action) in [
+            (1400, BotAction::Confirm), (1400, BotAction::DpadUp),
+            (300, BotAction::Confirm), (1400, BotAction::Back),
+        ] {
+            assert!(matches!(s.step(&modal, &cfg), BotAction::Wait(_)));
+            s.popup_submitted.as_mut().unwrap().since -= Duration::from_millis(age);
+            assert_eq!(s.step(&modal, &cfg), action);
+        }
+        s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(2);
+        assert!(matches!(s.step(&modal, &cfg), BotAction::Wait(_)), "never repeat B");
+        s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(7);
+        assert_eq!(s.step(&modal, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+    }
+
+    #[test]
+    fn same_weekly_popup_does_not_retry_a_when_cancel_is_focused_or_unread() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut modal = obs(vec![w("要使用Mozambique吗？", 0.42, 0.33),
+            w("进入", 0.44, 0.53), w("取消", 0.45, 0.67)]);
+        modal.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&modal);
+        for b in &mut modal.popup_buttons { b.luma = if b.is_confirm { 235 } else { 50 }; }
+        assert_eq!(s.step(&modal, &cfg), BotAction::Confirm);
+        s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(2);
+        let mut unread = modal.clone();
+        unread.popup_buttons.retain(|b| b.is_confirm);
+        assert!(matches!(s.step(&unread, &cfg), BotAction::Wait(_)));
+        for b in &mut modal.popup_buttons { b.luma = if b.is_confirm { 50 } else { 235 }; }
+        assert_eq!(s.step(&modal, &cfg), BotAction::DpadUp.with_wait(250));
+        assert!(matches!(s.step(&modal, &cfg), BotAction::Wait(_)));
+    }
+
+    #[test]
+    fn weekly_slot_pending_does_not_consume_a_return_before_settling() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let list = obs(vec![w("对阵AI", 0.2, 0.06), w("对阵玩家", 0.5, 0.06)]);
+        assert_eq!(scenario.step(&list, &cfg), BotAction::DpadDown);
+        for _ in 0..6 {
+            assert_eq!(scenario.step(&list, &cfg), BotAction::DpadLeft);
+        }
+        assert_eq!(scenario.step(&list, &cfg), BotAction::Confirm);
+        assert!(scenario.slot_submitted.is_some());
+        assert!(matches!(scenario.step(&list, &cfg), BotAction::Wait(_)));
+        assert_eq!(scenario.entry_list_returns, 0);
+        let mut intro = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83)]);
+        intro.probes.weekly_intro_focus = crate::probes::WeeklyIntroFocus::Enter;
+        assert_eq!(scenario.step(&intro, &cfg), BotAction::Confirm.with_wait(INTRO_RECHECK_MS));
+        assert!(scenario.slot_submitted.is_none());
+    }
+
+    #[test]
+    fn shared_weekly_frame_keeps_the_same_decision_without_cross_frame_cache() {
+        let cfg = AppConfig::default();
+        let list = obs(vec![w("对阵AI", 0.2, 0.06), w("对阵玩家", 0.5, 0.06)]);
+        let blank = Observation::default();
+        let frame = crate::scenario::ScenarioFrame::new(&list);
+        let mut prior = WeeklyScenario::new();
+        let mut shared = WeeklyScenario::new();
+        assert!(shared.suppress_popup_on_frame(&frame));
+        assert_eq!(frame.weekly_page(), classify_weekly(&list));
+        assert_eq!(prior.step(&list, &cfg), shared.step_on_frame(&frame, &cfg, &mut |_| None));
+        let new_frame = crate::scenario::ScenarioFrame::new(&blank);
+        assert_eq!(new_frame.weekly_page(), WkScreen::None);
+    }
+
+    #[test]
+    fn popup_cached_page_matches_reclassification() {
+        for text in ["确定", "取消", "进入", "对阵AI", "挑战清单"] {
+            let frame = obs(vec![w(text, 0.44, 0.58)]);
+            let mut old = WeeklyScenario::new();
+            let mut cached = WeeklyScenario::new();
+            assert_eq!(
+                old.handle_popup(&frame),
+                cached.handle_popup_with_page(&frame, Some(classify_weekly(&frame)))
+            );
+            let signature = |s: &WeeklyScenario| s.popup_submitted.as_ref()
+                .map(|p| (p.id, p.title, p.requires_multiple, p.stage));
+            assert!(signature(&old) == signature(&cached), "popup state differs for {text}");
+        }
+    }
+
+    #[test]
+    fn ordinary_popup_direct_confirm_requires_a_single_choice_or_verified_focus() {
+        let mut scenario = WeeklyScenario::new();
+        let ok = obs(vec![w("确定", 0.44, 0.58)]);
+        assert_eq!(scenario.handle_popup(&ok), BotAction::Confirm);
+
+        for (confirm_y, cancel_y, direction) in [
+            (0.50, 0.68, BotAction::DpadUp),
+            (0.68, 0.50, BotAction::DpadDown),
+        ] {
+            let mut pair = obs(vec![w("确定", 0.44, confirm_y), w("取消", 0.44, cancel_y)]);
+            pair.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&pair);
+            for button in &mut pair.popup_buttons {
+                button.luma = if button.is_confirm { 50 } else { 235 };
+            }
+            assert_eq!(scenario.handle_popup(&pair), direction.with_wait(250));
+            assert!(matches!(scenario.handle_popup(&pair), BotAction::Wait(_)));
+            assert!(matches!(scenario.handle_popup(&ok), BotAction::Wait(_)), "lost cancel label");
+            assert!(scenario.seq.is_empty(), "never queue A after movement");
+            for button in &mut pair.popup_buttons {
+                button.luma = if button.is_confirm { 235 } else { 50 };
+            }
+            let mut already_focused = WeeklyScenario::new();
+            assert_eq!(already_focused.handle_popup(&pair), BotAction::Confirm);
+            assert_eq!(scenario.handle_popup(&pair), BotAction::Confirm);
+        }
+    }
+
+    #[test]
+    fn full_screen_confirmation_uses_button_not_title() {
+        for (title, label) in [("本场获得的奖励", "OK"), ("本周福利发放完成", "确定"),
+            ("不固定的未来标题", "确认"), ("其他活动结算提示", "下一步")]
+        {
+            let mut frame = obs(vec![
+                Word { x: 0.36, y: 0.24, w: 0.28, h: 0.06, ..w(title, 0.36, 0.24) },
+                Word { x: 0.48, y: 0.91, w: 0.04, h: 0.04, ..w(label, 0.48, 0.91) },
+            ]);
+            frame.probes.has_pixels = true;
+            frame.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&frame);
+            frame.popup_buttons[0].luma = 255;
+            assert_eq!(classify_weekly(&frame), WkScreen::EntryPopup);
+            let cfg = AppConfig::default();
+            let mut scenario = WeeklyScenario::new();
+            assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(220));
+            scenario.footer_stall.as_mut().unwrap().1 -= Duration::from_secs(1);
+            assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm);
+            assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(220));
+            let mut stale = frame.clone();
+            stale.evidence_stale = true;
+            assert!(!verified_footer_notice(&stale));
+            let mut blank_sibling = frame.clone();
+            blank_sibling.probes.unlabelled_popup_button = true;
+            assert!(!verified_footer_notice(&blank_sibling));
+            blank_sibling.probes.unlabelled_popup_button = false;
+            blank_sibling.probes.weekly_footer_unlabelled_button = true;
+            assert!(!verified_footer_notice(&blank_sibling));
+            let mut pair = frame;
+            pair.words.push(w("取消", 0.76, 0.91));
+            assert!(!verified_footer_notice(&pair));
+        }
+    }
+
+    #[test]
+    fn footer_fallback_restarts_when_screen_changes_and_waits_for_confirm_focus() {
+        let mut frame = obs(vec![
+            Word { x: 0.35, y: 0.25, w: 0.30, h: 0.06, ..w("结算通知标题", 0.35, 0.25) },
+            w("取消", 0.34, 0.88),
+            w("下一步", 0.57, 0.88),
+        ]);
+        frame.probes.has_pixels = true;
+        frame.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&frame);
+        assert_eq!(frame.popup_buttons.len(), 2);
+        frame.popup_buttons[0].luma = 255;
+        frame.popup_buttons[1].luma = 60;
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        assert_eq!(s.step(&frame, &cfg), BotAction::DpadRight.with_wait(250));
+        assert!(s.seq.is_empty());
+        assert_eq!(s.step(&frame, &cfg), BotAction::Wait(220));
+        let mut focused = frame.clone();
+        focused.popup_buttons[0].luma = 60;
+        focused.popup_buttons[1].luma = 255;
+        assert_eq!(WeeklyScenario::new().step(&focused, &cfg), BotAction::Confirm);
+        let mut stale = focused.clone();
+        stale.evidence_stale = true;
+        assert_eq!(s.step(&stale, &cfg), BotAction::Wait(220));
+        assert_eq!(s.step(&focused, &cfg), BotAction::Confirm);
+        let mut s = WeeklyScenario::new();
+        assert_eq!(s.step(&frame, &cfg), BotAction::DpadRight.with_wait(250));
+        let mut changed = obs(vec![
+            Word { text: "另一张结算通知".into(), ..frame.words[0].clone() },
+            frame.words[1].clone(), frame.words[2].clone(),
+        ]);
+        changed.popup_buttons = frame.popup_buttons.clone();
+        changed.probes = frame.probes.clone();
+        changed.popup_buttons[0].luma = 60;
+        changed.popup_buttons[1].luma = 255;
+        assert_eq!(s.step(&changed, &cfg), BotAction::Wait(220));
+        s.footer_stall.as_mut().unwrap().1 -= Duration::from_secs(1);
+        assert_eq!(s.step(&changed, &cfg), BotAction::Confirm);
+        // No immediate retry or A on changed text, stale frames or Cancel.
+        assert_eq!(s.step(&changed, &cfg), BotAction::Wait(220));
+        s.popup_submitted.as_mut().unwrap().footer_retry.as_mut().unwrap().1 -= Duration::from_secs(2);
+        assert_eq!(s.step(&frame, &cfg), BotAction::Wait(220));
+        let mut wrong_focus = changed.clone();
+        wrong_focus.popup_buttons[0].luma = 255;
+        wrong_focus.popup_buttons[1].luma = 60;
+        assert_eq!(s.step(&wrong_focus, &cfg), BotAction::DpadRight.with_wait(250));
+        assert_eq!(s.step(&wrong_focus, &cfg), BotAction::Wait(220));
+        let mut stale = changed.clone();
+        stale.evidence_stale = true;
+        assert_eq!(s.step(&stale, &cfg), BotAction::Wait(220));
+        assert_eq!(s.step(&changed, &cfg), BotAction::Confirm);
+        assert_eq!(s.step(&changed, &cfg), BotAction::Wait(220));
+        s.popup_submitted.as_mut().unwrap().footer_retry.as_mut().unwrap().1 -= Duration::from_secs(2);
+        assert_eq!(s.step(&changed, &cfg), BotAction::Confirm);
+        s.popup_submitted.as_mut().unwrap().footer_retry.as_mut().unwrap().1 -= Duration::from_secs(2);
+        assert_eq!(s.step(&changed, &cfg), BotAction::Wait(220));
+        let home = obs(vec![w("前往比赛", 0.10, 0.23), w("总活动积分", 0.65, 0.30)]);
+        assert!(!s.step(&home, &cfg).is_confirm());
+        assert!(s.popup_submitted.is_none());
+    }
+
+    #[test]
+    fn two_confirm_choices_need_distinct_confirm_focus() {
+        let mut frame = obs(vec![w("确定", 0.44, 0.55), w("继续", 0.44, 0.68)]);
+        frame.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&frame);
+        assert!(matches!(WeeklyScenario::ordinary_popup_choice(&frame, false).0, BotAction::Wait(_)));
+        frame.popup_buttons[0].luma = 240;
+        frame.popup_buttons[1].luma = 80;
+        assert_eq!(WeeklyScenario::ordinary_popup_choice(&frame, false).0, BotAction::Confirm);
+    }
+
+    #[test]
+    fn ordinary_popup_does_not_guess_from_cancel_or_an_unlabelled_sibling() {
+        let mut scenario = WeeklyScenario::new();
+        let cancel = obs(vec![w("取消", 0.44, 0.64)]);
+        assert!(matches!(scenario.handle_popup(&cancel), BotAction::Wait(_)));
+        let mut possible_pair = obs(vec![w("OK", 0.44, 0.55)]);
+        possible_pair.probes.unlabelled_popup_button = true;
+        assert!(matches!(WeeklyScenario::new().handle_popup(&possible_pair), BotAction::Wait(_)));
+        scenario.popup_focus_wait.as_mut().unwrap().since -= Duration::from_secs(9);
+        assert_eq!(scenario.handle_popup(&cancel), BotAction::Nothing);
+        assert!(scenario.should_stop());
+    }
+
+    #[test]
+    fn weekly_intro_enters_highlighted_button_even_with_unrelated_close_text() {
+        use crate::probes::WeeklyIntroFocus;
+        let mut scenario = WeeklyScenario::new();
+        let mut frame = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83), w("关闭", 0.85, 0.11)]);
+        frame.probes.weekly_intro_focus = WeeklyIntroFocus::Enter;
+        assert_eq!(classify_weekly(&frame), WkScreen::EventIntro);
+        assert_eq!(scenario.press_intro_enter(&frame), BotAction::Confirm.with_wait(INTRO_RECHECK_MS));
+        frame.probes.weekly_intro_focus = WeeklyIntroFocus::Detail;
+        assert_eq!(scenario.press_intro_enter(&frame), BotAction::DpadUp);
+        assert!(scenario.seq.is_empty(), "recheck focus instead of queuing A");
+    }
+
+    #[test]
+    fn weekly_intro_backs_once_only_after_confirmed_details() {
+        let mut scenario = WeeklyScenario::new();
+        let mut frame = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83)]);
+        assert!(scenario.press_intro_enter(&frame).is_confirm());
+        let start = Instant::now() - Duration::from_millis(800);
+        scenario.intro_pending = Some((start, false));
+        let mut details = obs(vec![w("关闭", 0.10, 0.05); 8]);
+        assert!(is_intro_detail_panel(&details));
+        assert_eq!(scenario.verify_intro_entry(WkScreen::None, &details), Some(BotAction::Wait(250)));
+        details.evidence_stale = true;
+        assert_eq!(scenario.verify_intro_entry(WkScreen::None, &details), Some(BotAction::Wait(250)));
+        details.evidence_stale = false;
+        assert_eq!(scenario.verify_intro_entry(WkScreen::None, &details), Some(BotAction::Wait(250)));
+        assert_eq!(scenario.verify_intro_entry(WkScreen::None, &details), Some(BotAction::Back.with_wait(2200)));
+        assert_eq!(scenario.verify_intro_entry(WkScreen::None, &details), Some(BotAction::Wait(250)));
+        assert_eq!(scenario.verify_intro_entry(WkScreen::EventIntro, &frame), None);
+        frame.probes.weekly_intro_focus = crate::probes::WeeklyIntroFocus::Enter;
+        assert!(scenario.press_intro_enter(&frame).is_confirm());
+    }
+
+    #[test]
+    fn weekly_intro_times_out_without_guessing_or_repeat_confirm() {
+        let mut scenario = WeeklyScenario::new();
+        let intro = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83)]);
+        assert!(scenario.press_intro_enter(&intro).is_confirm());
+        scenario.intro_pending = Some((Instant::now() - Duration::from_secs(3), false));
+        assert_eq!(scenario.verify_intro_entry(WkScreen::EventIntro, &intro), None);
+        assert_eq!(scenario.press_intro_enter(&intro), BotAction::Nothing);
+        assert!(scenario.stop_requested);
+
+        let mut scenario = WeeklyScenario::new();
+        assert!(scenario.press_intro_enter(&intro).is_confirm());
+        scenario.intro_pending = Some((Instant::now() - Duration::from_secs(9), false));
+        assert_eq!(scenario.verify_intro_entry(WkScreen::None, &Observation::default()), Some(BotAction::Nothing));
+        assert!(scenario.stop_requested);
+    }
+
+    #[test]
+    fn entry_logs_only_on_state_change_and_reports_observed_progress() {
+        use crate::probes::WeeklyIntroFocus;
+        let mut scenario = WeeklyScenario::new();
+        scenario.set_phase(WkPhase::IntroPopups);
+        let mut frame = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83)]);
+        frame.probes.weekly_intro_focus = WeeklyIntroFocus::Unknown;
+        assert_eq!(scenario.press_intro_enter(&frame), BotAction::Confirm.with_wait(INTRO_RECHECK_MS));
+        assert_eq!(scenario.verify_intro_entry(WkScreen::EventIntro, &frame), Some(BotAction::Wait(250)));
+        assert_eq!(scenario.take_pending_logs().len(), 1);
+        frame.probes.weekly_intro_focus = WeeklyIntroFocus::Enter;
+        assert_eq!(scenario.press_intro_enter(&frame), BotAction::Confirm.with_wait(INTRO_RECHECK_MS));
+        assert!(scenario.take_pending_logs()[0].contains("已识别「进入」高亮"));
+        assert_eq!(
+            scenario.handle_intro_popups(WkScreen::ChallengeList, MenuScreen::Unknown, &frame),
+            Some(BotAction::Wait(800))
+        );
+        assert!(scenario.take_pending_logs()[0].contains("已识别挑战清单"));
+    }
+
+    #[test]
+    fn weekly_entry_waits_after_list_confirm_and_bounds_same_slot_returns() {
+        let mut scenario = WeeklyScenario::new();
+        let frame = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+        let config = AppConfig::default();
+        for attempt in 1..=3 {
+            assert_eq!(scenario.enter_next_event(&frame, &config), BotAction::DpadDown);
+            for _ in 0..6 { assert_eq!(scenario.seq.next(), Some(BotAction::DpadLeft)); }
+            assert_eq!(scenario.seq.next(), Some(BotAction::Confirm));
+            scenario.slot_press_queued = false;
+            scenario.slot_submitted = Some(Instant::now() - Duration::from_secs(3));
+            assert_eq!(scenario.verify_slot_entry(WkScreen::EventsList, &frame), None);
+            let result = scenario.handle_intro_popups(WkScreen::EventsList, MenuScreen::Unknown, &frame);
+            assert_eq!(result, Some(if attempt == 3 { BotAction::Nothing } else { BotAction::Wait(800) }));
+            let logs = scenario.take_pending_logs();
+            if attempt < 3 {
+                assert!(logs.iter().any(|line| line.contains(&format!("准备重试（{attempt}/3）"))));
+            } else {
+                assert!(logs.iter().any(|line| line.contains("连续 3 次入场未推进")));
+                assert!(!logs.iter().any(|line| line.contains("准备重试")));
+            }
+        }
+        assert!(scenario.should_stop());
+        assert!(scenario.done_slots().is_empty(), "a failed entry isn't a completed event");
+    }
+
+    #[test]
+    fn final_card_verifies_once_even_with_green_then_returns_to_first() {
+        use crate::probes::WeeklyListFocus::AiCard;
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+        list.probes.has_pixels = true;
+        list.probes.weekly_list_focus = AiCard;
+        list.probes.weekly_card_green_checks = [true; 4];
+        list.probes.weekly_list_card_edge = Some(0);
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+        assert_eq!(s.done_slots().len(), 3);
+        list.probes.weekly_list_card_edge = Some(3);
+        assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
+        assert!(matches!(s.step(&list, &cfg), BotAction::Wait(_)));
+        assert_eq!(s.entry_list_returns, 0);
+        // The ordinary in-activity completion handler, not the outside check,
+        // authorized backing out after inspecting the last card.
+        s.slot_submitted = None;
+        assert_eq!(s.retire_completed_event(), BotAction::Back);
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+        list.probes.weekly_list_card_edge = Some(0);
+        assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+    }
+
+    #[test]
+    fn cancelling_queued_entry_does_not_count_as_a_failed_press() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+        assert_eq!(s.enter_next_event(&list, &cfg), BotAction::DpadDown);
+        s.clear_dialog_navigation();
+        assert_eq!(s.handle_intro_popups(WkScreen::EventsList, MenuScreen::Unknown, &list),
+            Some(BotAction::Wait(220)));
+        assert_eq!(s.entry_list_returns, 0);
+    }
+
+    fn w(text: &str, x: f32, y: f32) -> Word {
+        Word {
+            text: text.to_string(),
+            x,
+            y,
+            w: 0.1,
+            h: 0.03,
+            score: 0.9,
+        }
+    }
+
+    fn obs(words: Vec<Word>) -> Observation {
+        Observation {
+            words,
+            ..Default::default()
+        }
+    }
+
+    fn difficulty_obs(rows: &[(&str, f32)], focus: Option<u8>) -> Observation {
+        let mut words = vec![w("选择赛事等级", 0.05, 0.09)];
+        words.extend(rows.iter().map(|(label, y)| w(label, 0.05, *y)));
+        let mut frame = obs(words);
+        frame.probes.weekly_difficulty_focus = focus;
+        frame
+    }
+
+    #[test]
+    fn weekly_flow_home_accepts_ocr_box_jitter_but_not_stale_frames() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        let home = obs(vec![
+            w("总活动积分", 0.50, 0.20), w("前往比赛", 0.15, 0.35),
+        ]);
+        assert_eq!(classify_weekly(&home), WkScreen::EventHome);
+        assert_eq!(scenario.step(&home, &cfg), BotAction::Wait(800));
+        let mut changed = home.clone();
+        changed.words[0].x += 0.04;
+        changed.evidence_stale = true;
+        assert!(!scenario.step(&changed, &cfg).is_confirm());
+        assert_eq!(scenario.phase, WkPhase::Flow);
+        changed.evidence_stale = false;
+        assert_eq!(scenario.step(&changed, &cfg), BotAction::Wait(800));
+        assert_eq!(scenario.step(&home, &cfg), BotAction::Wait(600));
+        assert_eq!(scenario.phase, WkPhase::AtHome);
+        assert_eq!(scenario.step(&home, &cfg), BotAction::PressX);
+    }
+
+    #[test]
+    fn feedback_reasons_report_actual_weekly_wait_branch_and_reset() {
+        use crate::probes::WeeklySettingsRow;
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let home = obs(vec![
+            w("总活动积分", 0.50, 0.20), w("前往比赛", 0.15, 0.35),
+            w("不该出现在反馈里的账号", 0.20, 0.69),
+        ]);
+        assert_eq!(scenario.step(&home, &cfg), BotAction::Wait(800));
+        let reason = scenario.take_decision_reason().expect("home reason");
+        assert_eq!(reason.code, "weekly_home_unstable");
+        let json = serde_json::to_string(&reason).unwrap();
+        assert!(!json.contains("不该出现在反馈里的账号"));
+        assert!(scenario.take_decision_reason().is_none());
+        scenario.set_phase(WkPhase::Settings);
+        let mut settings = obs(vec![
+            w("活动设置", 0.55, 0.08), w("赛事等级", 0.55, 0.19),
+            w("自动控制", 0.55, 0.47), w("开", 0.55, 0.52),
+            w("弹性自动控制", 0.55, 0.61), w("关", 0.55, 0.66),
+        ]);
+        settings.probes.has_pixels = true;
+        settings.probes.weekly_settings_focus = Some(WeeklySettingsRow::Difficulty);
+        assert_eq!(scenario.step(&settings, &cfg), BotAction::Wait(600));
+        let reason = scenario.take_decision_reason().expect("settings reason");
+        assert_eq!(reason.code, "weekly_settings_level_unread");
+        assert_eq!(reason.page, Some("活动设置"));
+        assert!(reason.detail.contains("已定位"));
+        let _ = scenario.step(&Observation::default(), &cfg);
+        assert!(scenario.take_decision_reason().is_none());
+    }
+
+    #[test]
+    fn already_highlighted_settings_difficulty_opens_once_and_waits_for_real_options() {
+        use crate::probes::WeeklySettingsRow;
+        let mut scenario = WeeklyScenario::new();
+        let mut cfg = AppConfig::default();
+        cfg.weekly.event_level = "传奇".into();
+        scenario.set_phase(WkPhase::Settings);
+        let mut closed = obs(vec![
+            w("活动设置", 0.55, 0.08), w("赛事等级", 0.55, 0.19),
+            w("顶尖球员", 0.55, 0.24), w("传奇难度", 0.23, 0.83),
+            w("自动控制", 0.55, 0.47), w("开", 0.55, 0.52),
+            w("弹性自动控制", 0.55, 0.61), w("关", 0.55, 0.66),
+        ]);
+        closed.probes.has_pixels = true;
+        assert_eq!(scenario.handle_settings(WkScreen::EventSettings, &closed, &cfg), Some(BotAction::Wait(600)));
+        closed.probes.weekly_settings_focus = Some(WeeklySettingsRow::Team);
+        assert_eq!(scenario.handle_settings(WkScreen::EventSettings, &closed, &cfg), Some(BotAction::DpadUp.with_wait(400)));
+        closed.probes.weekly_settings_focus = Some(WeeklySettingsRow::Difficulty);
+        closed.evidence_stale = true;
+        assert_eq!(scenario.handle_settings(WkScreen::EventSettings, &closed, &cfg), Some(BotAction::Wait(220)));
+        closed.evidence_stale = false;
+        assert_eq!(scenario.handle_settings(WkScreen::EventSettings, &closed, &cfg), Some(BotAction::Confirm.with_wait(450)));
+        assert!(scenario.seq.is_empty());
+        assert_eq!(scenario.handle_level_dropdown(&closed, &cfg), Some(BotAction::Wait(300)));
+        let mut dropdown = obs(vec![w("活动设置", 0.55, 0.08), w("赛事等级", 0.55, 0.19), w("顶尖球员", 0.55, 0.52), w("传奇", 0.55, 0.67)]);
+        dropdown.probes.has_pixels = true;
+        assert_eq!(scenario.handle_level_dropdown(&dropdown, &cfg), Some(BotAction::Wait(300)));
+        dropdown.probes.weekly_dropdown_focus = Some(4);
+        assert_eq!(scenario.handle_level_dropdown(&dropdown, &cfg), Some(BotAction::DpadDown.with_wait(300)));
+        assert!(scenario.seq.is_empty());
+        dropdown.probes.weekly_dropdown_focus = Some(6);
+        cfg.weekly.event_level = "超级球星".into();
+        assert_eq!(scenario.handle_level_dropdown(&dropdown, &cfg), Some(BotAction::DpadUp.with_wait(300)));
+        dropdown.probes.weekly_dropdown_focus = Some(5);
+        assert_eq!(scenario.handle_level_dropdown(&dropdown, &cfg), Some(BotAction::Confirm.with_wait(450)));
+        assert_eq!(scenario.handle_level_dropdown(&dropdown, &cfg), Some(BotAction::Wait(300)));
+        assert_eq!(scenario.handle_level_dropdown(&closed, &cfg), Some(BotAction::Wait(300)));
+        assert_eq!(scenario.phase, WkPhase::Settings);
+    }
+
+    #[test]
+    fn settings_dropdown_uses_physical_row_when_an_earlier_label_is_unread() {
+        let mut scenario = WeeklyScenario::new();
+        let mut cfg = AppConfig::default();
+        cfg.weekly.event_level = "标准".into();
+        let frame = obs(vec![w("新手", 0.4, 0.2), w("标准", 0.4, 0.4)]);
+        assert_eq!(scenario.handle_level_dropdown(&frame, &cfg), Some(BotAction::DpadDown));
+        assert_eq!(scenario.seq.next(), Some(BotAction::DpadDown));
+        assert_eq!(scenario.seq.next(), Some(BotAction::Confirm));
+    }
+
+    #[test]
+    fn weekly_difficulty_from_intro_scrolls_towards_offscreen_target_then_confirms() {
+        let mut scenario = WeeklyScenario::new();
+        scenario.phase = WkPhase::IntroPopups;
+        let mut cfg = AppConfig::default();
+        cfg.weekly.event_level = "新手".to_string();
+        let scrolled = difficulty_obs(&[("职业", 0.20), ("顶尖球员", 0.31)], Some(3));
+        assert_eq!(scenario.step(&scrolled, &cfg), BotAction::DpadUp.with_wait(1200));
+        let reached = difficulty_obs(&[("新手", 0.20), ("业余", 0.31)], Some(0));
+        assert_eq!(scenario.step(&reached, &cfg), BotAction::Confirm.with_wait(2400));
+    }
+
+    #[test]
+    fn weekly_difficulty_navigates_visible_rows_then_reads_focus_before_confirming() {
+        let mut scenario = WeeklyScenario::new();
+        let mut cfg = AppConfig::default();
+        cfg.weekly.event_level = "标准".to_string();
+        let rows = [("新手", 0.20), ("业余", 0.31), ("标准", 0.42)];
+        assert_eq!(scenario.step(&difficulty_obs(&rows, Some(0)), &cfg), BotAction::DpadDown);
+        assert_eq!(scenario.step(&difficulty_obs(&rows, Some(1)), &cfg), BotAction::DpadDown.with_wait(1400));
+        assert_eq!(scenario.step(&difficulty_obs(&rows, Some(2)), &cfg), BotAction::Confirm.with_wait(2400));
+    }
+
+    #[test]
+    fn weekly_difficulty_intro_ok_and_final_modal_use_distinct_actions() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let rows = [("新手", 0.20), ("业余", 0.31)];
+        let mut with_ok = difficulty_obs(&rows, None);
+        with_ok.words.push(w("OK", 0.45, 0.56));
+        assert_eq!(scenario.step(&with_ok, &cfg), BotAction::Confirm.with_wait(2500));
+        let mut modal = obs(vec![w("是否要选择传奇？", 0.40, 0.38),
+                                  w("进入", 0.45, 0.52), w("取消", 0.45, 0.64)]);
+        modal.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&modal);
+        for b in &mut modal.popup_buttons {
+            b.luma = 230;
+            b.accent = if b.label == "取消" { 0.9 } else { 0.0 };
+        }
+        assert_eq!(scenario.step(&modal, &cfg), BotAction::DpadUp.with_wait(250));
+        assert!(!scenario.step(&modal, &cfg).is_confirm());
+        for b in &mut modal.popup_buttons {
+            b.accent = if b.label == "进入" { 0.9 } else { 0.0 };
+        }
+        assert_eq!(scenario.step(&modal, &cfg), BotAction::Confirm.with_wait(2600));
+        assert_eq!(scenario.step(&modal, &cfg), BotAction::Wait(450));
+        assert_eq!(scenario.step(&obs(vec![]), &cfg), BotAction::Wait(450));
+        assert_eq!(scenario.step(&modal, &cfg), BotAction::Wait(450));
+    }
+
+    #[test]
+    fn weekly_difficulty_stops_after_twelve_moves_without_focus() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut frame = difficulty_obs(&[("职业", 0.20), ("顶尖球员", 0.31)], None);
+        frame.words.push(w("OK", 0.30, 0.91)); // 底栏不是说明弹窗。
+        for i in 0..12 {
+            let direction = if i < 6 { BotAction::DpadDown } else { BotAction::DpadUp };
+            assert_eq!(scenario.step(&frame, &cfg), direction.with_wait(1200));
+        }
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Nothing);
+        assert!(scenario.should_stop());
+    }
+
+    #[test]
+    fn weekly_verified_difficulty_waits_for_new_page_and_does_not_repeat_a() {
+        let mut scenario = WeeklyScenario::new();
+        let mut cfg = AppConfig::default();
+        cfg.weekly.event_level = "新手".into();
+        let same = difficulty_obs(&[("新手", 0.20), ("业余", 0.31)], Some(0));
+        assert_eq!(scenario.step(&same, &cfg), BotAction::Confirm.with_wait(2400));
+        // 墙钟窗口内只等不重复按 A（慢机页面转换慢）；窗口过期才停机。
+        for _ in 0..5 {
+            assert_eq!(scenario.step(&same, &cfg), BotAction::Wait(650));
+        }
+        assert!(!scenario.should_stop());
+        scenario.difficulty_submit_deadline = Some(Instant::now());
+        assert_eq!(scenario.step(&same, &cfg), BotAction::Nothing);
+        assert!(scenario.should_stop());
+    }
+
+    #[test]
+    fn weekly_difficulty_rejects_invalid_config_and_handles_collapsed_rows() {
+        let mut scenario = WeeklyScenario::new();
+        let mut cfg = AppConfig::default();
+        let frame = difficulty_obs(&[("新手业余", 0.20)], Some(0));
+        cfg.weekly.event_level.clear();
+        for _ in 0..14 {
+            assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(600));
+        }
+        cfg.weekly.event_level = "业余".to_string();
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadDown.with_wait(1200));
+    }
+
+    #[test]
+    fn weekly_difficulty_probe_uses_current_bgra_highlight() {
+        let words = difficulty_obs(&[("新手", 0.20), ("业余", 0.31)], None).words;
+        let mut frame = v2_vision::Frame {
+            w: 640,
+            h: 480,
+            stride: 640 * 4,
+            bgra: vec![0; 640 * 480 * 4],
+            dbg: String::new(),
+        };
+        assert_eq!(crate::probes::compute_screen_probes(&frame, &words).weekly_difficulty_focus, None);
+        for y in 140..170 {
+            frame.bgra[y * 640 * 4..(y * 640 + 140) * 4].fill(255);
+        }
+        assert_eq!(crate::probes::compute_screen_probes(&frame, &words).weekly_difficulty_focus, Some(1));
+    }
+
+    /// 全场结算页：比分 a-b（内容键随比分变）。
+    fn fulltime_obs(a: &str, b: &str) -> Observation {
+        obs(vec![
+            w("全场", 0.45, 0.10),
+            w(a, 0.30, 0.50),
+            w("-", 0.48, 0.50),
+            w(b, 0.60, 0.50),
+        ])
+    }
+
+    #[test]
+    fn weekly_moves_on_cards_only_after_ai_tab_and_card_are_verified() {
+        use crate::probes::WeeklyListFocus::*;
+        let cfg = AppConfig::default();
+        let mut s = WeeklyScenario::new();
+        let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+        list.probes.has_pixels = true;
+        list.probes.weekly_list_focus = AiTab;
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadDown.with_wait(500));
+        list.probes.weekly_list_focus = Unknown;
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+        list.probes.weekly_list_focus = AiCard;
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft);
+        assert!(s.slot_press_queued);
+        list.probes.weekly_list_focus = PlayersCard;
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadUp.with_wait(500));
+        assert!(!s.slot_press_queued);
+        assert!(s.seq.is_empty());
+        list.probes.weekly_list_focus = PlayersTab;
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(500));
+    }
+
+    #[test]
+    fn weekly_conflicting_hub_focus_never_sends_a_direction_to_another_card() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut o = c_hub(&[("锦标赛", 0.10), ("活动", 0.40), ("eFootball联赛", 0.75)], None);
+        o.hub_focus_needs_retry = true;
+        for _ in 0..8 { assert_eq!(s.step(&o, &cfg), BotAction::Wait(180)); }
+        s.hub_focus_wait_since = Some(Instant::now() - Duration::from_secs(4));
+        assert_eq!(s.step(&o, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+    }
+
+    #[test]
+    fn weekly_enters_focused_event_despite_changing_hub_artwork() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut entered = false;
+        for round in 0..5 {
+            let mut frame = obs(vec![
+                w("比赛", 0.08, 0.08),
+                w("锦标赛", 0.10, 0.70),
+                w("活动", 0.40, 0.70),
+                w("eFootball联赛", 0.72, 0.70),
+                w(&format!("Ranking Event {round}"), 0.12, 0.32),
+            ]);
+            frame.focused_hub_slot = Some(1);
+            assert_eq!(classify_menu(&frame), MenuScreen::MatchHub);
+            match scenario.step(&frame, &cfg) {
+                action if action.is_confirm() => { entered = true; break; }
+                BotAction::Wait(_) => {}
+                other => panic!("活动已聚焦，意外动作 {other:?}"),
+            }
+        }
+        assert!(entered, "卡面 OCR 波动时仍应确认活动入口");
+    }
+
+    #[test]
+    fn weekly_guidance_stops_on_hub_with_only_activity_title_read() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        assert!(scenario.guide.step(false, false, true, false, false).is_some());
+        let mut frame = obs(vec![w("比赛", 0.08, 0.08), w("活动", 0.40, 0.70)]);
+        frame.focused_hub_slot = Some(1);
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(500));
+        assert!(!scenario.guide.is_guiding());
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm);
+    }
+
+    fn c_hub(titles: &[(&str, f32)], focus: Option<usize>) -> Observation {
+        let mut words = vec![w("比赛", 0.08, 0.08)];
+        words.extend(titles.iter().map(|(title, x)| w(title, *x, 0.70)));
+        let mut frame = obs(words);
+        frame.focused_hub_slot = focus;
+        frame
+    }
+
+    #[test]
+    fn c_hub_uses_canonical_direction_for_offscreen_target_then_confirms_focus() {
+        let cfg = AppConfig::default();
+        for (start, direction) in [("锦标赛", BotAction::DpadRight), ("我的联赛", BotAction::DpadLeft)] {
+            let mut scenario = WeeklyScenario::new();
+            // 活动在屏外：C# 按当前焦点的标题推方向，左右都可。
+            let hidden = c_hub(&[(start, 0.40)], Some(1));
+            assert_eq!(scenario.step(&hidden, &cfg), BotAction::Wait(500));
+            assert_eq!(scenario.step(&hidden, &cfg), direction.with_wait(350));
+            let visible = c_hub(&[("活动", 0.40)], Some(1));
+            assert_eq!(scenario.step(&visible, &cfg), BotAction::Confirm);
+        }
+    }
+
+    #[test]
+    fn c_hub_uses_visible_delta_and_rechecks_until_target_is_focused() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        let titles = [("锦标赛", 0.10), ("活动", 0.40), ("eFootball联赛", 0.73)];
+        let from_right = c_hub(&titles, Some(2));
+        assert_eq!(scenario.step(&from_right, &cfg), BotAction::Wait(500));
+        assert_eq!(scenario.step(&from_right, &cfg), BotAction::DpadLeft.with_wait(350));
+        let focused = c_hub(&titles, Some(1));
+        assert_eq!(scenario.step(&focused, &cfg), BotAction::Confirm);
+    }
+
+    fn begin_focused_activity_entry(scenario: &mut WeeklyScenario, cfg: &AppConfig) {
+        let frame = c_hub(&[("锦标赛", 0.10), ("活动", 0.40)], Some(1));
+        assert_eq!(scenario.step(&frame, cfg), BotAction::Wait(500));
+        assert_eq!(scenario.step(&frame, cfg), BotAction::Confirm);
+    }
+
+    #[test]
+    fn release_replay_weekly_setup_waits_for_the_activity_list() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        begin_focused_activity_entry(&mut scenario, &cfg);
+        let popup = obs(vec![w("设置专用比赛计划", 0.4, 0.38), w("OK", 0.45, 0.66)]);
+        let mut stale = popup.clone();
+        stale.evidence_stale = true;
+        assert!(matches!(scenario.step(&stale, &cfg), BotAction::Wait(_)));
+        assert_eq!(scenario.step(&popup, &cfg), BotAction::Confirm);
+        // The delayed/cached popup frame must not trigger another A.
+        assert!(matches!(scenario.step(&stale, &cfg), BotAction::Wait(_)));
+        assert!(scenario.hub_step > 0);
+        assert_eq!(scenario.phase, WkPhase::Flow);
+        let list = obs(vec![w("对阵AI", 0.2, 0.06), w("对阵玩家", 0.5, 0.06)]);
+        assert_eq!(classify_weekly(&list), WkScreen::EventsList);
+        assert_eq!(scenario.step(&list, &cfg), BotAction::DpadDown);
+        assert_eq!(scenario.hub_step, 0);
+        assert_eq!(scenario.phase, WkPhase::IntroPopups);
+    }
+
+    #[test]
+    fn hub_entry_does_not_confirm_foreign_or_multi_button_popup() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        begin_focused_activity_entry(&mut scenario, &cfg);
+        let foreign = obs(vec![
+            w("对阵AI", 0.2, 0.06),
+            w("其他提示", 0.4, 0.38),
+            w("OK", 0.45, 0.60),
+        ]);
+        assert_eq!(classify_weekly(&foreign), WkScreen::EntryPopup);
+        assert!(matches!(scenario.step(&foreign, &cfg), BotAction::Wait(_)));
+        // Only after the old settling budget do foreign screens consume recovery attempts.
+        scenario.hub_submitted = Some(Instant::now() - Duration::from_secs(3));
+        assert_eq!(scenario.step(&foreign, &cfg), BotAction::Wait(1500));
+        let multi = obs(vec![
+            w("设置专用比赛计划", 0.4, 0.38),
+            w("OK", 0.45, 0.60),
+            w("取消", 0.45, 0.75),
+        ]);
+        assert_eq!(scenario.step(&multi, &cfg), BotAction::Wait(1500));
+        assert_eq!(scenario.step(&multi, &cfg), BotAction::Back.with_wait(2200));
+    }
+
+    #[test]
+    fn release_replay_weekly_retries_are_bounded() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        begin_focused_activity_entry(&mut scenario, &cfg);
+        let popup = obs(vec![w("设置专用比赛计划", 0.4, 0.38), w("OK", 0.45, 0.66)]);
+        assert_eq!(scenario.step(&popup, &cfg), BotAction::Confirm);
+        assert!(matches!(scenario.step(&popup, &cfg), BotAction::Wait(_)));
+        scenario.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(9);
+        assert_eq!(scenario.step(&popup, &cfg), BotAction::Nothing);
+        assert!(scenario.should_stop());
+    }
+
+    #[test]
+    fn weekly_hub_recovery_remains_bounded_after_the_settling_window() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        begin_focused_activity_entry(&mut scenario, &cfg);
+        let unknown = obs(vec![w("苏格兰足球超级联赛", 0.40, 0.50), w("返回", 0.10, 0.90)]);
+        for _ in 0..4 {
+            assert!(matches!(scenario.step(&unknown, &cfg), BotAction::Wait(_)));
+        }
+        assert_eq!(scenario.hub_entry_rounds, 0);
+        scenario.hub_submitted = Some(Instant::now() - Duration::from_secs(3));
+        assert_eq!(scenario.step(&unknown, &cfg), BotAction::Wait(1500));
+        assert_eq!(scenario.step(&unknown, &cfg), BotAction::Wait(1500));
+        assert_eq!(scenario.step(&unknown, &cfg), BotAction::Back.with_wait(2200));
+    }
+
+    #[test]
+    fn c_hub_limits_relative_moves_without_homing_or_blind_confirm() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        let frame = c_hub(&[("锦标赛", 0.10), ("活动", 0.40)], Some(0));
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(500));
+        for _ in 0..4 {
+            assert_eq!(scenario.step(&frame, &cfg), BotAction::DpadRight.with_wait(350));
+        }
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Nothing);
+        assert!(scenario.should_stop());
+    }
+
+    #[test]
+    fn c_hub_recovers_from_missing_focus_without_moving_or_resetting() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        let frame = c_hub(&[("锦标赛", 0.10), ("活动", 0.73)], None);
+        for _ in 0..6 { assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(180)); }
+        let focused = c_hub(&[("锦标赛", 0.10), ("活动", 0.73)], Some(2));
+        assert_eq!(scenario.step(&focused, &cfg), BotAction::Confirm);
+        assert_eq!(scenario.hub_step, 1);
+    }
+
+    #[test]
+    fn c_hub_without_readable_focus_or_titles_never_guesses() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        let frame = c_hub(&[("锦标赛", 0.10), ("友谊", 0.40)], None);
+        for _ in 0..8 { assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(180)); }
+        scenario.hub_focus_wait_since = Some(Instant::now() - Duration::from_secs(4));
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Nothing);
+        assert!(scenario.should_stop());
+    }
+
+    #[test]
+    fn c_hub_conflicting_titles_in_target_slot_do_not_press_a() {
+        let cfg = AppConfig::default();
+        let mut scenario = WeeklyScenario::new();
+        let frame = c_hub(&[("锦标赛", 0.10), ("活动", 0.39), ("我的联赛", 0.53)], Some(1));
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(500));
+        assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(180));
+        assert!(scenario.hub_submitted.is_none());
+    }
+
+    #[test]
+    fn streak_resets_when_same_screen_content_changes() {
+        // P1-2：同名界面（FullTime）、内容变了（比分 2-1 → 3-1）→ streak 重置。
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let a = fulltime_obs("2", "1");
+        let b = fulltime_obs("3", "1");
+        assert_eq!(s.step(&a, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 0);
+        assert_eq!(s.step(&a, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 1);
+        // 内容变了：重置，不再累加。
+        assert_eq!(s.step(&b, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 0);
+        // 内容变回去：键又不同，仍重置。
+        assert_eq!(s.step(&a, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 0);
+        // 再来一帧相同内容：重新累加。
+        assert_eq!(s.step(&a, &cfg), BotAction::Confirm);
+        assert_eq!(s.streak, 1);
+    }
+
+    #[test]
+    fn settlement_watchdog_warns_once_after_30s() {
+        // P2-7：同一结算页内容 30 秒不变且仍在按 A → 只报一次错。
+        let mut s = WeeklyScenario::new();
+        let t0 = Instant::now();
+        let a = fulltime_obs("2", "1");
+        let b = fulltime_obs("3", "1");
+        let confirm = BotAction::Confirm;
+        // 首帧：记下内容与起点，不报警。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &a, t0);
+        assert!(s.take_pending_logs().is_empty());
+        // 29 秒后仍不动：不报警。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &a, t0 + Duration::from_secs(29));
+        assert!(s.take_pending_logs().is_empty());
+        // 31 秒：报一次。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &a, t0 + Duration::from_secs(31));
+        let logs = s.take_pending_logs();
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].contains("结算页"));
+        // 再过 30 秒：不再重复报。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &a, t0 + Duration::from_secs(61));
+        assert!(s.take_pending_logs().is_empty());
+        // 内容变了：重新计时，29 秒内不报警，31 秒再报一次。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(62));
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(91));
+        assert!(s.take_pending_logs().is_empty());
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(93));
+        assert_eq!(s.take_pending_logs().len(), 1);
+        // 非 A 动作：复位，下一帧重新计时，不报警。
+        s.note_settlement_stuck(
+            MenuScreen::FullTime,
+            &BotAction::Wait(500),
+            &b,
+            t0 + Duration::from_secs(94),
+        );
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(95));
+        assert!(s.take_pending_logs().is_empty());
+        // 非结算页：同样复位。
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(126));
+        assert_eq!(s.take_pending_logs().len(), 1);
+        s.note_settlement_stuck(MenuScreen::MatchHub, &confirm, &b, t0 + Duration::from_secs(127));
+        s.note_settlement_stuck(MenuScreen::FullTime, &confirm, &b, t0 + Duration::from_secs(128));
+        assert!(s.take_pending_logs().is_empty());
+    }
+
+    #[test]
+    fn is_at_menu_on_module_home_pages() {
+        // P1-4：C# `isModuleHome` = 活动列表 / 活动主页 / 阵容挑战主页 / 挑战清单。
+        let s = WeeklyScenario::new();
+        assert!(s.is_at_menu(&obs(vec![w("挑战清单", 0.3, 0.3)])));
+        assert!(!s.is_at_menu(&obs(vec![w("无关词", 0.3, 0.3)])));
+    }
+
+    #[test]
+    fn category_labels_are_not_weekly_tabs() {
+        for text in ["对阵AI类别", "对阵玩家类别"] {
+            assert!(!has_match_tab_row(&obs(vec![w(text, 0.2, 0.06)])));
+        }
+        assert!(has_match_tab_row(&obs(vec![w("对阵AI", 0.2, 0.06)])));
+    }
+
+    #[test]
+    fn challenge_card_is_only_counted_after_entering_it() {
+        let mut scenario = WeeklyScenario::new();
+        let mut card = w("01", 0.2, 0.2);
+        card.h = 0.10;
+        let list = obs(vec![card]);
+        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &list), Some(BotAction::DpadLeft));
+        for _ in 0..2 {
+            assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &list), Some(BotAction::Wait(800)));
+        }
+        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &list), Some(BotAction::DpadLeft));
+        assert!(scenario.challenge_tried.is_empty());
+        assert!(scenario.done_slots.is_empty());
+        scenario.handle_challenge_list(WkScreen::EventHome, &list);
+        assert!(scenario.challenge_pending.is_none());
+        assert!(scenario.challenge_tried.contains(&1));
+    }
+
+    #[test]
+    fn challenge_tail_probe_finds_card_on_next_page() {
+        let mut scenario = WeeklyScenario::new();
+        scenario.challenge_tried.extend([1, 2]);
+        let card = |index: &str, x| {
+            let mut card = w(index, x, 0.2);
+            card.h = 0.10;
+            card
+        };
+        let first = obs(vec![card("01", 0.2), card("02", 0.45)]);
+        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &first), Some(BotAction::DpadLeft));
+        assert!(scenario.done_slots.is_empty());
+        while scenario.seq.next().is_some() {}
+
+        let next = obs(vec![card("02", 0.2), card("03", 0.45)]);
+        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &next), Some(BotAction::DpadLeft));
+        assert_eq!(scenario.challenge_pending, Some(3));
+        let actions: Vec<_> = std::iter::from_fn(|| scenario.seq.next()).collect();
+        assert!(actions.ends_with(&[BotAction::DpadRight, BotAction::DpadRight, BotAction::Confirm]));
+    }
+
+    #[test]
+    fn exhausted_challenge_advances_to_the_next_event_slot() {
+        let mut scenario = WeeklyScenario::new();
+        let mut card = w("01", 0.2, 0.2);
+        card.h = 0.10;
+        scenario.slot_index = 1;
+        scenario.challenge_tried.insert(1);
+        scenario.challenge_checked.insert(1);
+        scenario.challenge_highest = 1;
+        scenario.challenge_tail_probes = 2;
+        assert_eq!(
+            scenario.handle_challenge_list(WkScreen::ChallengeList, &obs(vec![card])),
+            Some(BotAction::Back)
+        );
+        assert_eq!(scenario.handle_challenge_retreat(WkScreen::EventSettings), Some(BotAction::Back));
+        scenario.handle_challenge_retreat(WkScreen::EventsList);
+        assert!(scenario.challenge_tried.is_empty());
+        scenario.enter_next_event(&obs(vec![]), &AppConfig::default());
+        assert_eq!(scenario.slot_index(), 2);
+    }
+
+    #[test]
+    fn unknown_screen_returns_nothing_and_residual_pages_suppress_popup_brain() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        assert_eq!(s.step(&obs(vec![w("未知提示", 0.5, 0.5)]), &cfg), BotAction::Nothing);
+        assert!(s.suppress_popup_brain(&obs(vec![w("我的联赛物品", 0.4, 0.3)])));
+        assert!(!s.suppress_popup_brain(&obs(vec![w("活动列表", 0.4, 0.2)])));
+    }
+
+    #[test]
+    fn list_skips_green_checks_and_selects_the_next_card() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.58, 0.08)]);
+        list.probes.weekly_card_green_checks = [true, true, true, false];
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadDown);
+        assert_eq!(s.slot_index(), 3);
+        assert_eq!(s.done_slots().len(), 3);
+        for _ in 0..6 { assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft); }
+        for _ in 0..3 { assert_eq!(s.step(&list, &cfg), BotAction::DpadRight); }
+        assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
+    }
+
+    #[test]
+    fn weekly_retreat_sees_the_list_instead_of_confirming_the_same_card() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        s.slot_index = 2;
+        assert_eq!(s.retire_completed_event(), BotAction::Back);
+        let mut list = obs(vec![w("对库AI", 0.38, 0.07), w("对陈玩京", 0.58, 0.07),
+                                w("返回", 0.07, 0.92), w("继续", 0.79, 0.80)]);
+        list.probes.has_pixels = true;
+        list.probes.weekly_list_focus = crate::probes::WeeklyListFocus::AiCard;
+        list.probes.weekly_card_green_checks = [true, true, true, false];
+        list.detects.push(crate::Detect { c: 2, s: 0.90, x: 0.69, y: 0.78, w: 0.21, h: 0.05 });
+        list.words.push(w("European Club", 0.47, 0.31));
+        list.popup_buttons.push(crate::popup_brain::PopupButton {
+            label: "继续".into(), is_confirm: true, center_x: 0.50, center_y: 0.80,
+            w: 0.04, h: 0.04, luma: 41, accent: 0.02,
+        });
+        assert_eq!(classify_weekly(&list), WkScreen::EventsList);
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
+        assert_eq!(s.slot_index(), 3);
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+
+        list.words.push(w("OK", 0.49, 0.64));
+        assert_eq!(classify_weekly(&list), WkScreen::EntryPopup);
+    }
+
+    #[test]
+    fn all_verified_slots_can_stop_or_handoff() {
+        let list = obs(vec![w("对阵AI", 0.2, 0.08), w("对阵玩家", 0.4, 0.08)]);
+        let mut cfg = AppConfig::default();
+        let mut s = WeeklyScenario::new();
+        s.done_slots.extend(0..4);
+        assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+
+        let mut s = WeeklyScenario::new();
+        s.done_slots.extend(0..4);
+        cfg.weekly.after_complete_module = "intl".to_string();
+        assert_eq!(s.step(&list, &cfg), BotAction::Back);
+        assert!(!s.should_stop());
+        let hub = obs(vec![
+            w("比赛", 0.15, 0.08), w("锦标赛", 0.2, 0.6),
+            w("活动", 0.5, 0.6), w("我的联赛", 0.8, 0.6),
+        ]);
+        assert_eq!(s.step(&hub, &cfg), BotAction::Nothing);
+        assert_eq!(s.take_handoff(), Some("intl".to_string()));
+    }
+
+    fn event_reward_home(next: &str, amount_width: f32, green: bool) -> Observation {
+        let mut o = obs(vec![
+            w("前往比赛", 0.15, 0.20), w("总活动积分", 0.37, 0.20),
+            w("距离下个奖励还差910点积分", 0.67, 0.41),
+            Word { w: amount_width, ..w(next, 0.73, 0.49) },
+        ]);
+        o.probes.weekly_main_reward_green_check = green;
+        o
+    }
+
+    #[test]
+    fn event_home_retires_only_for_a_fresh_main_check_and_exact_right_side_100_gp() {
+        let cfg = AppConfig::default();
+        for (reward, width, green, completed) in [
+            ("100 GP", 0.049, true, true), ("１００ ＧＰ", 0.049, true, true),
+            ("99 GP", 0.049, true, false), ("101 GP", 0.049, true, false),
+            ("２００ ＧＰ", 0.049, true, false), ("４９９ ＧＰ", 0.049, true, false),
+            ("100 点积分", 0.049, true, false),
+            ("500 GP", 0.049, true, false), ("10,000 GP", 0.070, true, false),
+            ("100 GP", 0.070, true, false), ("1,000 GP", 0.049, true, false),
+            ("随机位置代币×1", 0.095, true, false), ("随机技巧代币×1", 0.095, true, false),
+            ("100 GP", 0.049, false, false),
+        ] {
+            let mut o = event_reward_home(reward, width, green);
+            o.words[2].text = if completed { "距离下个奖励还差760点积分" }
+                else { "距离下个奖励还差100点积分" }.into();
+            if !completed {
+                o.words.push(w("获得的主要奖励", 0.67, 0.59));
+                o.words.push(Word { w: 0.049, ..w("100 GP", 0.73, 0.66) });
+                o.words.push(Word { w: 0.049, ..w("100 GP", 0.23, 0.49) });
+            }
+            assert_eq!(is_main_reward_done(&o), completed, "{reward} green={green}");
+            let mut s = WeeklyScenario::new();
+            assert_eq!(s.step(&o, &cfg), BotAction::Wait(800));
+            assert_eq!(s.step(&o, &cfg), BotAction::Wait(600));
+            if completed { assert_eq!(s.step(&o, &cfg), BotAction::Wait(150)); }
+            assert_eq!(s.step(&o, &cfg), if completed { BotAction::Back } else { BotAction::PressX });
+            assert_eq!(s.done_slots().contains(&0), completed);
+        }
+        let mut fragmented = event_reward_home("100", 0.022, true);
+        fragmented.words.push(Word { w: 0.018, ..w("GP", 0.758, 0.492) });
+        assert!(is_main_reward_done(&fragmented));
+        fragmented.words.push(Word { w: 0.020, ..w("1,", 0.716, 0.49) });
+        assert!(!is_main_reward_done(&fragmented), "must not take a subset of the amount row");
+        let mut stale = event_reward_home("100 GP", 0.049, true);
+        stale.evidence_stale = true;
+        assert!(!is_main_reward_done(&stale));
+        stale.evidence_stale = false;
+        stale.mostly_black = true;
+        assert!(!is_main_reward_done(&stale));
+    }
+
+    #[test]
+    fn weekly_own_screens_suppress_popup_brain() {
+        let s = WeeklyScenario::new();
+        let events_list = obs(vec![
+            w("对阵AI", 0.2, 0.08),
+            w("对阵玩家", 0.4, 0.08),
+            w("进入", 0.2, 0.6),
+            w("返回", 0.1, 0.9),
+        ]);
+        assert!(s.suppress_popup_brain(&events_list));
+
+        let event_intro = obs(vec![w("进入", 0.8, 0.5), w("详情", 0.8, 0.6)]);
+        assert!(s.suppress_popup_brain(&event_intro));
+
+        let generic_popup = obs(vec![w("OK", 0.5, 0.7)]);
+        assert!(!s.suppress_popup_brain(&generic_popup));
+    }
+
+    #[test]
+    fn release_replay_weekly_reward_conflict_never_retires() {
+        let cfg = AppConfig::default();
+        let done = event_reward_home("100 GP", 0.049, true);
+        let mut s = WeeklyScenario::new();
+        s.set_phase(WkPhase::LaunchReady);
+        assert_eq!(s.step(&done, &cfg), BotAction::Wait(150));
+        s.review_frame(&done, false, &mut |_| panic!("stale crop"));
+        assert!(!s.needs_frame_review());
+        assert_eq!(s.step(&done, &cfg), BotAction::Wait(150));
+        for i in 1..=3 {
+            s.review_frame(&done, true, &mut |_| Some("1,000 GP".into()));
+            let action = s.step(&done, &cfg);
+            assert_eq!(action, if i == 3 { BotAction::Nothing } else { BotAction::Wait(150) });
+            assert!(s.done_slots().is_empty());
+        }
+        assert!(s.should_stop());
+        s.reset();
+        assert!(!s.needs_frame_review());
+        let mut tiny = event_reward_home("100 GP", 0.049, true);
+        tiny.words[2].text = "距离下个奖助还差910点积分".into();
+        assert!(is_main_reward_done(&tiny));
+        tiny.words[2].text = "距离下个奖助".into();
+        assert!(!is_main_reward_done(&tiny));
+        for bad in ["0 GP", "000 GP", "050 GP"] {
+            assert!(!is_main_reward_done(&event_reward_home(bad, 0.049, true)));
+        }
+    }
+
+    #[test]
+    fn launch_and_queued_launch_recheck_the_same_verified_reward_gate() {
+        let cfg = AppConfig::default();
+        let mut done = event_reward_home("100 GP", 0.049, true);
+        done.probes.has_pixels = true;
+        done.probes.league_go_match_focused = true;
+        let mut s = WeeklyScenario::new();
+        s.set_phase(WkPhase::LaunchReady);
+        assert_eq!(s.step(&done, &cfg), BotAction::Wait(150));
+        assert_eq!(s.step(&done, &cfg), BotAction::Back);
+        assert_eq!(s.phase, WkPhase::Retreating);
+        assert!(s.done_slots().contains(&0));
+
+        let mut s = WeeklyScenario::new();
+        s.set_phase(WkPhase::LaunchReady);
+        assert_eq!(s.seq.align_launch(0, 1), BotAction::DpadUp);
+        s.seq_screen = Some((WkScreen::EventHome, MenuScreen::Unknown));
+        assert_eq!(s.step(&done, &cfg), BotAction::Wait(350));
+        assert_eq!(s.step(&done, &cfg), BotAction::Wait(150));
+        assert_eq!(s.step(&done, &cfg), BotAction::Back);
+        assert!(s.done_slots().contains(&0));
+
+        let mut pending = event_reward_home("10,000 GP", 0.070, true);
+        pending.probes.has_pixels = true;
+        pending.probes.league_go_match_focused = true;
+        let mut s = WeeklyScenario::new();
+        s.set_phase(WkPhase::LaunchReady);
+        assert_eq!(s.step(&pending, &cfg), BotAction::Confirm);
+        assert!(s.done_slots().is_empty());
+    }
+
+    #[test]
+    fn launch_ready_retires_team_effort_when_activity_completed() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        s.set_phase(WkPhase::LaunchReady);
+        let mut o = obs(vec![
+            w("前往比赛", 0.15, 0.2),
+            w("赛程表", 0.15, 0.4),
+            w("活动已完成", 0.6, 0.5),
+        ]);
+        o.probes.has_pixels = true;
+        o.probes.league_go_match_focused = true;
+        assert_eq!(s.step(&o, &cfg), BotAction::Back);
+        assert_eq!(s.phase, WkPhase::Retreating);
+        assert!(s.done_slots().contains(&0));
+    }
+
+    #[test]
+    fn r1_team_effort_deduplicates_single_100gp_and_requires_two_distinct_boxes() {
+        let word_box = |text: &str, x: f32, y: f32, w: f32, h: f32| crate::Word {
+            text: text.to_string(),
+            x,
+            y,
+            w,
+            h,
+            score: 0.96,
+        };
+        // 1) 单处 (0.55, 0.60, 0.09, 0.04) 即使与拆分 "100"+"GP" / 重叠框同时出现也不重复计数。
+        let single_with_split = obs(vec![
+            w("前往比赛", 0.15, 0.2),
+            w("赛程表", 0.15, 0.4),
+            word_box("100", 0.55, 0.60, 0.045, 0.04),
+            word_box("GP", 0.595, 0.60, 0.045, 0.04),
+            word_box("100 GP", 0.55, 0.60, 0.09, 0.04),
+        ]);
+        assert!(!super::is_activity_completed(&single_with_split));
+
+        // 2) 区域外干扰 (cx <= 0.35 或 cy <= 0.50) 不计入。
+        let out_of_region = obs(vec![
+            word_box("100 GP", 0.20, 0.60, 0.09, 0.04),
+            word_box("100 GP", 0.55, 0.40, 0.09, 0.04),
+            word_box("100 GP", 0.55, 0.60, 0.09, 0.04),
+        ]);
+        assert!(!super::is_activity_completed(&out_of_region));
+
+        // 3) 两处空间独立框 (y=0.60 与 y=0.72) 触发双框兜底完成。
+        let two_distinct = obs(vec![
+            w("前往比赛", 0.15, 0.2),
+            w("赛程表", 0.15, 0.4),
+            word_box("100 GP", 0.55, 0.60, 0.09, 0.04),
+            word_box("100 GP", 0.55, 0.72, 0.09, 0.04),
+        ]);
+        assert!(super::is_activity_completed(&two_distinct));
+
+        // 4) 空白与明确完成文案。
+        assert!(!super::is_activity_completed(&obs(vec![])));
+        assert!(super::is_activity_completed(&obs(vec![w("收件箱领取奖励", 0.6, 0.5)])));
+    }

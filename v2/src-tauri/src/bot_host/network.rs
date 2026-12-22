@@ -175,7 +175,7 @@ impl BotHost {
         })?;
         // P2-15：不用 expect；未取到回显返回 Err。
         debug_assert!(added.is_some(), "目标已加入列表，回显应已填入");
-        Ok(added.ok_or_else(|| "目标加入后未取到回显（内部不一致）".to_string())?)
+        added.ok_or_else(|| "目标加入后未取到回显（内部不一致）".to_string())
     }
 
     /// 按 id 删除目标并写盘；不存在时报错。

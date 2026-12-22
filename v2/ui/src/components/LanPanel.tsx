@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { startVisibilityInterval } from "../visibilityInterval";
 import {
   friendlyInvokeError,
   lanStart,
@@ -60,9 +61,7 @@ export function LanPanel({
   }, []);
 
   useEffect(() => {
-    void load();
-    const t = window.setInterval(load, 2000);
-    return () => window.clearInterval(t);
+    return startVisibilityInterval(() => void load(), 2000);
   }, [load]);
 
   const onStart = async () => {

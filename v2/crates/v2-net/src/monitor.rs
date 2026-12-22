@@ -816,7 +816,7 @@ struct MatchLogRecord {
 }
 
 enum MatchLogMessage {
-    Write(MatchLogRecord),
+    Write(Box<MatchLogRecord>),
     Flush(mpsc::Sender<()>),
 }
 
@@ -859,7 +859,7 @@ impl MatchLogQueue {
 }
 
 fn submit_match(queue: &MatchLogQueue, shared: &mut Shared, record: MatchLogRecord) {
-    if queue.0.try_send(MatchLogMessage::Write(record)).is_err() {
+    if queue.0.try_send(MatchLogMessage::Write(Box::new(record))).is_err() {
         shared.matchlog_write_error =
             Some("matchlog.csv 写入队列暂不可用；最近对局仍保留在内存中".into());
     }

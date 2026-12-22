@@ -44,6 +44,7 @@ pub(super) struct Resampler {
     column_layout: Option<(usize, usize, bool)>,
     padding: [f32; 3],
     lut: [[f32; 256]; 3],
+    norm: [(f32, f32); 3],
     #[cfg(target_arch = "x86_64")]
     avx2: bool,
     #[cfg(target_arch = "x86_64")]
@@ -63,6 +64,7 @@ impl Resampler {
             column_layout: None,
             padding,
             lut,
+            norm,
             #[cfg(target_arch = "x86_64")]
             avx2: std::is_x86_feature_detected!("avx2"),
             #[cfg(target_arch = "x86_64")]
@@ -128,7 +130,7 @@ impl Resampler {
             #[cfg(target_arch = "x86_64")]
             if vectorize {
                 self.blocks.clear();
-                self.blocks.extend(self.columns.chunks_exact(8).map(|lane| ColumnBlock {
+                self.blocks.extend(self.columns.as_chunks::<8>().0.iter().map(|lane| ColumnBlock {
                     left: std::array::from_fn(|x| lane[x].left as i32),
                     right: std::array::from_fn(|x| lane[x].right as i32),
                     weights: std::array::from_fn(|x| lane[x].weight),
@@ -151,7 +153,7 @@ impl Resampler {
                     unsafe {
                         avx2_row(&self.blocks, top, bottom, s.weight,
                             (&mut red[row..row + w], &mut green[row..row + w], &mut blue[row..row + w]),
-                            &self.lut,
+                            self.norm,
                         )
                     }
                 } else {
@@ -201,15 +203,26 @@ unsafe fn avx2_row(
     bottom: &[u8],
     vertical: f32,
     channels: (&mut [f32], &mut [f32], &mut [f32]),
-    lut: &[[f32; 256]; 3],
+    norm: [(f32, f32); 3],
 ) -> usize {
     use std::arch::x86_64::*;
     let (red, green, blue) = channels;
     let one = _mm256_set1_ps(1.0);
     let half = _mm256_set1_ps(0.5);
+    let v255 = _mm256_set1_ps(255.0);
     let max_byte = _mm256_set1_epi32(255);
     let y = _mm256_set1_ps(vertical);
     let one_minus_y = _mm256_sub_ps(one, y);
+    let means = [
+        _mm256_set1_ps(norm[0].0),
+        _mm256_set1_ps(norm[1].0),
+        _mm256_set1_ps(norm[2].0),
+    ];
+    let stds = [
+        _mm256_set1_ps(norm[0].1),
+        _mm256_set1_ps(norm[1].1),
+        _mm256_set1_ps(norm[2].1),
+    ];
     for (i, block) in blocks.iter().enumerate() {
         let left = _mm256_loadu_si256(block.left.as_ptr().cast());
         let right = _mm256_loadu_si256(block.right.as_ptr().cast());
@@ -237,7 +250,10 @@ unsafe fn avx2_row(
             let breakpoint = _mm256_add_ps(_mm256_cvtepi32_ps(truncated), half);
             let round_up = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(v, breakpoint));
             let indexes = _mm256_min_epi32(_mm256_sub_epi32(truncated, round_up), max_byte);
-            let normalized = _mm256_i32gather_ps::<4>(lut[channel].as_ptr(), indexes);
+            let normalized = _mm256_div_ps(
+                _mm256_sub_ps(_mm256_div_ps(_mm256_cvtepi32_ps(indexes), v255), means[channel]),
+                stds[channel],
+            );
             _mm256_storeu_ps(dst.as_mut_ptr().add(i * 8), normalized);
         }
     }
@@ -263,6 +279,35 @@ mod tests {
         scalar.write(&frame, crop, (13, 9), 16, &mut first);
         vectorized.write(&frame, crop, (13, 9), 16, &mut second);
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn avx2_norm_matches_scalar_lut_bit_exactly_for_all_bytes() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut pixels = vec![0u8; 256 * 4];
+        for v in 0..256usize {
+            let b = v as u8;
+            pixels[v * 4] = b;
+            pixels[v * 4 + 1] = b;
+            pixels[v * 4 + 2] = b;
+            pixels[v * 4 + 3] = 255;
+        }
+        let frame = Bgra { data: &pixels, w: 256, h: 1, stride: 256 * 4 };
+        let crop = Region { x: 0, y: 0, w: 256, h: 1 };
+        for norm in [DET_NORM, REC_NORM] {
+            let mut scalar = Resampler::new(norm, true);
+            scalar.avx2 = false;
+            let mut vectorized = Resampler::new(norm, true);
+            let (mut expected, mut actual) = (vec![0.0f32; 3 * 256], vec![0.0f32; 3 * 256]);
+            scalar.write(&frame, crop, (256, 1), 256, &mut expected);
+            vectorized.write(&frame, crop, (256, 1), 256, &mut actual);
+            assert!(
+                expected.iter().zip(&actual).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "bit-exact mismatch between scalar LUT and AVX2 normalization"
+            );
+        }
     }
 }
 

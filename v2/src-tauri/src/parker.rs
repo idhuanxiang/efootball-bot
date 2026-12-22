@@ -785,6 +785,7 @@ pub fn rescue_ghost_game_window() -> bool {
 ///    同一个 HWND 值复用给别的窗口，只查 `IsWindow` 会把无关窗口挪走还
 ///    报告“已还原”；
 /// 2. 进程重启后 HWND 必然失效，按记录里的进程名重新找可见主窗口。
+///
 /// 找不到就当游戏已关、清记录；`SetWindowPos` 被拒则保留记录下次再试
 /// （瞬时权限/焦点问题不该让窗口永远停在屏外）。
 #[cfg(target_os = "windows")]
@@ -877,9 +878,11 @@ pub fn restore_from_record(data_dir: &Path) -> RestoreOutcome {
     if ok.is_err() {
         return RestoreOutcome::Failed(format!(
             "SetWindowPos 被拒绝（窗口受保护或权限不足），{}",
-            crate::restart::is_elevated()
-                .then_some("本程序已是管理员，请关闭后台停靠")
-                .unwrap_or("请以管理员身份重启本程序")
+            if crate::restart::is_elevated() {
+                "本程序已是管理员，请关闭后台停靠"
+            } else {
+                "请以管理员身份重启本程序"
+            }
         ));
     }
     clear_park_record(data_dir);
