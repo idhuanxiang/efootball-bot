@@ -103,14 +103,16 @@ impl Progress {
         let mut cp: Self = serde_json::from_slice(&data).ok()?;
         // v3.5.2 stored only the length of the processed prefix.
         if cp.details.is_empty() { cp.details.resize(cp.counts.len(), Detail::default()); }
-        if cp.details.len() != cp.counts.len() { return None; }
+        // The preview must not advertise a partial resume if another account is corrupt.
+        if cp.details.len() != cp.counts.len()
+            || !cp.counts.iter().zip(&cp.details).all(|(&k,d)| d.valid(k, 4))
+        { return None; }
         let age = chrono::Utc::now().timestamp().saturating_sub(cp.saved);
         (0..=86400).contains(&age).then_some(cp)
     }
 
     pub(super) fn offered(dir: &Path) -> usize {
         Self::read(dir).map_or(0, |p| p.counts.iter().zip(&p.details)
-            .filter(|(k, d)| d.valid(**k, 4))
             .map(|(k, d)| *k + usize::from(d.matches.0 > 0)).sum())
     }
 
@@ -152,7 +154,8 @@ impl Progress {
         let i = self.write_index(ids, target)?;
         let prev = self.details[i].matches;
         if matches == prev { return Ok(()); }
-        if matches.0 <= prev.0 || matches.1 < prev.1 || matches.1 > matches.0 || matches.0 > 10000 {
+        if matches.0 <= prev.0 || matches.1 < prev.1 || matches.1 > matches.0 || matches.0 > 10000
+            || matches.1 - prev.1 > matches.0 - prev.0 {
             return Err(io::Error::other("场次计数异常"));
         }
         let mut next = self.clone();
@@ -222,6 +225,9 @@ mod tests {
     #[test]
     fn invalid_writer_cannot_overwrite_another_account() {
         let mut p = Progress::new(&AppConfig::default(), &[4, 17], &["intl".into()]);
+        p.details[0].matches = (5, 1);
+        assert!(p.save_matches(Path::new("."), &[4, 17], 4, (6, 3)).is_err());
+        assert_eq!(p.details[0].matches, (5, 1));
         assert!(p.write_index(&[4, 17], 9).is_err());
         assert!(p.write_index(&[4, 9], 9).is_err());
         assert!(p.write_index(&[4, 4], 4).is_err());

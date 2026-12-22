@@ -178,7 +178,7 @@ impl Snapshot {
                 .filter(|frame| frame.feedback_role.is_some()).collect();
             if frames.is_empty() { frames.extend(self.preview.iter()); }
             frames.sort_by_key(|frame| std::cmp::Reverse(frame.at));
-            let members = ["screenshot.png", "before-1.png", "before-2.png", "before-3.png", "before-4.png"];
+            let members = ["screenshot.png", "before-1.png", "before-2.png", "before-3.png", "before-4.png", "before-5.png", "before-6.png"];
             for frame in frames {
                 let Some(&member) = members.get(self.images.len()) else { break; };
                 let Some(bytes) = frame.png().filter(|b| !b.is_empty()) else { continue; };
@@ -277,6 +277,8 @@ impl Snapshot {
         lines.push("画面顺序（旧到新），screenshot.png 为最近保留的图。".into());
         let role_name = |role| match role {
             "last_progress" => "最近一次可见推进",
+            "unchanged_before" => "焦点未变化 · 按键前",
+            "unchanged_after" => "焦点未变化 · 首次观察（可能仍在切页）",
             "before_input" => "按键前",
             "after_input" => "按键后观察",
             "last_decision" => "最近一次决策",
@@ -611,6 +613,8 @@ impl Snapshot {
             "inference_backend":status.inference_backend_active,"inference_threads":status.inference_threads_active,
             "inference_fallback_cpu":status.inference_fallback_cpu,
             "inference_devices":status.inference_device_summary,
+            "pre_match":status.task_status.and_then(|s| s.pre_match),
+            "task_peak_ms":status.task_status.map(|s| json!({"yolo":s.inference_peak_ms[0],"ocr":s.inference_peak_ms[1]})),
             "yolo_inference_ms":status.yolo_inference_ms,"ocr_inference_ms":status.ocr_inference_ms,
             "memory_mb": mem.map(|(cur, peak)| json!({"working_set": cur, "peak": peak})),
             "diagnostic_telemetry": &self.diagnostic_telemetry,

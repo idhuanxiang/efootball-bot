@@ -139,6 +139,9 @@ pub trait Scenario: Send {
     // 不要在 trait 方法里直接调同名方法（会递归）——各场景实现里用
     // `Self::方法(self)` 的形式调固有方法。
 
+    /// 仅返回当前场景核实过的状态，供界面及诊断使用。
+    fn pre_match_status(&self, _cfg: &AppConfig) -> Option<&'static str> { None }
+
     /// 已完成菜单归零操作时，要求引擎从新采集的一帧重读 OCR。
     /// 强制重读失败不推进场景，因此不会用旧的磁贴位置发送按键。
     fn wants_fresh_ocr(&self) -> bool {

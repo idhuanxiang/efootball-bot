@@ -999,6 +999,11 @@ impl BotEngine {
         self.scenarios.len()
     }
 
+    #[must_use]
+    pub fn pre_match_status(&self) -> Option<&'static str> {
+        self.scenarios.get(self.active?)?.pre_match_status(&self.cfg)
+    }
+
     /// 当前场景的 id（未注册时 `None`）。
     #[must_use]
     pub fn active_scenario_id(&self) -> Option<&str> {
@@ -1836,6 +1841,7 @@ impl BotEngine {
                 "ocr_ms": self.costs.ocr.map(|t| t.as_millis()),
                 "yolo_ms": self.costs.yolo.map(|t| t.as_millis()),
                 "detections": obs.detects.len(), "stale": obs.evidence_stale,
+                "pre_match": self.pre_match_status(),
             }).to_string()
         };
         let cached_decision = std::cell::OnceCell::<String>::new();
@@ -1846,6 +1852,7 @@ impl BotEngine {
             input_submitted: self.last_feedback_submitted,
             observed_input: feedback_observation.map(|(prior, _)| prior),
             visible_progress: feedback_progress,
+            unchanged_focus: matches!(feedback_observation, Some((_, "no_change_seen"))) && !obs.evidence_stale,
             black: obs.mostly_black,
         }, &build);
         let exec_ms = execute_cost.as_millis();

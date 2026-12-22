@@ -1724,6 +1724,12 @@ export default function BotPage({
               {railTab === "overview" && <BotStatsGrid cells={statCells} />}
               {railTab === "overview" && (
                 <>
+                  {running && status?.task_status?.pre_match && (
+                    <section className="bot-issue" aria-label="赛前检查">
+                      <h3 className="text-sm font-semibold">赛前检查</h3>
+                      <p className="mt-1 text-sm" role="status">{status.task_status.pre_match}</p>
+                    </section>
+                  )}
                   <section className="bot-issue">
                     {(() => {
                       const recentIssue = resolveRecentIssue({
@@ -1783,6 +1789,12 @@ export default function BotPage({
               {railTab === "stats" ? (
                 <div className="shrink-0">
                   {statsBlock}
+                  {status?.task_status?.inference_peak_ms?.some(ms => ms > 0) && (
+                    <p className="mt-2 text-sm" style={{ color: "var(--text-muted)" }}>
+                      本任务推理峰值 · {status.task_status.inference_peak_ms.map((ms, i) =>
+                        (i === 0 ? "YOLO " : "OCR ") + (ms ? ms + " ms" : "暂无采样")).join(" · ")}
+                    </p>
+                  )}
                 </div>
               ) : null}
               {railTab === "log" ? (

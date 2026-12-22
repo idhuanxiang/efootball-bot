@@ -18,6 +18,7 @@ pub enum UiOcrRequest {
     WeeklyFirstChallenge,
     WeeklySettingsLevel(u16),
     LeagueGo,
+    LeaguePanel,
 }
 
 fn cx(w: &Word) -> f32 {
@@ -76,6 +77,7 @@ impl UiOcrRequest {
             Self::Hub(_) => (0.05, 0.63, 0.95, 0.85),
             Self::Difficulty(_, true) => (0.23, 0.26, 0.43, 0.83),
             Self::Difficulty(_, false) => (0.01, 0.20, 0.25, 0.89),
+            Self::LeaguePanel => (0.65, 0.32, 0.84, 0.40),
             Self::LeagueGo => (0.045, 0.16, 0.28, 0.34),
             Self::Division => (0.06, 0.01, 0.36, 0.22),
             Self::AiCategory => (0.06, 0.30, 0.35, 0.63),
@@ -124,6 +126,9 @@ impl UiOcrRequest {
                 (norm == name && difficulty_row(word, centered) && compatible)
                     .then(|| name.to_owned())
             }
+            Self::LeaguePanel => (matches!(norm.as_str(), "使用的物品" | "挑战")
+                && word.score >= 0.85 && (0.66..0.80).contains(&cx(word))
+                && (0.33..0.39).contains(&cy(word))).then_some(norm),
             Self::LeagueGo => (norm == "前往比赛" && word.score >= 0.85
                 && (0.06..0.26).contains(&cx(word)) && (0.18..0.32).contains(&cy(word)))
                 .then_some(norm),
@@ -231,7 +236,7 @@ pub(crate) fn recover_with_vision(
             vision.recognize_number(crop).ok().flatten()
                 .filter(|word| word.score.is_finite() && word.score >= 0.85)
                 .map(|word| vec![word])
-        } else if matches!(request, UiOcrRequest::LeagueGo) {
+        } else if matches!(request, UiOcrRequest::LeagueGo | UiOcrRequest::LeaguePanel) {
             vision.recognize_field(crop).ok()
         } else {
             vision.recognize(crop).ok()

@@ -49,6 +49,8 @@ export interface BotStatus {
   session_phase?: string;
   session_generation?: number;
   task_status?: {
+    pre_match?: string | null;
+    inference_peak_ms?: [number, number];
     completed: number;
     key_completed: number;
     target: number;

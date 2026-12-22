@@ -13,9 +13,7 @@
 //! - 界面分类用共享的 [`crate::scenarios::classify_menu`]（OCR+YOLO 子集；
 //!   像素探针——焦点白框、蓝勾、磁贴亮度、角区/草地——不在 `Observation`
 //!   里，故磁贴焦点改用 OCR 槽位定位、难度蓝勾恒按「未检出」走盲改选）；
-//! - `BotAction` 没有右摇杆拨动（`RsFlick`）：「使用的物品」面板切换
-//!   与面板收回两步无法发出，道具核验只在面板已显示「使用的物品」时
-//!   介入，否则直接放行开赛（下场回主页再试），绝不盲动；
+//! - 经验道具核验等待切页后的新画面，无法确认时由物品列表核对目标行；
 //! - 比赛内挂机节奏与场次记账只走引擎：本场景在比赛中只返回
 //!   `IdleTap`，停止场次由引擎调 [`MyLeagueScenario::check_match_stop`]
 //!   判定；
@@ -631,9 +629,8 @@ pub struct MyLeagueScenario {
     pm: PostMatchActivityController,
     /// 启动引导（G07：停在别的模块页时 B 收敛回主菜单/比赛页）。
     guide: ReturnToHomeGuide,
-    /// 道具面板已按 RsFlick(Left) 收回过一次（G17：EvaluatePanel 收回步骤）。
-    panel_flick_done: bool,
-    /// 挑战面板已按 RsFlick(Right) 切换的次数（G17：两次后失败收回）。
+    panel: PanelReview,
+    /// 未开启经验加成时沿用原有的可选道具切换次数。
     panel_switch_attempts: u32,
     /// 本轮巡检检出过满级球员（控制器 `maxed_count() > 0` 时置位）。
     swap_maxed_seen: bool,
@@ -687,6 +684,30 @@ const HUB_CONFIRM_SETTLE_MS: u64 = 1500;
 /// 连续进错卡上限（C# `HubWrongEntryLimit = 6`）。
 pub const HUB_WRONG_ENTRY_LIMIT: i32 = 6;
 
+const PANEL_SETTLE: Duration = Duration::from_millis(700);
+
+/// A flick is only an attempt after the unobstructed home panel settles.
+#[derive(Default)]
+struct PanelReview {
+    pending_since: Option<Instant>,
+    failures: u8,
+    unreadable: u8,
+    fallback_started: bool,
+    skip_unreadable: bool,
+    verified: bool,
+}
+
+impl PanelReview {
+    fn interrupt(&mut self) {
+        self.pending_since = None;
+        self.unreadable = 0;
+    }
+
+    fn needs_frame(&self) -> bool {
+        self.pending_since.is_some() || self.unreadable > 0
+    }
+}
+
 impl MyLeagueScenario {
     /// 新建（正常挂机模式）。
     #[must_use]
@@ -730,7 +751,7 @@ impl MyLeagueScenario {
             swap_queued: false,
             pm: PostMatchActivityController::new(),
             guide: ReturnToHomeGuide::new(),
-            panel_flick_done: false,
+            panel: PanelReview::default(),
             panel_switch_attempts: 0,
             swap_maxed_seen: false,
             matches_since_swap: 0,
@@ -858,6 +879,7 @@ impl MyLeagueScenario {
         self.pending_target = None;
         self.item_dialog_deadline = None;
         self.item_aim = ItemAim::default();
+        self.panel = PanelReview::default();
         self.panel_switch_attempts = 0;
         self.skip_blocked_this_match = false;
         self.in_match_since = None;
@@ -908,6 +930,8 @@ impl MyLeagueScenario {
             self.skip_requested_for_this_match = true;
             return;
         }
+        self.panel = PanelReview::default();
+        self.panel_switch_attempts = 0;
         self.skip_fail_streak = 0;
         self.skip_count += 1;
         self.skip_requested_for_this_match = false;
@@ -1039,7 +1063,7 @@ impl MyLeagueScenario {
             self.purchase_satisfied = true;
             self.phase = PurchasePhase::Idle;
             self.nav_attempts = 0;
-            self.panel_flick_done = false;
+            self.panel = PanelReview::default();
             self.panel_switch_attempts = 0;
             return Some(BotAction::Wait(300));
         }
@@ -1056,6 +1080,77 @@ impl MyLeagueScenario {
         self.home_purchase_entry = HomePurchaseEntry::default();
         self.nav_attempts = 0;
         Some(BotAction::Wait(1200))
+    }
+
+    fn review_exp_panel(&mut self, obs: &Observation, targets: &[MlItemTarget], exp: &MlItemTarget, now: Instant) -> BotAction {
+        if obs.evidence_stale {
+            return BotAction::Wait(200);
+        }
+        if !Seq::current_menu(obs) || HomePurchaseEntry::blocked(obs)
+            || !obs.popup_buttons.is_empty() || has_ok_button(obs)
+        {
+            self.panel.interrupt();
+            return BotAction::Wait(200);
+        }
+        let items = obs.contains_joined("使用的物品");
+        let challenge = obs.contains_joined("挑战");
+        if items && !challenge {
+            self.panel.interrupt();
+            self.panel.failures = 0;
+            let observed = ["4x", "3x", "2x"].into_iter().find(|level| {
+                is_owned(obs, &MlItemTarget { kind: MlItemKind::ExpBoost, level: (*level).into() })
+            }).unwrap_or("未读到倍率");
+            let action = self.evaluate_panel(obs, targets);
+            self.panel.verified = is_owned(obs, exp);
+            let outcome = if self.phase == PurchasePhase::GoingPoints {
+                "进入积分页核对缺项"
+            } else if self.panel.verified {
+                "经验加成已满足"
+            } else {
+                "未能确认，本场不重复购买"
+            };
+            self.logs.push(format!("[我的联赛] 物品面板目标 {}，识别结果 {observed}，{outcome}", exp.level));
+            return if self.purchase_satisfied { BotAction::RsFlickLeft } else { action.unwrap_or(BotAction::Wait(300)) };
+        }
+
+        if let Some(sent) = self.panel.pending_since {
+            if now.saturating_duration_since(sent) < PANEL_SETTLE {
+                return BotAction::Wait(180);
+            }
+            self.panel.pending_since = None;
+            self.panel.failures += 1;
+        }
+        if challenge && !items && self.panel.failures < 2 {
+            self.panel.unreadable = 0;
+            self.panel.pending_since = Some(now);
+            return BotAction::RsFlickRight;
+        }
+        self.panel.unreadable += 1;
+        if self.panel.failures < 2 && self.panel.unreadable < 3 {
+            return BotAction::Wait(220);
+        }
+        self.panel.interrupt();
+        if self.panel.fallback_started || self.attempted_items.contains(exp) || self.unverified_items.contains(exp) {
+            // The list already made a decision this match. Never submit a second purchase
+            // solely because the home panel could not be read after returning.
+            self.logs.push(format!("[我的联赛] {} 面板仍不可读，已尝试列表核对，本场不重复购买，继续比赛", exp.level));
+            self.panel.skip_unreadable = true;
+            return BotAction::RsFlickLeft;
+        }
+        if !crate::match_brain::has_my_league_home_layout(obs)
+            && obs.probes.league_purchase_focus.is_none()
+        {
+            // Never start blind shop navigation on a partial screen.
+            self.logs.push("[我的联赛] 未能核实主页布局，本场跳过道具核对，不执行购买".into());
+            self.panel.skip_unreadable = true;
+            return BotAction::Wait(300);
+        }
+        self.logs.push(format!("[我的联赛] 面板未核实 {}，转到物品列表检查使用状态", exp.level));
+        self.panel.fallback_started = true;
+        self.phase = PurchasePhase::GoingPoints;
+        self.home_purchase_entry = HomePurchaseEntry::default();
+        self.nav_attempts = 0;
+        BotAction::Wait(300)
     }
 
     /// 道具购买状态机（C# `HandlePurchaseAsync` 移植；RsFlick 步骤见模块文档）。
@@ -1091,6 +1186,12 @@ impl MyLeagueScenario {
                 if screen != MenuScreen::LeaguePage || !obs.contains_joined("前往比赛") {
                     return None;
                 }
+                if let Some(exp) = targets.iter().find(|t| t.kind == MlItemKind::ExpBoost && self.mode_id == "intl") {
+                    if self.panel.skip_unreadable {
+                        return None;
+                    }
+                    return Some(self.review_exp_panel(obs, &targets, exp, Instant::now()));
+                }
                 if obs.contains_joined("使用的物品") {
                     let res = self.evaluate_panel(obs, &targets);
                     if self.purchase_satisfied {
@@ -1098,7 +1199,6 @@ impl MyLeagueScenario {
                     }
                     return res;
                 }
-                self.panel_flick_done = false;
                 // G17：面板是「挑战」时 `RsFlick(Right)` 切换面板（C# 两次）；
                 // 两次都切不过去则 `RsFlick(Left)` 收回，下场回主页再试。
                 if obs.contains_joined("挑战") {
@@ -1871,6 +1971,25 @@ impl Scenario for MyLeagueScenario {
         std::mem::take(&mut self.item_miss).then_some("联赛物品高亮行连续复核失败")
     }
 
+    fn pre_match_status(&self, cfg: &AppConfig) -> Option<&'static str> {
+        if self.mode_id != "intl" || self.in_match_since.is_some() { return None; }
+        if self.difficulty_launch_deadline.is_some() { return Some("已提交难度，等待游戏切页"); }
+        if self.difficulty_last_probe.is_some() { return Some("正在核对比赛难度和确认焦点"); }
+        if !cfg.my_league.buy_exp_boost { return None; }
+        Some(match self.phase {
+            _ if self.insufficient_points => "积分不足，本场跳过购买",
+            PurchasePhase::GoingPoints | PurchasePhase::GoingItems => "正在前往物品列表核对加成",
+            PurchasePhase::Buying if self.pending_target.is_some() => "核对物品确认窗口",
+            PurchasePhase::Buying => "核对道具倍率和使用状态",
+            PurchasePhase::Returning => "正在返回联赛主页复核",
+            PurchasePhase::Idle if self.panel.verified => "已核实经验加成达到目标",
+            PurchasePhase::Idle if self.purchase_satisfied || self.panel.skip_unreadable =>
+                "经验加成未核实，本场不再尝试购买",
+            PurchasePhase::Idle if self.panel.needs_frame() => "等待新画面复核经验加成",
+            PurchasePhase::Idle => "等待联赛主页核对经验加成",
+        })
+    }
+
     fn wants_league_exp_reread(&self, cfg: &AppConfig) -> bool {
         self.pending_target.is_none()
             && !self.purchase_satisfied
@@ -1886,7 +2005,16 @@ impl Scenario for MyLeagueScenario {
         }
         match classify_menu(obs) {
             MenuScreen::LeaguePage if self.seq.is_empty() && self.phase == PurchasePhase::Idle
-                && !self.swap_active && !self.pm.is_active() => UiOcrRequest::league_go(obs),
+                && !self.swap_active && !self.pm.is_active() => UiOcrRequest::league_go(obs).or_else(|| {
+                    (self.mode_id == "intl" && cfg.my_league.buy_exp_boost
+                        && !self.purchase_satisfied && !self.insufficient_points && !self.panel.skip_unreadable
+                        // A partial heading during the flick animation is not useful for ROI review.
+                        && self.panel.pending_since.is_none_or(|sent| sent.elapsed() >= PANEL_SETTLE)
+                        && obs.probes.has_pixels && Seq::current_menu(obs)
+                        && crate::match_brain::has_my_league_home_layout(obs)
+                        && obs.contains_joined("前往比赛") && !obs.contains_joined("使用的物品")
+                        && !obs.contains_joined("挑战")).then_some(UiOcrRequest::LeaguePanel)
+                }),
             MenuScreen::DifficultyPage => {
                 let wanted = if respect_game_difficulty(self.next_match_is_key, obs) {
                     // A stable restricted list does not need another crop for every move.
@@ -1993,7 +2121,8 @@ impl Scenario for MyLeagueScenario {
     // 残留页**——那页的「继续/进入」落在弹窗按钮带内，PopupBrain 当成单键
     // 确认一路静默按 A，本场景的启动引导（B 退回）就永远轮不到。
     fn wants_fresh_ocr(&self) -> bool {
-        self.seq.wants_launch_ocr() || self.home_label_misses > 0
+        (self.phase == PurchasePhase::Idle && self.panel.needs_frame())
+            || self.seq.wants_launch_ocr() || self.home_label_misses > 0
             || self.seq.wants_main_menu_ocr() || self.difficulty_launch_deadline.is_some()
             || (self.phase == PurchasePhase::GoingItems && self.points_entry.moved
                 && !self.points_entry.submitted)
@@ -2021,7 +2150,12 @@ impl Scenario for MyLeagueScenario {
         }
     }
 
+    fn discard_frame_review(&mut self) {
+        self.panel.interrupt();
+    }
+
     fn clear_dialog_navigation(&mut self) {
+        self.panel.interrupt();
         self.seq.clear();
         self.seq_screen = None;
     }
@@ -2132,6 +2266,9 @@ impl Scenario for MyLeagueScenario {
             || crate::probes::league_home_button(&obs.words, "前往比赛").is_some()
         {
             self.home_label_misses = 0;
+        }
+        if screen != MenuScreen::LeaguePage {
+            self.panel.interrupt();
         }
         self.seq.reset_main_menu_on_exit(screen);
         if let Some(action) = self.seq.wait_for_match_hub() {
@@ -2919,6 +3056,19 @@ mod points_entry_tests {
                 let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
                 let words = vision.recognize(&frame.as_bgra()).unwrap();
                 let mut obs = Observation { probes: compute_screen_probes(&frame, &words), words, ..Default::default() };
+                if name == "go" {
+                    let mut fresh = MyLeagueScenario::new();
+                    let mut missing = obs.clone();
+                    missing.replace_words(obs.words.iter().filter(|w| !word_contains(w, "挑战")).cloned().collect());
+                    let request = fresh.ui_ocr_request(&missing, &config).expect("missing panel heading");
+                    assert_eq!(request, crate::ui_ocr::UiOcrRequest::LeaguePanel);
+                    let hit = crate::ui_ocr::recover_with_vision(&frame, &missing, request, &mut vision);
+                    assert_eq!(hit.map(|w| w.text).as_deref(), Some("挑战"), "{tier:?}");
+                    assert_eq!(fresh.step(&obs, &config), BotAction::RsFlickRight, "{tier:?}");
+                    assert_eq!(fresh.ui_ocr_request(&missing, &config), None);
+                    fresh.panel.pending_since = Some(Instant::now() - PANEL_SETTLE);
+                    assert_eq!(fresh.ui_ocr_request(&missing, &config), Some(request));
+                }
                 assert_eq!(obs.probes.league_purchase_focus, Some(expected), "{tier:?} {name}");
                 obs.evidence_stale = true;
                 assert_eq!(scenario.handle_purchase(MenuScreen::LeaguePage, &obs, &config), Some(BotAction::Wait(250)));
@@ -3561,4 +3711,119 @@ mod points_entry_tests {
         assert_eq!(lost.skip_reason, Some(ItemSkipReason::FocusLost));
     }
 
+}
+
+#[cfg(test)]
+mod exp_panel_tests {
+    use super::*;
+
+    fn config() -> AppConfig {
+        let mut c = AppConfig::default();
+        c.my_league.buy_exp_boost = true;
+        c.my_league.exp_boost_level = "4x".into();
+        c.my_league.buy_coach_boost = false;
+        c.my_league.buy_condition_boost = false;
+        c
+    }
+
+    fn home(panel: &[&str]) -> Observation {
+        let mut o = Observation::default();
+        o.probes.has_pixels = true;
+        o.probes.league_go_match_focused = true;
+        o.replace_words(["前往比赛", "赛程表", "兑换积分", "赛季纪录"].iter()
+            .chain(panel).enumerate().map(|(i, label)| crate::Word {
+                text: label.to_string(), x: if i < 4 { 0.11 } else { 0.68 },
+                y: if i == 0 { 0.23 } else { 0.35 + i as f32 * 0.03 },
+                w: 0.06, h: 0.025, score: 0.99,
+            }).collect());
+        o
+    }
+
+    #[test]
+    fn release_replay_exp_panel_interrupt_does_not_clear_the_purchase_check() {
+        let mut s = MyLeagueScenario::new();
+        let cfg = config();
+        let challenge = home(&["挑战"]);
+        let check = |s: &mut MyLeagueScenario, o: &Observation| s.handle_purchase(MenuScreen::LeaguePage, o, &cfg);
+        assert_eq!(check(&mut s, &challenge), Some(BotAction::RsFlickRight));
+        s.clear_dialog_navigation();
+        assert_eq!(check(&mut s, &challenge), Some(BotAction::RsFlickRight));
+        assert!(matches!(check(&mut s, &challenge), Some(BotAction::Wait(_))));
+        assert!(!s.purchase_satisfied && s.wants_fresh_ocr());
+        assert_eq!(check(&mut s, &home(&["使用的物品", "经验值:4x"])), Some(BotAction::RsFlickLeft));
+        assert!(s.purchase_satisfied);
+        assert_eq!(check(&mut s, &challenge), None);
+        assert_eq!(s.pre_match_status(&cfg), Some("已核实经验加成达到目标"));
+        s.on_match_started();
+        assert_eq!(s.pre_match_status(&cfg), None);
+    }
+
+    #[test]
+    fn release_replay_exp_panel_missing_label_never_immediately_launches() {
+        let mut s = MyLeagueScenario::new();
+        let cfg = config();
+        let o = home(&[]);
+        assert!(matches!(s.handle_purchase(MenuScreen::LeaguePage, &o, &cfg), Some(BotAction::Wait(_))));
+        assert!(!s.purchase_satisfied);
+        assert!(s.wants_fresh_ocr());
+        for _ in 0..2 {
+            assert!(matches!(s.handle_purchase(MenuScreen::LeaguePage, &o, &cfg), Some(BotAction::Wait(_))));
+        }
+        assert!(s.phase == PurchasePhase::GoingPoints && s.pending_target.is_none());
+    }
+
+    #[test]
+    fn release_replay_late_ok_during_panel_switch_requires_new_home_evidence() {
+        let cfg = config();
+        let mut s = MyLeagueScenario::new();
+        let challenge = home(&["挑战"]);
+        assert_eq!(s.step(&challenge, &cfg), BotAction::RsFlickRight);
+        let mut overlay = home(&["使用的物品", "经验值:4x"]);
+        overlay.popup_buttons.push(crate::popup_brain::PopupButton {
+            label: "ok".into(), is_confirm: true, center_x: 0.5, center_y: 0.91,
+            w: 0.06, h: 0.03, luma: 240, accent: 0.0,
+        });
+        assert_eq!(s.handle_purchase(MenuScreen::LeaguePage, &overlay, &cfg), Some(BotAction::Wait(200)));
+        assert!(!s.purchase_satisfied);
+        assert_eq!(s.step(&challenge, &cfg), BotAction::RsFlickRight);
+        assert_eq!(s.handle_purchase(MenuScreen::LeaguePage, &home(&["使用的物品","经验值:3x"]), &cfg),
+            Some(BotAction::Wait(1200)));
+        assert!(s.phase == PurchasePhase::GoingPoints);
+    }
+
+    #[test]
+    fn exp_panel_bounded_fallback_and_match_reset() {
+        let mut s = MyLeagueScenario::new();
+        let cfg = config();
+        let o = home(&["挑战"]);
+        let check = |s: &mut MyLeagueScenario| s.handle_purchase(MenuScreen::LeaguePage, &o, &cfg);
+        for _ in 0..2 {
+            assert_eq!(check(&mut s), Some(BotAction::RsFlickRight));
+            assert!(matches!(check(&mut s), Some(BotAction::Wait(_))));
+            s.panel.pending_since = Some(Instant::now() - Duration::from_secs(1));
+        }
+        assert!(matches!(check(&mut s), Some(BotAction::Wait(_))));
+        assert!(s.phase == PurchasePhase::GoingPoints && !s.purchase_satisfied);
+        s.phase = PurchasePhase::Returning;
+        assert_eq!(check(&mut s), Some(BotAction::Wait(600)));
+        assert_eq!(check(&mut s), Some(BotAction::RsFlickLeft));
+        assert_eq!(check(&mut s), None);
+        s.on_match_ended(&cfg);
+        assert_eq!(check(&mut s), Some(BotAction::RsFlickRight));
+    }
+
+    #[test]
+    fn exp_panel_lower_boost_needs_shop_but_stale_frames_cannot_authorize_it() {
+        let cfg = config();
+        for label in ["经验值:2x", "经验值:3x", "无"] {
+            let mut s = MyLeagueScenario::new();
+            let mut o = home(&["使用的物品", label]);
+            o.evidence_stale = true;
+            assert_eq!(s.handle_purchase(MenuScreen::LeaguePage, &o, &cfg), Some(BotAction::Wait(200)));
+            assert!(s.phase == PurchasePhase::Idle && !s.purchase_satisfied);
+            o.evidence_stale = false;
+            assert_eq!(s.handle_purchase(MenuScreen::LeaguePage, &o, &cfg), Some(BotAction::Wait(1200)));
+            assert!(s.phase == PurchasePhase::GoingPoints && s.pending_target.is_none());
+        }
+    }
 }

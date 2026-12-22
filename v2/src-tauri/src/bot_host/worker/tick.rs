@@ -302,7 +302,8 @@ pub(super) fn worker_loop_windows_tick(
                     // P2-9：累计开赛次数（每开赛一次 +1）。
                     e.matches_started().max(0) as u32,
                     e.last_page_label(),
-                    task_status::TaskSample::read(e),
+                    task_status::TaskSample::read(e, samples.map(|sample| sample
+                        .filter(|s| !s.failed).map_or(0, |s| s.elapsed.as_millis() as u64))),
                 );
                 ocr_miss = e.take_ocr_miss();
                 hard_case = e.take_hard_case();

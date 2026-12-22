@@ -1,3 +1,4 @@
+import { refreshedLog, afterLogDelete } from "../logSelection";
 import { Dropdown } from "../components/Dropdown";
 import { lineColor, lineRank } from "../logLevel";
 import {
@@ -203,10 +204,7 @@ export default function LogViewerPage() {
       );
       setFiles(sorted);
       setFilesError(null);
-      setSelected((prev) => {
-        if (prev && sorted.some((f) => f.path === prev.path)) return prev;
-        return sorted[0] ?? null;
-      });
+      setSelected((prev) => refreshedLog(sorted, prev));
     } catch (err) {
       if (!mountedRef.current || seq !== filesSeqRef.current) return;
       setFilesError(friendlyInvokeError(err));
@@ -220,6 +218,7 @@ export default function LogViewerPage() {
   const loadLines = useCallback(async (f: LogFileEntry) => {
     const seq = ++loadSeqRef.current;
     setLoadingLines(true);
+    setLines([]);
     setLinesError(null);
     try {
       const next = await readLogFile(f.path, 500);
@@ -293,7 +292,7 @@ export default function LogViewerPage() {
     try {
       const r = await deleteLogFile(f.path);
       setActionMsg(r.message || `已删除 ${f.name}`);
-      if (selected?.path === f.path) setSelected(null);
+      setSelected((current) => afterLogDelete(current, f.path));
       await loadFiles();
     } catch (err) {
       setActionMsg(friendlyInvokeError(err));
@@ -412,7 +411,7 @@ export default function LogViewerPage() {
           style={{ color: "var(--text-muted)" }}
         >
           {selected
-            ? `${selected.path} | ${visibleLines.length}/${lines.length} 条日志`
+            ? `${selected.path} | ${loadingLines ? "正在读取" : `${visibleLines.length}/${lines.length} 条日志`}`
             : "暂无日志文件"}
         </p>
       </Card>

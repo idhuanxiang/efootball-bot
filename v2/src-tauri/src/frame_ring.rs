@@ -45,7 +45,7 @@ pub const PREVIEW_MAX_WIDTH: u32 = 640;
 pub const ENCODE_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
 /// 最新一帧，按需编码并缓存 PNG。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LatestFrame {
     pixels: Arc<PreviewPixels>,
     pub decision: std::sync::OnceLock<String>,
@@ -125,6 +125,7 @@ pub struct FrameBuffer {
 
 #[derive(Default)]
 struct FeedbackFrames {
+    unchanged: Option<[Arc<LatestFrame>; 2]>,
     progress: Option<Arc<LatestFrame>>,
     pending: Option<(u64, Arc<LatestFrame>)>,
     before: Option<Arc<LatestFrame>>,
@@ -199,6 +200,14 @@ impl FrameBuffer {
         if after {
             self.feedback.before = self.feedback.pending.take().map(|(_, frame)| frame);
             self.feedback.after = Some(frame("after_input"));
+            // Pin a matched pair across later successful actions. Pixel buffers stay shared.
+            if hint.unchanged_focus {
+                if let Some(before) = &self.feedback.before {
+                    let mut prior = (**before).clone();
+                    prior.feedback_role = Some("unchanged_before");
+                    self.feedback.unchanged = Some([Arc::new(prior), frame("unchanged_after")]);
+                }
+            }
         }
         if before { self.feedback.pending = Some((hint.frame, frame("before_input"))); }
         if latest { self.feedback.latest = Some(frame("last_decision")); }
@@ -219,6 +228,7 @@ impl FrameBuffer {
             self.feedback.latest.as_ref(),
         ];
         let mut retained = frames.into_iter().flatten().cloned().collect::<Vec<_>>();
+        if let Some(pair) = &self.feedback.unchanged { retained.extend(pair.iter().cloned()); }
         retained.sort_by_key(|frame| frame.at);
         (preview, retained, self.feedback.decisions.iter().cloned().collect())
     }
@@ -659,6 +669,13 @@ mod tests {
         assert_eq!(buffer.feedback.after.as_ref().unwrap().decision.get().unwrap(), "decision-3");
         assert_eq!(buffer.feedback.latest.as_ref().unwrap().decision.get().unwrap(), "decision-4");
         assert_eq!(buffer.feedback.pending.as_ref().unwrap().0, 3);
+        buffer.retain_feedback(H {frame: 5, observed_input: Some(3), unchanged_focus: true,
+            input_submitted: true, ..H::default()}, true, &frame(5, 5), "decision-5");
+        buffer.retain_feedback(H {frame: 6, observed_input: Some(5), visible_progress: true,
+            ..H::default()}, true, &frame(6, 6), "decision-6");
+        let pair = buffer.feedback.unchanged.as_ref().unwrap();
+        assert_eq!(pair[0].decision.get().unwrap(), "decision-3");
+        assert_eq!(pair[1].decision.get().unwrap(), "decision-5");
         for i in 0..30 { buffer.record_feedback_decision(&i.to_string()); }
         assert_eq!(buffer.feedback_frames().2.len(), 24);
         buffer.begin_session(18, true);
