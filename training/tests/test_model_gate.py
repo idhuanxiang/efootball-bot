@@ -171,6 +171,15 @@ class GateTests(unittest.TestCase):
         inp.type = "tensor(float)"
         self.assertEqual(inspect(session, None, list(range(9)))[:2], (640, 640))
 
+        for dims in ([1, 6, 300], [1, 300, 6], [1, 8400, 13]):
+            out.shape = dims
+            self.assertEqual(inspect(session, None, list(range(9)))[:2], (640, 640))
+        for shape, head in [([1,3,640,640], [1,84,8400]), ([1,3,0,640], [1,13,8400]),
+                            ([1,3,640,4097], [1,13,8400]), ([1,3,640,640], [2,300,6])]:
+            inp.shape, out.shape = shape, head
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                inspect(session, None, list(range(9)))
+
     def test_promotion_failure_and_content_addressed_backup(self):
         old, new = self.train, self.val
         report = dict(official=sha256(old), candidate=sha256(new))

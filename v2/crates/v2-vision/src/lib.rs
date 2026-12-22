@@ -36,20 +36,13 @@ pub use vision_svc::capture_wgc::wgc_is_supported;
 
 /// YOLO26n 的 9 个类别，与 `models/yolo/classes.txt` 与
 /// `training/dataset/data.yaml` 的顺序一致。
-pub const YOLO_CLASSES: [&str; 9] = [
-    "player_card",
-    "btn_back",
-    "btn_confirm",
-    "coin_bar",
-    "main_menu",
-    "item_row",
-    "skill_slot_empty",
-    "sort_arrow_up",
-    "sort_arrow_down",
-];
+pub use vision_svc::infer::YOLO_CLASSES;
 
-/// YOLO 输入尺寸：模型元数据读不到/动态维时的回退值（与 C# `YoloDetector`
-/// `ResolveInputSize` 的 640 回退一致；vision-svc 优先从会话元数据读）。
+fn compatible_yolo_classes(labels: &[String]) -> bool {
+    labels == YOLO_CLASSES
+}
+
+/// 官方模型的标准边长。推理时校验模型实际声明的固定宽高。
 pub const YOLO_INPUT_SIZE: u32 = 640;
 /// YOLO 默认置信度阈值（与 C# `YoloDetector` 默认参数一致）。
 pub const YOLO_DEFAULT_SCORE_THRESH: f32 = 0.25;
@@ -477,7 +470,7 @@ pub struct Vision {
     line_reread: bool,
     /// 单帧最多重读行数（见 [`VisionOptions::max_lines`]）。
     max_lines: usize,
-    /// YOLO 类别名（读自 `classes.txt`；读不到时用 [`YOLO_CLASSES`]）。
+    /// 业务类别名。已提供的类别文件必须与 [`YOLO_CLASSES`] 一致。
     pub classes: Vec<String>,
     /// 模型目录（`src/EfootballBot/models`）。
     pub models_dir: PathBuf,
@@ -652,12 +645,7 @@ impl Vision {
         if !(1..=8).contains(&threads) { return Err("expected 1..8 threads".into()); }
         let dir = dir.as_ref().to_path_buf();
         let paths = ModelPaths::from_dir(dir.to_str().ok_or("模型目录路径不是合法 UTF-8")?);
-        let classes = paths
-            .classes
-            .as_deref()
-            .and_then(|p| load_class_names(Path::new(p)).ok())
-            .filter(|c| c.len() == YOLO_CLASSES.len())
-            .unwrap_or_else(|| YOLO_CLASSES.iter().map(|s| (*s).to_string()).collect());
+        let classes = YOLO_CLASSES.iter().map(|s| (*s).to_string()).collect();
         let det_limit_for = |tier| {
             if options.det_limit > 0 {
                 options.det_limit.max(320)
@@ -674,7 +662,11 @@ impl Vision {
         // 线程数只是尽力而为，Windows 上的主杠杆仍是 EP（DML）。
         let yolo = match &paths.yolo {
             Some(model) => match YoloEngine::new_on_adapter(model, paths.classes.as_deref(), threads, ep, options.yolo_device) {
-                Ok(engine) => Some(engine.without_output_diagnostics()),
+                Ok(engine) if compatible_yolo_classes(&engine.classes) => Some(engine.without_output_diagnostics()),
+                Ok(_) => {
+                    eprintln!("[v2-vision] YOLO classes.txt 九类顺序不匹配，仅使用 OCR");
+                    None
+                }
                 Err(e) => {
                     eprintln!("[v2-vision] YOLO 模型加载失败（{e}），YOLO 降级为不可用");
                     None
@@ -1163,6 +1155,13 @@ mod tests {
 
     #[test]
     fn yolo_classes_match_classes_txt_order() {
+        let shipped = include_str!("../../../../src/EfootballBot/models/yolo/classes.txt");
+        assert_eq!(shipped.lines().collect::<Vec<_>>(), YOLO_CLASSES);
+        let mut swapped = YOLO_CLASSES.map(str::to_owned);
+        swapped.swap(6, 7);
+        assert!(!compatible_yolo_classes(&swapped));
+        assert!(!compatible_yolo_classes(&swapped[..6]));
+        assert!(compatible_yolo_classes(&YOLO_CLASSES.map(str::to_owned)));
         assert_eq!(YOLO_CLASSES.len(), 9);
         assert_eq!(YOLO_CLASSES[0], "player_card");
         assert_eq!(YOLO_CLASSES[4], "main_menu");

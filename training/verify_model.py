@@ -48,6 +48,8 @@ def imports():
 
 
 def inspect(session, np, classes: list[str]) -> tuple[int, int, str]:
+    if len(session.get_inputs()) != 1 or not session.get_outputs():
+        fail("YOLO 需要单个输入和检测输出")
     inp = session.get_inputs()[0]
     out = session.get_outputs()[0]
     if inp.type != "tensor(float)" or out.type != "tensor(float)":
@@ -56,8 +58,8 @@ def inspect(session, np, classes: list[str]) -> tuple[int, int, str]:
     if len(shape) != 4 or shape[:2] != [1, 3]:
         fail(f"输入应为 NCHW 且 3 通道，实读 {inp.shape}")
     h, w = shape[2], shape[3]
-    if h <= 0 or w <= 0:
-        fail(f"输入尺寸是动态维（{inp.shape}），C# 侧会回退 640；建议导出时固定 imgsz")
+    if min(h, w) <= 0 or max(h, w) > 4096:
+        fail(f"Rust YOLO 需要固定尺寸且宽高不超过 4096，实读 {inp.shape}")
     oshape = [d if isinstance(d, int) else -1 for d in out.shape]
     if len(oshape) != 3 or oshape[0] != 1 or min(oshape) <= 0:
         fail(f"输出应为 3 维，实读 {out.shape}")
@@ -67,7 +69,7 @@ def inspect(session, np, classes: list[str]) -> tuple[int, int, str]:
     elif oshape[1] == 4 + nc or oshape[2] == 4 + nc:
         kind = f"常规预测头 [1,{4 + nc},N]（{nc} 类）"
     else:
-        fail(f"输出形状 {out.shape} 与 {nc} 类不匹配；C# YoloDetector 无法解析")
+        fail(f"输出形状 {out.shape} 与 {nc} 类不匹配；Rust YOLO 无法解析")
     print(f"[OK] 输入 {inp.name} {inp.shape} / 输出 {out.name} {out.shape} / {kind}")
     return w, h, kind
 
@@ -89,13 +91,13 @@ def max_class_score(raw, np, cls: int, nc: int, kind: str) -> tuple[float, int]:
         arr = arr[0]
     if "NMS-free" in kind:
         # [N,6] 或转置成 [6,N]
-        if arr.shape[0] == 6 and arr.shape[1] != 6:
+        if arr.shape[0] == 6:
             arr = arr.T
-        rows = arr  # [N,6]: cx,cy,w,h,score,cls
+        rows = arr  # [N,6]: x1,y1,x2,y2,score,cls
         cls_col, score_col = 5, 4
     else:
         # [4+nc,N] 或 [N,4+nc]
-        if arr.shape[0] == 4 + nc and arr.shape[1] != 4 + nc:
+        if arr.shape[0] == 4 + nc:
             arr = arr.T
         rows = arr
         cls_col, score_col = None, 4 + cls

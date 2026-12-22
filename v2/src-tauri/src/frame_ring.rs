@@ -98,6 +98,18 @@ impl LatestFrame {
         Some(Self::new(rgb, w, h, black, SystemTime::now()))
     }
 
+    // Only upgrade a matched, unchanged-focus observation. Never open another
+    // capture session or promote a desktop capture. PNG stays lazy.
+    fn feedback_detail(frame: &v2_vision::Frame, window: bool, matched: bool, unchanged: bool) -> Option<Self> {
+        if !window || !matched || !unchanged || frame.w <= PREVIEW_MAX_WIDTH {
+            return None;
+        }
+        let (rgb, w, h) = downsample_rgb(&frame.bgra, frame.w, frame.h, frame.stride, 1280)?;
+        let mut result = Self::new(rgb, w, h, false, SystemTime::now());
+        result.feedback_window_only = true;
+        Some(result)
+    }
+
     #[cfg(test)]
     pub(crate) fn feedback_test_window(&self) -> Self {
         Self {
@@ -280,6 +292,11 @@ fn downsample_rgb(
     if w == 0 || h == 0 || bgra.is_empty() || max_width == 0 {
         return None;
     }
+    let row_bytes = w.checked_mul(4)? as usize;
+    let pitch = stride as usize;
+    if pitch < row_bytes || ((h - 1) as usize).checked_mul(pitch)?.checked_add(row_bytes)? > bgra.len() {
+        return None;
+    }
     let scale = if w > max_width {
         f64::from(max_width) / f64::from(w)
     } else {
@@ -287,7 +304,15 @@ fn downsample_rgb(
     };
     let out_w = ((f64::from(w) * scale).round() as u32).max(1);
     let out_h = ((f64::from(h) * scale).round() as u32).max(1);
-    let mut rgb = Vec::with_capacity((out_w * out_h * 3) as usize);
+    let mut rgb = Vec::with_capacity((out_w as usize).checked_mul(out_h as usize)?.checked_mul(3)?);
+    if out_w == w {
+        for y in 0..h as usize {
+            for pixel in bgra[y*pitch..y*pitch+row_bytes].chunks_exact(4) {
+                rgb.extend_from_slice(&[pixel[2],pixel[1],pixel[0]]);
+            }
+        }
+        return Some((rgb, w, h));
+    }
     let stride = stride as usize;
     for y in 0..out_h {
         let src_y = ((f64::from(y) / scale) as usize).min((h - 1) as usize);
@@ -597,16 +622,17 @@ impl v2_vision::Capturer for TappingCapturer {
         let recent = sampled.is_some();
         let keep_image = self.ring.lock().ok().and_then(|ring| {
             (ring.session_generation == self.session_generation).then(|| {
-                window_only && !hint.black
-                    && ring.feedback_roles(hint, recent).into_iter().any(|role| role)
+                let roles = ring.feedback_roles(hint, recent);
+                (window_only && !hint.black && roles.into_iter().any(|role| role), roles[2])
             })
         });
-        let Some(keep_image) = keep_image else { return; };
+        let Some((keep_image, matched)) = keep_image else { return; };
         if !keep_image && !recent && !hint.input_submitted && hint.observed_input.is_none() { return; }
         let text = build();
         // Reuse sampled pixels from this exact capture; otherwise shrink only
         // critical frames, without any additional capture or PNG encoding.
-        let image = keep_image.then(|| sampled.as_ref().cloned().or_else(|| {
+        let image = keep_image.then(|| LatestFrame::feedback_detail(frame, window_only, matched, hint.unchanged_focus)
+            .map(Arc::new).or_else(|| sampled.as_ref().cloned()).or_else(|| {
             let mut image = LatestFrame::from_capture(frame, false)?;
             image.feedback_window_only = true;
             Some(Arc::new(image))
@@ -830,6 +856,12 @@ mod tests {
             stride,
             dbg: String::new(),
         };
+        for args in [(false,true,true), (true,false,true), (true,true,false)] {
+            assert!(LatestFrame::feedback_detail(&frame,args.0,args.1,args.2).is_none());
+        }
+        let detail = LatestFrame::feedback_detail(&frame,true,true,true).unwrap();
+        assert!(detail.feedback_window_only);
+        assert_eq!((detail.width,detail.height),(1280,720));
         let full = LatestFrame::from_capture_full(&frame, false).expect("full 720p");
         assert_eq!((full.width, full.height), (1280, 720));
         let png = full.png().expect("valid png");

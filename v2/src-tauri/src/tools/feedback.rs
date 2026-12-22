@@ -81,6 +81,8 @@ pub(super) struct Snapshot {
     logs: Vec<LogEntry>,
     pub logs_read_at: DateTime<Utc>,
     performance: Option<String>,
+    #[cfg(windows)]
+    model_file: PathBuf,
     parking_mode: &'static str,
     desktop_smooth_mode: bool,
     diagnostic_telemetry: serde_json::Value,
@@ -160,6 +162,9 @@ impl Snapshot {
             logs: host.logs(500),
             logs_read_at: Utc::now(),
             performance: host.performance_summary(),
+            #[cfg(windows)]
+            model_file: crate::bot_host::resolve_models_dir(&cfg.vision_runtime.models_dir, host.data_dir())
+                .join("yolo/yolo26n.onnx"),
             parking_mode,
             desktop_smooth_mode: cfg.ocr_perf.desktop_smooth_mode,
             diagnostic_telemetry: host.diagnostic_telemetry(),
@@ -583,7 +588,16 @@ impl Snapshot {
         let (category, advice) = triage(unchanged, pending, ignored, first_divergence.is_some());
         let guide = format!("导航初判 · {advice}\n\n{guide}");
         save("00-start-here.txt", &guide)?;
+        // File identity at report time, never claim it is the loaded session.
+        // Keep hashing out of both capture and the inference loop.
+        #[cfg(windows)]
+        let model_sha = self.model_file.metadata().ok()
+            .filter(|m| m.is_file() && m.len() <= 128 * 1024 * 1024)
+            .and_then(|_| super::sha256_file(&self.model_file).ok());
+        #[cfg(not(windows))]
+        let model_sha: Option<String> = None;
         let timeline = redactor.config(json!({
+            "yolo_file_sha256_at_report": model_sha,
             "schema":1, "group_id":group, "last_change_frame":progress.map(|n| n.frame),
             "worker_elapsed_sec_working_set_mb": &self.memory_samples,
             "recovery_events": recovery,

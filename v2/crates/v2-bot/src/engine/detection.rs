@@ -83,16 +83,20 @@ impl BotEngine {
         });
         let mut detects = match result {
             Ok(detects) => {
+                if let Some(perf) = &self.session_performance { perf.yolo_success(); }
                 self.consecutive_yolo_timeouts = 0;
                 detects
             }
             Err(e) => {
-                if e.is::<v2_vision::YoloTimeoutError>()
-                    && self.consecutive_yolo_timeouts < MAX_SOFT_YOLO_TIMEOUTS
-                {
+                self.last_detect_frame = None;
+                self.last_detects.clear();
+                let timeout = e.is::<v2_vision::YoloTimeoutError>();
+                let escalated = self.consecutive_yolo_timeouts >= MAX_SOFT_YOLO_TIMEOUTS;
+                if timeout {
+                    if let Some(perf) = &self.session_performance { perf.yolo_timeout(escalated); }
+                }
+                if timeout && !escalated {
                     self.consecutive_yolo_timeouts += 1;
-                    self.last_detect_frame = None;
-                    self.last_detects.clear();
                     self.wait_watch.force_read = true;
                     self.diag_logs.push(format!("[感知] {e}"));
                     return Ok(DetectionRead::TimedOut);
@@ -141,11 +145,14 @@ fn four_consecutive_yolo_timeouts_escalate_and_success_resets_budget() {
         }))
     };
 
+    engine.last_detect_frame = Some(99);
+    engine.last_detects.push(Detect { c: 4, s: 0.8, x: 0.1, y: 0.1, w: 0.5, h: 0.5 });
     // Frame 100 has fresh OCR; first 3 YOLO timeouts return TimedOut without making OCR stale.
     engine.last_ocr_frame = Some(100);
     for _ in 0..3 {
         let read = engine.handle_detection_result(100, timeout()).unwrap();
         assert!(matches!(read, DetectionRead::TimedOut));
+        assert!(engine.last_detect_frame.is_none() && engine.last_detects.is_empty());
         assert!(!engine.evidence_is_stale(100, false));
     }
     // If OCR is stale (missing/old frame), evidence_is_stale still reports true.
@@ -176,4 +183,23 @@ fn reject_invalid_detections_before_cache() {
                 Detect { w: 0.0, ..d }, Detect { y: -1.0, ..d }] {
         assert!(!valid_box(&bad));
     }
+}
+
+#[test]
+fn release_replay_yolo_recovery_needs_real_detection_after_reload() {
+    let mut engine = BotEngine::new(AppConfig::default());
+    let perf = std::sync::Arc::new(crate::session_perf::SessionPerformance::default());
+    perf.capture(Duration::from_millis(2), true);
+    engine.session_performance = Some(perf.clone());
+    for i in 0..4 {
+        let result = engine.handle_detection_result(22, Err(Box::new(v2_vision::YoloTimeoutError {
+            elapsed_ms: 2000, reducing_threads: false,
+        })));
+        assert_eq!(result.is_err(), i == 3);
+    }
+    engine.vision_reloaded("cpu".to_owned());
+    assert!(engine.evidence_is_stale(22, true));
+    assert!(perf.render().unwrap().contains("YOLO 超时 4 次，其中上报引擎 1 次，连续超时后恢复检测 0 次"));
+    for key in [23,24] { engine.handle_detection_result(key, Ok(vec![])).unwrap(); }
+    assert!(perf.render().unwrap().contains("连续超时后恢复检测 1 次"));
 }

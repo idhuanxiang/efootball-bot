@@ -85,6 +85,10 @@ pub struct SessionPerformance {
     yolo_window: Window,
     yolo_stages: [Window; 3],
     yolo_rejected: AtomicU64,
+    yolo_timeouts: AtomicU64,
+    yolo_escalated: AtomicU64,
+    yolo_resumed: AtomicU64,
+    yolo_pending: std::sync::atomic::AtomicBool,
     yolo_deferred: AtomicU64,
     yolo_hits: AtomicU64,
     yolo_pitch: AtomicU64,
@@ -124,6 +128,10 @@ impl Default for SessionPerformance {
             yolo_runs: AtomicU64::new(0),
             yolo_stages: Default::default(),
             yolo_rejected: AtomicU64::new(0),
+            yolo_timeouts: AtomicU64::new(0),
+            yolo_escalated: AtomicU64::new(0),
+            yolo_resumed: AtomicU64::new(0),
+            yolo_pending: Default::default(),
             yolo_deferred: AtomicU64::new(0),
             yolo_hits: AtomicU64::new(0),
             yolo_pitch: AtomicU64::new(0),
@@ -176,6 +184,20 @@ impl SessionPerformance {
         }
     }
 
+    pub(crate) fn yolo_timeout(&self, escalated: bool) {
+        self.yolo_pending.store(true, Relaxed);
+        self.yolo_timeouts.fetch_add(1, Relaxed);
+        if escalated { self.yolo_escalated.fetch_add(1, Relaxed); }
+    }
+
+    // A reload or a cache hit alone does not constitute recovery.
+    pub(crate) fn yolo_success(&self) {
+        if self.yolo_pending.load(Relaxed) {
+            self.yolo_pending.store(false, Relaxed);
+            self.yolo_resumed.fetch_add(1, Relaxed);
+        }
+    }
+
     pub(crate) fn yolo_rejected(&self, count: usize) {
         if count != 0 { self.yolo_rejected.fetch_add(count as u64, Relaxed); }
     }
@@ -224,10 +246,11 @@ impl SessionPerformance {
             0.0
         };
         let detector = format!(
-            "检测调度：同帧复用 {} 次，草地跳过 {} 次（含稳态），黑屏跳过 {} 次，等待同帧 OCR 延后 {} 次\n无效检测框：{} 个\n检测预处理 {}\n检测推理 {}\n检测后处理 {}",
+            "检测调度：同帧复用 {} 次，草地跳过 {} 次（含稳态），黑屏跳过 {} 次，等待同帧 OCR 延后 {} 次\n无效检测框：{} 个\n检测预处理 {}\n检测推理 {}\n检测后处理 {}\nYOLO 超时 {} 次，其中上报引擎 {} 次，连续超时后恢复检测 {} 次",
             self.yolo_hits.load(Relaxed), self.yolo_pitch.load(Relaxed), self.yolo_black.load(Relaxed),
             self.yolo_deferred.load(Relaxed), self.yolo_rejected.load(Relaxed),
             self.yolo_stages[0].summary(), self.yolo_stages[1].summary(), self.yolo_stages[2].summary(),
+            self.yolo_timeouts.load(Relaxed), self.yolo_escalated.load(Relaxed), self.yolo_resumed.load(Relaxed),
         );
         let trend_line = {
             let early_n = self.ocr_early_count.load(Relaxed);

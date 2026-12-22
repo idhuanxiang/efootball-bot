@@ -197,6 +197,7 @@ pub(super) fn worker_loop_windows_tick(
             continue;
         }
         let constrained = tick.collection.is_none() && load.sample(Instant::now());
+        adaptive.constrained = constrained;
         let mut steam_blocked = false;
         if recorder.waiting() {
             let started = lock(engine).as_ref().is_none_or(|e|
@@ -270,7 +271,7 @@ pub(super) fn worker_loop_windows_tick(
                         let actual = [vision.yolo_ep, vision.ocr_ep];
                         for (i, sample) in samples.iter().enumerate() {
                             if actual[i] == Some(v2_vision::Ep::Dml) {
-                                if let Some(s) = sample.as_ref().filter(|s| !s.failed) {
+                                if let Some(s) = sample.as_ref() {
                                     load.record_gpu(Instant::now(), i, s.elapsed);
                                 }
                             }

@@ -123,6 +123,7 @@ impl Window {
 #[derive(Default)]
 pub(super) struct Adaptive {
     windows: [Window; 2],
+    pub(crate) constrained: bool,
     pub cpu: [bool; 2],
 }
 
@@ -158,7 +159,9 @@ impl Adaptive {
             // cannot trigger a GPU retry on a frozen or inactive capture.
             if !idle || !w.pending { continue; }
             w.pending = false;
-            if self.cpu[i] && w.retry.is_none_or(|at| now < at) { continue; }
+            // Never probe GPU during pressure on either backend. Require another
+            // measured sample after pressure clears; keep GPU -> CPU recovery enabled.
+            if self.cpu[i] && (self.constrained || w.retry.is_none_or(|at| now < at)) { continue; }
             if let Some(reason) = w.reason(self.cpu[i], now, [120, 200][i]) {
                 next[i] = !self.cpu[i];
                 let name = ["YOLO", "OCR"][i];
@@ -280,4 +283,25 @@ mod tests {
         now += Duration::from_secs(31);
         assert!(a.observe(now, [error; 2], [true, false], true).is_none());
     }
+}
+
+#[test]
+fn pressure_blocks_gpu_retry_but_permits_failure_recovery() {
+    let mut a = Adaptive::default();
+    let now = Instant::now();
+    a.finish(now, [true, false], true);
+    a.constrained = true;
+    let later = now + Duration::from_secs(121);
+    let fast = Some(InferenceSample { elapsed: Duration::from_millis(8), failed: false });
+    let fail = Some(InferenceSample { elapsed: Duration::from_secs(2), failed: true });
+    for _ in 0..20 {
+        assert!(a.observe(later, [fast,None], [true;2], true).is_none());
+    }
+    for _ in 0..2 {
+        assert!(a.observe(later, [fast,fail], [true;2], true).is_none());
+    }
+    assert_eq!(a.observe(later, [fast,fail], [true;2], true).unwrap().0,[true,true]);
+    a.constrained = false;
+    assert!(a.observe(later,[None;2],[true;2],true).is_none());
+    assert_eq!(a.observe(later,[fast,None],[true;2],true).unwrap().0,[false,false]);
 }

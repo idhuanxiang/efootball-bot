@@ -30,6 +30,8 @@ impl LineReuse {
 pub(super) struct MenuCache {
     shape: (u32, u32),
     entries: Vec<Entry>,
+    // One bit per line. Collisions still require exact geometry and source pixels.
+    buckets: [u128; 32],
     bytes: Vec<u8>,
 }
 struct Entry {
@@ -65,7 +67,23 @@ pub(super) struct Scratch {
     pub(super) misses: Vec<Line>,
 }
 
+fn bucket(key: [u32; 4]) -> usize {
+    let hash = key.into_iter().fold(0u32, |h, v| h.rotate_left(5) ^ v);
+    (hash.wrapping_mul(0x9e3779b9) >> 27) as usize
+}
+
 impl MenuCache {
+    fn matching_index(&self, frame: &Bgra<'_>, line: &Line) -> Option<usize> {
+        let mut bits = self.buckets[bucket(bounds(line))];
+        while bits != 0 {
+            let index = bits.trailing_zeros() as usize;
+            if self.lookup(frame, line, &self.entries[index]).is_some() {
+                return Some(index);
+            }
+            bits &= bits - 1;
+        }
+        None
+    }
     // Keep only indices while checking overlap. A rejected plan must not
     // clone every matching string or allocate another recognition buffer.
     pub(super) fn partial(&self, frame: &Bgra<'_>, lines: &[Line], scratch: &mut Scratch) -> bool {
@@ -75,7 +93,7 @@ impl MenuCache {
             return false;
         }
         for line in lines {
-            let hit = self.entries.iter().position(|e| self.lookup(frame, line, e).is_some());
+            let hit = self.matching_index(frame, line);
             if hit.is_none() {
                 scratch.misses.push(*line);
                 if scratch.misses.len() * 4 > lines.len() * 3 { return false; }
@@ -111,7 +129,7 @@ impl MenuCache {
         let mut slots = scratch.slots.iter_mut().filter(|s| s.is_none());
         scratch.misses.retain(|line| {
             let slot = slots.next().expect("one slot per missed line");
-            if let Some(i) = self.entries.iter().position(|e| self.lookup(frame, line, e).is_some()) {
+            if let Some(i) = self.matching_index(frame, line) {
                 *slot = Some(Hit::Prior(i));
                 return false;
             }
@@ -223,6 +241,10 @@ impl MenuCache {
             }
         }
         self.entries.truncate(used);
+        self.buckets.fill(0);
+        for (index, entry) in self.entries.iter().enumerate() {
+            self.buckets[bucket(entry.bounds)] |= 1u128 << index;
+        }
     }
 }
 
@@ -262,6 +284,12 @@ fn changed_neighbour_padding_shape_and_blank_results() {
         score: 0.9,
     };
     let mut cache = MenuCache::default();
+    cache.store(&frame(&data), &lines, &[word(""), word("比赛")], 4);
+    // A hash collision must not change the first exact hit, even after a shrink.
+    cache.buckets.fill(3);
+    assert_eq!(cache.matching_index(&frame(&data), &lines[1]), Some(1));
+    cache.store(&frame(&data), &lines[..1], &[word("")], 4);
+    assert_eq!(cache.matching_index(&frame(&data), &lines[1]), None);
     cache.store(&frame(&data), &lines, &[word(""), word("比赛")], 4);
     let mut changed = data.clone();
     changed[51] = 1;
