@@ -15,3 +15,5 @@ ui/dist
 src-tauri/resources
 
 /vendor/dml-release/
+
+/vendor/viiper-release/

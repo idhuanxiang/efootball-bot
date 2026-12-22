@@ -214,9 +214,10 @@ pub(super) fn pad_backend_status_inner(host: &BotHost, app: &AppHandle) -> PadBa
     }
     #[cfg(windows)]
     if backend == "Viiper" {
-        message = match v2_input::viiper::readiness() {
-            Ok(()) => "VIIPER 本地服务与 USB/IP 控制器已就绪；开始挂机时验证玩家 1".to_string(),
-            Err(e) => e.to_string(),
+        message = match v2_input::viiper::start_readiness(crate::bot_host::bundled_viiper_path().as_deref()) {
+            Ok(false) => "VIIPER 本地服务与 USB/IP 控制器已就绪；开始挂机时验证玩家 1".to_string(),
+            Ok(true) => "USB/IP 驱动就绪，内置 VIIPER 将在需要时启动".to_string(),
+            Err(e) => e.message(),
         };
     }
     // G1：4 行状态块（与 C# `MainWindow.Settings.cs` 的 `RefreshPadBackendState`

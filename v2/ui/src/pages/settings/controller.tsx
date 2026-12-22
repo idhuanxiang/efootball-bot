@@ -56,12 +56,12 @@ export function controllerRows({
           />
           {(d.Pad?.Backend ?? 1) === 0 ? (
             <span className="surface-stat text-sec w-full rounded-lg px-3 py-2 text-xs leading-5 [overflow-wrap:anywhere]">
-              安装 VIIPER 0.10.1 和官方签名 USB/IP 驱动后，仅在本机地址启动服务：
-              <code className="block break-all select-all">viiper server --api.addr=127.0.0.1:3242 --usb.addr=127.0.0.1:3241</code>
+              正式版已内置 VIIPER 0.10.1，选择备用后端并开始挂机时自动启动本地服务。只需另外安装官方签名 USB/IP 驱动。
               服务需要能连接 USB/IP 驱动；未连接时停止并提示，不会自动安装驱动。
               <span className="flex flex-wrap gap-2 mt-2">
-                <GhostButton onClick={() => void openUrl("https://github.com/Alia5/VIIPER/releases/tag/v0.10.1").catch((e) => setPadMsg(friendlyInvokeError(e)))}>下载 VIIPER</GhostButton>
-                <GhostButton onClick={() => void openUrl("https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1").catch((e) => setPadMsg(friendlyInvokeError(e)))}>下载 USB/IP 驱动</GhostButton>
+                <GhostButton onClick={() => void openUrl("https://github.com/Alia5/VIIPER/releases/tag/v0.10.1").catch((e) => setPadMsg(friendlyInvokeError(e)))}>VIIPER 项目</GhostButton>
+                <GhostButton onClick={() => void openUrl("https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev/drivers/usbip-win2/0.9.8.1/USBip-0.9.8.1-x64.exe").catch((e) => setPadMsg(friendlyInvokeError(e)))}>下载 USB/IP 驱动</GhostButton>
+                <GhostButton onClick={() => void openUrl("https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1").catch((e) => setPadMsg(friendlyInvokeError(e)))}>GitHub 官方备用下载</GhostButton>
                 <GhostButton onClick={() => void loadPadStatus()}>刷新状态</GhostButton>
               </span>
             </span>

@@ -70,7 +70,7 @@ pub(super) fn readiness_inner(
     let pad_ok = {
         use v2_core::config::PadBackendKind;
         match cfg.pad.backend {
-            PadBackendKind::Viiper => match v2_input::viiper::readiness() { Ok(()) => true, Err(e) => { notes.push(e.to_string()); false } },
+            PadBackendKind::Viiper => match v2_input::viiper::start_readiness(crate::bot_host::bundled_viiper_path().as_deref()) { Ok(_) => true, Err(e) => { notes.push(e.message()); false } },
             PadBackendKind::XInputProxy => {
                 // R1-①：只认“代理 DLL 已在游戏目录里”——程序目录旁边的源文件
                 // 游戏加载不到，之前把它也算 OK 是复验 §六-1 里“手柄驱动绿点

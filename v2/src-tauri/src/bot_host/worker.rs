@@ -489,7 +489,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         PadBackendKind::Viiper => None,
     };
     let mut pad: WorkerPad = match pad_backend {
-        PadBackendKind::Viiper => match ViiperPad::connect() {
+        PadBackendKind::Viiper => match ViiperPad::connect(bundled_viiper_path().as_deref()) {
             Ok(mut viiper_pad) => {
                 // G10-②：连接后立刻做微码见证：虚拟手柄落在 slot0，游戏才会响应。
                 let mut witness_blocked = false;

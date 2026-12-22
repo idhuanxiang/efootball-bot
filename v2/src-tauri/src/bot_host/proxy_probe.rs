@@ -146,7 +146,7 @@ pub(super) fn check_pad_backend_gate(
 ) -> Result<Option<String>, String> {
     match backend {
         PadBackendKind::Viiper => {
-            v2_input::viiper::setup_readiness().map_err(|issue| {
+            v2_input::viiper::start_readiness(bundled_viiper_path().as_deref()).map_err(|issue| {
                 format!("[VIIPER_SETUP:{}] {}", issue.code(), issue.message())
             })?;
             Ok(None)

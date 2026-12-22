@@ -86,7 +86,7 @@
 | **操作系统** | Windows 10 / 11（x64） |
 | **运行时** | WebView2。V2 内置离线 OCR 模型，无需单独安装识别服务 |
 | **运行权限** | 管理员权限（游戏提权运行必需） |
-| **手柄接管** | 默认进程内代理（无需装驱动）；兜底支持 VIIPER 虚拟手柄（须独立安装签名 USB/IP 驱动与本地服务） |
+| **手柄接管** | 默认进程内代理（无需装驱动）；兜底支持 VIIPER 虚拟手柄（本地服务随包内置，签名 USB/IP 驱动单独安装） |
 | **抓包（可选）** | Npcap（仅「游戏内连接监控」需要，安装时勾选 WinPcap API 兼容模式） |
 | **推荐分辨率** | 1280×720 窗口化（兼容带 Windows 标题栏整窗与纯客户区捕获） |
 
@@ -203,13 +203,11 @@
 
 默认进程内手柄代理不占用系统设备槽位；若切换为 VIIPER (USB/IP) 虚拟手柄模式，程序会在挂机期间自动隐藏实体手柄节点并在停止时恢复（兼容复合 USB/2.4GHz 与蓝牙手柄），可在「设置 → 手柄与输入」查看状态或手动恢复。
 
-VIIPER 路径需要独立安装 [VIIPER 0.10.1](https://github.com/Alia5/VIIPER/releases/tag/v0.10.1) 和 [usbip-win2 正式签名驱动](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1)。按上游说明安装后启动本地服务（不开放局域网端口）：
+正式版内置 [VIIPER 0.10.1](https://github.com/Alia5/VIIPER/releases/tag/v0.10.1) 原版服务，只有选择备用后端并开始挂机时才启动本机进程；停止时关闭本程序启动的服务。默认 XInputProxy 无需安装任何驱动。首次使用 VIIPER 时需独立安装 USB/IP 驱动：
+- [R2 高速镜像：USBip-0.9.8.1-x64.exe](https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev/drivers/usbip-win2/0.9.8.1/USBip-0.9.8.1-x64.exe)（[BSD 许可证](https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev/drivers/usbip-win2/0.9.8.1/LICENSE.txt)）
+- [GitHub 官方备用下载](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1)。官方安装器 SHA-256：`38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a`。
 
-```powershell
-viiper server --api.addr=127.0.0.1:3242 --usb.addr=127.0.0.1:3241
-```
-
-本项目通过 TCP 与独立运行的 GPL-3.0 VIIPER 服务通信，不链接或分发其服务与驱动。切换前退出挂机；旧配置数值 0 保留为新后端，默认值 1（XInputProxy）不变。未通过玩家 1 验证会停止。
+本项目通过 TCP 与独立运行的 GPL-3.0-or-later VIIPER 服务通信，不链接其库；发布包中附带原版服务、GPL 许可和对应源码链接。切换前退出挂机；旧配置数值 0 保留为新后端，默认值 1（XInputProxy）不变。未通过玩家 1 验证会停止。
 
 </details>
 

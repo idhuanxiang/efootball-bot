@@ -1,5 +1,6 @@
 //! VIIPER v0.10.1 local TCP protocol adapter. The GPL server and signed USB/IP
-//! driver are installed separately by the user (no linking or redistribution).
+//! driver are separate upstream projects. The unmodified server may be bundled;
+//! the driver is always installed separately.
 //! Only our own ephemeral bus is removed. No remote addresses are accepted.
 use crate::{InputError, PadSink, PadState};
 use serde_json::Value;
@@ -130,6 +131,157 @@ pub fn readiness() -> Result<(), InputError> {
     setup_readiness().map_err(|issue| failure(issue.message()))
 }
 
+/// The only approved executable for the bundled local server.
+pub const BUNDLED_SHA256: &str = "813509c17016934e0ed9349c4ff03ab1ad8ba23503aa8c3a9c1b4120f4abdd7f";
+
+#[cfg(windows)]
+pub fn can_start_bundled(path: Option<&std::path::Path>) -> bool {
+    path.is_some_and(|p| p.is_file())
+        && matches!(TcpStream::connect_timeout(&ENDPOINT, Duration::from_millis(150)), Err(e) if e.kind() == io::ErrorKind::ConnectionRefused)
+}
+
+fn classify_start(
+    readiness: Result<(), SetupIssue>,
+    can_bundle: impl FnOnce() -> bool,
+) -> Result<bool, SetupIssue> {
+    match readiness {
+        Ok(()) => Ok(false),
+        Err(SetupIssue::ServiceUnavailable(_)) if can_bundle() => Ok(true),
+        Err(issue) => Err(issue),
+    }
+}
+
+/// Observe prerequisites without launching a process during settings polling.
+#[cfg(windows)]
+pub fn start_readiness(path: Option<&std::path::Path>) -> Result<bool, SetupIssue> {
+    classify_start(setup_readiness(), || can_start_bundled(path))
+}
+
+#[cfg(windows)]
+struct OwnedServer {
+    child: std::process::Child,
+    job: windows::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl Drop for OwnedServer {
+    fn drop(&mut self) {
+        // Job close also terminates the service if the host process crashes.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.job);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(windows)]
+fn launch_bundled(path: &std::path::Path) -> Result<OwnedServer, InputError> {
+    use sha2::{Digest, Sha256};
+    use std::{
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt},
+        process::{Command, Stdio},
+    };
+    use windows::{
+        core::PCWSTR,
+        Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            },
+        },
+    };
+    // Never run an executable from PATH or a user's arbitrary config. Verify
+    // the actual staged bytes even if an earlier release bundle was tampered with.
+    let mut executable = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(path)?;
+    let mut bytes = Vec::new();
+    executable.read_to_end(&mut bytes)?;
+    let digest: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if digest != BUNDLED_SHA256 {
+        return Err(failure("内置 VIIPER 的 SHA-256 校验失败，请重新下载助手"));
+    }
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
+        .map_err(|e| failure(format!("创建 VIIPER 进程保护失败：{e}")))?;
+    if let Err(e) = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    } {
+        unsafe {
+            let _ = CloseHandle(job);
+        }
+        return Err(failure(format!("配置 VIIPER 进程保护失败：{e}")));
+    }
+    let child = Command::new(path)
+        .args([
+            "server",
+            "--no-tray",
+            "--api.addr=127.0.0.1:3242",
+            "--usb.addr=127.0.0.1:3241",
+            "--api.auto-attach-local-client=true",
+            "--api.require-localhost-auth=false",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) => {
+            unsafe {
+                let _ = CloseHandle(job);
+            }
+            return Err(e.into());
+        }
+    };
+    if let Err(e) = unsafe { AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())) } {
+        let _ = child.kill();
+        let _ = child.wait();
+        unsafe {
+            let _ = CloseHandle(job);
+        }
+        return Err(failure(format!("VIIPER 进程保护绑定失败：{e}")));
+    }
+    let mut owned = OwnedServer { child, job };
+    // Startup only on the user's explicitly selected VIIPER route. Never kill
+    // a process that we didn't create; occupied ports are refused by preflight.
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        if let Some(status) = owned.child.try_wait()? {
+            return Err(failure(format!(
+                "内置 VIIPER 启动失败：{status}（检查本机端口与驱动）"
+            )));
+        }
+        if check_server(ENDPOINT).is_ok() {
+            // Ensure process is still running, not an external listener that
+            // won the port race while the child was dying.
+            thread::sleep(Duration::from_millis(50));
+            if owned.child.try_wait()?.is_none() {
+                return Ok(owned);
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(failure(
+        "内置 VIIPER 未能开启本地服务（检查端口与 USB/IP 驱动）",
+    ))
+}
+
 // The report is 20 bytes, not the 12-byte ViGEm XUSB_REPORT.
 fn report(state: &PadState) -> [u8; 20] {
     let mut out = [0u8; 20];
@@ -157,14 +309,24 @@ pub struct ViiperPad {
     last_submit_error: Option<String>,
     #[cfg(windows)]
     last_slot_check: Option<std::time::Instant>,
+    #[cfg(windows)]
+    owned_server: Option<OwnedServer>,
 }
 
 impl ViiperPad {
     #[cfg(windows)]
-    pub fn connect() -> Result<Self, InputError> {
-        readiness()?;
+    pub fn connect(bundled: Option<&std::path::Path>) -> Result<Self, InputError> {
+        let needs_server = start_readiness(bundled).map_err(|issue| failure(issue.message()))?;
         crate::pad_probe::wait_slot0_free(5000)?;
+        let owned = if needs_server {
+            Some(launch_bundled(
+                bundled.ok_or_else(|| failure("内置 VIIPER 文件缺失"))?,
+            )?)
+        } else {
+            None
+        };
         let mut pad = Self::connect_at(ENDPOINT)?;
+        pad.owned_server = owned;
         // Auto-attach success is not proved by a TCP handshake. Wait for XInput
         // registration; the host must then perform its existing identity witness.
         for _ in 0..30 {
@@ -202,6 +364,8 @@ impl ViiperPad {
             last_submit_error: None,
             #[cfg(windows)]
             last_slot_check: None,
+            #[cfg(windows)]
+            owned_server: None,
         };
         let device = request(addr, &format!("bus/{bus}/add {{\"type\":\"xbox360\"}}"))?;
         let id = device["devId"]
@@ -283,6 +447,8 @@ impl ViiperPad {
                 eprintln!("[VIIPER] 清理自有总线 {bus} 失败：{e}；设备由服务断线超时回收");
             }
         }
+        #[cfg(windows)]
+        drop(self.owned_server.take());
     }
     pub fn pending_submit_failures(&self) -> u32 {
         self.submit_failures
@@ -488,5 +654,25 @@ mod tests {
         assert_eq!(missing.code(), "service");
         assert!(missing.message().contains("不需要重新安装驱动"));
         assert!(check_setup(true, || Ok(())).is_ok());
+    }
+    #[test]
+    fn bundled_server_is_never_required_for_ready_or_missing_driver() {
+        assert!(!classify_start(Ok(()), || panic!("no new server needed")).unwrap());
+        assert!(matches!(
+            classify_start(Err(SetupIssue::DriverMissing), || panic!(
+                "no driver means no launch"
+            )),
+            Err(SetupIssue::DriverMissing)
+        ));
+        assert!(classify_start(
+            Err(SetupIssue::ServiceUnavailable(failure("not running"))),
+            || true
+        )
+        .unwrap());
+        assert!(classify_start(
+            Err(SetupIssue::ServiceUnavailable(failure("port occupied"))),
+            || false
+        )
+        .is_err());
     }
 }

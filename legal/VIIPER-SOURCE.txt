@@ -1,0 +1,10 @@
+VIIPER 0.10.1 (Alia5 / Peter Repukat), GPL-3.0-or-later.
+Unmodified official Windows AMD64 release executable:
+https://github.com/Alia5/VIIPER/releases/tag/v0.10.1
+SHA-256: 813509c17016934e0ed9349c4ff03ab1ad8ba23503aa8c3a9c1b4120f4abdd7f
+Corresponding source, build scripts and dependency manifest:
+https://github.com/Alia5/VIIPER/tree/3a8f0d4ff73824fc0710bbc45a0273862bac41bb
+https://github.com/Alia5/VIIPER/archive/3a8f0d4ff73824fc0710bbc45a0273862bac41bb.tar.gz
+The full upstream license is VIIPER-LICENSE.txt. This binary is a separate
+process only, communicates with this program using its documented local TCP
+protocol and is not linked with the application. USB/IP driver not included.

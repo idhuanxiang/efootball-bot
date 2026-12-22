@@ -2,7 +2,7 @@
 name = "v2-input"
 version = "0.1.0"
 edition = "2021"
-description = "efootball-bot v2 virtual-pad input: PadSharedV1 seqlock writer (xinput-proxy ABI), ViGEmBus fallback and global hotkey"
+description = "efootball-bot v2 virtual-pad input: PadSharedV1 seqlock writer (xinput-proxy ABI), VIIPER fallback and global hotkey"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
@@ -10,10 +10,13 @@ v2-core = { path = "../v2-core" }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
+sha2 = "0.11"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_System_Memory",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
 ] }

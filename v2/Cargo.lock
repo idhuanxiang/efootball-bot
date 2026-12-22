@@ -4337,6 +4337,7 @@ name = "v2-input"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "sha2 0.11.3",
  "v2-core",
  "windows 0.62.2",
 ]

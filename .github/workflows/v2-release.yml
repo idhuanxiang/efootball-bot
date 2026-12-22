@@ -199,6 +199,12 @@ jobs:
           ./tools/stage-directml.ps1 -Vendor v2/vendor/dml-release
           Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_BUNDLE_DML=1"
 
+      - name: Stage verified official VIIPER (USB/IP driver excluded)
+        shell: pwsh
+        run: |
+          ./tools/stage-viiper.ps1
+          Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_BUNDLE_VIIPER=1"
+
       - name: Smoke-test packaged runtime on CPU
         shell: pwsh
         env:
@@ -242,7 +248,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $overridePath = Join-Path $env:RUNNER_TEMP 'efootball-tauri-ci.json'
           $cfg = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json -AsHashtable
-          foreach ($asset in @("DirectML.dll","onnxruntime_providers_shared.dll","ONNXRuntime-LICENSE.txt","ONNXRuntime-ThirdPartyNotices.txt","DirectML-LICENSE.txt","DirectML-ThirdPartyNotices.txt")) {
+          foreach ($asset in @("DirectML.dll","onnxruntime_providers_shared.dll","ONNXRuntime-LICENSE.txt","ONNXRuntime-ThirdPartyNotices.txt","DirectML-LICENSE.txt","DirectML-ThirdPartyNotices.txt","viiper.exe","VIIPER-LICENSE.txt","VIIPER-SOURCE.txt")) {
             $cfg.bundle.resources["resources/$asset"] = $asset
           }
           @{ build = @{ beforeBuildCommand = $null }; bundle = @{ resources = $cfg.bundle.resources }; version = $env:EFOOTBALL_APP_VERSION } | ConvertTo-Json -Depth 8 | Set-Content -Path $overridePath -Encoding utf8

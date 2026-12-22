@@ -82,7 +82,7 @@ export default function LegalPage() {
             本项目使用 Tauri、React、ONNX Runtime、PP-OCR、YOLO、VIIPER 等开源组件与模型。其版权与许可归各自项目所有，遵循原始许可协议，完整许可见各上游仓库。
           </Block>
           <Block title="游戏本体">
-            本项目不提供、不分发、不修改游戏本体及其资源文件；VIIPER 服务和签名 USB/IP 驱动由使用者按上游许可独立安装，程序只通过本机 TCP 协议连接。
+            本项目不提供、不分发、不修改游戏本体及其资源文件；VIIPER 原版独立服务随正式版内置（GPL-3.0，随包附许可及对应源码链接），签名 USB/IP 驱动单独提供官方下载及 R2 镜像（BSD-2-Clause），程序只通过本机 TCP 协议连接。
           </Block>
           <Block title="合规使用">
             如果你的所在地法律不允许本项目的部分功能（例如修改防火墙规则），请勿启用该功能；合规使用是使用者的责任。

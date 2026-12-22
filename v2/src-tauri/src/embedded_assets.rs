@@ -27,6 +27,12 @@ const SENTINELS: &[&str] = &[
     "DirectML.dll",
     #[cfg(bundled_directml)]
     "onnxruntime_providers_shared.dll",
+    #[cfg(bundled_viiper)]
+    "viiper.exe",
+    #[cfg(bundled_viiper)]
+    "VIIPER-LICENSE.txt",
+    #[cfg(bundled_viiper)]
+    "VIIPER-SOURCE.txt",
     "xinput1_3.dll",
     "xinput1_4.dll",
     "CHANGELOG.md",

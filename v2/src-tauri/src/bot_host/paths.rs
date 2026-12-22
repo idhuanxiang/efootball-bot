@@ -297,3 +297,16 @@ pub(super) fn weekday_label(date: CalDate) -> &'static str {
     let idx = (date.to_unix_days() + 4).rem_euclid(7);
     WEEKDAY_LABELS[idx as usize]
 }
+
+
+#[cfg(windows)]
+pub(crate) fn bundled_viiper_path() -> Option<PathBuf> {
+    if let Some(dir) = crate::embedded_assets::extracted_dir() {
+        let path = dir.join("viiper.exe");
+        if path.is_file() { return Some(path); }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    [dir.join("viiper.exe"), dir.join("resources").join("viiper.exe")]
+        .into_iter().find(|path| path.is_file())
+}

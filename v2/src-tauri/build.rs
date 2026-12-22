@@ -41,6 +41,7 @@ fn native_mingw_manifest() {
 #[cfg(not(test))]
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(bundled_directml)");
+    println!("cargo:rustc-check-cfg=cfg(bundled_viiper)");
     stage_resources();
     if std::env::var_os("CARGO_FEATURE_EMBED_RESOURCES").is_some() {
         let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -90,6 +91,11 @@ const REQUIRED_RESOURCES: &[(&str, &str)] = &[
     ("v2/vendor/onnxruntime.dll", "onnxruntime.dll"),
     ("tools/xinput-proxy/xinput1_3.dll", "xinput1_3.dll"),
     ("tools/xinput-proxy/xinput1_4.dll", "xinput1_4.dll"),
+];
+const VIIPER_RESOURCES: &[(&str, &str)] = &[
+    ("v2/vendor/viiper-release/viiper.exe", "viiper.exe"),
+    ("legal/VIIPER-LICENSE.txt", "VIIPER-LICENSE.txt"),
+    ("legal/VIIPER-SOURCE.txt", "VIIPER-SOURCE.txt"),
 ];
 const DML_RESOURCES: &[(&str, &str)] = &[
     ("v2/vendor/dml-release/onnxruntime.dll", "onnxruntime.dll"),
@@ -169,7 +175,22 @@ fn stage_release_resources(repo: &Path, stage: &Path) -> Result<(), String> {
         mapping.extend_from_slice(DML_RESOURCES);
         println!("cargo:rustc-cfg=bundled_directml");
     }
-    for (src, _) in REQUIRED_RESOURCES.iter().chain(INT8_RESOURCES).chain(DML_RESOURCES) {
+    println!("cargo:rerun-if-env-changed=EFOOTBALL_BUNDLE_VIIPER");
+    if std::env::var_os("EFOOTBALL_BUNDLE_VIIPER").is_some() {
+        mapping.extend_from_slice(VIIPER_RESOURCES);
+        #[cfg(not(test))]
+        {
+            use sha2::{Digest, Sha256};
+            let exe = repo.join(VIIPER_RESOURCES[0].0);
+            let bytes = std::fs::read(&exe).map_err(|e| format!("read VIIPER: {e}"))?;
+            let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+            if hash != "813509c17016934e0ed9349c4ff03ab1ad8ba23503aa8c3a9c1b4120f4abdd7f" {
+                return Err("bundled VIIPER SHA-256 mismatch".into());
+            }
+        }
+        println!("cargo:rustc-cfg=bundled_viiper");
+    }
+    for (src, _) in REQUIRED_RESOURCES.iter().chain(INT8_RESOURCES).chain(DML_RESOURCES).chain(VIIPER_RESOURCES) {
         println!("cargo:rerun-if-changed={}", repo.join(src).display());
     }
     let changelog = repo.join("CHANGELOG.md");
