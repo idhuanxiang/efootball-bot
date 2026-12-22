@@ -67,34 +67,51 @@ pub(super) fn readiness_inner(
     // 手柄：Viiper 看驱动是否安装；XInputProxy 看游戏目录里是否已有代理 DLL
     //（或程序目录有可投放的源）。Linux 无法检测。
     #[cfg(target_os = "windows")]
-    let pad_ok = {
+    let (pad_ok, pad_label, pad_detail) = {
         use v2_core::config::PadBackendKind;
+        use v2_input::viiper::{service_readiness, ServiceReadiness, SetupIssue};
         match cfg.pad.backend {
-            PadBackendKind::Viiper => match v2_input::viiper::start_readiness(crate::bot_host::bundled_viiper_path().as_deref()) { Ok(_) => true, Err(e) => { notes.push(e.message()); false } },
-            PadBackendKind::XInputProxy => {
+            PadBackendKind::Viiper => match service_readiness(crate::bot_host::bundled_viiper_path().as_deref()) {
+                Ok(ServiceReadiness::Ready) => (true, "VIIPER 已连接", Some("本地服务已响应；开始挂机时仍会核对玩家 1。".to_string())),
+                Ok(ServiceReadiness::OnDemand) => (true, "VIIPER 待启动", Some("USB/IP 驱动已就绪；开始挂机时自动启动内置服务。".to_string())),
+                Err(issue) => {
+                    let label = match &issue {
+                        SetupIssue::DriverMissing => "USB/IP 驱动",
+                        _ => "VIIPER 异常",
+                    };
+                    let detail = issue.message();
+                    notes.push(detail.clone());
+                    (false, label, Some(detail))
+                }
+            },
+            PadBackendKind::XInputProxy | PadBackendKind::Unknown(_) => {
                 // R1-①：只认“代理 DLL 已在游戏目录里”——程序目录旁边的源文件
                 // 游戏加载不到，之前把它也算 OK 是复验 §六-1 里“手柄驱动绿点
                 // 但无输入”的误报来源；未投放时在 note 里明说原因。
                 let bin = game_exe.as_ref().and_then(|e| e.parent());
                 let installed = bin.is_some_and(|d| d.join(PROXY_DLLS[0]).is_file());
-                if !installed {
-                    if bin.is_none() {
-                        notes.push("未定位到游戏目录，无法确认代理 DLL 是否已投放".to_string());
+                let detail = if installed {
+                    None
+                } else {
+                    let detail = if bin.is_none() {
+                        "未定位到游戏目录，无法确认代理 DLL 是否已投放"
                     } else if proxy_source(PROXY_DLLS[0], app).is_some() {
-                        notes.push("代理 DLL 未投放（安装目录自带源文件，可一键投放）".to_string());
+                        "代理 DLL 未投放（安装目录自带源文件，可一键投放）"
                     } else {
-                        notes.push("代理 DLL 未投放：游戏目录里没有 xinput1_3.dll".to_string());
-                    }
-                }
-                installed
+                        "代理 DLL 未投放：游戏目录里没有 xinput1_3.dll"
+                    }.to_string();
+                    notes.push(detail.clone());
+                    Some(detail)
+                };
+                (installed, "XInput 代理", detail)
             }
-            _ => false,
         }
     };
     #[cfg(not(target_os = "windows"))]
-    let pad_ok = {
-        notes.push("手柄驱动检测当前平台不支持".to_string());
-        false
+    let (pad_ok, pad_label, pad_detail) = {
+        let detail = "手柄检测仅适用于 Windows".to_string();
+        notes.push(detail.clone());
+        (false, "手柄", Some(detail))
     };
 
     // C# parity: this lamp reports Windows WGC support only. The game
@@ -147,6 +164,8 @@ pub(super) fn readiness_inner(
 
     Readiness {
         pad_ok,
+        pad_label,
+        pad_detail,
         capture_ok,
         ocr_ok,
         game_found,

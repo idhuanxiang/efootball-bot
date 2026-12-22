@@ -1,0 +1,16 @@
+player_card
+btn_back
+btn_confirm
+coin_bar
+main_menu
+item_row
+skill_slot_empty
+sort_arrow_up
+sort_arrow_down
+popup_panel
+button_focused
+button_unfocused
+checkmark_selected
+event_card
+reward_claimed
+loading_indicator

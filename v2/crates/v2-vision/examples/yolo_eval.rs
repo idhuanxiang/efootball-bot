@@ -4,7 +4,7 @@ use std::{
     io::{self, BufRead, Read},
     path::Path,
 };
-use vision_svc::{infer::{Ep, YoloEngine}, preproc::Bgra};
+use vision_core::{infer::{Ep, YoloEngine}, preproc::Bgra};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
@@ -34,7 +34,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut signature = [0; 8];
         std::fs::File::open(&file)?.read_exact(&mut signature)?;
         let (pixels, w, h) = if signature == *b"\x89PNG\r\n\x1a\n" {
-            vision_svc::imgio::load_png_bgra(&file)?
+            vision_core::imgio::load_png_bgra(&file)?
         } else {
             v2_vision::load_image_bgra(Path::new(&file))?
         };

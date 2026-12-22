@@ -37,7 +37,7 @@ pub fn startup_sample() -> std::io::Result<Frame> {
 }
 
 fn decode_sample(bytes: &[u8]) -> std::io::Result<Frame> {
-    let (bgra, w, h) = vision_svc::imgio::decode_png_bgra(bytes)?;
+    let (bgra, w, h) = vision_core::imgio::decode_png_bgra(bytes)?;
     Ok(Frame { bgra, w, h, stride: w * 4, dbg: "startup-calibration".into() })
 }
 

@@ -247,14 +247,14 @@ impl RustOcr {
         threads: usize,
         tiny: bool,
         intra_op_spinning: bool,
-        ep: vision_svc::infer::Ep,
+        ep: vision_core::infer::Ep,
         device: Option<i32>,
     ) -> Result<Self, Box<dyn Error>> {
-        let session = |threads: usize, ep: vision_svc::infer::Ep| -> Result<SessionBuilder, Box<dyn Error>> {
-            if ep != vision_svc::infer::Ep::Cpu {
+        let session = |threads: usize, ep: vision_core::infer::Ep| -> Result<SessionBuilder, Box<dyn Error>> {
+            if ep != vision_core::infer::Ep::Cpu {
                 // DirectML schedules the graph sequentially; keep full CPU budget on fallback.
-                let intra = if ep == vision_svc::infer::Ep::Dml { 1 } else { threads };
-                return vision_svc::infer::provider_builder(ep, intra, device, false);
+                let intra = if ep == vision_core::infer::Ep::Dml { 1 } else { threads };
+                return vision_core::infer::provider_builder(ep, intra, device, false);
             }
             let builder = Session::builder(env)?
                 .with_intra_threads(threads.max(1))?
@@ -272,11 +272,11 @@ impl RustOcr {
         // Keep a single Tiny session on machines with a small CPU budget.
         // Dynamic-width line batches are latency-bound on DirectML. Keep GPU detection,
         // but run recognition in the same bounded CPU pool as the CPU path.
-        let rec_ep = if ep == vision_svc::infer::Ep::Dml { vision_svc::infer::Ep::Cpu } else { ep };
+        let rec_ep = if ep == vision_core::infer::Ep::Dml { vision_core::infer::Ep::Cpu } else { ep };
         // Tiny with >=4 threads splits CPU line recognition across workers (2..4).
         // Machines with fewer than 4 threads stay on a single Tiny session.
-        let split_tiny = tiny && threads >= 4 && rec_ep == vision_svc::infer::Ep::Cpu;
-        let count = if rec_ep != vision_svc::infer::Ep::Cpu || (tiny && !split_tiny) {
+        let split_tiny = tiny && threads >= 4 && rec_ep == vision_core::infer::Ep::Cpu;
+        let count = if rec_ep != vision_core::infer::Ep::Cpu || (tiny && !split_tiny) {
             1
         } else {
             (threads / 2).clamp(1, 4)
@@ -354,7 +354,7 @@ impl RustOcr {
             boxes: Vec::new(),
             lines: Vec::new(),
         };
-        if ep == vision_svc::infer::Ep::Dml {
+        if ep == vision_core::infer::Ep::Dml {
             ocr.warmup_dml_detector();
             // Dynamic recognition stays on CPU even when detection runs on DML.
             // Exercise the real workers without populating the text cache.
@@ -660,7 +660,7 @@ impl RustOcr {
         let review = self.reviewer.get_or_insert_with(|| {
             let load = || -> Result<Box<Recognition>, Box<dyn Error>> {
                 let dict = load_dictionary(&dir.join("v6/ppocrv6_small_dict.txt"))?;
-                let session = Session::builder(vision_svc::infer::env()?)?
+                let session = Session::builder(vision_core::infer::env()?)?
                     .with_intra_threads(review_threads)?
                     .with_intra_op_spinning(false)?
                     .commit_from_file(dir.join("v6/PP-OCRv6_rec_small.onnx"))?;

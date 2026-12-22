@@ -1,7 +1,7 @@
 //! Offline benchmark; reads explicit local frames, never opens the game.
 use std::{error::Error, path::Path, time::Instant};
 use v2_vision::{load_image_bgra, Bgra, Ep, Vision, VisionOptions};
-use vision_svc::infer::dml_adapters;
+use vision_core::infer::dml_adapters;
 
 fn stats(mut v: Vec<f64>) -> (f64, f64) {
     v.sort_by(f64::total_cmp);

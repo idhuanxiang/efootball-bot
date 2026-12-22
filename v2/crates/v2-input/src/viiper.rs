@@ -88,6 +88,7 @@ fn driver_present() -> bool {
 #[derive(Debug)]
 pub enum SetupIssue {
     DriverMissing,
+    BundledMissing,
     ServiceUnavailable(InputError),
 }
 
@@ -95,7 +96,7 @@ impl SetupIssue {
     pub fn code(&self) -> &'static str {
         match self {
             Self::DriverMissing => "driver",
-            Self::ServiceUnavailable(_) => "service",
+            Self::BundledMissing | Self::ServiceUnavailable(_) => "service",
         }
     }
 
@@ -103,6 +104,8 @@ impl SetupIssue {
         match self {
             Self::DriverMissing =>
                 "未发现 USB/IP 虚拟主控制器；请安装或检查 usbip-win2 正式签名驱动。".into(),
+            Self::BundledMissing =>
+                "USB/IP 驱动已检测到，但未找到内置 VIIPER，也没有正在监听的本地服务。请检查是否使用了完整正式版；无需重装驱动。".into(),
             Self::ServiceUnavailable(e) =>
                 format!("USB/IP 驱动已检测到；VIIPER 0.10.1 本地服务未就绪。已安装时只需启动服务，不需要重新安装驱动。详细原因：{e}"),
         }
@@ -134,27 +137,98 @@ pub fn readiness() -> Result<(), InputError> {
 /// The only approved executable for the bundled local server.
 pub const BUNDLED_SHA256: &str = "813509c17016934e0ed9349c4ff03ab1ad8ba23503aa8c3a9c1b4120f4abdd7f";
 
-#[cfg(windows)]
-pub fn can_start_bundled(path: Option<&std::path::Path>) -> bool {
-    path.is_some_and(|p| p.is_file())
-        && matches!(TcpStream::connect_timeout(&ENDPOINT, Duration::from_millis(150)), Err(e) if e.kind() == io::ErrorKind::ConnectionRefused)
+/// A settings/preflight check never starts a process or takes a gamepad slot.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ServiceReadiness {
+    Ready,
+    OnDemand,
 }
 
-fn classify_start(
-    readiness: Result<(), SetupIssue>,
-    can_bundle: impl FnOnce() -> bool,
-) -> Result<bool, SetupIssue> {
-    match readiness {
-        Ok(()) => Ok(false),
-        Err(SetupIssue::ServiceUnavailable(_)) if can_bundle() => Ok(true),
-        Err(issue) => Err(issue),
+/// IPv4 TCP listener table (MIB_TCPTABLE): count followed by 5-DWORD rows.
+/// Only a wildcard or loopback listener can occupy these loopback endpoints.
+#[cfg(any(windows, test))]
+fn loopback_listeners(table: &[u32]) -> (bool, bool) {
+    let count = table.first().copied().unwrap_or_default() as usize;
+    let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+    let mut api = false;
+    let mut usb = false;
+    for row in table.get(1..).unwrap_or_default().chunks_exact(5).take(count) {
+        if row[0] != 2 || (row[1] != 0 && row[1] != loopback) {
+            continue; // MIB_TCP_STATE_LISTEN
+        }
+        match u16::from_be((row[2] & 0xffff) as u16) {
+            3242 => api = true,
+            3241 => usb = true,
+            _ => {}
+        }
     }
+    (api, usb)
+}
+
+#[cfg(windows)]
+fn local_listeners() -> Result<(bool, bool), InputError> {
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetTcpTable(table: *mut u32, size: *mut u32, order: i32) -> u32;
+    }
+    // DWORD-aligned storage. The table can grow between sizing and reading.
+    let mut table = vec![0_u32; 1024];
+    for _ in 0..3 {
+        let mut bytes = (table.len() * 4) as u32;
+        // SAFETY: table has bytes writable bytes, and size is in/out.
+        match unsafe { GetTcpTable(table.as_mut_ptr(), &mut bytes, 0) } {
+            0 if (4..=(table.len() * 4) as u32).contains(&bytes) =>
+                return Ok(loopback_listeners(&table[..(bytes / 4) as usize])),
+            122 if bytes <= 16 * 1024 * 1024 => table.resize(bytes.div_ceil(4) as usize, 0),
+            error => return Err(failure(format!("无法读取 Windows TCP 状态（错误 {error}）"))),
+        }
+    }
+    Err(failure("无法取得稳定的 Windows TCP 状态"))
+}
+
+#[cfg(any(windows, test))]
+fn observe_service(
+    driver: bool,
+    bundled: bool,
+    listeners: impl FnOnce() -> Result<(bool, bool), InputError>,
+    ping: impl FnOnce() -> Result<(), InputError>,
+) -> Result<ServiceReadiness, SetupIssue> {
+    if !driver {
+        return Err(SetupIssue::DriverMissing);
+    }
+    let (api, usb) = listeners().map_err(SetupIssue::ServiceUnavailable)?;
+    if api {
+        // Probe only an actual listener; Windows may time out (rather than
+        // return ConnectionRefused) if the idle loopback port is unbound.
+        return ping()
+            .map(|()| ServiceReadiness::Ready)
+            .map_err(SetupIssue::ServiceUnavailable);
+    }
+    if usb {
+        return Err(SetupIssue::ServiceUnavailable(failure(
+            "本机 USB/IP 端口 3241 已被监听，管理端口 3242 未监听；请检查占用端口的程序",
+        )));
+    }
+    if bundled {
+        return Ok(ServiceReadiness::OnDemand);
+    }
+    Err(SetupIssue::BundledMissing)
+}
+
+#[cfg(windows)]
+pub fn service_readiness(path: Option<&std::path::Path>) -> Result<ServiceReadiness, SetupIssue> {
+    observe_service(
+        driver_present(),
+        path.is_some_and(|p| p.is_file()),
+        local_listeners,
+        || check_server(ENDPOINT),
+    )
 }
 
 /// Observe prerequisites without launching a process during settings polling.
 #[cfg(windows)]
 pub fn start_readiness(path: Option<&std::path::Path>) -> Result<bool, SetupIssue> {
-    classify_start(setup_readiness(), || can_start_bundled(path))
+    service_readiness(path).map(|state| state == ServiceReadiness::OnDemand)
 }
 
 #[cfg(windows)]
@@ -260,26 +334,33 @@ fn launch_bundled(path: &std::path::Path) -> Result<OwnedServer, InputError> {
     // Startup only on the user's explicitly selected VIIPER route. Never kill
     // a process that we didn't create; occupied ports are refused by preflight.
     let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    let mut last_detail = None;
     while std::time::Instant::now() < deadline {
         if let Some(status) = owned.child.try_wait()? {
             return Err(failure(format!(
                 "内置 VIIPER 启动失败：{status}（检查本机端口与驱动）"
             )));
         }
-        if check_server(ENDPOINT).is_ok() {
-            // Ensure process is still running, not an external listener that
-            // won the port race while the child was dying.
-            thread::sleep(Duration::from_millis(50));
-            if owned.child.try_wait()?.is_none() {
-                return Ok(owned);
-            }
-            break;
+        match local_listeners() {
+            Ok((true, _)) => match check_server(ENDPOINT) {
+                Ok(()) => {
+                    // Ensure the child did not exit while a different server started.
+                    thread::sleep(Duration::from_millis(50));
+                    if owned.child.try_wait()?.is_none() {
+                        return Ok(owned);
+                    }
+                }
+                Err(err) => last_detail = Some(err.to_string()),
+            },
+            Ok((false, _)) => {}
+            Err(err) => last_detail = Some(err.to_string()),
         }
         thread::sleep(Duration::from_millis(100));
     }
-    Err(failure(
-        "内置 VIIPER 未能开启本地服务（检查端口与 USB/IP 驱动）",
-    ))
+    Err(failure(format!(
+        "内置 VIIPER 未能开启本地服务：{}（检查端口 3241/3242 与 USB/IP 驱动）",
+        last_detail.as_deref().unwrap_or("管理端口 3242 未开始监听"),
+    )))
 }
 
 // The report is 20 bytes, not the 12-byte ViGEm XUSB_REPORT.
@@ -656,23 +737,38 @@ mod tests {
         assert!(check_setup(true, || Ok(())).is_ok());
     }
     #[test]
-    fn bundled_server_is_never_required_for_ready_or_missing_driver() {
-        assert!(!classify_start(Ok(()), || panic!("no new server needed")).unwrap());
-        assert!(matches!(
-            classify_start(Err(SetupIssue::DriverMissing), || panic!(
-                "no driver means no launch"
-            )),
-            Err(SetupIssue::DriverMissing)
-        ));
-        assert!(classify_start(
-            Err(SetupIssue::ServiceUnavailable(failure("not running"))),
-            || true
-        )
-        .unwrap());
-        assert!(classify_start(
-            Err(SetupIssue::ServiceUnavailable(failure("port occupied"))),
-            || false
-        )
-        .is_err());
+    fn idle_service_does_not_ping_and_known_listener_never_launches_another() {
+        let nobody = || Ok((false, false));
+        let no_probe = || panic!("idle ports must not be connected to");
+        assert_eq!(observe_service(true, true, nobody, no_probe).unwrap(), ServiceReadiness::OnDemand);
+        assert!(matches!(observe_service(true, false, nobody, no_probe), Err(SetupIssue::BundledMissing)));
+        assert!(matches!(observe_service(false, true, || panic!("no driver"), no_probe), Err(SetupIssue::DriverMissing)));
+        assert!(matches!(observe_service(true, true, || Ok((false, true)), no_probe), Err(SetupIssue::ServiceUnavailable(_))));
+        assert_eq!(observe_service(true, false, || Ok((true, true)), || Ok(())).unwrap(), ServiceReadiness::Ready);
+        let error = observe_service(true, true, || Ok((true, true)), || Err(failure("ping timed out"))).unwrap_err();
+        assert!(error.message().contains("ping timed out"));
+        assert!(observe_service(true, true, || Err(failure("table unavailable")), no_probe).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_listener_probe_reads_windows_tcp_table_without_starting_service() {
+        assert!(local_listeners().is_ok(), "Windows TCP table should be readable");
+    }
+
+    #[test]
+    fn listener_table_matches_only_ipv4_loopback_or_wildcard_listeners() {
+        let ip = |octets| u32::from_ne_bytes(octets);
+        let port = |p: u16| u32::from(p.to_be());
+        let table = [
+            4, // count
+            5, ip([127, 0, 0, 1]), port(3241), 0, 0, // established
+            2, ip([192, 168, 1, 2]), port(3241), 0, 0, // different IP
+            2, 0, port(3242), 0, 0, // wildcard listener
+            2, ip([127, 0, 0, 1]), port(3241), 0, 0,
+        ];
+        assert_eq!(loopback_listeners(&table[..16]), (true, false));
+        assert_eq!(loopback_listeners(&table), (true, true));
+        assert_eq!(loopback_listeners(&[]), (false, false));
     }
 }

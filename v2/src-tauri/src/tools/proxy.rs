@@ -174,12 +174,16 @@ pub(super) fn check_proxy_outdated(
 }
 
 
-pub(super) fn pad_backend_status_inner(host: &BotHost, app: &AppHandle) -> PadBackendStatus {
+pub(super) fn pad_backend_status_inner(host: &BotHost, app: &AppHandle, requested: Option<&str>) -> PadBackendStatus {
     let cfg = host.load_config();
     use v2_core::config::PadBackendKind;
-    let backend = match cfg.pad.backend {
-        PadBackendKind::Viiper => "Viiper".to_string(),
-        PadBackendKind::XInputProxy => "XInputProxy".to_string(),
+    let selected = match requested {
+        Some("Viiper") => PadBackendKind::Viiper,
+        Some("XInputProxy") => PadBackendKind::XInputProxy,
+        _ => cfg.pad.backend,
+    };
+    let backend = match selected {
+        PadBackendKind::XInputProxy | PadBackendKind::Unknown(_) => "XInputProxy".to_string(),
         _ => "Viiper".to_string(),
     };
     let bin = locate_game_bin_dir(host);
@@ -204,7 +208,7 @@ pub(super) fn pad_backend_status_inner(host: &BotHost, app: &AppHandle) -> PadBa
     // 代理恒判“非目标”）。放在这里而不是只在启动门禁里：用户进设置页看
     // 手柄状态时就能修好，少一步“必须先点一次开始”。
     #[cfg(target_os = "windows")]
-    if proxy_installed {
+    if proxy_installed && backend == "XInputProxy" {
         if let Some(bin) = bin.as_ref() {
             if let Some(tip) = ensure_proxy_ini(bin) {
                 message.push('\n');
@@ -213,17 +217,28 @@ pub(super) fn pad_backend_status_inner(host: &BotHost, app: &AppHandle) -> PadBa
         }
     }
     #[cfg(windows)]
-    if backend == "Viiper" {
-        message = match v2_input::viiper::start_readiness(crate::bot_host::bundled_viiper_path().as_deref()) {
-            Ok(false) => "VIIPER 本地服务与 USB/IP 控制器已就绪；开始挂机时验证玩家 1".to_string(),
-            Ok(true) => "USB/IP 驱动就绪，内置 VIIPER 将在需要时启动".to_string(),
-            Err(e) => e.message(),
+    let viiper_state = if backend == "Viiper" {
+        use v2_input::viiper::{service_readiness, ServiceReadiness, SetupIssue};
+        let (state, detail) = match service_readiness(crate::bot_host::bundled_viiper_path().as_deref()) {
+            Ok(ServiceReadiness::Ready) => ("ready", "本地服务已响应。开始挂机时仍会核对虚拟手柄是否占用玩家 1。".into()),
+            Ok(ServiceReadiness::OnDemand) => ("on_demand", "USB/IP 驱动已就绪。当前无需运行服务，开始挂机时自动启动。".into()),
+            Err(issue) => (match &issue {
+                SetupIssue::DriverMissing => "driver_missing",
+                SetupIssue::BundledMissing => "bundle_missing",
+                SetupIssue::ServiceUnavailable(_) => "service_error",
+            }, issue.message()),
         };
-    }
+        message = detail;
+        Some(state)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let viiper_state = (backend == "Viiper").then_some("unsupported");
     // G1：4 行状态块（与 C# `MainWindow.Settings.cs` 的 `RefreshPadBackendState`
     // 同款文案；`backend_display` 用 `PadBackendInfo.DisplayName` 的原版展示名）。
-    let backend_display = match cfg.pad.backend {
-        PadBackendKind::XInputProxy => "进程内代理（不占设备）".to_string(),
+    let backend_display = match selected {
+        PadBackendKind::XInputProxy | PadBackendKind::Unknown(_) => "进程内代理（不占设备）".to_string(),
         _ => "VIIPER 虚拟手柄".to_string(),
     };
     let program_proxy = {
@@ -284,6 +299,7 @@ pub(super) fn pad_backend_status_inner(host: &BotHost, app: &AppHandle) -> PadBa
     };
     PadBackendStatus {
         backend,
+        viiper_state,
         proxy_installed,
         proxy_path: proxy_path.map(|p| p.to_string_lossy().into_owned()),
         message,

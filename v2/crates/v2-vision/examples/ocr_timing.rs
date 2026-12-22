@@ -7,7 +7,7 @@
 //!   <image.png> <models_dir> [det_limit=960] [threads=8] [ep=cpu] [iters=5]
 //! ```
 //!
-//! `ep` 认 `vision-svc` 的 `Ep::from_name`（`auto`/`gpu`/`dml` 都先试
+//! `ep` 认 `vision-core` 的 `Ep::from_name`（`auto`/`gpu`/`dml` 都先试
 //! DirectML，建不出时 `commit_session` 回落 CPU 并打 stderr 日志——
 //! 回落与否看 stderr 有没有 `[vision] DirectML 初始化失败` 这一行）。
 //! Windows 上 DML 是否真的生效，只能在真机上用同样的命令看：
@@ -20,9 +20,9 @@
 use std::time::Instant;
 
 use v2_vision::load_image_bgra;
-use vision_svc::infer::{Ep, ModelPaths, OcrEngine, YoloEngine};
-use vision_svc::ocr::ctc_decode;
-use vision_svc::preproc::Bgra;
+use vision_core::infer::{Ep, ModelPaths, OcrEngine, YoloEngine};
+use vision_core::ocr::ctc_decode;
+use vision_core::preproc::Bgra;
 
 fn median(values: &[f64]) -> f64 {
     let mut v = values.to_vec();

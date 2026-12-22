@@ -4,7 +4,7 @@
 //! - [`pad`]：`PadSharedV1` seqlock 写侧（与 `tools/xinput-proxy/pad_shared.h`
 //!   的 ABI 逐字节对齐，104 字节）+ 读侧快照；平台无关，可在 Linux 上单测；
 //! - [`shm`]（Windows-only）：命名共享内存 `Local\EfootballBot-Intl.Pad.v1`
-//!   的创建/打开与映射，复用 `rust/vision-svc/src/shm.rs` 的 `FrameRing` 模式；
+//!   的创建/打开与映射，复用 `历史 C 版侧车共享帧环实现` 的 `FrameRing` 模式；
 //! - [`viiper`]：通过本地 VIIPER TCP 服务创建 Xbox 360 虚拟手柄；
 //! - [`hotkey`]：全局热键配置（默认 Ctrl+T）与暂停/停止/恢复纯状态机，
 //!   Windows 上是 WH_KEYBOARD_LL / WH_MOUSE_LL 钩子 + 消息泵线程

@@ -38,7 +38,6 @@ import TutorialPage from "./pages/TutorialPage";
 import LegalPage from "./pages/LegalPage";
 import ToolsPage from "./pages/ToolsPage";
 import type {
-  DiagnosticsTab,
   NetworkTab,
   SettingsTab,
   ToolItem,
@@ -511,7 +510,6 @@ function Shell() {
   const [toolItem, setToolItem] = useState<ToolItem>("settings");
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("anti");
   const [networkTab, setNetworkTab] = useState<NetworkTab>("ping");
-  const [diagnosticsTab, setDiagnosticsTab] = useState<DiagnosticsTab>("logs");
   const [updateTab, setUpdateTab] = useState<UpdateTab>("auto");
   const [themeOpen, setThemeOpen] = useState(false);
   const [proxyUpdatePrompt, setProxyUpdatePrompt] = useState<ProxyUpdatePrompt | null>(null);
@@ -551,14 +549,12 @@ function Shell() {
     opts?: {
       settingsTab?: SettingsTab;
       networkTab?: NetworkTab;
-      diagnosticsTab?: DiagnosticsTab;
       updateTab?: UpdateTab;
     },
   ) => {
     setToolItem(item);
     if (opts?.settingsTab) setSettingsTab(opts.settingsTab);
     if (opts?.networkTab) setNetworkTab(opts.networkTab);
-    if (opts?.diagnosticsTab) setDiagnosticsTab(opts.diagnosticsTab);
     if (opts?.updateTab) setUpdateTab(opts.updateTab);
     setPage("tools");
   };
@@ -567,7 +563,7 @@ function Shell() {
 
   return (
     <ToastProvider>
-      <EventToastBridge onGoLogs={() => goTools("diagnostics", { diagnosticsTab: "logs" })} />
+      <EventToastBridge onGoLogs={() => goTools("diagnostics")} />
       <StartupUpdateWatcher onGoUpdate={goUpdate} />
       <div className="app-shell flex h-full flex-col">
       {/*
@@ -664,8 +660,6 @@ function Shell() {
                     onSettingsTabChange={setSettingsTab}
                     networkTab={networkTab}
                     onNetworkTabChange={setNetworkTab}
-                    diagnosticsTab={diagnosticsTab}
-                    onDiagnosticsTabChange={setDiagnosticsTab}
                     updateTab={updateTab}
                     onUpdateTabChange={setUpdateTab}
                     onGoUpdate={goUpdate}

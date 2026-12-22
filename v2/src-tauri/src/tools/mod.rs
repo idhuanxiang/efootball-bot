@@ -60,6 +60,8 @@ pub struct OkMessage {
 #[derive(Debug, Clone, Serialize)]
 pub struct Readiness {
     pub pad_ok: bool,
+    pub pad_label: &'static str,
+    pub pad_detail: Option<String>,
     pub capture_ok: bool,
     pub ocr_ok: bool,
     /// 运行中的游戏窗口是否已定位（Windows 上是 `find_game_window()` 的
@@ -91,6 +93,7 @@ pub struct Changelog {
 #[derive(Debug, Clone, Serialize)]
 pub struct PadBackendStatus {
     pub backend: String,
+    pub viiper_state: Option<&'static str>,
     pub proxy_installed: bool,
     pub proxy_path: Option<String>,
     pub message: String,
@@ -269,6 +272,8 @@ pub async fn get_readiness(app: AppHandle, force: Option<bool>) -> Readiness {
     .await
     .unwrap_or_else(|e| Readiness {
         pad_ok: false,
+        pad_label: "手柄",
+        pad_detail: Some(format!("就绪检测失败：{e}")),
         capture_ok: false,
         ocr_ok: false,
         game_found: false,
@@ -496,10 +501,10 @@ pub fn get_changelog(app: AppHandle, version: Option<String>) -> Result<Changelo
 
 /// 手柄后端状态（`pad_backend_status`）：当前后端、代理 DLL 是否已投放、路径。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn pad_backend_status(app: AppHandle) -> Result<PadBackendStatus, String> {
+pub async fn pad_backend_status(app: AppHandle, backend: Option<String>) -> Result<PadBackendStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<BotHost>();
-        pad_backend_status_inner(host.inner(), &app)
+        pad_backend_status_inner(host.inner(), &app, backend.as_deref())
     })
     .await
     .map_err(|e| format!("后台任务失败：{e}"))

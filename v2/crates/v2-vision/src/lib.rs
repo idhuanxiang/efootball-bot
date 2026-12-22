@@ -8,11 +8,11 @@ use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 
 use v2_core::config::{OcrEngineKind, OcrModelTier};
 
-pub use vision_svc::infer::{
+pub use vision_core::infer::{
     dml_adapters, ep_registration_available, Detect, DmlAdapter, Ep, ModelPaths, YoloEngine, YoloTimeoutError,
 };
-pub use vision_svc::ocr::Word;
-pub use vision_svc::preproc::Bgra;
+pub use vision_core::ocr::Word;
+pub use vision_core::preproc::Bgra;
 
 pub mod inference_selection;
 mod rust_ocr;
@@ -32,11 +32,11 @@ pub mod capture;
 #[cfg(windows)]
 pub use capture::{DxgiCapturer, GdiCapturer, WgcCapturer};
 #[cfg(windows)]
-pub use vision_svc::capture_wgc::wgc_is_supported;
+pub use vision_core::capture_wgc::wgc_is_supported;
 
 /// YOLO26n 的 9 个类别，与 `models/yolo/classes.txt` 与
 /// `training/dataset/data.yaml` 的顺序一致。
-pub use vision_svc::infer::YOLO_CLASSES;
+pub use vision_core::infer::{YOLO_CLASSES, YOLO_CLASSES_16};
 
 fn compatible_yolo_classes(labels: &[String]) -> bool {
     labels == YOLO_CLASSES
@@ -66,7 +66,7 @@ pub fn default_ep() -> Ep {
 /// 上启用 DirectML；其它平台上一律回落 CPU（DirectML 需要 Windows 的
 /// `onnxruntime.dll`，Linux 上不存在）。
 /// `cuda` 在所有平台都认（CUDA 是跨平台 EP）：有 CUDA EP 时用，
-/// 无则由会话装配回落 CPU 并记日志（见 vision-svc `commit_session`），
+/// 无则由会话装配回落 CPU 并记日志（见 vision-core `commit_session`），
 /// 不再像以前那样静默落到 CPU。
 #[must_use]
 pub fn resolve_ep(name: &str) -> Ep {
@@ -99,7 +99,7 @@ pub fn load_class_names(path: &Path) -> io::Result<Vec<String>> {
 
 /// 读图片文件为 BGRA8（紧密排列，`stride = w * 4`）。
 ///
-/// PNG 走 vision-svc 的 [`vision_svc::imgio::load_png_bgra`]；JPEG 走
+/// PNG 走 vision-core 的 [`vision_core::imgio::load_png_bgra`]；JPEG 走
 /// `jpeg-decoder`（TestData / val 集里有 `.jpg`）。不支持的格式返回
 /// `Unsupported` 错误。
 pub fn load_image_bgra(path: &Path) -> io::Result<(Vec<u8>, u32, u32)> {
@@ -109,7 +109,7 @@ pub fn load_image_bgra(path: &Path) -> io::Result<(Vec<u8>, u32, u32)> {
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "png" => vision_svc::imgio::load_png_bgra(
+        "png" => vision_core::imgio::load_png_bgra(
             path.to_str()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "路径不是合法 UTF-8"))?,
         ),
@@ -119,6 +119,11 @@ pub fn load_image_bgra(path: &Path) -> io::Result<(Vec<u8>, u32, u32)> {
             format!("不支持的图片格式: .{other}（仅支持 png / jpg）"),
         )),
     }
+}
+
+/// Decode the exact already-read PNG bytes for local review/verification.
+pub fn decode_png_bytes_bgra(bytes: &[u8]) -> io::Result<(Vec<u8>, u32, u32)> {
+    vision_core::imgio::decode_png_bgra(bytes)
 }
 
 fn load_jpeg_bgra(path: &Path) -> io::Result<(Vec<u8>, u32, u32)> {
@@ -285,13 +290,13 @@ pub trait Capturer {
     fn discard_frames_before(&mut self, _cutoff: std::time::Instant) {}
     fn set_min_frame_interval(&mut self, _interval: std::time::Duration) {}
     fn set_readback_counter(&mut self, _counter: std::sync::Arc<std::sync::atomic::AtomicU64>) -> bool { false }
-    /// 归还一帧缓冲复用（与 vision-svc 的 `recycle` 同语义）。
+    /// 归还一帧缓冲复用（与 vision-core 的 `recycle` 同语义）。
     fn recycle(&mut self, buf: Vec<u8>);
 }
 
 /// 打开捕获器。`backend`: `"dxgi"` | `"wgc"` | `"gdi"` | 其它（= auto：
 /// 先读偏好文件，未过期的 GDI 判定直连 GDI，否则 WGC → DXGI → GDI
-/// 依次尝试），与 vision-svc 的 `Capturer::new` 同语义；`hwnd = 0`
+/// 依次尝试），与 vision-core 的 `Capturer::new` 同语义；`hwnd = 0`
 /// 表示整块主屏（仅 DXGI；GDI 需要窗口句柄）。
 /// 偏好文件位置用默认数据目录（exe 旁 `data\`，`EFOOTBALL_BOT_DATA_DIR`
 /// 可覆盖）；宿主侧应调 [`open_capturer_with_data_dir`] 传真实数据目录。
@@ -444,7 +449,7 @@ pub fn ep_diagnostic_line(
 }
 
 /// 装配好的视觉管线：YOLO26n + PP-OCR，共享一个 ort 环境
-///（vision-svc 的 `infer::env` 全进程单例）。
+///（vision-core 的 `infer::env` 全进程单例）。
 pub struct Vision {
     /// YOLO 引擎；模型文件缺失时为 `None`（只跑 OCR 的场景）。
     pub yolo: Option<YoloEngine>,
@@ -459,7 +464,7 @@ pub struct Vision {
     pub ocr_fallback_reason: Option<String>,
     pub ocr_adapter_name: Option<String>,
     /// 建会话实际生效的后端（引擎缺失时为 `None`；请求 DML/CUDA 但注册
-    /// 失败回落时为 `Some(Ep::Cpu)`，见 vision-svc `commit_session`）。
+    /// 失败回落时为 `Some(Ep::Cpu)`，见 vision-core `commit_session`）。
     pub yolo_ep: Option<Ep>,
     /// 同 [`Vision::yolo_ep`]，对应 OCR 引擎。
     pub ocr_ep: Option<Ep>,
@@ -533,7 +538,7 @@ fn load_ocr_with_int8_ladder(
     let backends = if ep == Ep::Cpu { vec![Ep::Cpu] } else { vec![ep, Ep::Cpu] };
     for backend in backends {
     for (det, rec, int8, grade) in &attempts {
-        let result = vision_svc::infer::env().and_then(|env| {
+        let result = vision_core::infer::env().and_then(|env| {
             rust_ocr::RustOcr::new(
                 env,
                 Path::new(&det),
@@ -555,7 +560,7 @@ fn load_ocr_with_int8_ladder(
                 return (Some(engine), *int8, backend, fallback);
             }
             Err(e) => {
-                last_err = vision_svc::infer::diagnostic_error(e.as_ref(), &[Path::new(det), Path::new(rec), Path::new(&paths.dict)]);
+                last_err = vision_core::infer::diagnostic_error(e.as_ref(), &[Path::new(det), Path::new(rec), Path::new(&paths.dict)]);
                 eprintln!(
                     "[v2-vision] OCR 模型加载失败（det={} rec={}），降级重试：{last_err}",
                     Path::new(&det)
@@ -716,7 +721,7 @@ impl Vision {
         let yolo_ep = yolo.as_ref().map(|engine| engine.effective_ep);
         let ocr_ep = ocr.as_ref().map(|_| ocr_actual);
         let ocr_adapter_name = if ocr_ep == Some(Ep::Dml) {
-            options.ocr_device.and_then(|id| vision_svc::infer::dml_adapters().into_iter().find(|a| a.index == id)).map(|a| a.name)
+            options.ocr_device.and_then(|id| vision_core::infer::dml_adapters().into_iter().find(|a| a.index == id)).map(|a| a.name)
         } else { None };
         let mut diagnostic = ep_diagnostic_line(ep, yolo_ep, ocr_ep, det_limit, threads, ocr_int8);
         if options.low_cpu_impact {
@@ -1167,6 +1172,7 @@ mod tests {
         assert!(!compatible_yolo_classes(&swapped));
         assert!(!compatible_yolo_classes(&swapped[..6]));
         assert!(compatible_yolo_classes(&YOLO_CLASSES.map(str::to_owned)));
+        assert!(!compatible_yolo_classes(&YOLO_CLASSES_16.map(str::to_owned)), "candidate classes must never enter live bot decisions");
         assert_eq!(YOLO_CLASSES.len(), 9);
         assert_eq!(YOLO_CLASSES[0], "player_card");
         assert_eq!(YOLO_CLASSES[4], "main_menu");

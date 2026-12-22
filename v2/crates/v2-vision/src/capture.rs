@@ -1,4 +1,4 @@
-//! Windows-only 捕获后端：把 vision-svc 的 `DxgiCapturer` / `WgcCapturer`
+//! Windows-only 捕获后端：把 vision-core 的 `DxgiCapturer` / `WgcCapturer`
 //! 包成统一的 [`crate::Capturer`] trait，另加 GDI PrintWindow 兜底后端
 //!（[`GdiCapturer`]，C# `GdiWindowCapture` 的移植）。
 //! 本文件只在 Windows 上编译（`#[cfg(windows)] mod capture`），Linux 上不存在。
@@ -15,8 +15,8 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use vision_svc::capture::GrabResult;
-use vision_svc::capture_wgc::WgcCapturer as SvcWgc;
+use vision_core::capture::GrabResult;
+use vision_core::capture_wgc::WgcCapturer as SvcWgc;
 
 use crate::backend_memory::{self, CaptureBackendKind};
 use crate::capture_worker::CaptureWorker;
@@ -45,7 +45,7 @@ impl DxgiCapturer {
         Ok(Self {
             last_capture_stamp: None,
             inner: LatestCapture::open("dxgi", move || {
-                let mut capture = vision_svc::capture::DxgiCapturer::new(hwnd)?;
+                let mut capture = vision_core::capture::DxgiCapturer::new(hwnd)?;
                 Ok(move |timeout, buffer| {
                     capture.recycle(buffer);
                     capture.next_frame(timeout)
@@ -642,7 +642,7 @@ fn default_data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("data"))
 }
 
-/// 打开捕获器（vision-svc `Capturer::new` 的同语义薄封装 + GDI 链路）：
+/// 打开捕获器（vision-core `Capturer::new` 的同语义薄封装 + GDI 链路）：
 /// `"wgc"` / `"dxgi"` / `"gdi"` 走指定后端；其它（= auto）先读偏好文件，
 /// 未过期的 GDI 判定直连 GDI，否则只尝试 WGC → GDI。
 pub fn create_capturer(backend: &str, hwnd: isize) -> io::Result<Box<dyn Capturer>> {
@@ -699,15 +699,15 @@ fn create_auto(hwnd: isize, data_dir: PathBuf) -> io::Result<Box<dyn Capturer>> 
     }
 }
 
-/// 桌面所有输出里最大的那个尺寸（与 vision-svc 同口径，供帧环开槽）。
+/// 桌面所有输出里最大的那个尺寸（与 vision-core 同口径，供帧环开槽）。
 #[must_use]
 pub fn desktop_size() -> Option<(u32, u32)> {
-    vision_svc::capture::desktop_size()
+    vision_core::capture::desktop_size()
 }
 
 /// 列出所有适配器/输出（诊断用）。
 pub fn list_outputs() -> io::Result<Vec<String>> {
-    vision_svc::capture::list_outputs()
+    vision_core::capture::list_outputs()
 }
 
 #[cfg(test)]

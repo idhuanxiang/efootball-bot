@@ -1,6 +1,6 @@
 //! Offline YOLO regression. Each measured row must match the warmed detector exactly.
 use std::{error::Error, path::Path};
-use vision_svc::{infer::{Ep, ModelPaths, YoloEngine}, preproc::Bgra};
+use vision_core::{infer::{Ep, ModelPaths, YoloEngine}, preproc::Bgra};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");

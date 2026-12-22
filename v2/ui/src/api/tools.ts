@@ -2,6 +2,8 @@ import { call, callTimed, type OkMessage } from "./core";
 
 export interface Readiness {
   pad_ok: boolean;
+  pad_label?: string;
+  pad_detail?: string | null;
   capture_ok: boolean;
   ocr_ok: boolean;
   game_found: boolean;
@@ -48,6 +50,7 @@ export interface Changelog {
 
 export interface PadBackendStatus {
   backend: string;
+  viiper_state?: "ready" | "on_demand" | "driver_missing" | "bundle_missing" | "service_error" | "unsupported" | null;
   proxy_installed: boolean;
   proxy_path: string | null;
   message: string;
@@ -181,8 +184,8 @@ export async function getChangelog(version?: string): Promise<Changelog> {
   });
 }
 
-export async function padBackendStatus(): Promise<PadBackendStatus> {
-  return call<PadBackendStatus>("pad_backend_status");
+export async function padBackendStatus(backend?: "Viiper" | "XInputProxy"): Promise<PadBackendStatus> {
+  return call<PadBackendStatus>("pad_backend_status", backend ? { backend } : undefined);
 }
 
 /** 选目录（系统选目录框；用户取消返回错误）。 */

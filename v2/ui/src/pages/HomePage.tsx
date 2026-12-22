@@ -257,7 +257,7 @@ export default function HomePage({
 
   const readyDots = ready
     ? [
-        { label: "手柄驱动", ok: ready.pad_ok },
+        { label: ready.pad_label || "手柄", ok: ready.pad_ok },
         { label: "后台捕获", ok: ready.capture_ok },
         { label: "OCR", ok: ready.ocr_ok },
         { label: "游戏窗口", ok: ready.game_found },

@@ -27,6 +27,7 @@ mod restart;
 #[cfg(any(windows, test))]
 mod steam_rotation;
 mod sampling;
+mod yolo_lab;
 mod single_instance;
 mod tools;
 mod update_handoff;
@@ -614,6 +615,7 @@ fn main() {
             tools::manual_sample_status,
             tools::open_sampling_dir,
             tools::list_samples,
+            yolo_lab::yolo_review,
             elevation::get_elevation,
             elevation::park_preflight,
             elevation::relaunch_elevated,

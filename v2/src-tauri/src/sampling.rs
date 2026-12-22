@@ -244,7 +244,7 @@ pub fn has_menu_back_word(words: &[Word]) -> bool {
 /// 过长合行（≥24 字）；原因形如 `low_conf:N` / `hard_digits_low_conf` /
 /// `long_line_low_conf`。
 ///
-/// 注意：按 vision-svc 文档 `Word.score` 是 softmax 概率均值（0~1，
+/// 注意：按 vision-core 文档 `Word.score` 是 softmax 概率均值（0~1，
 /// 与 C# 置信度同口径）；但引擎 `observe` 的 G02 注释称实测有原始
 /// logit 均值不在区间内的情况，故 0.78 门的计数只是近似——
 /// `ocr_hard` 只作采样参考，不单独分桶。

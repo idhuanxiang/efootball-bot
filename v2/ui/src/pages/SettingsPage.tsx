@@ -193,17 +193,30 @@ export default function SettingsPage({
     if (focusSection) setSectionOnly(focusSection);
   }, [focusSection]);
 
+  const padRequest = useRef(0);
+  const selectedPadBackend = (draft?.Pad?.Backend ?? 1) === 0 ? "Viiper" : "XInputProxy";
   const loadPadStatus = useCallback(async () => {
+    const request = ++padRequest.current;
     try {
-      setPadStatus(await padBackendStatus());
-    } catch {
+      const status = await padBackendStatus(selectedPadBackend);
+      if (request === padRequest.current) setPadStatus(status);
+    } catch (err) {
+      if (request !== padRequest.current) return;
       setPadStatus(null);
+      setPadMsg(friendlyInvokeError(err));
     }
-  }, []);
-
+  }, [selectedPadBackend]);
+  const hasDraft = draft !== null;
+  const showPadSettings = (!onlyRowIds || onlyRowIds.includes("pad-backend"))
+    && !excludeRowIds?.includes("pad-backend")
+    && (!onlySections || onlySections.includes("手柄"));
   useEffect(() => {
+    if (!hasDraft || !showPadSettings) return;
+    setPadStatus(null);
+    setPadMsg(null);
     void loadPadStatus();
-  }, [loadPadStatus]);
+    return () => { ++padRequest.current; };
+  }, [hasDraft, showPadSettings, loadPadStatus]);
 
   // F7：捕获式录制监听（keydown / mousedown，支持鼠标键；Esc 取消）。
   useEffect(() => {
@@ -650,7 +663,7 @@ export default function SettingsPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
       transfer, hotkeyText, hotkeyInvalid, capturing, captureMsg,
-      padStatus, padMsg, padBusy, gameDir,
+      padStatus, padMsg, padBusy, gameDir, loadPadStatus,
       notifyMsg, notifyBusy, samplingMsg, samplingBusy, manualSampleBusy, snapBusy, manualSampleState,
       logFolderMsg, logFolderBusy,
     ],

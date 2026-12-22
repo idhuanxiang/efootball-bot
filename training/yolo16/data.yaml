@@ -1,0 +1,20 @@
+train: images/train
+val: images/val
+nc: 16
+names:
+  0: player_card
+  1: btn_back
+  2: btn_confirm
+  3: coin_bar
+  4: main_menu
+  5: item_row
+  6: skill_slot_empty
+  7: sort_arrow_up
+  8: sort_arrow_down
+  9: popup_panel
+  10: button_focused
+  11: button_unfocused
+  12: checkmark_selected
+  13: event_card
+  14: reward_claimed
+  15: loading_indicator

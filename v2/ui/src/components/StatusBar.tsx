@@ -7,7 +7,7 @@ import { READINESS_TIMEOUT_MESSAGE } from "../readinessPolling";
  * 底部状态栏（按 C# 原版 StatusBarControl.xaml 布置）：
  * 通栏 28px 细条、单行不换行、左右 16px 内边距；
  * 左侧 4 个状态点（手柄驱动 / 后台捕获 / OCR / 游戏窗口），点色按原版：
- * 手柄缺失 = 琥珀（开始挂机时自动安装，黄灯而非红灯），
+ * 手柄准备失败 = 琥珀（驱动缺失、代理未投放或服务异常），
  * 捕获/OCR 缺失 = 红，游戏未找到 = 灰，标签随之改为“游戏窗口（未找到）”；
  * 右侧反馈 Q 群入口
  * 与版本胶囊；运行态不进底栏，延迟/最小化提示也不占底栏。
@@ -55,10 +55,11 @@ export function StatusBar({
   }, []);
 
   // 原版点色：手柄缺失琥珀、捕获/OCR 缺失红、游戏未找到灰。
-  const dots: { label: string; color: string; textColor?: string; ok: boolean }[] = ready
+  const dots: { label: string; color: string; textColor?: string; ok: boolean; title?: string }[] = ready
     ? [
         {
-          label: "手柄驱动",
+          label: ready.pad_label || "手柄",
+          title: ready.pad_detail ?? undefined,
           color: ready.pad_ok ? "var(--toggle)" : "var(--warn)",
           textColor: ready.pad_ok ? "var(--text-muted)" : "var(--warn)",
           ok: ready.pad_ok,
@@ -108,6 +109,7 @@ export function StatusBar({
             {dots.map((d, i) => (
               <span
                 key={d.label}
+                title={d.title}
                 className="flex items-center gap-[5px]"
                 style={{ marginRight: i < dots.length - 1 ? 14 : 0 }}
               >

@@ -22,7 +22,7 @@ pub struct Detect {
 }
 
 mod detector;
-pub use detector::{YoloEngine, YoloTimeoutError, YOLO_CLASSES};
+pub use detector::{YoloEngine, YoloTimeoutError, YOLO_CLASSES, YOLO_CLASSES_16};
 mod decoder;
 mod contract;
 #[cfg(test)]
@@ -83,7 +83,7 @@ static ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
 pub fn env() -> Result<&'static ort::environment::Environment, Box<dyn std::error::Error>> {
     match ENV.get_or_init(|| {
         ort::init()
-            .with_name("vision-svc")
+            .with_name("vision-core")
             .build()
             .map_err(|e| e.to_string())
     }) {
@@ -368,7 +368,7 @@ impl OcrEngine {
                 let outputs = match self.rec.run(ort::inputs![input]) {
                     Ok(o) => o,
                     Err(e) => {
-                        eprintln!("[vision-svc] OCR rec batch failed (n={n}, bw={bw}): {e}");
+                        eprintln!("[vision-core] OCR rec batch failed (n={n}, bw={bw}): {e}");
                         s += n;
                         continue;
                     }
@@ -380,7 +380,7 @@ impl OcrEngine {
                 let (shape, logits) = match outputs[0].try_extract_tensor::<f32>() {
                     Ok(v) => v,
                     Err(e) => {
-                        eprintln!("[vision-svc] OCR rec extract tensor failed (n={n}, bw={bw}): {e}");
+                        eprintln!("[vision-core] OCR rec extract tensor failed (n={n}, bw={bw}): {e}");
                         s += n;
                         continue;
                     }

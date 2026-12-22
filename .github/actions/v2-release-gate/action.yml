@@ -3,6 +3,12 @@ description: Shared exact Rust regression suite for main CI and tagged release
 runs:
   using: composite
   steps:
+    - name: Test shared in-process vision core
+      shell: pwsh
+      env:
+        ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+      run: cargo test --locked --manifest-path rust/Cargo.toml -p vision-core --lib
+
     - name: Test Rust EBDP1 patch generator and client decoder compatibility
       shell: pwsh
       run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-patchgen

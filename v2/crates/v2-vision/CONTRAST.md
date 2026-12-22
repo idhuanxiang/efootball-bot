@@ -1,5 +1,7 @@
 # v2-vision 离线样本推理对照单
 
+> 当前共享库已重命名为 vision-core，以下旧名称仅为历史测试记录。
+
 Rust 管线（`v2-vision` → `vision-svc`）vs C# 单测期望的逐项对照。
 测试：`v2/crates/v2-vision/tests/offline_samples.rs`（`cargo test -p v2-vision --release`）。
 

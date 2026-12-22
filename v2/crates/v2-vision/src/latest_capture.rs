@@ -5,7 +5,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use vision_svc::capture::GrabResult;
+use vision_core::capture::GrabResult;
 
 const ACTIVE_INTERVAL: Duration = Duration::from_millis(50);
 const IDLE_INTERVAL: Duration = Duration::from_millis(300);

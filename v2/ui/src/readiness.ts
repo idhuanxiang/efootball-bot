@@ -4,6 +4,8 @@ import { createReadinessPolling } from "./readinessPolling";
 
 const store = createReadinessPolling(getReadiness, friendlyInvokeError, (a, b) =>
   a.pad_ok === b.pad_ok &&
+  a.pad_label === b.pad_label &&
+  a.pad_detail === b.pad_detail &&
   a.capture_ok === b.capture_ok &&
   a.ocr_ok === b.ocr_ok &&
   a.game_found === b.game_found &&

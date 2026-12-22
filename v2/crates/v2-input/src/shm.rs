@@ -1,6 +1,6 @@
 //! 命名共享内存映射（Windows-only）：`Local\EfootballBot-Intl.Pad.v1`。
 //!
-//! 写法复用 `rust/vision-svc/src/shm.rs` 的 `FrameRing` 模式：
+//! 写法复用 `历史 C 版侧车共享帧环实现` 的 `FrameRing` 模式：
 //! `CreateFileMappingW(INVALID_HANDLE_VALUE, PAGE_READWRITE)` 建页文件映射 →
 //! `MapViewOfFile(FILE_MAP_ALL_ACCESS)` 取视图 → 视图首地址即 104 字节
 //! `PadSharedV1` 缓冲区，交给 [`PadWriter`](crate::pad::PadWriter) /

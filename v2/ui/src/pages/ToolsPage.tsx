@@ -15,6 +15,7 @@ import {
 } from "../components/ui";
 import { ModuleIcon } from "../components/ModuleIcon";
 import { SideList } from "../components/SideList";
+const YoloLab = lazy(() => import("./YoloLab"));
 const FlowCollectionCard = lazy(() => import("./FlowCollectionCard"));
 const SettingsPage = lazy(() => import("./SettingsPage"));
 const UpdatePage = lazy(() => import("./UpdatePage"));
@@ -31,10 +32,9 @@ function SubpageFallback() {
   );
 }
 
-export type ToolItem = "settings" | "feedback" | "network" | "diagnostics" | "update";
+export type ToolItem = "settings" | "feedback" | "network" | "diagnostics" | "developer" | "update";
 export type SettingsTab = SettingsTabId;
 export type NetworkTab = "ping" | "monitor" | "line" | "accel" | "speed";
-export type DiagnosticsTab = "logs" | "developer";
 export type UpdateTab = "auto" | "log";
 
 const TOOL_ITEMS: { id: ToolItem; name: string; icon: string }[] = [
@@ -42,6 +42,7 @@ const TOOL_ITEMS: { id: ToolItem; name: string; icon: string }[] = [
   { id: "feedback", name: "问题反馈", icon: "chat" },
   { id: "network", name: "网络与加速", icon: "globe" },
   { id: "diagnostics", name: "诊断与日志", icon: "doc" },
+  { id: "developer", name: "开发者", icon: "code" },
   { id: "update", name: "更新", icon: "download" },
 ];
 
@@ -174,8 +175,6 @@ export default function ToolsPage({
   onSettingsTabChange,
   networkTab,
   onNetworkTabChange,
-  diagnosticsTab,
-  onDiagnosticsTabChange,
   updateTab,
   onUpdateTabChange,
   onGoUpdate,
@@ -187,17 +186,16 @@ export default function ToolsPage({
   onSettingsTabChange: (tab: SettingsTab) => void;
   networkTab: NetworkTab;
   onNetworkTabChange: (tab: NetworkTab) => void;
-  diagnosticsTab: DiagnosticsTab;
-  onDiagnosticsTabChange: (tab: DiagnosticsTab) => void;
   updateTab: UpdateTab;
   onUpdateTabChange: (tab: UpdateTab) => void;
   onGoUpdate: () => void;
 }) {
   const [focusSettingRowId, setFocusSettingRowId] = useState<string | null>(null);
+  const [developerTab, setDeveloperTab] = useState("capture");
   const scroller = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     scroller.current?.scrollTo(0, 0);
-  }, [item, settingsTab, networkTab, diagnosticsTab, updateTab]);
+  }, [item, settingsTab, networkTab, developerTab, updateTab]);
   const settingsTabDef =
     SETTINGS_TABS.find((t) => t.id === settingsTab) ?? SETTINGS_TABS[0];
 
@@ -270,15 +268,17 @@ export default function ToolsPage({
             onChange={(id) => onNetworkTabChange(id as NetworkTab)}
           />
         ) : null}
-        {item === "diagnostics" ? (
+        {item === "developer" ? (
           <SubTabs
-            label="诊断与日志子页签"
+            label="开发者"
             tabs={[
-              { id: "logs", name: "日志文件" },
-              { id: "developer", name: "开发者工具" },
+              { id: "capture", name: "样本采集" },
+              { id: "label", name: "标注与验证" },
+              { id: "flow", name: "流程采集" },
+              { id: "debug", name: "调试与复现" },
             ]}
-            active={diagnosticsTab}
-            onChange={(id) => onDiagnosticsTabChange(id as DiagnosticsTab)}
+            active={developerTab}
+            onChange={setDeveloperTab}
           />
         ) : null}
         {item === "update" ? (
@@ -410,7 +410,6 @@ export default function ToolsPage({
           ) : null}
 
           {item === "diagnostics" ? (
-            diagnosticsTab === "logs" ? (
               <>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <Muted>遇到卡住或误操作？可附上最近的游戏画面。</Muted>
@@ -418,14 +417,18 @@ export default function ToolsPage({
                 </div>
                 <LogViewerPage />
               </>
-            ) : (
-              <>
-                <StepCard />
-                <FlowCollectionCard />
-                <SettingsPage onlySections={["影子模式", "开发者"]} hideSearch />
-              </>
-            )
           ) : null}
+          {item === "developer" && developerTab === "capture" && (
+            <SettingsPage onlySections={["开发者"]} hideSearch />
+          )}
+          {item === "developer" && developerTab === "label" && <YoloLab />}
+          {item === "developer" && developerTab === "flow" && <FlowCollectionCard />}
+          {item === "developer" && developerTab === "debug" && (
+            <>
+              <StepCard />
+              <SettingsPage onlySections={["影子模式", "轨迹录制"]} hideSearch />
+            </>
+          )}
             </div>
           </Suspense>
         </div>

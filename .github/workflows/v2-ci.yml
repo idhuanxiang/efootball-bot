@@ -1,6 +1,6 @@
 name: v2 CI
 
-# v2 之前没有任何 PR 守卫：主 workflow 只构建 C# 与 vision-svc，
+# v2 之前没有任何 PR 守卫：主 workflow 只构建 历史 C# / 视觉侧车，
 # Tauri 侧的 Rust / 前端改动全靠本地跑一遍就算数。这里只做便宜的门禁
 # （编译 + 前端构建 + 单测），不打安装包——打包交给本地/发版流程。
 # 用 windows-latest：v2-vision 的捕获层、热键与手柄都是 Windows-only。
@@ -9,7 +9,10 @@ on:
     branches: [main]
     paths:
       - 'v2/**'
-      - 'rust/vision-svc/src/**'
+      - 'rust/vision-core/**'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - 'rust/net-probe/**'
       - 'training/**'
       - 'src/EfootballBot/models/yolo/**'
       - 'CHANGELOG.md'
@@ -29,7 +32,10 @@ on:
       - 'tools/compare_vision.ps1'
       - 'tools/*compare_ocr_matrix.py'
       - 'v2/**'
-      - 'rust/vision-svc/src/**'
+      - 'rust/vision-core/**'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - 'rust/net-probe/**'
       - 'training/**'
       - 'src/EfootballBot/models/yolo/**'
       - 'CHANGELOG.md'
@@ -160,10 +166,8 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
 
-      - name: Check YOLO preprocessing parity and box decoding
-        env:
-          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: cargo test --locked --manifest-path rust/Cargo.toml -p vision-svc --lib yolo
+      - name: Test legacy network parser
+        run: cargo test --locked --manifest-path rust/Cargo.toml -p net-probe --lib
 
       - name: Check Rust workspace
         run: cargo check --locked --manifest-path v2/Cargo.toml --workspace

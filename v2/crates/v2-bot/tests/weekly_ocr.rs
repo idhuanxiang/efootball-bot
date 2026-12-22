@@ -619,7 +619,13 @@ fn local_weekly_reward_chain() {
                 bgra: pixels[38 * stride as usize..758 * stride as usize].to_vec(),
                 dbg: String::new(),
             };
+            // Replay the 220 ms wait asserted after each confirm. Faster machines
+            // otherwise observe the next screenshot inside early_ui_refresh_due's cooldown.
+            if key != "WEEKLY_POINTS" {
+                std::thread::sleep(std::time::Duration::from_millis(220));
+            }
             let o = engine.observe(&frame, &mut vision).unwrap();
+            assert!(!o.evidence_stale, "{tier:?} {key} should refresh after confirm");
             if key == "WEEKLY_TRACK" {
                 assert_eq!(classify_weekly(&o), WkScreen::RewardTrack,
                     "{tier:?} {:?} {:?}", o.probes, o.popup_buttons);
@@ -637,7 +643,7 @@ fn local_weekly_reward_chain() {
                 assert_eq!(engine.tick(&o), BotAction::Wait(220));
                 continue;
             }
-            assert_eq!(classify_weekly(&o), WkScreen::EntryPopup);
+            assert_eq!(classify_weekly(&o), WkScreen::EntryPopup, "{tier:?} {key}");
             if key == "WEEKLY_POINTS" {
                 let home = Observation {
                     words: vec![
