@@ -1,6 +1,7 @@
 # 免责声明
 
-最后更新：2026-12-04
+最后更新：2026-12-22  
+适用范围：eFootball Steam 国际服 V2（Rust/Tauri 主线）
 
 本文件是 eFootball 挂机助手（下称「本项目」）的使用条款与免责声明。**下载、安装或使用本项目，即表示你已阅读、理解并同意以下全部内容。** 若不同意，请立即停止使用并删除本项目全部文件。
 
@@ -8,9 +9,9 @@
 
 ## 一、非官方产品
 
-本项目由个人（Henry）独立开发与维护，与 KONAMI 株式会社、eFootball 官方以及任何地区的游戏代理运营方**没有任何隶属、合作、授权或背书关系**。项目中出现的「eFootball」「实况足球」等名称与标识，其商标与著作权归各自权利人所有，仅用于说明本工具的适用对象。
+本项目 Steam 国际服 V2 由 **Henry** 主导重构、开发与维护，采用 Rust、Tauri 与 React，与 KONAMI 株式会社、eFootball 官方以及任何地区的游戏代理运营方**没有任何隶属、合作、授权或背书关系**。项目中出现的「eFootball」「实况足球」等名称与标识，其商标与著作权归各自权利人所有，仅用于说明本工具的适用对象。
 
-本项目的原始作者为 **Dabao#1392**（原始仓库：[https://github.com/abababaaaa/efootball-bot](https://github.com/abababaaaa/efootball-bot)）；本仓库在其基础上剥离国服（网易代理版）相关功能后进行优化并仅面向 Steam 国际服继续维护。
+V2 面向 Steam 国际服，OCR 引擎为独立维护的 [GoRustOcr](https://github.com/idhuanxiang/GoRustOcr)。旧版及继承代码的历史来源、署名与适用条款仍保留于[对应项目历史声明](https://github.com/idhuanxiang/efootball-bot/blob/d481e5c76cde0a3db6fe1ea6e1030b4d4be82195/LICENSE)，不因重构而改变。
 
 本项目不提供、不分发、不修改游戏本体及其任何资源文件，全部功能均通过识别屏幕画面与模拟输入实现。
 
@@ -31,6 +32,8 @@
 - 未经授权用于商业用途
 - 将本项目打包进任何收费产品或服务中
 
+引用或转载时，请注明维护者 **Henry**、项目名称及本仓库来源链接，并保留所使用代码对应的历史来源和第三方许可要求。完整使用条款见 [LICENSE](LICENSE)。
+
 ## 四、无担保
 
 本项目按「现状」提供（AS IS），不附带任何明示或暗示的担保，包括但不限于适销性、特定用途适用性与不侵权担保。作者不保证：
@@ -45,13 +48,15 @@
 
 ## 六、系统权限与数据
 
-本项目需要以管理员身份运行（游戏本身提权运行，否则模拟输入会被系统拦截），会读取游戏窗口画面、模拟键盘 / 手柄输入，并可按需修改 Windows 防火墙规则与 hosts 文件——这些功能默认关闭，需手动开启，且均提供一键还原。
+本项目需要以管理员身份运行，以便捕获游戏窗口画面并模拟手柄或键盘输入。V2 支持 WGC / DXGI 捕获、XInputProxy 输入及可选 ViGEmBus。防火墙规则与 hosts 等网络增强功能按需手动开启，默认关闭，并提供还原入口。
 
-程序产生的配置、日志、截图、训练帧全部保存在程序目录的 `data\` 下，不上传到任何服务器。若你自行配置了 Webhook 推送或局域网监控页，数据流向由你的配置决定；作者不收集、不经手任何使用者数据。
+程序产生的配置、日志、截图与采样帧存储于本地数据目录。自动更新、Webhook 推送、局域网监控、GitHub 访问加速等联网功能的数据流向由实际配置及启用功能决定。项目不会主动向维护者发送诊断反馈包。
+
+反馈包可在挂机期间或事后生成，可能包含日志、环境摘要、识别决策、输入记录及选填的游戏窗口截图。生成不等同于上传；请在分享前自行检查并移除敏感内容，如账号、访问令牌或 Webhook 地址。
 
 ## 七、第三方组件
 
-本项目使用了若干开源组件与第三方二进制（如 ONNX Runtime、ViGEmBus、FastGithub 内核、PP-OCR 与 YOLO 模型等），其版权与许可归各自项目所有，遵循其原始许可协议。若你所在地区的法律不允许本项目的部分功能（例如强制 P2P 匹配涉及的防火墙规则修改），请勿使用该部分功能——合规使用是使用者的责任。
+本项目使用了若干开源组件与第三方二进制（如 Rust/Tauri、React、ONNX Runtime、ort、Rayon、GoRustOcr、ViGEmBus、可选 Npcap、FastGithub 内核、PP-OCRv6 与 YOLO26n 模型等），其版权与许可归各自项目所有，遵循其原始许可协议。若你所在地区的法律不允许本项目的部分功能（例如强制 P2P 匹配涉及的防火墙规则修改），请勿使用该部分功能——合规使用是使用者的责任。
 
 ## 八、条款变更
 
@@ -61,8 +66,8 @@
 
 ## English Summary
 
-This is an unofficial, free, personal-learning project. It is **not affiliated with, endorsed by, or authorized by KONAMI** or any regional publisher of eFootball. Automating the game may violate its Terms of Service and **may result in your account being banned — you assume all risk**. The software is provided **"AS IS"**, without warranty of any kind. Reselling, paid redistribution, and commercial use are prohibited. The author accepts no liability for any loss arising from the use of this software. By downloading or using this software you agree to these terms.
+This is an unofficial, free, personal-learning project. The Steam International V2 is rebuilt and maintained by Henry using Rust, Tauri and React; applicable historical source and third-party terms are retained. It is **not affiliated with, endorsed by, or authorized by KONAMI** or any regional publisher of eFootball. Automating the game may violate its Terms of Service and **may result in your account being banned — you assume all risk**. The software is provided **"AS IS"**, without warranty of any kind. Reselling, paid redistribution, and commercial use are prohibited. The author accepts no liability for any loss arising from the use of this software. By downloading or using this software you agree to these terms.
 
 ---
 
-*问题与反馈：[Issues](https://github.com/idhuanxiang/efootball-bot/issues) · 维护者 [Henry](https://github.com/idhuanxiang) · 原始作者 [Dabao#1392](https://github.com/abababaaaa)*
+*问题与反馈：[Issues](https://github.com/idhuanxiang/efootball-bot/issues) · V2 重构与维护：[Henry](https://github.com/idhuanxiang) · [完整使用条款](LICENSE)*
