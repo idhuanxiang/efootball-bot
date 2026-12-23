@@ -2,25 +2,46 @@ param(
     [Parameter(Mandatory)][string]$Baseline,
     [Parameter(Mandatory)][string]$Candidate,
     [Parameter(Mandatory)][string]$OutputDirectory,
+    [string]$BaselineModels,
     [ValidateRange(0,1000)][double]$MaxRegressionPercent = 0
 )
 $ErrorActionPreference = 'Stop'
 $paths = @{base=(Resolve-Path $Baseline).Path; new=(Resolve-Path $Candidate).Path}
 if ($paths.base -eq $paths.new) { throw 'Use two separate builds' }
+# Keep the old-model engine comparison exact. The candidate also runs its
+# deployed model in a separate semantic gate; its scores/coordinates may differ.
+if (!$BaselineModels) { $BaselineModels = Join-Path $paths.base '../../../../src/EfootballBot/models' }
+$BaselineModels = (Resolve-Path -LiteralPath $BaselineModels).Path
+foreach ($required in 'yolo/yolo26n.onnx','yolo/classes.txt') {
+    if (!(Test-Path -LiteralPath (Join-Path $BaselineModels $required) -PathType Leaf)) {
+        throw "Missing baseline model resource: $required"
+    }
+}
+$fixtureKeys = @(
+    foreach ($frame in 'match_start_page.png','inmatch_user_1.png','inmatch_popup_tr.png','difficulty_1.png','itempage_inuse_1.png') {
+        foreach ($pass in 1..12) { "$frame/$pass" }
+    }
+)
 $dir = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $results = @()
-foreach ($model in 'tiny','small','yolo') {
-    $detector = $model -eq 'yolo'
+foreach ($model in 'tiny','small','yolo','yolo-formal') {
+    $detector = $model -like 'yolo*'
+    $formal = $model -eq 'yolo-formal'
     $exe = if ($detector) { 'yolo_matrix.exe' } else { 'ocr_matrix.exe' }
     $options = @()
     if (!$detector) { $options = @($model, '2', 'all', '0', '4') }
-    $reference = $null
+    $references = @{}
     $samples = @{base=@(); new=@()}
     $index = 0
     foreach ($role in 'base','new','new','base') {
         $index++
         $out = Join-Path $dir "$model-$index-$role.csv"
-        & (Join-Path $paths[$role] $exe) @options > $out
+        $runOptions = @($options)
+        if ($detector -and $role -eq 'new') {
+            $runOptions += '--semantic-gate'
+            if (!$formal) { $runOptions += @('--models-dir', $BaselineModels) }
+        }
+        & (Join-Path $paths[$role] $exe) @runOptions > $out
         if ($LASTEXITCODE) { throw "Failed benchmark $out" }
         $rows = @(Import-Csv -LiteralPath $out)
         $expected = if ($detector) { 60 } else { 96 }
@@ -30,6 +51,9 @@ foreach ($model in 'tiny','small','yolo') {
             if ($row.digest -cnotmatch '^[0-9a-f]{16}$') { throw "Invalid digest in $out" }
             if ($detector) {
                 $key = "$($row.frame)/$($row.pass)"
+                if ($key -cnotin $fixtureKeys -or $row.boxes -cnotmatch '^\d+$') {
+                    throw "Unknown fixture/pass or invalid count in $out : $key"
+                }
                 $value = "$($row.boxes)/$($row.digest)"
                 $ms = [double]$row.total
                 $group = 'all'
@@ -43,10 +67,15 @@ foreach ($model in 'tiny','small','yolo') {
             }
             if ($seen.ContainsKey($key) -or ![double]::IsFinite($ms) -or $ms -lt 0) { throw "Invalid row $key" }
             $seen[$key] = $value
-            if ($null -ne $reference -and $reference[$key] -cne $value) { throw "Output changed for $model $key in $out" }
+            # OCR and same-weight YOLO compare across both engines. Formal
+            # different-weight YOLO compares exact outputs within each model.
+            $referenceKey = if ($formal) { $role } else { 'same-output' }
+            if ($references.ContainsKey($referenceKey) -and $references[$referenceKey][$key] -cne $value) {
+                throw "Output changed for $model $key in $out"
+            }
             $samples[$role] += [pscustomobject]@{mode=$group; ms=$ms}
         }
-        $reference = $seen
+        $references[$referenceKey] = $seen
     }
     foreach ($role in 'base','new') {
         foreach ($group in ($samples[$role] | Group-Object mode)) {
@@ -75,7 +104,7 @@ $deltas = foreach ($new in $results | Where-Object version -eq 'new') {
 }
 $deltas | Export-Csv (Join-Path $dir 'deltas.csv')
 if ($env:GITHUB_STEP_SUMMARY) {
-    $report = @('### Vision comparison', '', '| Model | Mode | Mean change | P95 change | P99 change |', '|---|---|---:|---:|---:|')
+    $report = @('### Vision comparison', '', 'YOLO: same-weight engine parity; yolo-formal: deployed-weight semantic gate and repeatability.', '', '| Model | Mode | Mean change | P95 change | P99 change |', '|---|---|---:|---:|---:|')
     foreach ($new in $results | Where-Object version -eq 'new') {
         $row = @($deltas | Where-Object { $_.model -eq $new.model -and $_.mode -eq $new.mode })
         if ($row.Count -ne 3) { continue }
