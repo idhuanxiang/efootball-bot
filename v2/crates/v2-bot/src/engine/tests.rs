@@ -1421,6 +1421,11 @@ fn required_ocr_does_not_accept_cached_words_after_a_failed_fresh_read() {
     engine.last_ocr_frame = Some(BotEngine::evidence_frame_key(&frame));
     assert!(!engine.observe(&frame, &mut vision).unwrap().evidence_stale);
     assert!(engine.observe_with_request(&frame, &mut vision, true).is_err());
+    assert!(engine.last_ocr_at.is_none() && engine.last_ocr_frame.is_none());
+    assert!(engine.last_detect_frame.is_none());
+    let after = engine.observe_with_request(&frame, &mut vision, false).unwrap();
+    assert!(after.observation.evidence_stale && !after.fresh_ocr,
+        "an identical capture must not reuse pre-failure evidence");
 }
 
 #[test]
@@ -2651,4 +2656,54 @@ fn engine_execute_publishes_fresh_win32_heartbeat_to_shared_mapping() {
     assert_eq!(struct_size, v2_input::pad::STRUCT_SIZE as u32);
     assert!(seq > 0);
     assert!(snap.heartbeat_fresh(v2_input::shm::tick_ms(), v2_input::pad::HEARTBEAT_TIMEOUT_MS));
+}
+
+#[test]
+fn release_replay_failed_navigation_read_retries_without_full_interval() {
+    let mut engine = test_engine();
+    engine.cfg.yolo.enabled = false;
+    engine.cfg.timing.ocr_interval_ms = 60_000;
+    let mut missing = yolo_only_vision();
+    let mut frame = gray_frame();
+    let old_key = BotEngine::evidence_frame_key(&frame);
+    let now = Instant::now();
+    engine.last_words = seeded_words();
+    engine.last_ocr_at = Some(now);
+    engine.last_ocr_frame = Some(old_key);
+    engine.last_ocr_attempt_at = Some(now - Duration::from_millis(300));
+    engine.pending_ui_refresh = true;
+    frame.bgra[37] ^= 1;
+    let first = engine.observe_with_request(&frame, &mut missing, false).unwrap();
+    assert!(first.observation.evidence_stale && !first.fresh_ocr);
+    assert_eq!(engine.ocr_stale_failures, 1);
+    assert!(engine.pending_ui_refresh, "failed navigation read must not consume refresh");
+    assert_eq!(engine.tick(&first.observation), BotAction::Wait(100));
+    // Do not hammer a failed provider on consecutive immediate captures.
+    engine.last_ocr_attempt_at = Some(Instant::now());
+    let next = engine.observe_with_request(&frame, &mut missing, false).unwrap();
+    assert!(next.observation.evidence_stale && !next.fresh_ocr);
+    assert_eq!(engine.ocr_stale_failures, 1);
+    // The retry must not wait for the one-minute configured OCR interval.
+    engine.last_ocr_attempt_at = Some(Instant::now() - Duration::from_millis(300));
+    let retry = engine.observe_with_request(&frame, &mut missing, false).unwrap();
+    assert!(retry.observation.evidence_stale && !retry.fresh_ocr);
+    assert_eq!(engine.ocr_stale_failures, 2);
+    assert_eq!(engine.last_ocr_frame, Some(old_key));
+    assert!(engine.pending_ui_refresh);
+}
+
+#[test]
+fn release_replay_evidence_reports_soft_yolo_timeout_as_unavailable() {
+    let obs = Observation { yolo_timed_out: true, ..Default::default() };
+    let e = FrameEvidence::from_observation(&obs, true, false, true);
+    assert_eq!(e.ocr, EvidenceOrigin::CurrentFrame);
+    assert_eq!(e.yolo, EvidenceOrigin::StaleOrUnavailable);
+    assert_eq!(FrameEvidence::from_observation(&obs, true, false, false).yolo,
+        EvidenceOrigin::Disabled);
+    let mut recovered = obs;
+    recovered.yolo_timed_out = false;
+    assert_eq!(FrameEvidence::from_observation(&recovered, false, false, true).yolo,
+        EvidenceOrigin::IdenticalFrame);
+    assert_eq!(FrameEvidence::from_observation(&recovered, false, true, true).yolo,
+        EvidenceOrigin::CurrentFrame);
 }

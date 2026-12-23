@@ -23,6 +23,27 @@ use crate::{BotAction, Observation};
 use crate::scenarios::{cx, cy, word_contains};
 use std::time::{Duration, Instant};
 
+// Distinguish free browsing (B / Y) from the post-match A / Y track.
+// A YOLO confirm box over a highlighted card is not a footer control.
+pub(crate) fn reward_browse(obs: &Observation) -> bool {
+    if !obs.probes.back_only_footer || !obs.probes.has_pixels || obs.mostly_black
+        || obs.probes.weekly_footer_unlabelled_button || !obs.popup_buttons.is_empty()
+        || obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button
+        || obs.contains_any(&["下一步", "继续", "确定", "收件箱", "当前位置", "前进步数", "取消", "购买", "消耗"])
+        || is_list_or_home_page(obs)
+    {
+        return false;
+    }
+    let at = |label: &str, left: f32, right: f32, top: f32, bottom: f32| {
+        obs.words.iter().any(|w| (left..right).contains(&cx(w)) && (top..bottom).contains(&cy(w))
+            && word_contains(w, label))
+    };
+    at("返回", 0., 0.26, 0.86, 1.) && at("详情", 0.34, 0.60, 0.86, 1.)
+        && at("奖励", 0.70, 0.97, 0.02, 0.17)
+        && at("奖励", 0.33, 0.64, 0.20, 0.35) && at("奖励", 0.64, 0.95, 0.20, 0.35)
+        && (at("前进", 0., 0.32, 0.20, 0.38) || at("条件", 0., 0.32, 0.20, 0.38))
+}
+
 pub(crate) fn is_reward_track(obs: &Observation) -> bool {
     // This track has Y Details, not the old map's Y Current Location.
     // "机会交易" is also printed on its cards and is not an action here.

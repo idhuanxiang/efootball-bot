@@ -22,9 +22,10 @@ pub(super) const OCR_INT8_DET_SHA256: &str =
 pub(super) const OCR_INT8_REC_SHA256: &str =
     "f4c20460c54600b370f223a1284cd9313529cfe43af34fc749eb9556a86e5ac0";
 pub(super) const OCR_DICT_SHA256: &str = "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d";
-pub(super) const YOLO_ONNX_SHA256: &str = "d33feb5df7880c9412160d042ade0d22ec2aba95f178f587fbe02a1a74a68336";
-pub(super) const YOLO_CLASSES_SHA256: &str =
-    "1b88b2c4b4d39527edcd48d8b85816eaff8db32afe29612d2c3762b8661fa7de";
+// The release build and repair tool use the same pinned model manifest.
+#[path = "../../model_integrity.rs"]
+mod model_integrity;
+use model_integrity::{YOLO_ONNX_SHA256, YOLO_CLASSES_SHA256};
 #[cfg(target_os = "windows")]
 pub(super) const ORT_DLL_SHA256_NUGET: &str =
     "0c42dc4e278f0968fdf9ebf1b1e54a74c657a9942e70803e453c91993451cf4c";
@@ -171,80 +172,47 @@ pub(super) fn ensure_model_pack_inner(app: AppHandle, host: &BotHost) -> Result<
         notes.push(format!("OCR 模型包已下载并恢复 {restored} 个文件"));
     }
     if yolo.is_file() && yolo_classes.is_file() {
-        notes.push("YOLO 模型完整（yolo26n.onnx + classes.txt）".to_string());
+        // A complete custom pair is allowed; actual graph/class compatibility
+        // is enforced by the production Vision loader, not guessed from names.
+        let official = sha256_file(&yolo)?.eq_ignore_ascii_case(YOLO_ONNX_SHA256)
+            && sha256_file(&yolo_classes)?.eq_ignore_ascii_case(YOLO_CLASSES_SHA256);
+        notes.push(if official {
+            "YOLO 正式模型对齐（模型及类别 SHA-256 已校验）".to_string()
+        } else {
+            "YOLO 本地模型和类别文件均存在（非正式哈希，兼容性由加载器校验）".to_string()
+        });
     } else {
-        // YOLO 是训练产物：R2 `{base}/models/yolo.zip` → GitHub 同版本资产。
-        // 注意：截至 2026-12-04 没有任何 Release 含 yolo.zip 资产，R2 上也未见，
-        // 所以当前这一步一定下不到——先按惯例拼 URL，资产上传后自动生效；
-        // 下不到时返回明确错误，不冒充“已恢复”。
-        let base = update_base(&cfg);
-        let tmp_zip = models_dir.join("yolo.zip.tmp");
-        let _ = fs::create_dir_all(&models_dir);
-        download_zip(
-            &[
-                format!("{base}/models/yolo.zip"),
+        // Never combine half of a custom pair with an official download.
+        check_yolo_repair_existing(&yolo, &yolo_classes)?;
+        let mut local = None;
+        for dir in bundled_yolo_dirs() {
+            let model = dir.join("yolo26n.onnx");
+            let classes = dir.join("classes.txt");
+            // A bundle may be older, incomplete or even the selected target.
+            // Only a complete, pinned pair is a recovery source.
+            if validate_yolo_restore_sources(&model, &classes).is_ok() {
+                local = Some(restore_verified_yolo_pair(&model, &classes, &yolo, &yolo_classes)?);
+                break;
+            }
+        }
+        if let Some(restored) = local {
+            notes.push(format!("YOLO 已从本地正式资源恢复 {restored} 个文件"));
+        } else {
+            let base = update_base(&cfg);
+            let urls = [
+                format!("{base}/models/v{}/yolo.zip", current_version()),
                 format!(
                     "https://github.com/{}/releases/download/v{}/yolo.zip",
                     update_repo(&cfg),
                     current_version()
                 ),
-            ],
-            &tmp_zip,
-            &app,
-            "yolo.zip",
-        )
-        .map_err(|e| {
-            format!(
-                "YOLO 模型下载失败（R2 与 GitHub 均不可达：{e}）；\
-                 yolo.zip 资产尚未上传到 R2/Release 时会一直失败，\
-                 可先从仓库 src/EfootballBot/models/yolo/ 手动复制"
-            )
-        })?;
-        let stage = models_dir.join("yolo.stage");
-        let _ = fs::remove_dir_all(&stage);
-        fs::create_dir_all(&stage).map_err(|e| format!("创建暂存目录失败：{e}"))?;
-        let extract = extract_zip(&tmp_zip, &stage);
-        let _ = fs::remove_file(&tmp_zip);
-        extract?;
-        let staged_yolo = |name: &str| -> Option<PathBuf> {
-            let direct = stage.join(name);
-            if direct.is_file() {
-                return Some(direct);
-            }
-            if let Ok(entries) = fs::read_dir(&stage) {
-                for entry in entries.flatten() {
-                    let p = entry.path().join(name);
-                    if p.is_file() {
-                        return Some(p);
-                    }
-                }
-            }
-            None
-        };
-        let mut restored = 0;
-        for (want, name, want_sha) in [
-            (&yolo, "yolo26n.onnx", YOLO_ONNX_SHA256),
-            (&yolo_classes, "classes.txt", YOLO_CLASSES_SHA256),
-        ] {
-            if want.is_file() {
-                continue;
-            }
-            let Some(src) = staged_yolo(name) else {
-                let _ = fs::remove_dir_all(&stage);
-                return Err(format!("yolo.zip 解压后缺少 {name}（包不完整），未写入"));
-            };
-            if let Err(e) = verify_sha256(&src, want_sha, name) {
-                let _ = fs::remove_dir_all(&stage);
-                return Err(e);
-            }
-            if let Some(parent) = want.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            fs::copy(&src, want).map_err(|e| format!("写入 {name} 失败：{e}"))?;
-            restored += 1;
+            ];
+            // A successful HTTP response is not a validated model. In
+            // particular R2 may still serve the previous version. Continue to
+            // the alternate source only after rejecting a bad archive.
+            let restored = restore_remote_yolo(&models_dir, &yolo, &yolo_classes, &urls, &app)?;
+            notes.push(format!("YOLO 模型已下载并恢复 {restored} 个文件"));
         }
-        let _ = fs::remove_dir_all(&stage);
-        notes.push(format!("YOLO 模型已下载并恢复 {restored} 个文件"));
     }
     // ORT 动态库（仅 Windows）：第二阶段起不再随安装包带 dll，缺失时下载恢复。
     // Linux 用系统/ORT_DYLIB_PATH 的 .so，不走这条。
@@ -254,6 +222,216 @@ pub(super) fn ensure_model_pack_inner(app: AppHandle, host: &BotHost) -> Result<
         ok: true,
         message: notes.join("；"),
     })
+}
+
+fn bundled_yolo_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(root) = crate::embedded_assets::extracted_dir() {
+        dirs.push(root.join("models/yolo"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = exe.parent() {
+            dirs.push(root.join("models/yolo"));
+            dirs.push(root.join("resources/models/yolo"));
+        }
+    }
+    dirs
+}
+
+fn validate_yolo_restore_sources(model: &Path, classes: &Path) -> Result<(), String> {
+    verify_sha256(model, YOLO_ONNX_SHA256, "待恢复 YOLO 模型")?;
+    verify_sha256(classes, YOLO_CLASSES_SHA256, "待恢复 YOLO 类别")
+}
+
+/// Private, same-filesystem scratch owned by this attempt; never reuse or
+/// remove a pre-existing staging directory.
+fn new_yolo_stage(parent: &Path) -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    fs::create_dir_all(parent).map_err(|e| format!("创建模型目录失败：{e}"))?;
+    loop {
+        let name = format!(".yolo-repair-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let stage = parent.join(name);
+        match fs::create_dir(&stage) {
+            Ok(()) => return Ok(stage),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建 YOLO 暂存目录失败：{e}")),
+        }
+    }
+}
+
+/// Copy and revalidate the complete source pair before publishing missing
+/// files. Existing files are checked, never overwritten, and already restored
+/// valid files survive a concurrent publication error for the next retry.
+fn restore_verified_yolo_pair(
+    source: &Path, source_classes: &Path, model: &Path, classes: &Path,
+) -> Result<usize, String> {
+    validate_yolo_restore_sources(source, source_classes)?;
+    check_yolo_repair_existing(model, classes)?;
+    let target_dir = model.parent().ok_or("YOLO 目标路径无父目录")?;
+    if classes.parent() != Some(target_dir) {
+        return Err("YOLO 模型及类别必须在同一目录".into());
+    }
+    let stage = new_yolo_stage(target_dir)?;
+    let result = (|| {
+        let staged_model = stage.join("yolo26n.onnx");
+        let staged_classes = stage.join("classes.txt");
+        fs::copy(source, &staged_model).map_err(|e| format!("暂存 YOLO 模型失败：{e}"))?;
+        fs::copy(source_classes, &staged_classes).map_err(|e| format!("暂存 YOLO 类别失败：{e}"))?;
+        validate_yolo_restore_sources(&staged_model, &staged_classes)?;
+        check_yolo_repair_existing(model, classes)?;
+        let mut restored = 0;
+        for (from, to) in [(&staged_model, model), (&staged_classes, classes)] {
+            if to.is_file() {
+                continue;
+            }
+            publish_yolo_member(from, to)
+                .map_err(|e| format!("发布已验证 YOLO 文件失败：{e}，已恢复的正式文件可保留并重试"))?;
+            restored += 1;
+        }
+        Ok(restored)
+    })();
+    let _ = fs::remove_dir_all(&stage);
+    result
+}
+
+fn restore_remote_yolo(
+    models_dir: &Path, model: &Path, classes: &Path, urls: &[String], app: &AppHandle,
+) -> Result<usize, String> {
+    let mut failures = Vec::new();
+    for url in urls {
+        let stage = new_yolo_stage(models_dir)?;
+        let zip = stage.join("yolo.zip");
+        let unpacked = stage.join("unpacked");
+        let prepared = (|| -> Result<(PathBuf, PathBuf), String> {
+            download_zip(std::slice::from_ref(url), &zip, app, "yolo.zip")?;
+            fs::create_dir(&unpacked).map_err(|e| format!("创建解包目录失败：{e}"))?;
+            extract_zip(&zip, &unpacked)?;
+            let find = |name: &str| -> Option<PathBuf> {
+                let direct = unpacked.join(name);
+                if direct.is_file() { return Some(direct); }
+                fs::read_dir(&unpacked).ok()?.flatten()
+                    .map(|entry| entry.path().join(name)).find(|path| path.is_file())
+            };
+            let source = find("yolo26n.onnx").ok_or("yolo.zip 缺少模型")?;
+            let source_classes = find("classes.txt").ok_or("yolo.zip 缺少类别")?;
+            validate_yolo_restore_sources(&source, &source_classes)?;
+            Ok((source, source_classes))
+        })();
+        match prepared {
+            Ok((source, source_classes)) => {
+                let restored = restore_verified_yolo_pair(&source, &source_classes, model, classes);
+                let _ = fs::remove_dir_all(&stage);
+                return restored;
+            }
+            Err(e) => {
+                failures.push(e);
+                let _ = fs::remove_dir_all(&stage);
+            }
+        }
+    }
+    Err(format!("YOLO 模型恢复失败：所有下载源均不可达或未通过本版本 SHA-256；{}。请使用与当前版本匹配的正式模型包。", failures.join("；")))
+}
+
+// The archive staging and model destination are on the same filesystem.
+#[cfg(windows)]
+fn publish_yolo_member(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileW(from: *const u16, to: *const u16) -> i32;
+    }
+    let wide = |path: &Path| {
+        path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>()
+    };
+    let parent = to.parent().ok_or(std::io::ErrorKind::InvalidInput)?.canonicalize()?;
+    let name = to.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let src = wide(&from.canonicalize()?);
+    let dst = wide(&parent.join(name));
+    // MoveFileW refuses to replace an existing destination. Both buffers are
+    // terminated UTF-16 paths valid for this synchronous call.
+    if unsafe { MoveFileW(src.as_ptr(), dst.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_yolo_member(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::hard_link(from, to)
+}
+
+/// Partial automatic recovery is only for the official model pair.
+fn check_yolo_repair_existing(model: &Path, classes: &Path) -> Result<(), String> {
+    if model.is_file() && !sha256_file(model)?.eq_ignore_ascii_case(YOLO_ONNX_SHA256) {
+        return Err("现有 YOLO 模型不是本版本正式模型，禁止混合恢复；请提供与之配套的类别文件".into());
+    }
+    if classes.is_file() {
+        let text = fs::read_to_string(classes).map_err(|e| format!("读取 YOLO 类别文件失败：{e}"))?;
+        let names = text.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|s| !s.is_empty());
+        if !names.eq(v2_vision::YOLO_CLASSES) {
+            return Err("现有 YOLO 类别顺序并非正式九类，禁止混合恢复；请提供与之配套的模型".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod yolo_repair_tests {
+    use super::*;
+
+    #[test]
+    fn restore_only_pinned_complete_official_pair() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("efb-model-pair-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let model = root.join("yolo26n.onnx");
+        let classes = root.join("classes.txt");
+        let official = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../src/EfootballBot/models/yolo");
+        let old_or_bad = root.join("stale.onnx");
+        fs::write(&old_or_bad, b"stale model package").unwrap();
+        assert!(restore_verified_yolo_pair(&old_or_bad, &official.join("classes.txt"), &model, &classes).is_err());
+        assert!(!model.exists() && !classes.exists());
+        assert_eq!(restore_verified_yolo_pair(&official.join("yolo26n.onnx"), &official.join("classes.txt"), &model, &classes).unwrap(), 2);
+        assert!(validate_yolo_restore_sources(&model, &classes).is_ok());
+        assert_eq!(restore_verified_yolo_pair(&official.join("yolo26n.onnx"), &official.join("classes.txt"), &model, &classes).unwrap(), 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn incomplete_yolo_pair_rejects_custom_model_or_wrong_classes() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("efb-model-repair-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let model = root.join("yolo26n.onnx");
+        let classes = root.join("classes.txt");
+        assert!(!model.exists());
+        assert!(!classes.exists());
+        assert!(check_yolo_repair_existing(&model, &classes).is_ok());
+        fs::write(&model, b"custom model bytes").unwrap();
+        assert!(check_yolo_repair_existing(&model, &classes).is_err());
+        fs::remove_file(&model).unwrap();
+        fs::write(&classes, "button_focused\n").unwrap();
+        assert!(check_yolo_repair_existing(&model, &classes).is_err());
+        fs::write(&classes, v2_vision::YOLO_CLASSES.join("\r\n")).unwrap();
+        assert!(check_yolo_repair_existing(&model, &classes).is_ok());
+        fs::remove_file(&classes).unwrap();
+        let stage = root.join("staged");
+        fs::write(&stage, b"verified contents").unwrap();
+        fs::write(&model, b"concurrent contents").unwrap();
+        assert!(publish_yolo_member(&stage, &model).is_err());
+        assert_eq!(fs::read(&model).unwrap(), b"concurrent contents");
+        assert_eq!(fs::read(&stage).unwrap(), b"verified contents");
+        fs::remove_file(&model).unwrap();
+        publish_yolo_member(&stage, &model).unwrap();
+        assert_eq!(fs::read(&model).unwrap(), b"verified contents");
+        if stage.exists() { fs::remove_file(&stage).unwrap(); }
+        fs::remove_file(&model).unwrap();
+        fs::remove_dir(&root).unwrap();
+    }
 }
 
 /// 解压 zip 到目录（Linux 用 `unzip -o`，Windows 用 PowerShell `Expand-Archive`）。

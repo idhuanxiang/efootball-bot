@@ -683,6 +683,14 @@ fn decide_match_pause_win_or_back() {
 }
 
 #[test]
+fn isolated_back_detection_does_not_turn_loading_or_overlay_into_league() {
+    for words in [vec![], vec![w("FPS 120 CPU 88 GPU 76", 0.5, 0.05)]] {
+        let frame = obs_d(words, vec![det(1, 0.95, 0.10, 0.93)]);
+        assert_ne!(MatchBrain::new().classify(&frame), PageKind::LeaguePage);
+    }
+}
+
+#[test]
 fn decide_menu_pages() {
     // 联赛主页 → Confirm；抽取页和未被购买场景接管的付款确认 → Back。
     let mut brain = MatchBrain::new();

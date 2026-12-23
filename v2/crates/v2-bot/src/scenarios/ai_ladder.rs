@@ -634,6 +634,12 @@ impl Scenario for AiLadderScenario {
         self.seq.wants_launch_ocr() || self.seq.wants_main_menu_ocr()
     }
 
+    fn permits_unrelated_submenu_exit(&self) -> bool {
+        self.phase == AlPhase::Flow && self.seq.is_empty()
+            && self.hub_try == 0 && self.hub_entry_rounds == 0
+            && !self.pm.is_active() && !self.stop_requested
+    }
+
     fn clear_dialog_navigation(&mut self) {
         self.seq.clear();
         self.seq_screen = None;
@@ -926,6 +932,31 @@ mod tests {
             detects,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ladder_off_route_requires_idle_flow_and_no_pending_owner() {
+        let mut scenario = AiLadderScenario::new();
+        assert!(scenario.permits_unrelated_submenu_exit());
+        scenario.phase = AlPhase::Home;
+        assert!(!scenario.permits_unrelated_submenu_exit());
+        scenario.phase = AlPhase::Flow;
+        scenario.seq.push(BotAction::Confirm);
+        assert!(!scenario.permits_unrelated_submenu_exit());
+        scenario.seq.clear();
+        scenario.hub_try = 1;
+        assert!(!scenario.permits_unrelated_submenu_exit());
+        scenario.hub_try = 0;
+        scenario.hub_entry_rounds = 1;
+        assert!(!scenario.permits_unrelated_submenu_exit());
+        scenario.hub_entry_rounds = 0;
+        scenario.stop_requested = true;
+        assert!(!scenario.permits_unrelated_submenu_exit());
+        scenario.stop_requested = false;
+        let map = obs(vec![w("当前位置", 0.5, 0.9), w("下一步", 0.85, 0.9), w("奖励", 0.85, 0.1)], vec![]);
+        assert!(scenario.pm.step(&map, true).is_some());
+        assert!(scenario.pm.is_active());
+        assert!(!scenario.permits_unrelated_submenu_exit());
     }
 
     #[test]

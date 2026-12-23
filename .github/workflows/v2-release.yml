@@ -318,6 +318,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path release-snapshot | Out-Null
+          python tools/package_yolo.py release-v2/yolo.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Move-Item -LiteralPath release-v2 -Destination release-snapshot/assets
           if ($env:V2_NOTES_PATH) {
             Copy-Item -LiteralPath $env:V2_NOTES_PATH -Destination release-snapshot/notes.md

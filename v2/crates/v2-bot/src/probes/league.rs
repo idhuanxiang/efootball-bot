@@ -752,6 +752,93 @@ pub(super) fn weekly_settings_focus(v: &BgraView<'_>, words: &[Word]) -> Option<
     if gray_rows >= 1 { focused } else { None }
 }
 
+// Sample the interiors of the two footer controls, avoiding glyphs and edges.
+// Only used together with the reward-track text layout, never to authorize B alone.
+fn back_only_footer(v: &BgraView<'_>) -> bool {
+    let blue = |start: usize| {
+        let mut count = 0;
+        for y in [921, 934, 946] {
+            for x in 0..10 {
+                let (b, g, r) = v.px(v.w * (start + 8 * x) / 1000, v.h * y / 1000);
+                if b > 110 && b.saturating_sub(g.max(r)) > 55 { count += 1; }
+            }
+        }
+        count
+    };
+    blue(125) >= 22 && blue(800) <= 3
+}
+
+#[test]
+fn back_footer_requires_left_blue_without_right_action() {
+    for (w, h) in [(640, 360), (1280, 720), (2560, 1440)] {
+        let mut data = vec![0_u8; w * h * 4];
+        let check = |data: &[u8]| back_only_footer(&BgraView { data, w, h, stride: w * 4 });
+        assert!(!check(&data));
+        for (start, expected) in [(3, true), (78, false)] {
+            for y in h * 90 / 100..h * 97 / 100 {
+                for x in w * start / 100..w * (start + 18) / 100 {
+                    data[4 * (y * w + x)] = 150;
+                }
+            }
+            assert_eq!(check(&data), expected);
+        }
+    }
+}
+
+// Only evaluate this inexpensive fixed layout for the exact receipt caption.
+// It separates a bright foreground control from dim menu text: never infer a
+// reward from a purple background or a white rectangle alone.
+fn activity_inbox_overlay(v: &BgraView<'_>, words: &[Word]) -> (bool, bool) {
+    let at=|w: &Word, lo, hi| {
+        (0.40..=0.60).contains(&(w.x+w.w*0.5)) && (lo..=hi).contains(&(w.y+w.h*0.5))
+            && w.score.is_finite() && w.score>=0.70
+    };
+    if crate::perception::find_local_label(words,"活动奖励",|w|at(w,0.16,0.27)).is_none()
+        || crate::perception::find_local_label(words,"奖励已发送至收件箱",|w|at(w,0.28,0.42)).is_none()
+    { return (false,false); }
+
+    let px=|x:f64,y:f64|v.px((x.clamp(0.0,0.999)*v.w as f64) as usize,(y.clamp(0.0,0.999)*v.h as f64) as usize);
+    let white=|(b,g,r):(u8,u8,u8)| b.min(g).min(r)>=222 && b.max(g).max(r)-b.min(g).min(r)<=24;
+    let dim=|(b,g,r):(u8,u8,u8)| b.max(g).max(r)<192;
+    let purple=|(b,g,r):(u8,u8,u8)| b.saturating_sub(g)>=16 && r.saturating_sub(g)>=10 && b>=r;
+    let mut button=0;
+    for x in [0.37,0.41,0.59,0.63] {for y in [0.91,0.93,0.95] {
+        button+=usize::from(white(px(x,y)));
+    }}
+    let mut sides=0;
+    for x in [0.10,0.16,0.23,0.77,0.84,0.90] {for y in [0.91,0.93,0.95] {
+        sides+=usize::from(dim(px(x,y)));
+    }}
+    let mut veil=0;
+    for x in [0.18,0.30,0.70,0.82] {for y in [0.08,0.30,0.80] {
+        veil+=usize::from(purple(px(x,y)));
+    }}
+    let white_text=|x0:f64,x1:f64,y0:f64,y1:f64| {
+        let mut hits=0;
+        for i in 0..32 { for j in 0..16 {
+            hits+=usize::from(white(px(x0+(x1-x0)*(i as f64+0.5)/32.0,y0+(y1-y0)*(j as f64+0.5)/16.0)));
+        }}
+        hits>=16 // white text strokes in both independent OCR caption regions
+    };
+    let overlay=button>=11 && sides>=16 && veil>=7
+        && white_text(0.43,0.57,0.20,0.26) && white_text(0.44,0.56,0.30,0.35);
+    if !overlay {return (false,false);}
+    let dim_points=words.iter().any(|w| {
+        let (x,y)=(w.x+w.w*0.5,w.y+w.h*0.5);
+        if crate::ocr_norm::normalize_text(&w.text)!="兑换积分"
+            || !(0.36..=0.50).contains(&x) || !(0.35..=0.42).contains(&y)
+        {return false;}
+        let mut count=0;
+        for i in 0..16 {for j in 0..8 {
+            let sx=f64::from(w.x+w.w*(i as f32+0.5)/16.0);
+            let sy=f64::from(w.y+w.h*(j as f32+0.5)/8.0);
+            count+=usize::from(dim(px(sx,sy)));
+        }}
+        count>=116
+    });
+    (overlay,dim_points)
+}
+
 /// 对一帧算出全部探针（引擎 `observe()` 每帧调用）。
 ///
 /// 判定阈值（内容角 0.10、草地绿 0.30、暗场兜底 0.60、亮色页 0.60、
@@ -772,6 +859,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
     let (stud_player_actions_panel, stud_player_actions_first_focused) =
         stud_player_actions_probes(frame, words);
     let weekly_focus = weekly_list_focus(&v, frame);
+    let (activity_inbox_overlay,activity_inbox_dim_points)=activity_inbox_overlay(&v,words);
     ScreenProbes {
         has_pixels: true,
         weekly_settings_focus: weekly_settings_focus(&v, words),
@@ -786,6 +874,9 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         dialog_panel_on_black: is_dialog_panel_on_black(frame),
         unlabelled_popup_button: false,
         weekly_footer_unlabelled_button: false,
+        activity_inbox_overlay,
+        activity_inbox_dim_points,
+        back_only_footer: back_only_footer(&v),
         corner_content_share: corner,
         light_share: light,
         pitch_share: pitch,

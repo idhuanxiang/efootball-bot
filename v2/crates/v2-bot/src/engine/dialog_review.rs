@@ -7,10 +7,105 @@ use crate::popup_brain::PopupButton;
 pub(super) struct DialogReview {
     recoverable_stop: bool,
     current: Option<Notice>,
-    submenu: Option<(&'static str, Instant, u8)>,
+    submenu: SubmenuRecovery,
     unknown: Option<UnknownPage>,
     track: Option<(Instant, u8)>,
     campaign: Option<(CampaignPage, Instant, u8)>,
+    inbox_pending: Option<Instant>,
+}
+
+const SUBMENU_SAME_LIMIT: u8 = 3;
+const SUBMENU_CHAIN_LIMIT: u8 = 6;
+const SUBMENU_LOOP_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct SubmenuRecovery {
+    chain: Option<SubmenuChain>,
+    departure: Option<(&'static str, Instant)>,
+    completed: std::collections::VecDeque<SubmenuCompleted>,
+    match_progress: Option<(u32, u32)>,
+}
+
+struct SubmenuChain {
+    last_menu: &'static str,
+    last_back: Instant,
+    attempts: Vec<(&'static str, Instant, u8)>,
+    total_backs: u8,
+}
+
+struct SubmenuCompleted {
+    menu: &'static str,
+    destination: &'static str,
+    at: Instant,
+    entered_again: bool,
+}
+
+impl SubmenuRecovery {
+    fn sync_match_progress(&mut self, matches: u32, skipped: u32) {
+        let progress = (matches, skipped);
+        if self.match_progress != Some(progress) {
+            *self = Self { match_progress: Some(progress), ..Default::default() };
+        }
+    }
+
+    fn needs_read(&self) -> bool {
+        self.departure.is_some() || self.chain.as_ref().is_some_and(|s| s.last_back.elapsed() < Duration::from_secs(3))
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.completed.retain(|c| now.saturating_duration_since(c.at) <= SUBMENU_LOOP_WINDOW);
+    }
+
+    fn observe(&mut self, normal: Option<&'static str>, now: Instant) -> bool {
+        // No generic "not the wrong page" reset. Unknown, black, old OCR and
+        // transaction/foreground frames invalidate the pending departure.
+        let Some(normal) = normal else { self.departure = None; return false; };
+        if normal == "比赛中" {
+            let recovered = self.chain.is_some();
+            self.chain = None;
+            self.departure = None;
+            self.completed.clear();
+            return recovered;
+        }
+        if self.chain.is_none() { return false; }
+        if let Some((_, since)) = self.departure {
+            let gap = now.saturating_duration_since(since);
+            if gap < Duration::from_millis(150) { return false; }
+            if gap <= Duration::from_secs(5) {
+                let chain = self.chain.take().expect("pending submenu");
+                self.departure = None;
+                self.prune(now);
+                if self.completed.len() == 12 { self.completed.pop_front(); }
+                self.completed.push_back(SubmenuCompleted {
+                    menu: chain.attempts.first().map_or(chain.last_menu, |(menu, _, _)| *menu),
+                    destination: normal, at: now, entered_again: false,
+                });
+                return true;
+            }
+        }
+        self.departure = Some((normal, now));
+        false
+    }
+
+    // Only the actually emitted A on a verified normal business page can
+    // establish an A/B recurrence; independent manual revisits don't count.
+    fn note_confirm(&mut self, normal: &'static str, now: Instant) {
+        self.prune(now);
+        if self.chain.is_none() {
+            if let Some(previous) = self.completed.back_mut().filter(|p| p.destination == normal) {
+                previous.entered_again = true;
+            }
+        }
+    }
+
+    fn is_reentry_loop(&mut self, menu: &'static str, now: Instant) -> bool {
+        self.prune(now);
+        self.chain.is_none() && self.completed.iter().any(|entry| {
+            entry.menu == menu && self.completed.iter().filter(|c| {
+                c.menu == menu && c.destination == entry.destination && c.entered_again
+            }).count() >= 3
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +211,7 @@ impl DialogReview {
     }
 
     pub(super) fn needs_read(&self) -> bool {
-        self.submenu.is_some_and(|(_, at, _)| at.elapsed() < Duration::from_secs(3)) || self.current.is_some() || self.track.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
+        self.inbox_pending.is_some() || self.submenu.needs_read() || self.current.is_some() || self.track.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
             || self.campaign.is_some_and(|(_, at, _)| at.elapsed() < Duration::from_secs(3))
     }
 
@@ -128,7 +223,14 @@ impl DialogReview {
         }
     }
 
+    pub(super) fn pause_reset(&mut self) {
+        let mut submenu = std::mem::take(&mut self.submenu);
+        submenu.departure = None;
+        *self = Self { submenu, ..Default::default() };
+    }
+
     pub(super) fn invalidate_frame(&mut self) {
+        self.submenu.departure = None;
         if let Some(current) = &mut self.current {
             current.conflict = None;
             current.missing = false;
@@ -170,15 +272,216 @@ pub(super) fn title(obs: &Observation, button: &PopupButton) -> Option<String> {
         .map(|w| crate::ocr_norm::normalize_text(&w.text))
 }
 
+// The background of this purple full-screen receipt can still contain a
+// complete activity/league menu. Do not let those words own the input.
+// Reuse the weekly footer contract (single current highlighted control,
+// independent geometry, sibling detection and sensitive-word protection).
+fn shared_inbox_heading(obs: &Observation) -> bool {
+    let at = |word: &crate::Word, low: f32, high: f32| {
+        (0.40..=0.60).contains(&crate::scenarios::cx(word))
+            && (low..=high).contains(&crate::scenarios::cy(word))
+            && word.score.is_finite() && word.score >= 0.70
+    };
+    crate::perception::find_local_label(&obs.words, "活动奖励", |w| at(w, 0.16, 0.27)).is_some()
+        && crate::perception::find_local_label(&obs.words, "奖励已发送至收件箱", |w| at(w, 0.28, 0.42)).is_some()
+}
+
+// Preserve all semantic safety vetoes except the one positively located,
+// exactly named dim background navigation label. A phrase containing an
+// added operation, split/mixed words, or an unverified pixel cannot use it.
+fn shared_inbox_safe(obs: &Observation) -> bool {
+    if obs.contains_joined("取消") || crate::engine::popup_safety::sensitive_reason(obs).is_some() {
+        return false;
+    }
+    if !protected(obs) { return true; }
+    if !obs.probes.activity_inbox_overlay || !obs.probes.activity_inbox_dim_points {
+        return false;
+    }
+    let words: Vec<_> = obs.words.iter().filter(|w| {
+        !(crate::ocr_norm::normalize_text(&w.text) == "兑换积分"
+            && (0.36..=0.50).contains(&crate::scenarios::cx(w))
+            && (0.35..=0.42).contains(&crate::scenarios::cy(w)))
+    }).cloned().collect();
+    if words.len() == obs.words.len() { return false; }
+    let mut local = obs.clone();
+    local.replace_words(words);
+    !protected(&local) && crate::engine::popup_safety::sensitive_reason(&local).is_none()
+}
+
+fn verified_shared_inbox_receipt(obs: &Observation) -> bool {
+    if !shared_inbox_heading(obs) || obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
+        || obs.probes.pitch_like || obs.probes.unlabelled_popup_button
+        || obs.probes.weekly_footer_unlabelled_button || !shared_inbox_safe(obs)
+    { return false; }
+    let [ok] = obs.popup_buttons.as_slice() else { return false; };
+    if !ok.is_confirm || !matches!(ok.label.as_str(), "ok" | "确认" | "确定" | "確定" | "confirm")
+        || !(0.43..=0.57).contains(&ok.center_x) || !(0.88..=0.96).contains(&ok.center_y)
+        || (ok.luma < crate::popup_brain::FOCUSED_BUTTON_LUMA
+            && ok.accent < crate::popup_brain::FOCUSED_ACCENT_SHARE)
+    { return false; }
+    // The older generic footer verifier rejects extra side text and a busy
+    // whole frame. Only this exact visual overlay may relax those two
+    // generic layout restrictions, never the independent sibling/safety guards.
+    crate::scenarios::weekly::verified_footer_notice(obs) || obs.probes.activity_inbox_overlay
+}
+
+// Older My League receipt has a center modal with a blue OK, not a
+// full-screen footer. Its title/body are arranged in the opposite order.
+fn verified_league_inbox_panel(obs: &Observation) -> bool {
+    if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
+        || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
+        || protected(obs) || obs.contains_joined("取消")
+        || crate::engine::popup_safety::sensitive_reason(obs).is_some()
+    { return false; }
+    let [ok] = obs.popup_buttons.as_slice() else { return false; };
+    if !ok.is_confirm || !matches!(ok.label.as_str(), "ok" | "确认" | "确定" | "確定" | "confirm")
+        || !(0.43..=0.57).contains(&ok.center_x) || !(0.72..=0.85).contains(&ok.center_y)
+        || (ok.luma < crate::popup_brain::FOCUSED_BUTTON_LUMA
+            && ok.accent < crate::popup_brain::FOCUSED_ACCENT_SHARE)
+    { return false; }
+    let centered = |w: &crate::Word, low: f32, high: f32| {
+        (0.36..=0.64).contains(&crate::scenarios::cx(w))
+            && (low..=high).contains(&crate::scenarios::cy(w))
+            && w.score.is_finite() && w.score >= 0.70
+    };
+    crate::perception::find_local_label(&obs.words, "物品已送到收件箱", |w| centered(w, 0.49, 0.62))
+        .is_some_and(|t| t.right-t.left >= 0.12)
+        && crate::perception::find_local_label(&obs.words, "我的联赛奖励", |w| centered(w, 0.62, 0.73)).is_some()
+        && !obs.words.iter().any(|w| {
+            let (x,y)=(crate::scenarios::cx(w),crate::scenarios::cy(w));
+            (0.12..=0.88).contains(&x) && (y-ok.center_y).abs() <= 0.045
+                && (x-ok.center_x).abs() >= 0.06
+        })
+}
+
+fn submenu_normal_anchor(id: &str, obs: &Observation, page: PageKind) -> Option<&'static str> {
+    use crate::scenarios::{MenuScreen, classify_menu};
+    use crate::scenarios::weekly::{WkScreen, classify_weekly};
+    use crate::scenarios::ai_ladder::{AlScreen, classify_ai_ladder};
+    use crate::scenarios::stud::{StudScreen, classify_stud};
+    if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels || obs.probes.pitch_like
+        || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
+        || !obs.popup_buttons.is_empty() || obs.probes.dialog_panel_on_black
+        || matches!(page, PageKind::Black | PageKind::InMatch | PageKind::MatchPause | PageKind::PurchaseDialog | PageKind::PaymentConfirmDialog)
+    { return None; }
+    let has = |label, left: f32, right: f32, top: f32, bottom: f32| {
+        crate::perception::find_local_label(&obs.words, label, |w| {
+            (left..right).contains(&crate::scenarios::cx(w))
+                && (top..bottom).contains(&crate::scenarios::cy(w)) && w.score.is_finite() && w.score >= 0.70
+        }).is_some()
+    };
+    let label = |text| has(text, 0.0, 1.0, 0.0, 0.98);
+    // The genuine league-home points tile is navigation evidence, not a
+    // transaction. Its noisy icon can merge with the exact text in OCR.
+    // Exclude only that located token for this recovery-cycle bookkeeping.
+    let mut local = obs.clone();
+    if id == "intl" {
+        local.replace_words(obs.words.iter().filter(|w| {
+            !(crate::ocr_norm::normalize_text(&w.text)=="兑换积分"
+                && (0.36..=0.50).contains(&crate::scenarios::cx(w))
+                && (0.35..=0.42).contains(&crate::scenarios::cy(w)))
+        }).cloned().collect());
+    }
+    if crate::engine::popup_safety::sensitive_reason(&local).is_some() { return None; }
+    let menu = classify_menu(obs);
+    if menu == MenuScreen::MainMenu && ["比赛", "我的球队", "合约", "商店"].iter().filter(|x|label(**x)).count() >= 3 {
+        return Some("游戏主菜单");
+    }
+    if menu == MenuScreen::MatchHub && crate::hub_tiles::is_real_match_hub(obs,true) && ["我的联赛", "活动", "联赛"].iter().filter(|x|label(**x)).count() >= 2 {
+        return Some("比赛入口");
+    }
+    if id == "intl" && has("前往比赛",0.03,0.42,0.10,0.42) && has("赛程表",0.03,0.52,0.20,0.75)
+        && ["兑换积分","赛事信息","比赛记录","赛季纪录","排名"].iter().any(|x|label(*x))
+        && classify_weekly(obs) == WkScreen::None && classify_ai_ladder(obs) == AlScreen::None
+    { return Some("我的联赛主页"); }
+    if id == "intlweekly" {
+        match classify_weekly(obs) {
+            WkScreen::EventsList if label("对阵AI") && label("对阵玩家") => return Some("每周活动列表"),
+            WkScreen::EventHome if label("前往比赛") && (label("主要奖励") || label("活动积分")) => return Some("每周活动主页"),
+            _ => {}
+        }
+    }
+    if id == "intlladder" {
+        match classify_ai_ladder(obs) {
+            AlScreen::CategorySelect if label("对阵AI类别") && label("对阵玩家类别") => return Some("联赛类别"),
+            AlScreen::DivisionHome if label("前往比赛") && (label("组别分布") || label("当前积分")) => return Some("排位主页"),
+            _ => {}
+        }
+    }
+    match (id,classify_stud(obs)) {
+        ("intlstudbuy",StudScreen::ContractHome) if label("合约") && label("普通球员") => Some("合约首页"),
+        ("intlstudbuy",StudScreen::ContractPlayerList) if label("普通球员") && label("排序") => Some("普通球员列表"),
+        ("intlstudtrain",StudScreen::MyTeamHome) if label("我的球队") && label("球员") => Some("我的球队首页"),
+        ("intlstudtrain",StudScreen::SquadList) if label("全部球员") && label("筛选") => Some("全部球员列表"),
+        _ => None,
+    }
+}
+
 impl BotEngine {
     // A task may intentionally enter its own submenu. Only leave unrelated
     // top-level card grids, never a player detail, transaction or match.
     pub(super) fn leave_wrong_submenu(&mut self, obs: &Observation, page: PageKind, fresh: bool, now: Instant) -> Option<BotAction> {
+        self.dialog_review.submenu.sync_match_progress(self.matches_done, self.skipped_matches);
+        let action = self.leave_wrong_submenu_inner(obs, page, fresh, now);
+        if self.dialog_review.submenu.chain.is_some() {
+            let normal = if action.is_none() && fresh {
+                self.active_scenario_id().and_then(|id| submenu_normal_anchor(id, obs, page))
+            } else { None };
+            if self.dialog_review.submenu.observe(normal, now) {
+                self.diag_logs.push("[导航] 已连续核验正常业务页面，结束本次子菜单恢复周期".into());
+            }
+        }
+        action
+    }
+
+    pub(super) fn note_submenu_navigation_press(&mut self, obs: &Observation, action: &BotAction, now: Instant) {
+        if !action.is_confirm() || self.dialog_review.submenu.completed.is_empty() { return; }
+        if let Some(normal) = self.active_scenario_id().and_then(|id| submenu_normal_anchor(id, obs, self.last_page)) {
+            self.dialog_review.submenu.note_confirm(normal, now);
+        }
+    }
+
+    fn leave_wrong_submenu_inner(&mut self, obs: &Observation, page: PageKind, fresh: bool, now: Instant) -> Option<BotAction> {
         let id = self.active_scenario_id()?;
-        if self.collection_guard || self.match_active || !obs.probes.has_pixels || DialogReview::has_next_footer(obs)
+        if shared_inbox_heading(obs) && crate::engine::popup_safety::sensitive_reason(obs).is_none()
+            && !obs.contains_joined("取消")
+        { return None; }
+        let league_free = id == "intl" && self.scenarios[self.active?].permits_unrelated_submenu_exit();
+        if self.collection_guard || self.match_active || !obs.probes.has_pixels || obs.mostly_black
+            || DialogReview::has_next_footer(obs)
             || !matches!(id, "intl" | "intlweekly" | "intlladder" | "intlstudbuy" | "intlstudtrain")
             || matches!(page, PageKind::InMatch | PageKind::MatchPause | PageKind::PurchaseDialog | PageKind::PaymentConfirmDialog)
-            || obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button
+        { return None; }
+        let ladder_free = id == "intlladder"
+            && self.scenarios[self.active?].permits_unrelated_submenu_exit()
+            && crate::scenarios::ai_ladder::classify_ai_ladder(obs)
+                == crate::scenarios::ai_ladder::AlScreen::None;
+        let off_route_free = league_free || ladder_free;
+
+        // A training-material chooser belongs to the independent stud task.
+        // In idle league/ladder navigation the only acceptable input is Back.
+        // Never move towards a material or treat an apparent YOLO A as permission.
+        let label_at = |label, x: std::ops::Range<f32>, y: std::ops::Range<f32>| {
+            crate::perception::find_local_label(&obs.words, label, |w| {
+                x.contains(&crate::scenarios::cx(w)) && y.contains(&crate::scenarios::cy(w))
+            }).is_some()
+        };
+        if off_route_free && obs.contains_joined("选择要使用的物品")
+            && crate::scenarios::stud::classify_stud(obs) == crate::scenarios::stud::StudScreen::SkillItemSelect
+            && obs.contains_joined("技巧训练")
+            && !obs.probes.unlabelled_popup_button
+            && !obs.contains_any(&["付款", "购买", "执行训练课", "删除", "覆盖", "确认", "确定", "重试"])
+            && label_at("选择要使用的物品", 0.30..0.70, 0.17..0.36)
+            && label_at("选择", 0.25..0.47, 0.42..0.66)
+            && label_at("随机", 0.52..0.74, 0.42..0.66)
+            && label_at("取消", 0.40..0.60, 0.58..0.85)
+            && PopupBrain::button_candidates(obs).iter().all(|b| !b.is_confirm
+                && b.label == "取消" && (0.40..0.60).contains(&b.center_x)
+                && (0.58..0.85).contains(&b.center_y))
+        {
+            return self.leave_verified_submenu(obs, "技巧训练物品选择", fresh, now);
+        }
+        if obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button
             || !obs.popup_buttons.is_empty() || obs.contains_any(&["付款", "购买", "取消", "消耗", "确认", "删除"])
         { return None; }
         let has = |label: &str, top: bool| obs.words.iter().any(|w| {
@@ -193,28 +496,66 @@ impl BotEngine {
             "合约"
         } else if has("任务", true) && obs.contains_joined("查看") && obs.contains_any(&["活动中心", "登录奖励", "目标"]) {
             "任务"
+        } else if matches!(id, "intl" | "intlweekly" | "intlladder")
+            && crate::post_match::reward_browse(obs)
+        {
+            "活动奖励浏览页"
+        } else if (id == "intlweekly" || off_route_free) && obs.probes.back_only_footer
+            && !obs.probes.weekly_footer_unlabelled_button
+            && !obs.contains_any(&["继续", "确定", "收件箱", "下一步", "进入", "前往比赛", "选择球员"])
+        {
+            // These lists are unrelated to weekly and idle league/ladder
+            // navigation. A league swap or purchase never grants permission.
+            if has("球员", true) && obs.contains_joined("储备球员") && obs.contains_joined("切换显示") {
+                "球员清单"
+            } else if has("普通球员", true) && obs.contains_joined("排序") && obs.contains_joined("筛选") {
+                "普通球员清单"
+            } else if obs.contains_joined("奖励") && obs.contains_joined("接收所有")
+                && obs.contains_joined("详情") && obs.contains_any(&["已达成", "即将推出"])
+            {
+                "活动目标清单"
+            } else if has("奖励", true) && obs.words.iter().filter(|w| w.text.contains("代币")).count() >= 3 {
+                "奖励清单"
+            } else {
+                return None;
+            }
         } else {
-            if fresh && page == PageKind::MainMenu { self.dialog_review.submenu = None; }
             return None;
         };
-        let wait = BotAction::Wait(250);
         if !has("返回", false) { return None; }
+        self.leave_verified_submenu(obs, menu, fresh, now)
+    }
+
+    fn leave_verified_submenu(&mut self, obs: &Observation, menu: &'static str, fresh: bool, now: Instant) -> Option<BotAction> {
+        let wait = BotAction::Wait(250);
         if !fresh || obs.evidence_stale {
             self.wait_watch.force_read = true;
             return Some(wait);
         }
-        let count = match self.dialog_review.submenu {
-            Some((prev, last, count)) if prev == menu => {
-                if now.saturating_duration_since(last) < Duration::from_secs(2) { return Some(wait); }
-                if count >= 3 {
-                    self.dialog_review.recoverable_stop = !obs.mostly_black && !protected(obs);
-                    return Some(self.stop_dialog("子菜单连续返回后仍未离开，已停止按键"));
-                }
-                count
-            }
-            _ => 0,
-        };
-        self.dialog_review.submenu = Some((menu, now, count + 1));
+        if self.dialog_review.submenu.is_reentry_loop(menu, now) {
+            self.dialog_review.recoverable_stop = !protected(obs);
+            return Some(self.stop_dialog("正常页确认后反复进入同一错误子菜单，已停止按键"));
+        }
+        let chain = self.dialog_review.submenu.chain.get_or_insert_with(|| SubmenuChain {
+            last_menu: menu, last_back: now, attempts: Vec::new(), total_backs: 0,
+        });
+        let previous = chain.attempts.iter().find(|(m, _, _)| *m == menu).copied();
+        if previous.is_some_and(|(_, last, _)| now.saturating_duration_since(last) < Duration::from_secs(2)) {
+            return Some(wait);
+        }
+        if previous.is_some_and(|(_, _, count)| count >= SUBMENU_SAME_LIMIT) || chain.total_backs >= SUBMENU_CHAIN_LIMIT {
+            self.dialog_review.recoverable_stop = !obs.mostly_black && !protected(obs);
+            return Some(self.stop_dialog("子菜单连续返回后仍未离开，已停止按键"));
+        }
+        let count = previous.map_or(0, |(_, _, count)| count);
+        if let Some(entry) = chain.attempts.iter_mut().find(|(m, _, _)| *m == menu) {
+            *entry = (menu, now, count + 1);
+        } else {
+            chain.attempts.push((menu, now, count + 1));
+        }
+        chain.last_menu = menu;
+        chain.last_back = now;
+        chain.total_backs += 1;
         self.dialog_review.current = None;
         self.match_brain.clear_sequence();
         self.popup.clear_regular_dialog();
@@ -280,6 +621,39 @@ impl BotEngine {
 
     // One crop per dialog. Old coordinates can locate a missing sibling but
     // only the current text and current pixel probes can authorize a move.
+    /// Independently reread a weak OK on the exact league receipt, from the
+    /// current blue control only. No other popup inherits this ROI authority.
+    pub(super) fn review_league_inbox_ok(&mut self, obs: &mut Observation, frame: &v2_vision::Frame, vision: &mut v2_vision::Vision) {
+        if !verified_league_inbox_panel(obs)
+            || vision.ocr_tier() != v2_core::config::OcrModelTier::Tiny
+        { return; }
+        let ok = &obs.popup_buttons[0];
+        let Some((index, word)) = obs.words.iter().enumerate().find(|(_,w)| {
+            (crate::scenarios::cx(w)-ok.center_x).abs()<0.012
+                && (crate::scenarios::cy(w)-ok.center_y).abs()<0.012
+                && w.text.trim().eq_ignore_ascii_case("OK")
+                && (0.55..0.85).contains(&w.score)
+        }) else { return; };
+        if word.w <= 0.0 || word.h <= 0.0 { return; }
+        let px = (word.w * 0.18).clamp(0.002,0.006);
+        let py = (word.h * 0.15).clamp(0.002,0.006);
+        let region = crate::match_numbers::Region {
+            x0: (word.x-px).max(0.0), y0: (word.y-py).max(0.0),
+            x1: (word.x+word.w+px).min(1.0), y1: (word.y+word.h+py).min(1.0),
+        };
+        let Some(crop) = region.crop_line(frame) else { return; };
+        let start=Instant::now();
+        let reread=vision.review_tiny_line(&crop);
+        self.add_roi_ocr_cost(start.elapsed());
+        let Some(confirmed)=reread.filter(|w|w.score.is_finite() && w.score>=0.90 && w.text.trim().eq_ignore_ascii_case("OK")) else { return; };
+        let mut words=obs.words.clone();
+        words[index].score=confirmed.score;
+        let reviewed=Self::enrich_fragment_ocr(obs,frame,words);
+        if verified_league_inbox_panel(&reviewed) {
+            *obs=reviewed;
+        }
+    }
+
     pub(super) fn review_cancel(&mut self, obs: &mut Observation, frame: &v2_vision::Frame, vision: &mut v2_vision::Vision) {
         let allow_retry = matches!(self.active_scenario_id(), Some("intl" | "intlweekly" | "intlladder"));
         let Some(prior) = self.dialog_review.current.as_mut() else { return };
@@ -496,12 +870,19 @@ impl BotEngine {
         &mut self, frame: &FramePage<'_>, page: PageKind, fresh: bool, now: Instant,
     ) -> Option<BotAction> {
         use crate::scenarios::weekly::WkScreen;
+        if fresh && !frame.obs.evidence_stale && !shared_inbox_heading(frame.obs) {
+            self.dialog_review.inbox_pending = None;
+        }
         let active = self.active_scenario_id()?;
         if !matches!(active, "intl" | "intlweekly" | "intlladder") { return None; }
         // Card captions and the intro's Enter / Details belong to navigation,
         // even when OCR only found one highlighted caption.
-        if matches!(frame.scenario.weekly_page(), WkScreen::EventsList | WkScreen::EventIntro)
-            || (active == "intlweekly" && crate::scenarios::weekly::is_intro_detail_panel(frame.obs))
+        let shared_receipt = (matches!(active, "intl" | "intlladder" | "intlweekly")
+            && shared_inbox_heading(frame.obs)
+            && (active != "intlweekly" || !crate::scenarios::weekly::verified_footer_notice(frame.obs)))
+            || verified_league_inbox_panel(frame.obs);
+        if !shared_receipt && (matches!(frame.scenario.weekly_page(), WkScreen::EventsList | WkScreen::EventIntro)
+            || (active == "intlweekly" && crate::scenarios::weekly::is_intro_detail_panel(frame.obs)))
         {
             self.dialog_review.current = None;
             return None;
@@ -514,7 +895,7 @@ impl BotEngine {
     ) -> Option<BotAction> {
         if self.collection_guard { return None; }
         let obs = frame.obs;
-        let active = self.active_scenario_id()?;
+        let active = self.scenarios[self.active?].id();
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
         // A dimmed menu can outrank HasConfirm. Only a centered, titled
         // foreground control may preempt it. Scenario-owned dialogs still win.
@@ -522,8 +903,44 @@ impl BotEngine {
             && (0.46..=0.96).contains(&button.center_y)
             && (obs.popup_buttons.len() > 1 || (0.38..=0.62).contains(&button.center_x))
             && title(obs, button).is_some());
-        let overlay = centered && matches!(page, PageKind::MainMenu | PageKind::MatchHub
-            | PageKind::LeaguePage | PageKind::PointsPage | PageKind::FullTime);
+        let safe_receipt_page = !matches!(page, PageKind::PurchaseDialog | PageKind::PaymentConfirmDialog
+                | PageKind::DifficultyPage | PageKind::KeyMatchDialog | PageKind::MatchPause)
+            && !crate::match_brain::has_live_match_hud(obs);
+        let panel_receipt = verified_league_inbox_panel(obs) && safe_receipt_page;
+        let shared_activity = matches!(active, "intl" | "intlladder" | "intlweekly")
+            && (active != "intlweekly" || !crate::scenarios::weekly::verified_footer_notice(obs))
+            && safe_receipt_page && shared_inbox_heading(obs);
+        let activity_receipt = shared_activity && verified_shared_inbox_receipt(obs);
+        if shared_activity && !activity_receipt
+            && !obs.contains_joined("取消") && crate::engine::popup_safety::sensitive_reason(obs).is_none()
+        {
+            let since = *self.dialog_review.inbox_pending.get_or_insert(now);
+            self.wait_watch.force_read = true;
+            if now.saturating_duration_since(since) >= Duration::from_secs(8) {
+                return Some(self.stop_dialog("活动奖励标题已识别，但未能核实唯一确认控件，已停止按键"));
+            }
+            return Some(wait);
+        }
+        if fresh { self.dialog_review.inbox_pending = None; }
+        let shared_receipt = activity_receipt || (matches!(active, "intl" | "intlweekly" | "intlladder") && panel_receipt);
+        let stud_mode = matches!(active, "intlstudbuy" | "intlstudtrain");
+        let stud_points = stud_mode
+            && crate::scenarios::weekly::is_verified_activity_points_award(obs)
+            && !protected(obs) && !obs.contains_joined("取消")
+            && !obs.probes.weekly_footer_unlabelled_button
+            && crate::engine::popup_safety::sensitive_reason(obs).is_none()
+            && !matches!(page, PageKind::PurchaseDialog | PageKind::PaymentConfirmDialog
+                | PageKind::DifficultyPage | PageKind::KeyMatchDialog | PageKind::MatchPause)
+            && !crate::match_brain::has_live_match_hud(obs);
+        let stud_receipt = stud_mode && (stud_points || panel_receipt);
+        if stud_receipt {
+            if !fresh { self.wait_watch.force_read = true; return Some(wait); }
+            // The active stud task alone knows whether it is awaiting a real
+            // purchase/training result. Never use an unrelated receipt there.
+            if !self.scenarios[self.active?].prepare_activity_reward() { return None; }
+        }
+        let overlay = shared_receipt || stud_receipt || (centered && matches!(page, PageKind::MainMenu | PageKind::MatchHub
+            | PageKind::LeaguePage | PageKind::PointsPage | PageKind::FullTime));
         if !overlay && !matches!(page, PageKind::HasConfirm | PageKind::Unknown) {
             if fresh {
                 self.dialog_review.current = None;
@@ -555,14 +972,19 @@ impl BotEngine {
                     && (0.25..=0.49).contains(&crate::scenarios::cy(w))
                     && crate::ocr_norm::normalize_text(&w.text).contains("已发送至收件")
             });
-        let suppressed = !league_receipt && self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame.scenario));
+        let suppressed = !league_receipt && !(active == "intlweekly" && (panel_receipt || activity_receipt))
+            && self.active.is_some_and(|i| self.scenarios[i].suppress_popup_on_frame(&frame.scenario));
         // A late result dialog can still expose weekly/ladder words underneath.
         // Reuse the task's yield check so purchases and swaps keep ownership.
         let shared = matches!(active, "intl" | "intlweekly" | "intlladder");
         let late_result = centered && matches!(active, "intl" | "intlladder")
-            && !obs.contains_joined("收件箱"); // Inbox receipts have their own subtype and validation.
-        if !obs.probes.has_pixels || protected(obs)
-            || (suppressed && !(late_result && self.scenarios[self.active?].prepare_activity_reward()))
+            && !obs.contains_joined("收件箱");
+        if shared_receipt && !fresh {
+            self.wait_watch.force_read = true;
+            return Some(wait);
+        }
+        if !obs.probes.has_pixels || (protected(obs) && !activity_receipt)
+            || (suppressed && !((shared_receipt || late_result) && self.scenarios[self.active?].prepare_activity_reward()))
         {
             if fresh { self.dialog_review.current = None; }
             return None;
@@ -654,8 +1076,13 @@ impl BotEngine {
             self.wait_watch.force_read = true;
             return Some(wait);
         }
-        let heading = title(obs, target);
-        let body = receipt_body(obs, target);
+        let heading = if stud_points { Some("获得的活动积分".to_owned()) }
+            else if panel_receipt { Some("我的联赛奖励".to_owned()) }
+            else if activity_receipt { Some("活动奖励".to_owned()) }
+            else { title(obs, target) };
+        // The exact foreground receipt body is fixed; changing dimmed
+        // background lines are not new copies of the same OK.
+        let body = if activity_receipt { None } else { receipt_body(obs, target) };
         let mut chain_confirms = 0;
         if let Some(prior) = &mut self.dialog_review.current {
             // One missing option never converts a pair to a single confirmation.
@@ -768,6 +1195,500 @@ impl BotEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_replay_reward_browse_respects_actions_and_stud() {
+        let mut e = BotEngine::new(AppConfig::default());
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        let sample = || {
+            let mut o = Observation { words: [
+                ("条件", 0.07, 0.25), ("奖励", 0.76, 0.06), ("小型奖励", 0.4, 0.25),
+                ("主要奖励", 0.68, 0.25), ("详情", 0.41, 0.91), ("返回", 0.07, 0.91),
+            ].into_iter().map(|(t, x, y)| crate::Word {
+                text: t.into(), x, y, w: 0.04, h: 0.03, score: 0.98,
+            }).collect(), ..Default::default() };
+            o.probes.has_pixels = true;
+            o.probes.back_only_footer = true;
+            o
+        };
+        let now = Instant::now();
+        let page = PageKind::HasConfirm;
+        for id in ["intlstudbuy", "intlstudtrain"] {
+            assert!(e.set_active(id));
+            assert!(e.leave_wrong_submenu(&sample(), page, true, now).is_none());
+        }
+        assert!(e.set_active("intlweekly"));
+        for t in ["下一步", "消耗", "收件箱", "对阵玩家"] {
+            let mut o = sample();
+            o.words[0].text.push_str(t);
+            assert!(e.leave_wrong_submenu(&o, page, true, now).is_none());
+        }
+        let mut o = sample();
+        o.probes.back_only_footer = false;
+        assert!(e.leave_wrong_submenu(&o, page, true, now).is_none());
+        let o = sample();
+        assert!(e.leave_wrong_submenu(&o, PageKind::PurchaseDialog, true, now).is_none());
+        assert!(matches!(e.leave_wrong_submenu(&o, page, false, now), Some(BotAction::Wait(_))));
+        assert_eq!(e.leave_wrong_submenu(&o, page, true, now), Some(BotAction::Back.with_wait(450)));
+        assert!(matches!(e.leave_wrong_submenu(&o, page, true, now), Some(BotAction::Wait(_))));
+    }
+
+    fn league_residual_frame(words: &[(&str, f32, f32)]) -> Observation {
+        let mut obs = Observation { words: words.iter().map(|(text,x,y)| crate::Word {
+            text: (*text).into(), x: *x, y: *y, w: 0.04, h: 0.03, score: 0.98,
+        }).collect(), ..Default::default() };
+        obs.probes.has_pixels = true;
+        obs.probes.back_only_footer = true;
+        obs
+    }
+
+    #[test]
+    fn release_replay_league_unrelated_list_recovery_without_yolo() {
+        let mut roster = league_residual_frame(&[
+            ("球员", 0.08, 0.08), ("储备球员", 0.72, 0.12), ("切换显示", 0.48, 0.9),
+            ("返回", 0.08, 0.91),
+        ]);
+        let contracts = league_residual_frame(&[
+            ("普通球员", 0.08, 0.08), ("排序", 0.52, 0.9), ("筛选", 0.74, 0.9),
+            ("返回", 0.08, 0.91),
+        ]);
+        let reward = league_residual_frame(&[
+            ("奖励", 0.08, 0.08), ("随机技巧代币", 0.2, 0.42), ("随机技巧代币", 0.2, 0.55),
+            ("选择技巧代币", 0.2, 0.7), ("返回", 0.08, 0.91),
+        ]);
+        for yolo in [false, true] {
+            if yolo {
+                roster.detects.push(crate::Detect {
+                    c: 2, s: 0.95, x: 0.42, y: 0.71, w: 0.08, h: 0.06,
+                });
+            }
+            let mut e=BotEngine::new(AppConfig { dry_run: true, ..Default::default() });
+            for s in crate::scenarios::all_scenarios() { e.register(s); }
+            assert!(e.set_active("intl"));
+            for obs in [&roster, &contracts, &reward] {
+                assert!(e.tick(obs).is_back());
+                assert!(matches!(e.tick(obs), BotAction::Wait(_)));
+            }
+            // Other modules keep the player selection page.
+            for id in ["intlstudbuy", "intlstudtrain", "intlswaptest"] {
+                assert!(e.set_active(id));
+                assert!(e.leave_wrong_submenu(&roster, PageKind::Unknown, true, Instant::now()).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn release_replay_league_residual_skill_chooser_never_moves_or_confirms() {
+        let mut obs=league_residual_frame(&[
+            ("技巧训练", 0.08, 0.10), ("选择要使用的物品", 0.39, 0.26),
+            ("选择", 0.35, 0.55), ("随机", 0.61, 0.55), ("取消", 0.47, 0.71),
+        ]);
+        obs.probes.back_only_footer = false;
+        obs.probes.dialog_panel_on_black = true;
+        obs.detects.push(crate::Detect { c: 2, s: 0.97, x: 0.32, y: 0.38, w: 0.24, h: 0.24 });
+        let mut e=BotEngine::new(AppConfig { dry_run: true, ..Default::default() });
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intl"));
+        let now=Instant::now();
+        // A distinct foreground modal may keep dimmed training words, but
+        // its own confirm/transaction control must retain precedence.
+        for label in ["OK", "确认", "购买"] {
+            let mut nested = obs.clone();
+            nested.words.push(crate::Word { text: label.into(), x: 0.47, y: 0.66, w: 0.05, h: 0.04, score: 0.98 });
+            nested.popup_buttons.push(PopupButton { label: label.to_lowercase(), is_confirm: true,
+                center_x: 0.49, center_y: 0.68, w: 0.05, h: 0.04, luma: 240, accent: 0.8 });
+            assert!(e.leave_wrong_submenu(&nested, PageKind::HasConfirm, true, now).is_none());
+        }
+        assert!(e.tick(&obs).is_back());
+        assert!(matches!(e.leave_wrong_submenu(&obs, PageKind::HasConfirm, false, now), Some(BotAction::Wait(_))));
+        for seconds in [3, 6] {
+            assert!(e.leave_wrong_submenu(&obs, PageKind::HasConfirm, true, now + Duration::from_secs(seconds)).unwrap().is_back());
+        }
+        assert_eq!(e.leave_wrong_submenu(&obs, PageKind::HasConfirm, true, now + Duration::from_secs(9)), Some(BotAction::Nothing));
+        assert!(e.is_stopped());
+        assert!(e.set_active("intlstudtrain"));
+        assert!(e.leave_wrong_submenu(&obs, PageKind::HasConfirm, true, now).is_none());
+    }
+
+    #[test]
+    fn release_replay_ladder_off_route_list_and_chooser_recovery() {
+        let roster = league_residual_frame(&[
+            ("球员", 0.08, 0.08), ("储备球员", 0.72, 0.12), ("切换显示", 0.48, 0.9), ("返回", 0.08, 0.91),
+        ]);
+        let contracts = league_residual_frame(&[
+            ("普通球员", 0.08, 0.08), ("排序", 0.52, 0.9), ("筛选", 0.74, 0.9), ("返回", 0.08, 0.91),
+        ]);
+        let rewards = league_residual_frame(&[
+            ("奖励", 0.08, 0.08), ("随机技巧代币", 0.2, 0.42), ("随机技巧代币", 0.2, 0.55),
+            ("选择技巧代币", 0.2, 0.7), ("返回", 0.08, 0.91),
+        ]);
+        let mut chooser = league_residual_frame(&[
+            ("技巧训练", 0.08, 0.10), ("选择要使用的物品", 0.39, 0.26),
+            ("选择", 0.35, 0.55), ("随机", 0.61, 0.55), ("取消", 0.47, 0.71),
+        ]);
+        chooser.probes.back_only_footer = false;
+        for yolo in [false, true] {
+            let mut e=BotEngine::new(AppConfig { dry_run: true, ..Default::default() });
+            for s in crate::scenarios::all_scenarios() { e.register(s); }
+            assert!(e.set_active("intlladder"));
+            for original in [&roster, &contracts, &rewards, &chooser] {
+                let mut frame = original.clone();
+                if yolo { frame.detects.push(crate::Detect { c: 2, s: 0.97, x: 0.32, y: 0.38, w: 0.24, h: 0.24 }); }
+                assert!(e.tick(&frame).is_back());
+                assert!(matches!(e.tick(&frame), BotAction::Wait(_)));
+            }
+            let now=Instant::now();
+            // Even overlapping list labels must never steal a positively
+            // identified ladder category or division home.
+            let mut category = roster.clone();
+            let mut words = category.words.clone();
+            words.push(crate::Word { text: "对阵AI类别".into(), x: 0.4, y: 0.20, w: 0.1, h: 0.04, score: 0.99 });
+            category.replace_words(words);
+            assert_eq!(crate::scenarios::ai_ladder::classify_ai_ladder(&category), crate::scenarios::ai_ladder::AlScreen::CategorySelect);
+            assert!(e.leave_wrong_submenu(&category, PageKind::Unknown, true, now).is_none());
+            let mut home = rewards.clone();
+            let mut words = home.words.clone();
+            words.extend([
+                crate::Word { text: "前往比赛".into(), x: 0.1, y: 0.23, w: 0.1, h: 0.04, score: 0.99 },
+                crate::Word { text: "组别分布".into(), x: 0.55, y: 0.6, w: 0.1, h: 0.04, score: 0.99 },
+            ]);
+            home.replace_words(words);
+            assert_eq!(crate::scenarios::ai_ladder::classify_ai_ladder(&home), crate::scenarios::ai_ladder::AlScreen::DivisionHome);
+            assert!(e.leave_wrong_submenu(&home, PageKind::Unknown, true, now).is_none());
+            assert!(matches!(e.leave_wrong_submenu(&roster, PageKind::Unknown, false, now), Some(BotAction::Wait(_))));
+            assert!(e.leave_wrong_submenu(&chooser, PageKind::InMatch, true, now).is_none());
+            e.match_active = true;
+            assert!(e.leave_wrong_submenu(&roster, PageKind::Unknown, true, now).is_none());
+        }
+    }
+
+    fn p0_activity_inbox(background: &[(&str, f32, f32)]) -> Observation {
+        let mut o = league_residual_frame(background);
+        let mut words = o.words.clone();
+        words.extend([
+            crate::Word { text: "活动奖励".into(), x: 0.44, y: 0.20, w: 0.12, h: 0.052, score: 0.98 },
+            crate::Word { text: "奖励已发送至收件箱。".into(), x: 0.43, y: 0.30, w: 0.14, h: 0.031, score: 0.98 },
+            crate::Word { text: "OK".into(), x: 0.48, y: 0.91, w: 0.04, h: 0.03, score: 0.98 },
+        ]);
+        o.replace_words(words);
+        o.probes.back_only_footer = false;
+        o.popup_buttons = PopupBrain::find_buttons(&o);
+        assert_eq!(o.popup_buttons.len(),1);
+        o.popup_buttons[0].luma=255;
+        o
+    }
+
+    #[test]
+    fn release_replay_p0_activity_inbox_preempts_residual_background() {
+        let weekly = p0_activity_inbox(&[("对阵AI", 0.1, 0.07), ("巡回活动", 0.1, 0.25)]);
+        let league = p0_activity_inbox(&[("前往比赛", 0.12, 0.25), ("比赛记录", 0.12, 0.40), ("赛程表", 0.13, 0.60)]);
+        for mode in ["intl", "intlweekly", "intlladder", "intlstudbuy", "intlstudtrain"] {
+            for original in [&weekly, &league] {
+                for yolo in [0,2,4] {
+                    let mut e=BotEngine::new(AppConfig { dry_run: true, ..Default::default() });
+                    for scenario in crate::scenarios::all_scenarios() { e.register(scenario); }
+                    assert!(e.set_active(mode));
+                    let mut obs=original.clone();
+                    if yolo != 0 {
+                        obs.detects.push(crate::Detect { c:yolo, s:0.95, x:0.12, y:0.25, w:0.12, h:0.08 });
+                    }
+                    let action=e.tick(&obs);
+                    assert!(action.is_confirm(), "{mode} yolo={yolo} {:?}: {action:?}", crate::scenarios::weekly::classify_weekly(&obs));
+                }
+            }
+        }
+    }
+
+    fn p0_wrong_roster() -> Observation {
+        league_residual_frame(&[
+            ("球员", 0.08, 0.08), ("储备球员", 0.72, 0.12), ("切换显示", 0.48, 0.9),
+            ("返回", 0.08, 0.91),
+        ])
+    }
+
+    fn p0_league_home() -> Observation {
+        let mut o=league_residual_frame(&[
+            ("前往比赛",0.12,0.24),("比赛记录",0.12,0.40),("赛程表",0.18,0.55),("排名",0.60,0.54),
+            ("返回",0.08,0.91),
+        ]);
+        o.probes.back_only_footer=false;
+        o
+    }
+
+    #[test]
+    fn release_replay_p0_submenu_success_starts_a_new_cycle() {
+        let mut e=BotEngine::new(AppConfig { dry_run:true, ..Default::default() });
+        for scenario in crate::scenarios::all_scenarios() { e.register(scenario); }
+        assert!(e.set_active("intl"));
+        let now=Instant::now();
+        let wrong=p0_wrong_roster();
+        let home=p0_league_home();
+        for cycle in 0..5 {
+            let start=now+Duration::from_secs(120*cycle);
+            assert_eq!(e.leave_wrong_submenu(&wrong, PageKind::Unknown,true,start),Some(BotAction::Back.with_wait(450)), "independent cycle {cycle}");
+            assert!(e.leave_wrong_submenu(&home,PageKind::LeaguePage,true,start+Duration::from_secs(1)).is_none());
+            assert!(e.leave_wrong_submenu(&home,PageKind::LeaguePage,true,start+Duration::from_secs(2)).is_none());
+        }
+        assert!(!e.is_stopped());
+    }
+
+    #[test]
+    fn release_replay_p0_submenu_alternating_unresolved_pages_are_bounded() {
+        let mut e=BotEngine::new(AppConfig { dry_run:true, ..Default::default() });
+        for scenario in crate::scenarios::all_scenarios() { e.register(scenario); }
+        assert!(e.set_active("intl"));
+        let now=Instant::now();
+        let roster=p0_wrong_roster();
+        let contracts=league_residual_frame(&[
+            ("普通球员", 0.08, 0.08), ("排序", 0.52, 0.9), ("筛选", 0.74, 0.9), ("返回", 0.08, 0.91),
+        ]);
+        for n in 0..7 {
+            let obs=if n%2==0 { &roster } else { &contracts };
+            let action=e.leave_wrong_submenu(obs,PageKind::Unknown,true,now+Duration::from_secs(3*n));
+            if n<6 { assert!(action.is_some_and(|a|a.is_back())); }
+            else { assert_eq!(action,Some(BotAction::Nothing)); }
+        }
+        assert!(e.is_stopped());
+    }
+
+    #[test]
+    fn release_replay_p0_submenu_uncertain_departures_preserve_same_page_budget() {
+        let mut e=BotEngine::new(AppConfig { dry_run:true, ..Default::default() });
+        for scenario in crate::scenarios::all_scenarios() { e.register(scenario); }
+        assert!(e.set_active("intl"));
+        let now=Instant::now();
+        let wrong=p0_wrong_roster();
+        let home=p0_league_home();
+        let mut black=Observation::default();
+        black.mostly_black=true;
+        let unknown=league_residual_frame(&[("加载",0.40,0.40)]);
+        let mut low=home.clone();
+        let mut words=low.words.clone();
+        for w in &mut words {w.score=0.40;}
+        low.replace_words(words);
+        for cycle in 0..3 {
+            let start=now+Duration::from_secs(4*cycle);
+            assert!(e.leave_wrong_submenu(&wrong,PageKind::Unknown,true,start).unwrap().is_back());
+            // One good read cannot be joined to a later one across any
+            // unverified intermediate frame.
+            assert!(e.leave_wrong_submenu(&home,PageKind::LeaguePage,true,start+Duration::from_millis(450)).is_none());
+            for (i, (obs,page,fresh)) in [
+                (&black,PageKind::Black,true), (&unknown,PageKind::Unknown,true),
+                (&low,PageKind::LeaguePage,true), (&home,PageKind::LeaguePage,false),
+            ].into_iter().enumerate() {
+                assert!(e.leave_wrong_submenu(obs,page,fresh,start+Duration::from_millis(650+200*i as u64)).is_none());
+            }
+            assert!(matches!(e.leave_wrong_submenu(&wrong,PageKind::Unknown,true,start+Duration::from_secs(1)),Some(BotAction::Wait(_))));
+        }
+        assert_eq!(e.leave_wrong_submenu(&wrong,PageKind::Unknown,true,now+Duration::from_secs(12)),Some(BotAction::Nothing));
+        assert!(e.is_stopped());
+    }
+
+    #[test]
+    fn release_replay_p0_submenu_confirmed_ab_reentry_still_bounded() {
+        let mut e=BotEngine::new(AppConfig { dry_run:true, ..Default::default() });
+        for scenario in crate::scenarios::all_scenarios() { e.register(scenario); }
+        assert!(e.set_active("intl"));
+        let now=Instant::now();
+        let wrong=p0_wrong_roster();
+        let home=p0_league_home();
+        for cycle in 0..3 {
+            let start=now+Duration::from_secs(4*cycle);
+            assert!(e.leave_wrong_submenu(&wrong,PageKind::Unknown,true,start).unwrap().is_back());
+            assert!(e.leave_wrong_submenu(&home,PageKind::LeaguePage,true,start+Duration::from_secs(1)).is_none());
+            assert!(e.leave_wrong_submenu(&home,PageKind::LeaguePage,true,start+Duration::from_secs(2)).is_none());
+            e.last_page=PageKind::LeaguePage;
+            // Simulate the actual measured key-down hook; no real controller.
+            e.note_submenu_navigation_press(&home,&BotAction::Confirm,start+Duration::from_secs(3));
+        }
+        assert_eq!(e.leave_wrong_submenu(&wrong,PageKind::Unknown,true,now+Duration::from_secs(12)),Some(BotAction::Nothing));
+        assert!(e.is_stopped());
+    }
+
+    #[test]
+    fn release_replay_p0_submenu_pause_preserves_budget_and_task_switch_resets() {
+        let mut e=BotEngine::new(AppConfig { dry_run:true, ..Default::default() });
+        for scenario in crate::scenarios::all_scenarios() { e.register(scenario); }
+        assert!(e.set_active("intl"));
+        let now=Instant::now();
+        let wrong=p0_wrong_roster();
+        for i in 0..3 {
+            assert!(e.leave_wrong_submenu(&wrong,PageKind::Unknown,true,now+Duration::from_secs(3*i)).unwrap().is_back());
+        }
+        e.set_paused(true);
+        e.set_paused(false);
+        assert_eq!(e.leave_wrong_submenu(&wrong,PageKind::Unknown,true,now+Duration::from_secs(9)),Some(BotAction::Nothing));
+        assert!(e.is_stopped());
+        assert!(e.set_active("intlladder"));
+        assert_eq!(e.leave_wrong_submenu(&wrong,PageKind::Unknown,true,now+Duration::from_secs(10)),Some(BotAction::Back.with_wait(450)));
+        e.reset_session();
+        assert_eq!(e.leave_wrong_submenu(&wrong,PageKind::Unknown,true,now+Duration::from_secs(11)),Some(BotAction::Back.with_wait(450)));
+    }
+
+    #[test]
+    fn release_replay_p0_activity_inbox_retains_cooldown_and_rejects_sensitive() {
+        let mut e=BotEngine::new(AppConfig { dry_run:true, ..Default::default() });
+        for scenario in crate::scenarios::all_scenarios() { e.register(scenario); }
+        let at=Instant::now();
+        let receipt=p0_activity_inbox(&[("对阵AI",0.1,0.07),("巡回活动",0.1,0.25)]);
+        for mode in ["intl","intlladder"] {
+            assert!(e.set_active(mode));
+            let frame=FramePage::for_scenario(&receipt,Some(mode));
+            assert!(e.review_dialog(&frame,PageKind::Unknown,true,at).unwrap().is_confirm());
+            assert!(!e.review_dialog(&frame,PageKind::Unknown,false,at+Duration::from_millis(220)).unwrap().is_confirm());
+            assert!(!e.review_dialog(&frame,PageKind::Unknown,true,at+Duration::from_millis(440)).unwrap().is_confirm());
+            let mut next=receipt.clone();
+            let mut words=next.words.clone();
+            words[2].text="比赛结算通知".into();
+            words[3].text="奖励已领取".into();
+            // New ordinary notification without the residual activity text.
+            words.drain(0..2);
+            next.replace_words(words);
+            let next_frame=FramePage::for_scenario(&next,Some(mode));
+            assert!(!e.review_dialog(&next_frame,PageKind::Unknown,true,at+Duration::from_millis(660)).unwrap().is_confirm());
+            assert!(e.review_dialog(&next_frame,PageKind::Unknown,true,at+Duration::from_millis(880)).unwrap().is_confirm());
+            for word in ["取消","购买","消耗GP","覆盖","删除","付款确认"] {
+                let mut bad=receipt.clone();
+                let mut words=bad.words.clone();
+                words.push(crate::Word{text:word.into(),x:0.4,y:0.5,w:0.1,h:0.03,score:0.98});
+                bad.replace_words(words);
+                assert!(!verified_shared_inbox_receipt(&bad), "{word}");
+            }
+            let mut bad=receipt.clone();
+            bad.probes.weekly_footer_unlabelled_button=true;
+            assert!(!verified_shared_inbox_receipt(&bad));
+        }
+    }
+
+    #[test]
+    fn release_replay_p0_stud_idle_activity_points_and_inbox_hold_same_receipt() {
+        let mut points = league_residual_frame(&[
+            ("前往比赛",0.15,0.25),("胜场积分",0.76,0.25),("OK",0.48,0.71),
+        ]);
+        let mut words=points.words.clone();
+        words.push(crate::Word{text:"获得的活动积分".into(),x:0.40,y:0.50,w:0.20,h:0.06,score:0.98});
+        words.push(crate::Word{text:"2030".into(),x:0.36,y:0.25,w:0.27,h:0.20,score:0.98});
+        points.replace_words(words);
+        points.probes.back_only_footer=false;
+        points.popup_buttons=PopupBrain::find_buttons(&points);
+        assert_eq!(points.popup_buttons.len(),1);
+        points.popup_buttons[0].luma=255;
+        let inbox=p0_activity_inbox(&[("对阵AI",0.1,0.07),("巡回活动",0.1,0.25)]);
+        for mode in ["intlstudbuy","intlstudtrain","intlweekly"] {
+            for original in [&points,&inbox] {
+                for model in [false,true] {
+                    let mut e=BotEngine::new(AppConfig { dry_run:true, ..Default::default() });
+                    for scenario in crate::scenarios::all_scenarios() { e.register(scenario); }
+                    assert!(e.set_active(mode));
+                    let mut frame=original.clone();
+                    if model { frame.detects.push(crate::Detect{c:2,s:0.95,x:0.1,y:0.2,w:0.15,h:0.08}); }
+                    assert!(e.tick(&frame).is_confirm(), "{mode} first receipt: {:?}", crate::scenarios::stud::classify_stud(&frame));
+                    assert!(!e.tick(&frame).is_confirm(), "{mode} unchanged old frame");
+                    frame.evidence_stale=true;
+                    assert!(!e.tick(&frame).is_confirm(), "{mode} stale old frame");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn release_replay_p0_league_inbox_center_panel_receipt() {
+        let mut obs=league_residual_frame(&[
+            ("前往比赛",0.1,0.24),("赛程表",0.1,0.4),("最近5场比赛",0.81,0.2),
+            ("我的联赛奖励",0.46,0.67),("OK",0.48,0.77),
+        ]);
+        obs.probes.back_only_footer=false;
+        let mut words=obs.words.clone();
+        words.push(crate::Word { text:"物品已送到收件箱".into(),x:0.39,y:0.52,w:0.22,h:0.055,score:0.98 });
+        obs.replace_words(words);
+        obs.popup_buttons=PopupBrain::find_buttons(&obs);
+        assert_eq!(obs.popup_buttons.len(),1);
+        obs.popup_buttons[0].luma=170;
+        obs.popup_buttons[0].accent=0.9;
+        assert!(verified_league_inbox_panel(&obs));
+        for mode in ["intl","intlweekly","intlladder","intlstudbuy","intlstudtrain"] {
+            let mut e=BotEngine::new(AppConfig{dry_run:true,..Default::default()});
+            for scenario in crate::scenarios::all_scenarios() {e.register(scenario);}
+            assert!(e.set_active(mode));
+            assert!(e.tick(&obs).is_confirm(),"{mode}");
+            assert!(!e.tick(&obs).is_confirm(),"{mode} old frame");
+            let mut bad=obs.clone();
+            let mut words=bad.words.clone();
+            words.push(crate::Word{text:"购买".into(),x:0.45,y:0.66,w:0.08,h:0.035,score:0.98});
+            bad.replace_words(words);
+            assert!(!verified_league_inbox_panel(&bad));
+        }
+    }
+
+    #[test]
+    fn release_replay_p0_submenu_real_league_home_destination_both_ocr_tiers() {
+        use v2_core::config::OcrModelTier;
+        use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+        let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let path=root.join("tests/EfootballBot.Tests/TestData/user_focus_go.png");
+        let (bgra,w,h)=load_image_bgra(&path).expect("load real league home");
+        let frame=Frame{bgra,w,h,stride:w*4,dbg:"user_focus_go".into()};
+        for tier in [OcrModelTier::Tiny,OcrModelTier::Small] {
+            let mut e=BotEngine::new(AppConfig{ocr_tier:tier,dry_run:true,..Default::default()});
+            for scenario in crate::scenarios::all_scenarios(){e.register(scenario);}
+            assert!(e.set_active("intl"));
+            let mut vision=Vision::from_models_dir(root.join("src/EfootballBot/models"),Ep::Cpu,VisionOptions{tier,..Default::default()}).unwrap();
+            let mut obs=e.observe(&frame,&mut vision).unwrap();
+            for classification in [PageKind::LeaguePage,PageKind::Unknown,PageKind::HasConfirm] {
+                assert_eq!(submenu_normal_anchor("intl",&obs,classification),Some("我的联赛主页"),"{tier:?} {classification:?} words={:?} probes={:?} weekly={:?} ladder={:?} buttons={:?}",obs.words,obs.probes,crate::scenarios::weekly::classify_weekly(&obs),crate::scenarios::ai_ladder::classify_ai_ladder(&obs),obs.popup_buttons);
+            }
+            obs.detects.clear(); // coarse YOLO classification is not departure evidence.
+            assert_eq!(submenu_normal_anchor("intl",&obs,PageKind::Unknown),Some("我的联赛主页"),"{tier:?} no YOLO");
+            obs.evidence_stale=true;
+            assert_eq!(submenu_normal_anchor("intl",&obs,PageKind::LeaguePage),None);
+        }
+    }
+
+    #[test]
+    fn release_replay_p0_inbox_dim_background_is_not_transaction_authority() {
+        let mut receipt=p0_activity_inbox(&[
+            ("前往比赛",0.12,0.24),("排名",0.36,0.21),("比赛记录",0.60,0.21),
+            ("赛程表",0.13,0.38),("兑换积分",0.40,0.36),("赛事信息",0.12,0.76),
+            ("最近5场比赛",0.81,0.2),("期间",0.82,0.5),("进度",0.8,0.55),
+            ("建议",0.4,0.76),("挑战",0.66,0.34),("设置",0.30,0.93),("返回",0.10,0.93),
+        ]);
+        assert!(receipt.words.len()>12 && protected(&receipt));
+        receipt.probes.activity_inbox_overlay=true;
+        receipt.probes.activity_inbox_dim_points=true;
+        assert!(verified_shared_inbox_receipt(&receipt));
+        receipt.detects.extend([
+            crate::Detect{c:1,s:0.97,x:0.08,y:0.08,w:0.14,h:0.13},
+            crate::Detect{c:2,s:0.97,x:0.12,y:0.21,w:0.14,h:0.08},
+            crate::Detect{c:4,s:0.97,x:0.32,y:0.63,w:0.25,h:0.2},
+        ]);
+        for mode in ["intl","intlweekly","intlladder"] {
+            let mut e=BotEngine::new(AppConfig{dry_run:true,..Default::default()});
+            for s in crate::scenarios::all_scenarios(){e.register(s);}
+            assert!(e.set_active(mode));
+            assert!(e.tick(&receipt).is_confirm(),"{mode}");
+            let mut noisy=receipt.clone();
+            let mut words=noisy.words.clone();
+            words.push(crate::Word{text:"有未读赛事信息".into(),x:0.42,y:0.80,w:0.12,h:0.03,score:0.98});
+            noisy.replace_words(words);
+            assert!(!e.tick(&noisy).is_confirm(), "{mode} same foreground despite new background text");
+            assert!(e.set_active(mode));
+            noisy.probes.activity_inbox_overlay=false;
+            noisy.probes.activity_inbox_dim_points=false;
+            assert!(matches!(e.tick(&noisy),BotAction::Wait(_)), "{mode} uncertain foreground must not Back");
+        }
+        let mut unsafe_receipt=receipt.clone();
+        let mut words=unsafe_receipt.words.clone();
+        let word=words.iter_mut().find(|w|w.text=="兑换积分").unwrap();
+        word.text="兑换积分后删除记录".into();
+        unsafe_receipt.replace_words(words);
+        assert!(!verified_shared_inbox_receipt(&unsafe_receipt));
+        let mut unverified=receipt.clone();
+        unverified.probes.activity_inbox_dim_points=false;
+        assert!(!verified_shared_inbox_receipt(&unverified));
+        let mut unlabelled=receipt.clone();
+        unlabelled.probes.weekly_footer_unlabelled_button=true;
+        assert!(!verified_shared_inbox_receipt(&unlabelled));
+    }
 
     fn campaign_samples() -> (Observation, Observation) {
         let word = |text: &str, x, y, w, h| crate::Word {

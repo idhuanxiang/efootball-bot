@@ -11,8 +11,32 @@ pub(super) struct Load {
     hot: u8,
     cool: u8,
     busy_since: Option<Instant>,
-    dml: [u8; 2],
-    observed: [Option<Instant>; 2],
+    dml: [GpuPressure; 2],
+}
+
+// Per engine, count two slow calls in three fresh samples. Once busy,
+// one fast call is not enough to oscillate back to normal scheduling.
+#[derive(Default)]
+struct GpuPressure {
+    slow: [Option<Instant>; 2],
+    cooling: bool,
+}
+
+impl GpuPressure {
+    fn record(&mut self, now: Instant, elapsed: Duration, threshold: Duration) {
+        if elapsed >= threshold {
+            self.slow = [Some(now), self.slow[0]];
+            self.cooling = false;
+        } else if self.cooling {
+            *self = Self::default();
+        } else {
+            self.cooling = true;
+        }
+    }
+
+    fn hot(&self, now: Instant) -> bool {
+        self.slow[1].is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(12))
+    }
 }
 
 const MIN_BUSY_HOLD: Duration = Duration::from_secs(6);
@@ -70,18 +94,16 @@ impl Load {
         }
     }
 
-    pub(super) fn record_gpu(&mut self, now: Instant, index: usize, elapsed: Duration) {
-        let consecutive = self.observed[index].is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(12));
-        self.observed[index] = Some(now);
-        self.dml[index] = if elapsed < Duration::from_millis(100) { 0 }
-            else if consecutive { (self.dml[index] + 1).min(2) } else { 1 };
+    pub(super) fn record_gpu(&mut self, now: Instant, index: usize, elapsed: Duration, small_ocr: bool) {
+        // Full Small reads normally cost >100ms on some GPUs. Treat only
+        // heavy tails as pressure in that tier; keep Tiny/YOLO sensitivity.
+        let threshold = Duration::from_millis(if index == 1 && small_ocr { 400 } else { 100 });
+        self.dml[index].record(now, elapsed, threshold);
     }
 
     pub(super) fn pressure_level(&self, now: Instant) -> u8 {
         let cpu_hot = u8::from(self.hot >= 2);
-        let gpu_hot = (0..2).filter(|&i| self.dml[i] >= 2
-            && self.observed[i].is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(12)))
-            .count() as u8;
+        let gpu_hot = self.dml.iter().filter(|engine| engine.hot(now)).count() as u8;
         (cpu_hot + gpu_hot).min(3)
     }
 
@@ -90,6 +112,39 @@ impl Load {
     }
 }
 
+#[test]
+fn dml_intermittent_stalls_need_two_cool_calls_to_release_pressure() {
+    let mut load = Load::default();
+    let now = Instant::now();
+    for (ms, expected) in [(120, 0), (4, 0), (130, 1), (3, 1), (115, 1), (4, 1), (5, 0)] {
+        load.record_gpu(now, 0, Duration::from_millis(ms), false);
+        assert_eq!(load.pressure_level(now), expected);
+    }
+    load.record_gpu(now, 1, Duration::from_millis(110), false);
+    load.record_gpu(now, 0, Duration::from_millis(110), false);
+    assert_eq!(load.pressure_level(now), 0);
+    let later = now + Duration::from_secs(12);
+    load.record_gpu(later, 0, Duration::from_millis(110), false);
+    assert_eq!(load.pressure_level(later), 0);
+}
+
+#[test]
+fn small_full_reads_are_not_gpu_pressure_until_repeated_heavy_tails() {
+    let mut load = Load::default();
+    let now = Instant::now();
+    for ms in [118, 190, 275, 118] {
+        load.record_gpu(now, 1, Duration::from_millis(ms), true);
+        assert_eq!(load.pressure_level(now), 0);
+    }
+    load.record_gpu(now, 1, Duration::from_millis(580), true);
+    assert_eq!(load.pressure_level(now), 0);
+    load.record_gpu(now, 1, Duration::from_millis(610), true);
+    assert_eq!(load.pressure_level(now), 1);
+    load.record_gpu(now, 1, Duration::from_millis(275), true);
+    assert_eq!(load.pressure_level(now), 1);
+    load.record_gpu(now, 1, Duration::from_millis(118), true);
+    assert_eq!(load.pressure_level(now), 0);
+}
 #[test]
 fn load_pressure_needs_two_samples_and_expires() {
     let mut load = Load::default();
@@ -100,9 +155,9 @@ fn load_pressure_needs_two_samples_and_expires() {
     load.record_cpu(Some((15, 200)));
     assert!(load.busy(now));
     load.record_cpu(None);
-    for i in [0, 1] { load.record_gpu(now, i, Duration::from_millis(120)); }
+    for i in [0, 1] { load.record_gpu(now, i, Duration::from_millis(120), false); }
     assert!(!load.busy(now));
-    load.record_gpu(now, 1, Duration::from_millis(130));
+    load.record_gpu(now, 1, Duration::from_millis(130), false);
     assert!(load.busy(now));
     assert!(!load.busy(now + Duration::from_secs(12)));
 }
@@ -145,21 +200,32 @@ impl Window {
         }
     }
 
-    fn reason(&self, cpu: bool, now: Instant, limit: u64) -> Option<String> {
+    fn reason(&self, cpu: bool, now: Instant, limit: u64, ocr: bool) -> Option<String> {
         if !cpu && self.failures >= 3 {
             return Some(format!("连续 {} 次推理失败或超时", self.failures));
+        }
+        // A heavy OCR detector can repeatedly spend 400–600 ms while a fast
+        // median masks the stalls. Wait for eight real calls and three severe
+        // stalls, not a single cold-start spike. YOLO retains its prior policy.
+        if !cpu && ocr && self.len >= 8 {
+            let recent = (0..8).map(|i| self.ms[(self.len - 1 - i) % self.ms.len()]);
+            let count = recent.filter(|&ms| ms >= limit * 2).count();
+            if count >= 3 {
+                return Some(format!("近期 OCR 8 次中 {count} 次 ≥{}ms", limit * 2));
+            }
         }
         if self.len < self.ms.len() { return None; }
         let mut sorted = self.ms;
         sorted.sort_unstable();
-        let (median, tail) = (sorted[9], sorted[18]);
+        let (median, tail, peak) = (sorted[9], sorted[18], sorted[19]);
         let change = if cpu {
             tail < limit && self.retry.is_some_and(|t| now >= t)
         } else {
             // Five severe stalls in twenty real calls can hide behind a fast median.
-            median >= limit || sorted[15] >= limit * 3
+            // OCR additionally catches three dispersed heavy-tail stalls.
+            median >= limit || sorted[15] >= limit * 3 || (ocr && sorted[17] >= limit * 2)
         };
-        change.then(|| format!("P50={median}ms P95={tail}ms"))
+        change.then(|| format!("P50={median}ms P95={tail}ms MAX={peak}ms"))
     }
 }
 
@@ -201,14 +267,18 @@ impl Adaptive {
         for (i, w) in self.windows.iter_mut().enumerate() {
             if !enabled[i] || w.disabled { continue; }
             w.record(now, samples[i]);
-            // Keep busy samples until the first safe gap. A timer alone
-            // cannot trigger a GPU retry on a frozen or inactive capture.
+            // Never let a pending sample observed before the retry deadline
+            // or during load pressure trigger a GPU retry at a later safe gap.
+            // Clear only the pending decision, retaining the timing window.
+            if self.cpu[i] && (self.constrained || w.retry.is_none_or(|at| now < at)) {
+                w.pending = false;
+                continue;
+            }
+            // Eligible measurements survive a busy frame until the first
+            // safe gap; timers alone cannot trigger a fresh GPU retry.
             if !idle || !w.pending { continue; }
             w.pending = false;
-            // Never probe GPU during pressure on either backend. Require another
-            // measured sample after pressure clears; keep GPU -> CPU recovery enabled.
-            if self.cpu[i] && (self.constrained || w.retry.is_none_or(|at| now < at)) { continue; }
-            if let Some(reason) = w.reason(self.cpu[i], now, [120, 200][i]) {
+            if let Some(reason) = w.reason(self.cpu[i], now, [120, 200][i], i == 1) {
                 next[i] = !self.cpu[i];
                 let name = ["YOLO", "OCR"][i];
                 let target = if next[i] { "CPU" } else { "GPU" };
@@ -343,6 +413,40 @@ mod tests {
     }
 
     #[test]
+    fn small_i_gpu_sparse_heavy_tail_reverts_without_waiting_for_timeouts() {
+        let now = Instant::now();
+        for spikes in [1, 2, 3] {
+            let mut a = Adaptive::default();
+            let mut change = None;
+            for n in 0..20 {
+                let elapsed = if n % 7 == 0 && n / 7 < spikes { 580 } else { 118 };
+                let sample = Some(InferenceSample {
+                    elapsed: Duration::from_millis(elapsed), failed: false,
+                });
+                change = a.observe(now, [None, sample], [true; 2], true);
+                if n < 19 { assert!(change.is_none()); }
+            }
+            assert_eq!(change.map(|c| c.0), (spikes == 3).then_some([false, true]));
+        }
+    }
+
+    #[test]
+    fn heavy_ocr_tail_recovers_at_next_safe_gap_but_manual_devices_are_preserved() {
+        let now = Instant::now();
+        for enabled in [[true; 2], [true, false]] {
+            let mut a = Adaptive::default();
+            for n in 0..8 {
+                let sample = Some(InferenceSample {
+                    elapsed: Duration::from_millis(if n % 3 == 0 { 480 } else { 110 }),
+                    failed: false,
+                });
+                assert!(a.observe(now, [None, sample], enabled, false).is_none());
+            }
+            assert_eq!(a.observe(now, [None; 2], enabled, true).map(|c| c.0),
+                enabled[1].then_some([false, true]));
+        }
+    }
+    #[test]
     fn separated_errors_and_manual_choices_never_force_a_switch() {
         let mut a = Adaptive::default();
         let error = Some(InferenceSample { elapsed: Duration::from_secs(2), failed: true });
@@ -375,6 +479,40 @@ mod tests {
         // After cooldown elapses with sustained cool state, pressure clears.
         load.record_cpu_at(t0 + Duration::from_secs(11), Some((280, 500)));
         assert!(!load.busy(t0 + Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn busy_pressure_samples_cannot_trigger_retry_without_a_fresh_call() {
+        let now = Instant::now();
+        let mut a = Adaptive::default();
+        a.finish(now, [true, false], true);
+        a.constrained = true;
+        let later = now + Duration::from_secs(121);
+        let fast = Some(InferenceSample { elapsed: Duration::from_millis(8), failed: false });
+        for _ in 0..20 {
+            assert!(a.observe(later, [fast, None], [true; 2], false).is_none());
+        }
+        a.constrained = false;
+        // A pending sample collected under pressure must not initiate a retry
+        // on the first otherwise-safe gap. Wait for a new measured call.
+        assert!(a.observe(later, [None; 2], [true; 2], true).is_none());
+        assert_eq!(a.observe(later, [fast, None], [true; 2], true).unwrap().0, [false; 2]);
+    }
+
+    #[test]
+    fn busy_cooldown_samples_cannot_trigger_retry_after_deadline() {
+        let now = Instant::now();
+        let mut a = Adaptive::default();
+        a.finish(now, [true, false], true);
+        let before = now + Duration::from_secs(119);
+        let later = now + Duration::from_secs(121);
+        let fast = Some(InferenceSample { elapsed: Duration::from_millis(8), failed: false });
+        for _ in 0..20 {
+            assert!(a.observe(before, [fast, None], [true; 2], false).is_none());
+        }
+        assert!(a.observe(later, [None; 2], [true; 2], true).is_none());
+        assert!(a.observe(later, [fast, None], [true; 2], false).is_none());
+        assert_eq!(a.observe(later, [None; 2], [true; 2], true).unwrap().0, [false; 2]);
     }
 
     #[test]

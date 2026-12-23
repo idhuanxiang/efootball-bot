@@ -12,6 +12,26 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(not(test))]
+mod model_integrity;
+
+#[cfg(not(test))]
+fn verify_official_yolo(repo: &Path) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    for (name, expected) in [
+        ("yolo26n.onnx", model_integrity::YOLO_ONNX_SHA256),
+        ("classes.txt", model_integrity::YOLO_CLASSES_SHA256),
+    ] {
+        let path = repo.join("src/EfootballBot/models/yolo").join(name);
+        let bytes = std::fs::read(&path).map_err(|e| format!("read official YOLO {name}: {e}"))?;
+        let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if got != expected {
+            return Err(format!("official YOLO {name} SHA-256 mismatch: expected {expected}, got {got}"));
+        }
+    }
+    Ok(())
+}
+
 /// `#[cfg(not(test))]`：`#[cfg(test)]` 单测用 `rustc --test build.rs` 跑，
 /// 那时没有 tauri-build 可链接——单测只覆盖纯函数（复制/比对/剪枝），
 /// 不走构建入口。
@@ -199,6 +219,10 @@ fn stage_release_resources(repo: &Path, stage: &Path) -> Result<(), String> {
     for (src, _) in &mapping {
         validate_release_input(&repo.join(src)).map_err(|e| format!("{src}: {e}"))?;
     }
+    // Both the release source and official recovery manifest must agree.
+    // The staging loop below additionally verifies exact staged bytes.
+    #[cfg(not(test))]
+    verify_official_yolo(repo)?;
     std::fs::create_dir_all(stage).map_err(|e| format!("create resource staging: {e}"))?;
     let expected: Vec<_> = mapping.iter().map(|(_, dst)| PathBuf::from(dst)).collect();
     prune_release_stage(stage, stage, &expected).map_err(|e| format!("clean resource staging: {e}"))?;

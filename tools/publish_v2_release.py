@@ -98,7 +98,7 @@ def archive_metadata(root, env, source_run_id, *, newly_sealed=False):
         if newly_sealed and " " in name:
             raise RuntimeError(f"Release asset name must not contain spaces: {name}")
         if (not re.fullmatch(r"[0-9A-Za-z ._-]+", name) or info["size"] <= 0
-                or (name not in {portable, *installers} and not re.fullmatch(
+                or (name not in {portable, *installers, "yolo.zip"} and not re.fullmatch(
                     rf"patch-[0-9A-Za-z.-]+-to-{re.escape(version)}\.bin", name))):
             raise RuntimeError(f"Unexpected release asset: {name}")
     return {
@@ -358,6 +358,9 @@ class Publisher:
         # an updater pointer if that fails, or while GitHub is still only a draft.
         release = self.stage_github()
         self.stage_object(self.exe, self.manifest["file"])
+        for model in self.assets:
+            if model.name == "yolo.zip":
+                self.stage_object(model, f"models/{self.tag}/yolo.zip")
         for asset in self.assets:
             if re.fullmatch(r"patch-[0-9A-Za-z.-]+\.bin", asset.name):
                 self.stage_object(asset, f"v2/patches/{asset.name}")

@@ -54,9 +54,9 @@ mod settings;
 
 pub use reward::is_main_reward_done;
 pub use classify::{WkScreen, is_weekly_only, is_activity_completed, is_team_effort_home, is_player_card_restrict_popup, is_match_plan_invalid_popup, is_squad_lineup_edit, is_auto_config_options_popup, is_challenge_unlock_popup, has_challenge_list_card_numbers, is_advice_panel, is_event_difficulty_page, is_team_confirm_popup, is_region_select_page, is_team_select_page, is_tournament_page, classify_weekly, WkActivitySettings, parse_activity_settings, WkChallengeCard, scan_challenge_cards, is_challenge_card_home, challenge_progress_done, is_intro_detail_panel};
-pub(crate) use classify::{is_pause_without_skip, verified_footer_notice};
+pub(crate) use classify::{is_pause_without_skip, verified_footer_notice, is_verified_activity_points_award};
 #[allow(unused_imports)]
-use classify::{INTRO_RECHECK_MS, is_intro_destination, has_squad_sidebar, has_match_tab_row, is_event_difficulty_confirm_popup, has_random_chip, challenge_list_visual_evidence, setup_over_contract_reward, home_notice, verified_home_notice, is_verified_activity_points_award, activity_points_receipt_title, activity_settings_switch_rows};
+use classify::{INTRO_RECHECK_MS, is_intro_destination, has_squad_sidebar, has_match_tab_row, is_event_difficulty_confirm_popup, has_random_chip, challenge_list_visual_evidence, setup_over_contract_reward, home_notice, verified_home_notice, activity_points_receipt_title, activity_settings_switch_rows};
 use challenge::ChallengeProbe;
 use popup::{PopupFocusWait, WeeklyPopupId, WeeklyPopupSubmission};
 

@@ -61,6 +61,9 @@ pub trait Scenario: Send {
     /// Discard menu input planned for the screen behind a verified dialog.
     fn clear_dialog_navigation(&mut self) {}
 
+    /// The task may abandon a verified unrelated menu only while navigation is idle.
+    fn permits_unrelated_submenu_exit(&self) -> bool { false }
+
     /// Clear pending input only if this task can yield to an activity reward.
     fn prepare_activity_reward(&mut self) -> bool { false }
 

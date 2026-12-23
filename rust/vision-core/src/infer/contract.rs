@@ -113,20 +113,17 @@ fn declared_head(
     let has_e2e = d1 == 6 || d2 == 6;
     let attrs = 4usize.checked_add(classes).ok_or_else(mismatch)?;
     let has_conv = classes > 0 && (d1 == attrs || d2 == attrs);
-    let is_e2e = if classes != 16 {
-        has_e2e
-    } else {
-        match end2end {
-            Some(true) if has_e2e => true,
-            Some(false) if has_conv => false,
-            Some(_) => return Err(format!("YOLO end2end 元数据与输出形状不一致：{shape:?}")),
-            None if has_e2e && has_conv => {
-                return Err(format!(
-                    "十六类 YOLO 输出形状有歧义，请明确 end2end：{shape:?}"
-                ));
-            }
-            None => has_e2e,
+    let is_e2e = match end2end {
+        Some(true) if has_e2e => true,
+        Some(false) if has_conv => false,
+        Some(_) => return Err(format!("YOLO end2end 元数据与输出形状不一致：{shape:?}")),
+        None if classes == 16 && has_e2e && has_conv => {
+            return Err(format!(
+                "十六类 YOLO 输出形状有歧义，请明确 end2end：{shape:?}"
+            ));
         }
+        // Historical nine-class exports without metadata retain layout precedence.
+        None => has_e2e,
     };
     if is_e2e {
         if classes == 16 && d1 == 6 && d2 == 6 {

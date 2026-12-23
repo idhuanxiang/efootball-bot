@@ -377,7 +377,15 @@ impl FrameEvidence {
         };
         Self {
             ocr: origin(fresh_ocr),
-            yolo: if yolo_enabled { origin(fresh_yolo) } else { EvidenceOrigin::Disabled },
+            // OCR-only recovery may still be actionable after a soft YOLO timeout.
+            // Its absent boxes are not a cache hit on an identical frame.
+            yolo: if !yolo_enabled {
+                EvidenceOrigin::Disabled
+            } else if obs.yolo_timed_out {
+                EvidenceOrigin::StaleOrUnavailable
+            } else {
+                origin(fresh_yolo)
+            },
             visual_focus: obs.focused_hub_slot.is_some(),
         }
     }

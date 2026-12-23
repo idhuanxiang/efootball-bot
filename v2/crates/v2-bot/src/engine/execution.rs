@@ -293,6 +293,7 @@ impl BotEngine {
         };
         if let Some(pressed) = measured.pressed_at {
             self.loop_watch.pressed(self.last_page, obs, &action, pressed);
+            self.note_submenu_navigation_press(obs, &action, pressed);
             self.wait_watch.force_read |= self.loop_watch.needs_review();
         }
         if let Some(released_at) = measured.released_at.filter(|_| scenario_transition.is_some()) {

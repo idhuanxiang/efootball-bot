@@ -1345,6 +1345,16 @@ fn stud_buy_goalkeeper_first_then_outfield() {
     assert_eq!(s.remaining(), (0, 0));
 }
 
+#[test]
+fn stud_conflicting_sort_detections_use_directional_pixels() {
+    let mut frame = st_sort_popup_down_arrow();
+    frame.detects.push(det(7, 0.91, 0.50, 0.30));
+    for pixel in [Some(false), Some(true), None] {
+        frame.probes.swap.sort_arrow_up = pixel;
+        assert_eq!(sort_arrow_up(&frame), pixel);
+    }
+}
+
 /// 价格升序：排序箭头朝下时按 Y 翻向（最多 2 次），第 3 次直接确认。
 #[test]
 fn stud_buy_sort_arrow_down_flips_twice_then_confirms() {

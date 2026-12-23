@@ -876,11 +876,11 @@ impl Vision {
         if self.ocr_tier == OcrModelTier::Tiny {
             join_replay_heading(&mut words);
         }
-        self.reread_long_lines(img, &mut words);
+        self.reread_long_lines(img, &mut words, incremental);
         if !self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             if let Some(engine) = self.ocr.as_mut() {
                 let small = (self.ocr_tier == OcrModelTier::Tiny).then_some(self.models_dir.as_path());
-                weekly_text::reread(img, engine, &mut words, small);
+                weekly_text::reread(img, engine, &mut words, small, incremental);
             }
         }
         if let Some(engine) = self.ocr.as_mut() {
@@ -956,19 +956,19 @@ impl Vision {
             return None;
         }
         let mut merged = words.to_vec();
-        self.reread_lines(img, &mut merged, ranges).then_some(merged)
+        self.reread_lines(img, &mut merged, ranges, false).then_some(merged)
     }
 
-    fn reread_long_lines(&mut self, img: &Bgra<'_>, words: &mut Vec<Word>) {
+    fn reread_long_lines(&mut self, img: &Bgra<'_>, words: &mut Vec<Word>, incremental: bool) {
         if self.line_reread {
             let ranges = fragment_lines(words, self.max_lines);
-            self.reread_lines(img, words, ranges);
+            self.reread_lines(img, words, ranges, incremental);
         }
     }
 
     fn reread_lines(
         &mut self, img: &Bgra<'_>, words: &mut Vec<Word>,
-        ranges: Vec<std::ops::Range<usize>>,
+        ranges: Vec<std::ops::Range<usize>>, incremental: bool,
     ) -> bool {
         let Some(engine) = self.ocr.as_mut() else {
             return false;
@@ -1001,7 +1001,7 @@ impl Vision {
                 (y1 + pad).min(1.0) * img.h as f32,
             ];
             // 保留原碎片，只有复核多读出字符才替换。
-            let Ok(Some(merged)) = engine.recognize_line(img, bounds) else {
+            let Ok(Some(merged)) = engine.postprocess_line(img, bounds, incremental) else {
                 continue;
             };
             if norm_text_len(&merged.text) <= old_len {

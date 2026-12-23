@@ -717,7 +717,11 @@ impl MatchBrain {
             || (contains_text("我的球队") && !contains_text("前往比赛"))
             || contains_text("横幅设置")
             || contains_text("比赛历史");
-        if !other_module_page && count(CLASS_BTN_BACK) >= 1 {
+        // 与 classify_menu 一致，返回框叠加纯性能浮层不能证明已进入联赛。
+        if !other_module_page
+            && count(CLASS_BTN_BACK) >= 1
+            && obs.words.iter().any(|w| w.text.chars().any(|c| c >= '\u{2E80}'))
+        {
             return PageKind::LeaguePage;
         }
         // 比赛辅助判据②：右上角有内容（须有比赛上下文门控）。

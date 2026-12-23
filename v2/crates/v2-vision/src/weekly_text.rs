@@ -108,6 +108,7 @@ fn verified_line(
 
 pub(super) fn reread(
     img: &Bgra<'_>, engine: &mut RustOcr, words: &mut Vec<Word>, small: Option<&std::path::Path>,
+    incremental: bool,
 ) {
     let Some(Retry {
         index,
@@ -124,9 +125,9 @@ pub(super) fn reread(
         x1 * img.w as f32,
         y1 * img.h as f32,
     ];
-    let Ok(first) = engine.recognize_line(img, pixels) else { return };
+    let Ok(first) = engine.postprocess_line(img, pixels, incremental) else { return };
     let Some(verified) = verified_line(&label, &words[index], first, || {
-        engine.review_region(small?, img, pixels)
+        engine.postprocess_review(small?, img, pixels, incremental)
     }) else { return };
     match label {
         Label::Reward => {

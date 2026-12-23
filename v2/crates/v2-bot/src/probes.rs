@@ -130,6 +130,14 @@ pub struct ScreenProbes {
     pub unlabelled_popup_button: bool,
     /// Missing sibling in the extended footer band; consumed only by weekly fallback.
     pub weekly_footer_unlabelled_button: bool,
+    /// Exact activity receipt: current pixels show the white central footer,
+    /// bright foreground text over a purple veil, and dim surrounding footer.
+    pub activity_inbox_overlay: bool,
+    /// Exact league points-entry background label is at its known position
+    /// and its own pixels are dim beneath the verified inbox overlay.
+    pub activity_inbox_dim_points: bool,
+    /// Blue back control on the left, no matching forward control on the right.
+    pub back_only_footer: bool,
     /// 右上角非黑占比（0..1）。
     pub corner_content_share: f32,
     /// 中央亮色占比（0..1）。

@@ -175,3 +175,28 @@
         assert_eq!(s.unknown_streak, 0);
         assert!(s.take_pending_logs().iter().any(|log| log.contains("碎词重读后重分类")));
     }
+
+    #[test]
+    fn unrelated_submenu_exit_requires_idle_league_ownership() {
+        let mut league = MyLeagueScenario::new();
+        assert!(league.permits_unrelated_submenu_exit());
+        // Queued swap still needs to return to the league home before entering
+        // its own selection flow.
+        league.swap_queued = true;
+        assert!(league.permits_unrelated_submenu_exit());
+        league.swap_active = true;
+        assert!(!league.permits_unrelated_submenu_exit());
+        league.swap_active = false;
+        assert!(!MyLeagueScenario::swap_test().permits_unrelated_submenu_exit());
+        for phase in [super::PurchasePhase::GoingPoints, super::PurchasePhase::GoingItems,
+            super::PurchasePhase::Buying, super::PurchasePhase::Returning] {
+            league.phase = phase;
+            assert!(!league.permits_unrelated_submenu_exit());
+        }
+        league.phase = super::PurchasePhase::Idle;
+        league.entered_from_hub = true;
+        assert!(!league.permits_unrelated_submenu_exit());
+        league.entered_from_hub = false;
+        league.difficulty_launch_deadline = Some(std::time::Instant::now());
+        assert!(!league.permits_unrelated_submenu_exit());
+    }

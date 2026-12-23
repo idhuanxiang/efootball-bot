@@ -265,23 +265,25 @@ pub(super) fn worker_loop_windows_tick(
                 if tick.collection.is_none() && !e.is_stopped() && !e.is_paused() {
                     let idle = step.as_ref().is_ok_and(|action| matches!(action.inner(), v2_bot::BotAction::Wait(_) | v2_bot::BotAction::Nothing));
                     let failed = matches!(&step, Err(v2_bot::engine::EngineError::Inference(_)));
-                    // Leave the calibration result pending during load spikes.
-                    // The fallback path still observes failures and can return to CPU.
-                    if idle && !constrained && plan.poll() {
-                        change = Some(([false; 2], "启动测速已完成".to_owned()));
-                    } else {
-                        let actual = [vision.yolo_ep, vision.ocr_ep];
-                        for (i, sample) in samples.iter().enumerate() {
-                            if actual[i] == Some(v2_vision::Ep::Dml) {
-                                if let Some(s) = sample.as_ref() {
-                                    load.record_gpu(Instant::now(), i, s.elapsed);
-                                }
+                    let now = Instant::now();
+                    let actual = [vision.yolo_ep, vision.ocr_ep];
+                    for (i, sample) in samples.iter().enumerate() {
+                        if actual[i] == Some(v2_vision::Ep::Dml) {
+                            if let Some(s) = sample.as_ref() {
+                                load.record_gpu(now, i, s.elapsed, vision.ocr_tier() == v2_core::config::OcrModelTier::Small);
                             }
                         }
+                    }
+                    adaptive.constrained = load.pressure_level(now) > 0;
+                    // Leave the calibration result pending during load spikes.
+                    // The fallback path still observes failures and can return to CPU.
+                    if idle && !adaptive.constrained && plan.poll() {
+                        change = Some(([false; 2], "启动测速已完成".to_owned()));
+                    } else {
                         let auto = plan.auto_gpu();
                         let enabled = [0, 1].map(|i| auto[i] &&
                             (adaptive.cpu[i] || actual[i] == Some(v2_vision::Ep::Dml)));
-                        change = adaptive.observe(Instant::now(), samples, enabled, idle || failed);
+                        change = adaptive.observe(now, samples, enabled, idle || failed);
                     }
                 }
                 let (action_desc, error_desc) = match step {

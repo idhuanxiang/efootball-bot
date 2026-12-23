@@ -225,7 +225,11 @@ impl BotEngine {
             } else { interval },
             self.last_ocr_attempt_at,
         );
-        let urgent = force_ocr
+        // A failed early/popup read must not wait for the normal OCR period.
+        // Use the existing popup reread floor; do not busy-loop on short polls.
+        let retry_due = self.ocr_stale_failures > 0
+            && self.last_ocr_attempt_at.is_none_or(|t| t.elapsed().as_millis() >= POPUP_REREAD_MIN_MS);
+        let urgent = retry_due || force_ocr
             || self.session.step_once
             || wakeup_now
             || (edge_wake && !mostly_black)
@@ -266,9 +270,7 @@ impl BotEngine {
                 }
             }
             self.last_ocr_attempt_at = Some(now);
-            if ocr_changed {
-                self.pending_ui_refresh = false;
-            }
+            // Clear pending navigation only after this read succeeds.
         }
         let mut fresh_ocr = false;
         let words = if ocr_due {
@@ -304,6 +306,9 @@ impl BotEngine {
                     fresh_ocr = true;
                     self.last_ocr_at = Some(Instant::now());
                     self.last_ocr_frame = Some(frame_key);
+                    if ocr_changed {
+                        self.pending_ui_refresh = false;
+                    }
                     // P1-9：OCR 一旦成功，清掉连续失败计数。
                     self.ocr_stale_failures = 0;
                     // C# `OcrRecognizer.RecognizeAsync` 的 `FilterWindowTitlebar`：
@@ -324,6 +329,12 @@ impl BotEngine {
                 }
                 Err(e) => {
                     if force_ocr || self.last_words.is_empty() {
+                        // A failed required refresh invalidates the previous evidence, even
+                        // when the next capture has exactly the same pixels.
+                        self.last_ocr_at = None;
+                        self.last_ocr_frame = None;
+                        self.last_detect_frame = None;
+                        self.last_detects.clear();
                         return Err(EngineError::Inference(format!("OCR 推理失败：{e}")));
                     }
                     // P1-9：陈旧词块只续命有限次——连续失败超过上限即返回
@@ -503,7 +514,10 @@ impl BotEngine {
             }
         }
         PopupBrain::observe_buttons(&mut obs, frame);
-        if fresh_ocr { self.review_cancel(&mut obs, frame, vision); }
+        if fresh_ocr {
+            self.review_cancel(&mut obs, frame, vision);
+            self.review_league_inbox_ok(&mut obs, frame, vision);
+        }
 
         // Weekly entry needs actual tile edges, not brightness inside a
         // neighboring poster. Keep the cached/shared probe intact for other

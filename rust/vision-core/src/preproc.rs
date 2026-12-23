@@ -220,9 +220,17 @@ impl YoloPreprocess {
                     if nw <= 8192 && nh <= 8192 && src.w == 2 * nw && src.h == 2 * nh {
                         half_row(&src.data[line0..line0 + bytes], &src.data[line1..line1 + bytes],
                             &mut rr[left..right], &mut gg[left..right], &mut bb[left..right]);
+                    } else if nw <= 8192 && nh <= 8192 && src.w == 3 * nw && src.h == 3 * nh {
+                        sample_blocks::<3>(&self.blocks, &src.data[line0..line0 + bytes],
+                            &src.data[line1..line1 + bytes], wy,
+                            &mut rr[left..right], &mut gg[left..right], &mut bb[left..right]);
+                    } else if nw <= 8192 && nh <= 8192 && src.w == 4 * nw && src.h == 4 * nh {
+                        sample_blocks::<4>(&self.blocks, &src.data[line0..line0 + bytes],
+                            &src.data[line1..line1 + bytes], wy,
+                            &mut rr[left..right], &mut gg[left..right], &mut bb[left..right]);
                     } else {
-                        sample_blocks(&self.blocks, &src.data[line0..line0 + bytes],
-                        &src.data[line1..line1 + bytes], wy,
+                        sample_blocks::<0>(&self.blocks, &src.data[line0..line0 + bytes],
+                            &src.data[line1..line1 + bytes], wy,
                             &mut rr[left..right], &mut gg[left..right], &mut bb[left..right]);
                     }
                 }
@@ -293,7 +301,7 @@ struct SampleBlock {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn sample_blocks(
+unsafe fn sample_blocks<const RATIO: u32>(
     blocks: &[SampleBlock], top: &[u8], bottom: &[u8], wy: f32,
     r: &mut [f32], g: &mut [f32], b: &mut [f32],
 ) {
@@ -309,26 +317,46 @@ unsafe fn sample_blocks(
         let inv_y = _mm256_sub_ps(one, y);
         for (i, block) in blocks.iter().enumerate() {
             let x0 = _mm256_loadu_si256(block.left.as_ptr().cast());
+            // For exact 3:1 the pixel center is integral. At 4:1 it lies
+            // halfway between four source pixels. No fractional resampling
+            // is needed. The same checked gather offsets cover padded rows.
+            let tl = _mm256_i32gather_epi32::<4>(top.as_ptr().cast(), x0);
+            if RATIO == 3 {
+                let plane = |shifted| _mm256_div_ps(_mm256_cvtepi32_ps(
+                    _mm256_and_si256(shifted, _mm256_set1_epi32(255))), _mm256_set1_ps(255.0));
+                _mm256_storeu_ps(r.as_mut_ptr().add(i * 8), plane(_mm256_srli_epi32::<16>(tl)));
+                _mm256_storeu_ps(g.as_mut_ptr().add(i * 8), plane(_mm256_srli_epi32::<8>(tl)));
+                _mm256_storeu_ps(b.as_mut_ptr().add(i * 8), plane(tl));
+                continue;
+            }
             let x1 = _mm256_loadu_si256(block.right.as_ptr().cast());
             let x = _mm256_loadu_ps(block.weights.as_ptr());
             let inv_x = _mm256_sub_ps(one, x);
-            let tl = _mm256_i32gather_epi32::<4>(top.as_ptr().cast(), x0);
             let tr = _mm256_i32gather_epi32::<4>(top.as_ptr().cast(), x1);
             let bl = _mm256_i32gather_epi32::<4>(bottom.as_ptr().cast(), x0);
             let br = _mm256_i32gather_epi32::<4>(bottom.as_ptr().cast(), x1);
             macro_rules! channel {
                 ($dest:ident, $shift:literal) => {{
-                    let unpack = |v| _mm256_cvtepi32_ps(_mm256_and_si256(
-                        _mm256_srli_epi32::<$shift>(v), _mm256_set1_epi32(255)));
-                    let row = |a, b| _mm256_add_ps(_mm256_mul_ps(unpack(a), inv_x),
-                        _mm256_mul_ps(unpack(b), x));
-                    let v = _mm256_add_ps(_mm256_mul_ps(row(tl, tr), inv_y),
-                        _mm256_mul_ps(row(bl, br), y));
-                    let lo = _mm256_floor_ps(v);
-                    let up = _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_sub_ps(v, lo), _mm256_set1_ps(0.5));
-                    let value = _mm256_add_ps(lo, _mm256_and_ps(one, up));
-                    _mm256_storeu_ps($dest.as_mut_ptr().add(i * 8),
-                        _mm256_div_ps(value, _mm256_set1_ps(255.0)));
+                    if RATIO == 4 {
+                        let byte = |v| _mm256_and_si256(_mm256_srli_epi32::<$shift>(v), _mm256_set1_epi32(255));
+                        let sum = _mm256_add_epi32(_mm256_add_epi32(byte(tl), byte(tr)),
+                            _mm256_add_epi32(byte(bl), byte(br)));
+                        let rounded = _mm256_srli_epi32::<2>(_mm256_add_epi32(sum, _mm256_set1_epi32(2)));
+                        _mm256_storeu_ps($dest.as_mut_ptr().add(i * 8),
+                            _mm256_div_ps(_mm256_cvtepi32_ps(rounded), _mm256_set1_ps(255.0)));
+                    } else {
+                        let unpack = |v| _mm256_cvtepi32_ps(_mm256_and_si256(
+                            _mm256_srli_epi32::<$shift>(v), _mm256_set1_epi32(255)));
+                        let row = |a, b| _mm256_add_ps(_mm256_mul_ps(unpack(a), inv_x),
+                            _mm256_mul_ps(unpack(b), x));
+                        let v = _mm256_add_ps(_mm256_mul_ps(row(tl, tr), inv_y),
+                            _mm256_mul_ps(row(bl, br), y));
+                        let lo = _mm256_floor_ps(v);
+                        let up = _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_sub_ps(v, lo), _mm256_set1_ps(0.5));
+                        let value = _mm256_add_ps(lo, _mm256_and_ps(one, up));
+                        _mm256_storeu_ps($dest.as_mut_ptr().add(i * 8),
+                            _mm256_div_ps(value, _mm256_set1_ps(255.0)));
+                    }
                 }};
             }
             channel!(r, 16);
@@ -359,6 +387,8 @@ mod tests {
             (34,18,17,17,8,4), (1280,759,640,640,0,0), (1153,713,640,640,3,3),
             (47,29,39,33,1,1), (1,1,9,9,0,0), (31,19,41,32,0,0),
             (1280,720,640,640,0,0), (1280,720,640,640,16,1), (1920,1080,640,640,64,0),
+            (2560,1440,640,640,0,0), (1920,1080,640,640,13,13),
+            (51,27,17,17,9,9), (36,68,17,17,7,7), (2560,1441,640,640,0,0),
             (721,1281,640,640,12,0), (801,601,640,480,8,0),
             (4,5,8,11,16,16), (4,5,8,11,16,17),
             (1,1,17,13,0,0), (1,15,11,7,0,0), (5,4,0,8,0,0),

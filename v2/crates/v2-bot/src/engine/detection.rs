@@ -117,9 +117,7 @@ impl BotEngine {
 
 // Only normalized boxes from the nine shipped classes may influence a decision.
 fn valid_box(d: &Detect) -> bool {
-    crate::perception::is_finite_detect(d) && (0..9).contains(&d.c)
-        && (0.0..=1.0).contains(&d.s) && d.w > 0.0 && d.h > 0.0
-        && d.x < 1.0 && d.y < 1.0 && d.x + d.w > 0.0 && d.y + d.h > 0.0
+    crate::perception::valid_live_detect(d)
 }
 
 #[test]

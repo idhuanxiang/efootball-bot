@@ -355,7 +355,7 @@ pub(super) fn verified_home_notice(obs: &Observation) -> bool {
 /// Only fresh, same-frame evidence for the one-button activity points receipt.
 /// Its title is below the generic popup title band, and the dimmed event home
 /// behind it also has a selectable-looking "前往比赛" card.
-pub(super) fn is_verified_activity_points_award(obs: &Observation) -> bool {
+pub(crate) fn is_verified_activity_points_award(obs: &Observation) -> bool {
     if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
         || obs.probes.unlabelled_popup_button
     {

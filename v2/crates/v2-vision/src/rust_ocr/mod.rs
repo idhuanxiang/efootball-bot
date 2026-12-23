@@ -19,6 +19,9 @@ pub struct OcrCacheStats {
     pub invalidations_pixel: u64,
     pub invalidations_mode: u64,
     pub invalidations_idle: u64,
+    /// Exact packed-menu hits for successful postprocessing line reads;
+    /// separate from the raw OCR hit-rate denominator.
+    pub reread_hits: u64,
 }
 
 impl OcrCacheStats {
@@ -177,10 +180,56 @@ fn detector_comparison_checks_all_blocks_and_tail() {
 
 // A single packed frame may survive one intervening menu. Its result
 // is independent of the most recent detector tensor and line boxes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RereadKey {
+    bounds: [u32; 4],
+    small: bool,
+}
+
 struct MenuResult {
     words: Vec<Word>,
     lines: usize,
     interrupted: bool,
+    // Only successful rereads of this exact packed image are retained.
+    // A different image, interrupted snapshot, or forced read cannot use them.
+    rereads: Vec<(RereadKey, Word)>,
+}
+
+#[test]
+fn menu_reread_keys_distinguish_geometry_and_model_and_ignore_interruption() {
+    let bounds = [1.0_f32, 2.0, 4.0, 5.0].map(f32::to_bits);
+    let key = RereadKey { bounds, small: false };
+    let word = Word { text: "text".into(), x: 0., y: 0., w: 0.1, h: 0.1, score: 0.9 };
+    let mut saved = MenuResult { words: vec![], lines: 0, interrupted: false, rereads: Vec::new() };
+    saved.remember_reread(key, &word);
+    assert_eq!(saved.reread(key).unwrap().text, "text");
+    assert!(saved.reread(RereadKey { small: true, ..key }).is_none());
+    assert!(saved.reread(RereadKey { bounds: [0; 4], ..key }).is_none());
+    saved.interrupted = true;
+    assert!(saved.reread(key).is_none());
+    saved.remember_reread(RereadKey { small: true, ..key }, &word);
+    assert_eq!(saved.rereads.len(), 1);
+    saved.interrupted = false;
+    assert_eq!(saved.reread(key).unwrap().score, 0.9);
+    for i in 0..32 {
+        saved.remember_reread(RereadKey { bounds: [i; 4], small: true }, &word);
+    }
+    assert_eq!(saved.rereads.len(), 8);
+}
+
+impl MenuResult {
+    fn reread(&self, key: RereadKey) -> Option<Word> {
+        if self.interrupted { return None; }
+        self.rereads.iter().find(|(k, _)| *k == key).map(|(_, w)| w.clone())
+    }
+
+    fn remember_reread(&mut self, key: RereadKey, word: &Word) {
+        // A static page should not repeatedly rerun a successful line read,
+        // but do not retain unbounded text or cache unavailable reviewers.
+        if !self.interrupted && self.rereads.len() < 8 && word.text.len() <= 4096 {
+            self.rereads.push((key, word.clone()));
+        }
+    }
 }
 
 pub(crate) struct RustOcr {
@@ -635,7 +684,7 @@ impl RustOcr {
             });
         } else if retain && !self.menu_pixels.is_empty() && !words.is_empty() && words.len() <= 128
             && !plan {
-            self.menu_words = Some(MenuResult { words: words.clone(), lines: self.lines.len(), interrupted: false });
+            self.menu_words = Some(MenuResult { words: words.clone(), lines: self.lines.len(), interrupted: false, rereads: Vec::new() });
         }
         times.recognize = recognition_start.elapsed();
         self.timings = times;
@@ -675,6 +724,47 @@ impl RustOcr {
         review.run(frame, image, &[line], &mut self.tensor, words).ok()?;
         let word = words.pop().filter(|w| !w.text.trim().is_empty())?;
         self.review_counts.1 = self.review_counts.1.saturating_add(1);
+        Some(word)
+    }
+
+    // Called only by postprocessing of the just-recognized frame. The packed
+    // snapshot is published after a successful raw read and its byte-for-byte
+    // identity is checked by recognize(), including when a prior menu returns.
+    fn reread_key(&self, frame: &Bgra<'_>, bounds: [f32; 4], small: bool, incremental: bool) -> Option<RereadKey> {
+        let saved = self.menu_words.as_ref()?;
+        (incremental && !saved.interrupted
+            && self.menu_layout == Some((frame.w, frame.h))
+            && frame.stride == frame.w * 4)
+            .then_some(RereadKey { bounds: bounds.map(f32::to_bits), small })
+    }
+
+    pub(super) fn postprocess_line(
+        &mut self, frame: &Bgra<'_>, bounds: [f32; 4], incremental: bool,
+    ) -> Result<Option<Word>, Box<dyn Error>> {
+        let key = self.reread_key(frame, bounds, false, incremental);
+        if let Some(word) = key.and_then(|key| self.menu_words.as_ref()?.reread(key)) {
+            self.cache_stats.reread_hits = self.cache_stats.reread_hits.saturating_add(1);
+            return Ok(Some(word));
+        }
+        let result = self.recognize_line(frame, bounds)?;
+        if let (Some(key), Some(word), Some(saved)) = (key, &result, &mut self.menu_words) {
+            saved.remember_reread(key, word);
+        }
+        Ok(result)
+    }
+
+    pub(super) fn postprocess_review(
+        &mut self, dir: &Path, frame: &Bgra<'_>, bounds: [f32; 4], incremental: bool,
+    ) -> Option<Word> {
+        let key = self.reread_key(frame, bounds, true, incremental);
+        if let Some(word) = key.and_then(|key| self.menu_words.as_ref()?.reread(key)) {
+            self.cache_stats.reread_hits = self.cache_stats.reread_hits.saturating_add(1);
+            return Some(word);
+        }
+        let word = self.review_region(dir, frame, bounds)?;
+        if let (Some(key), Some(saved)) = (key, &mut self.menu_words) {
+            saved.remember_reread(key, &word);
+        }
         Some(word)
     }
 

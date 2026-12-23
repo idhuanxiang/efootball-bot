@@ -139,6 +139,11 @@ pub fn classify_stud(obs: &Observation) -> StudScreen {
     if obs.contains_joined("付款确认") {
         return StudScreen::PaymentConfirm;
     }
+    // An activity-points receipt also says "获得" and "OK", but is not
+    // a player acquisition. Never decrement a purchase quota for it.
+    if obs.contains_joined("获得的活动积分") && obs.contains_joined("OK") {
+        return StudScreen::Unknown;
+    }
     if obs.contains_joined("获得") && obs.contains_joined("OK") {
         return StudScreen::AcquiredPopup;
     }
@@ -263,12 +268,11 @@ pub fn is_skill_result(obs: &Observation) -> bool {
 pub fn sort_arrow_up(obs: &Observation) -> Option<bool> {
     let up = obs.detects.iter().any(|d| d.c == 7 && d.s >= 0.45);
     let down = obs.detects.iter().any(|d| d.c == 8 && d.s >= 0.45);
-    if up {
-        Some(true)
-    } else if down {
-        Some(false)
-    } else {
-        obs.probes.swap.sort_arrow_up
+    match (up, down) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        // 两个方向同时命中时，用已有像素证据消歧，不再固定判为升序。
+        _ => obs.probes.swap.sort_arrow_up,
     }
 }
 
@@ -1589,6 +1593,18 @@ impl Scenario for StudScenario {
         }
     }
 
+    // Non-sensitive activity receipts may interrupt only the initial
+    // navigation into these otherwise independent purchase/training flows.
+    fn prepare_activity_reward(&mut self) -> bool {
+        if self.stop_requested || self.pm.is_active()
+            || !matches!(self.phase, Phase::BuyGoContract | Phase::BuyGoNormal
+                | Phase::TrainGoMyTeam | Phase::TrainGoPlayers)
+        { return false; }
+        self.submenu_homing = None;
+        self.clear_dialog_navigation();
+        true
+    }
+
     fn clear_dialog_navigation(&mut self) {
         self.seq.clear();
         self.seq_screen = None;
@@ -1959,6 +1975,27 @@ mod is_at_menu_tests {
         home_submenu(&mut train, &team, &cfg);
         assert_eq!(train.step(&team, &cfg), BotAction::DpadRight);
         assert_eq!(train.step(&team, &cfg), BotAction::Confirm.with_wait(1600));
+    }
+
+    #[test]
+    fn release_replay_p0_stud_points_are_not_a_player_acquisition() {
+        let mut cfg = v2_core::AppConfig::default();
+        cfg.stud_training.buy_goalkeeper_count = 0;
+        cfg.stud_training.buy_outfield_count = 1;
+        let mut scenario = StudScenario::buy();
+        scenario.ensure_cfg(&cfg);
+        scenario.phase = super::Phase::BuyAcquired;
+        scenario.buying_gk = false;
+        let mut points = obs(&["获得的活动积分", "OK"]);
+        points.words[0].x = 0.43;
+        points.words[0].y = 0.52;
+        points.words[1].x = 0.45;
+        points.words[1].y = 0.72;
+        assert_eq!(super::classify_stud(&points), super::StudScreen::Unknown);
+        assert!(!scenario.prepare_activity_reward());
+        assert!(!scenario.step(&points, &cfg).is_confirm());
+        assert_eq!(scenario.outfield_left, 1);
+        assert_eq!(scenario.phase, super::Phase::BuyAcquired);
     }
 
     #[test]

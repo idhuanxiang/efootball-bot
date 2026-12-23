@@ -9,24 +9,40 @@ use vision_core::{infer::{Ep, YoloEngine}, preproc::Bgra};
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     let model = args.next().ok_or("model")?;
-    let ep = match args.next().as_deref() {
-        Some("cpu") => Ep::Cpu,
-        Some("dml") => Ep::Dml,
-        _ => return Err("expected cpu or dml".into()),
+    let (ep, adapter) = match args.next().as_deref() {
+        Some("cpu") => (Ep::Cpu, None),
+        Some("dml") => (Ep::Dml, None),
+        Some(s) if s.starts_with("dml:") => {
+            let id = s[4..].parse::<i32>()?;
+            if id < 0 { return Err("negative adapter index".into()); }
+            (Ep::Dml, Some(id))
+        }
+        _ => return Err("expected cpu, dml or dml:index".into()),
     };
     let score = args.next().ok_or("score")?.parse::<f32>()?;
     let iou = args.next().ok_or("iou")?.parse::<f32>()?;
     let default_classes = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../src/EfootballBot/models/yolo/classes.txt");
     let classes_arg = args.next();
+    let (mut trace, mut stream) = (false, false);
+    for flag in args {
+        match flag.as_str() {
+            "--timings" => trace = true,
+            "--stream" => stream = true,
+            _ => return Err(format!("unknown option: {flag}").into()),
+        }
+    }
     let classes_path = classes_arg
         .as_deref()
         .map(Path::new)
         .unwrap_or(default_classes.as_path());
-    let mut engine = YoloEngine::new(&model, Some(classes_path.to_str().ok_or("classes")?), 8, ep)?
+    let mut engine = YoloEngine::new_on_adapter(&model, Some(classes_path.to_str().ok_or("classes")?), 8, ep, adapter)?
         .without_output_diagnostics();
     if !matches!((ep, engine.effective_ep), (Ep::Cpu, Ep::Cpu) | (Ep::Dml, Ep::Dml)) {
         return Err("backend fallback".into());
+    }
+    if trace {
+        eprintln!("adapter={:?} stream={stream}", engine.adapter_name);
     }
     for line in io::stdin().lock().lines() {
         // Legacy captures include a PNG with a .jpg suffix.
@@ -39,8 +55,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             v2_vision::load_image_bgra(Path::new(&file))?
         };
         let frame = Bgra { data: &pixels, w, h, stride: w * 4 };
-        engine.detect(&frame, score, iou)?;
+        // Keep the historical model-gate protocol. Streaming measures the
+        // first run of every changed frame, with only session warmup.
+        if !stream {
+            engine.detect(&frame, score, iou)?;
+        }
         let boxes = engine.detect(&frame, score, iou)?;
+        if trace {
+            eprintln!("stages,{},{},{}", engine.last_prep_ms, engine.last_infer_ms, engine.last_post_ms);
+        }
         print!("frame {}", engine.last_ms);
         for b in boxes {
             print!(" {} {} {} {} {} {}", b.c, b.s, b.x, b.y, b.w, b.h);

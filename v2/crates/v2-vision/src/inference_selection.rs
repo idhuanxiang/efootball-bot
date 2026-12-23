@@ -1,4 +1,4 @@
-//! Compare both engines across two in-memory scenes before enabling automatic input.
+//! Calibrate independent engines on changed, in-memory scenes without blocking input.
 use super::{ Ep, Frame, Vision, VisionOptions};
 use std::{path::Path, sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
 
@@ -41,34 +41,71 @@ fn decode_sample(bytes: &[u8]) -> std::io::Result<Frame> {
     Ok(Frame { bgra, w, h, stride: w * 4, dbg: "startup-calibration".into() })
 }
 
+const TIMED_ROUNDS: usize = 5;
+
 #[derive(Clone, Copy)]
 struct Timing {
     median: f64,
+    p95: f64,
     worst: f64,
+    warmup_peak: f64,
 }
 
 impl Timing {
-    // Do not let a lower median hide a severe spike on either calibration scene.
+    fn from_costs(mut costs: Vec<f64>, warmup_peak: f64) -> Self {
+        costs.sort_by(f64::total_cmp);
+        let n = costs.len();
+        let median = (costs[(n - 1) / 2] + costs[n / 2]) / 2.;
+        let p95 = costs[(n * 95).div_ceil(100) - 1];
+        Self { median, p95, worst: costs[n - 1], warmup_peak }
+    }
+
+    // A fast median never offsets a materially worse tail or peak.
+    // Keep the existing CPU safety margins and penalize stalls in ranking.
+    fn cost(self) -> f64 {
+        self.median + (self.p95 - self.median) / 3.0 + (self.worst - self.p95) / 3.0
+    }
+
     fn wins(self, cpu: Self, incumbent: f64) -> bool {
-        self.median < incumbent && self.worst <= cpu.worst * 1.10
+        self.median < cpu.median * 0.9
+            && self.p95 <= cpu.p95 * 1.10
+            && self.worst <= cpu.worst * 1.10
+            && self.cost() < incumbent
+    }
+
+    fn summary(self) -> String {
+        format!("P50={:.1} P95={:.1} MAX={:.1} warm-up MAX={:.1}",
+            self.median, self.p95, self.worst, self.warmup_peak)
     }
 }
 
-fn measure<T: Eq>(stop: &AtomicBool, until: Instant, mut run: impl FnMut() -> Option<T>) -> Option<(T, Timing)> {
-    if stop.load(Ordering::Relaxed) || Instant::now() >= until { return None; }
-    let expected = run()?;
-    let mut costs = [0.; 3];
-    for cost in &mut costs {
-        if stop.load(Ordering::Relaxed) || Instant::now() >= until { return None; }
+fn measure<T: Eq>(
+    stop: &AtomicBool, until: Instant, scenes: usize, mut run: impl FnMut(usize) -> Option<T>,
+) -> Option<(Vec<T>, Timing)> {
+    if scenes == 0 { return None; }
+    let active = || !stop.load(Ordering::Relaxed) && Instant::now() < until;
+    let mut expected = Vec::with_capacity(scenes);
+    let mut warmup_peak = 0.0_f64;
+    for scene in 0..scenes {
+        if !active() { return None; }
         let t = Instant::now();
-        if run()? != expected { return None; }
-        *cost = t.elapsed().as_secs_f64() * 1000.;
+        expected.push(run(scene)?);
+        warmup_peak = warmup_peak.max(t.elapsed().as_secs_f64() * 1000.);
     }
-    costs.sort_by(f64::total_cmp);
-    if stop.load(Ordering::Relaxed) || Instant::now() >= until { return None; }
-    Some((expected, Timing { median: costs[1], worst: costs[2] }))
+    let mut costs = Vec::with_capacity(scenes * TIMED_ROUNDS);
+    // Interleave different frames, forcing actual OCR rather than a cached menu.
+    // Compare per-frame results to warmup and CPU, not just aggregate timings.
+    for _ in 0..TIMED_ROUNDS {
+        for scene in 0..scenes {
+            if !active() { return None; }
+            let t = Instant::now();
+            if run(scene)? != expected[scene] { return None; }
+            costs.push(t.elapsed().as_secs_f64() * 1000.);
+        }
+    }
+    if !active() { return None; }
+    Some((expected, Timing::from_costs(costs, warmup_peak)))
 }
-
 pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o: bool, stop: &AtomicBool)
     -> (Option<i32>, Option<i32>, String)
 {
@@ -80,58 +117,75 @@ pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o:
     let Ok(list) = decode_sample(include_bytes!("../../../../tests/EfootballBot.Tests/TestData/weekly/weekly_events_list.png")) else {
         return (None, None, "[视觉] 活动列表测速样本无法解码".into());
     };
-    let samples = [frame.as_bgra(), list.as_bgra()];
+    let yolo_samples = [frame.as_bgra(), list.as_bgra()];
+    // Two additional compact real screenshots include a reward and a text-dense
+    // item list. Add only ~278 KiB of bundled PNGs; no private captures.
+    let Ok(reward) = decode_sample(include_bytes!("../../../../tests/EfootballBot.Tests/TestData/weekly/weekly_reward_done.png")) else {
+        return (None, None, "[视觉] 奖励测速样本无法解码".into());
+    };
+    let Ok(items) = decode_sample(include_bytes!("../../../../tests/EfootballBot.Tests/TestData/myleague_items_user_1.png")) else {
+        return (None, None, "[视觉] 物品测速样本无法解码".into());
+    };
+    let ocr_samples = [frame.as_bgra(), list.as_bgra(), reward.as_bgra(), items.as_bgra()];
     let until = Instant::now() + Duration::from_secs(20);
     let mut options = options.clone();
     options.yolo_device = None;
     options.ocr_device = None;
     options.ocr_ep = Ep::Cpu;
+    let init = Instant::now();
     let Ok(mut cpu) = Vision::from_models_dir(dir, Ep::Cpu, options.clone()) else {
         return (None, None, "[DirectML] CPU benchmark baseline unavailable".into());
     };
-    let yolo = |v: &mut Vision| samples.iter().map(|sample| {
-        let mut classes: Vec<_> = v.detect(sample, 0.25, 0.45).ok()?.iter().map(|d| (d.c, (d.x * 32.).round() as i32, (d.y * 32.).round() as i32, (d.w * 32.).round() as i32, (d.h * 32.).round() as i32)).collect();
+    let cpu_init_ms = init.elapsed().as_secs_f64() * 1000.;
+    let ocr_tier = cpu.ocr_tier();
+    let yolo = |v: &mut Vision, scene: usize| {
+        let mut classes: Vec<_> = v.detect(&yolo_samples[scene], 0.25, 0.45).ok()?.iter().map(|d| (d.c, (d.x * 32.).round() as i32, (d.y * 32.).round() as i32, (d.w * 32.).round() as i32, (d.h * 32.).round() as i32)).collect();
         classes.sort_unstable(); (!classes.is_empty()).then_some(classes)
-    }).collect::<Option<Vec<_>>>();
-    let ocr = |v: &mut Vision| samples.iter().map(|sample| {
-        let mut words: Vec<_> = v.recognize_frame(sample, false).ok()?.into_iter().map(|w| (w.text, (w.x * 32.).round() as i32, (w.y * 32.).round() as i32,
+    };
+    let ocr = |v: &mut Vision, scene: usize| {
+        let mut words: Vec<_> = v.recognize_frame(&ocr_samples[scene], false).ok()?.into_iter().map(|w| (w.text, (w.x * 32.).round() as i32, (w.y * 32.).round() as i32,
             (w.w * 32.).round() as i32, (w.h * 32.).round() as i32)).collect();
         words.sort(); (!words.is_empty()).then_some(words)
-    }).collect::<Option<Vec<_>>>();
-    let y_base = y.then(|| measure(stop, until, || yolo(&mut cpu))).flatten();
-    let o_base = o.then(|| measure(stop, until, || ocr(&mut cpu))).flatten();
+    };
+    let y_base = y.then(|| measure(stop, until, yolo_samples.len(), |i| yolo(&mut cpu, i))).flatten();
+    let o_base = o.then(|| measure(stop, until, ocr_samples.len(), |i| ocr(&mut cpu, i))).flatten();
     drop(cpu);
-    let mut y_best = y_base.as_ref().map(|x| x.1.median * 0.9).unwrap_or(0.);
-    let mut o_best = o_base.as_ref().map(|x| x.1.median * 0.9).unwrap_or(0.);
+    let mut y_best = y_base.as_ref().map(|x| x.1.cost() * 0.9).unwrap_or(0.);
+    let mut o_best = o_base.as_ref().map(|x| x.1.cost() * 0.9).unwrap_or(0.);
     let (mut yp, mut op) = (None, None);
-    let display = |ms: Option<f64>| ms.map_or_else(|| "未测".to_owned(), |v| format!("{:.1}", v / samples.len() as f64));
-    let mut summary = format!("[视觉] 双场景测速每帧中位耗时(ms) CPU YOLO={} OCR={};",
-        display(y_base.as_ref().map(|x| x.1.median)), display(o_base.as_ref().map(|x| x.1.median)));
+    let display = |ms: Option<Timing>| ms.map_or_else(|| "未测".to_owned(), Timing::summary);
+    let mut summary = format!("[视觉] 逐帧测速(ms) YOLO {}帧 / OCR {:?} {}帧 CPU init={:.1}; YOLO[{}] OCR[{}];",
+        yolo_samples.len() * TIMED_ROUNDS, ocr_tier, ocr_samples.len() * TIMED_ROUNDS,
+        cpu_init_ms, display(y_base.as_ref().map(|x| x.1)), display(o_base.as_ref().map(|x| x.1)));
     for a in adapters {
         if (y_base.is_none() && o_base.is_none()) || stop.load(Ordering::Relaxed) || Instant::now() >= until { break; }
         options.yolo_device = Some(a.index);
         options.ocr_device = Some(a.index);
         options.ocr_ep = if o_base.is_some() { Ep::Dml } else { Ep::Cpu };
-        let Ok(mut gpu) = Vision::from_models_dir(dir, if y_base.is_some() { Ep::Dml } else { Ep::Cpu }, options.clone()) else { continue; };
+        let init = Instant::now();
+        let Ok(mut gpu) = Vision::from_models_dir(dir, if y_base.is_some() { Ep::Dml } else { Ep::Cpu }, options.clone()) else { summary.push_str(&format!(" {} 初始化失败；", a.name)); continue; };
+        summary.push_str(&format!(" {} init={:.1};", a.name, init.elapsed().as_secs_f64() * 1000.));
         if let Some(reason) = gpu.yolo.as_ref().and_then(|e|e.fallback_reason.as_ref()) { summary.push_str(&format!(" {} YOLO: {reason};", a.name)); }
         if let Some(reason) = &gpu.ocr_fallback_reason { summary.push_str(&format!(" {} OCR: {reason};", a.name)); }
         if let Some((expected, baseline)) = &y_base {
             if gpu.yolo_ep == Some(Ep::Dml) {
-                if let Some((got, ms)) = measure(stop, until, || yolo(&mut gpu)) {
-                    summary.push_str(&format!(" {} YOLO={:.1} (最慢批次均帧 {:.1});", a.name, ms.median / samples.len() as f64, ms.worst / samples.len() as f64));
+                if let Some((got, ms)) = measure(stop, until, yolo_samples.len(), |i| yolo(&mut gpu, i)) {
+                    summary.push_str(&format!(" {} YOLO[{}];", a.name, ms.summary()));
                     if got != *expected { summary.push_str(" YOLO 结果不一致，跳过该设备；"); }
-                    else if ms.wins(*baseline, y_best) { y_best = ms.median; yp = Some(a.index); }
-                }
+                    else if ms.wins(*baseline, y_best) { y_best = ms.cost(); yp = Some(a.index); }
+                    else { summary.push_str(" YOLO 延迟门槛或排序未胜出；"); }
+                } else { summary.push_str(" YOLO 测速未完成或结果不稳定；"); }
             }
         }
         if let Some((expected, baseline)) = &o_base {
-            if gpu.ocr_ep == Some(Ep::Dml) {
-                if let Some((got, ms)) = measure(stop, until, || ocr(&mut gpu)) {
-                    summary.push_str(&format!(" {} OCR={:.1} (最慢批次均帧 {:.1});", a.name, ms.median / samples.len() as f64, ms.worst / samples.len() as f64));
+            if gpu.ocr_ep == Some(Ep::Dml) && gpu.ocr_tier() == ocr_tier {
+                if let Some((got, ms)) = measure(stop, until, ocr_samples.len(), |i| ocr(&mut gpu, i)) {
+                    summary.push_str(&format!(" {} OCR[{}];", a.name, ms.summary()));
                     if got != *expected { summary.push_str(" OCR 结果不一致，跳过该设备；"); }
-                    else if ms.wins(*baseline, o_best) { o_best = ms.median; op = Some(a.index); }
-                }
-            }
+                    else if ms.wins(*baseline, o_best) { o_best = ms.cost(); op = Some(a.index); }
+                    else { summary.push_str(" OCR 延迟门槛或排序未胜出；"); }
+                } else { summary.push_str(" OCR 测速未完成或结果不稳定；"); }
+            } else { summary.push_str(" OCR 后端或档位不匹配；"); }
         }
     }
     let label = |id: Option<i32>| id.map_or_else(|| "CPU".to_owned(), |i| format!("GPU {i}"));
@@ -145,21 +199,72 @@ mod tests {
     use super::*;
     #[test]
     fn lower_median_cannot_hide_a_gpu_stall() {
-        let cpu = Timing { median: 40., worst: 50. };
-        assert!(!Timing { median: 20., worst: 90. }.wins(cpu, 36.));
-        assert!(Timing { median: 20., worst: 45. }.wins(cpu, 36.));
-        assert!(!Timing { median: 37., worst: 39. }.wins(cpu, 36.));
+        let cpu = Timing { median: 40., p95: 50., worst: 50., warmup_peak: 0. };
+        assert!(!Timing { median: 20., p95: 90., worst: 90., warmup_peak: 0. }.wins(cpu, 36.));
+        assert!(Timing { median: 20., p95: 45., worst: 45., warmup_peak: 0. }.wins(cpu, 36.));
+        assert!(!Timing { median: 37., p95: 39., worst: 39., warmup_peak: 0. }.wins(cpu, 36.));
     }
 
+    #[test]
+    fn stable_adapter_beats_lower_median_with_a_spike_in_either_order() {
+        let cpu = Timing { median: 40., p95: 50., worst: 50., warmup_peak: 0. };
+        let spiky = Timing { median: 8., p95: 40., worst: 40., warmup_peak: 0. };
+        let stable = Timing { median: 10., p95: 12., worst: 12., warmup_peak: 0. };
+        assert!(stable.wins(cpu, spiky.cost()));
+        assert!(!spiky.wins(cpu, stable.cost()));
+        assert!(!Timing { median: 35., p95: 53., worst: 53., warmup_peak: 0. }.wins(cpu, 36.));
+    }
+
+    #[test]
+    fn scene_tail_disqualifies_fast_small_ocr_and_warmup_is_separate() {
+        // Reconstructed representative latencies from the local Small replay;
+        // faster median, but three >575ms calls in twenty.
+        let mut gpu_costs = vec![118.1; 17];
+        gpu_costs.extend([576.67, 579.67, 604.77]);
+        let gpu = Timing::from_costs(gpu_costs, 800.);
+        let cpu = Timing::from_costs(vec![205.; 20], 1000.);
+        assert_eq!(gpu.median, 118.1);
+        assert_eq!(gpu.p95, 579.67);
+        assert_eq!(gpu.worst, 604.77);
+        assert!(!gpu.wins(cpu, cpu.median * 0.9));
+        let stable = Timing::from_costs(vec![105.; 20], 1000.);
+        assert!(stable.wins(cpu, cpu.median * 0.9));
+        assert_eq!(stable.warmup_peak, 1000.);
+    }
+
+    #[test]
+    fn candidate_and_cpu_use_the_same_cost_for_diverse_scene_ranking() {
+        let mut cpu_costs = vec![20.; 15];
+        cpu_costs.extend([200.; 5]);
+        let cpu = Timing::from_costs(cpu_costs, 0.);
+        let mut gpu_costs = vec![10.; 15];
+        gpu_costs.extend([100.; 5]);
+        let gpu = Timing::from_costs(gpu_costs, 0.);
+        // Every measured scene is twice as fast, but natural scene variation
+        // would reject it if we compared its tail-weighted cost to CPU median.
+        assert!(!gpu.wins(cpu, cpu.median * 0.9));
+        assert!(gpu.wins(cpu, cpu.cost() * 0.9));
+    }
+    #[test]
+    fn interleaves_all_four_changed_scenes_and_preserves_per_frame_results() {
+        let stop = AtomicBool::new(false);
+        let mut order = Vec::new();
+        let (result, _) = measure(&stop, Instant::now() + Duration::from_secs(1), 4, |i| {
+            order.push(i);
+            Some(i + 20)
+        }).unwrap();
+        assert_eq!(result, vec![20, 21, 22, 23]);
+        assert_eq!(order, [0, 1, 2, 3].repeat(TIMED_ROUNDS + 1));
+    }
     #[test]
     fn bundled_sample_and_unstable_measurements() {
         let sample = startup_sample().unwrap();
         assert_eq!(sample.bgra.len(), (sample.stride * sample.h) as usize);
         let stop = AtomicBool::new(false);
         let mut n = 0;
-        assert!(measure(&stop, Instant::now() + Duration::from_secs(1), || { n += 1; Some(n) }).is_none());
+        assert!(measure(&stop, Instant::now() + Duration::from_secs(1), 2, |_| { n += 1; Some(n) }).is_none());
         stop.store(true, Ordering::Relaxed);
-        assert!(measure(&stop, Instant::now() + Duration::from_secs(1), || Some(1)).is_none());
+        assert!(measure(&stop, Instant::now() + Duration::from_secs(1), 2, |_| Some(1)).is_none());
     }
 
     #[test]

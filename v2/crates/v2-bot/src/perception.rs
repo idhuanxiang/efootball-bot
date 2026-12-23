@@ -90,6 +90,15 @@ pub fn is_finite_detect(d: &Detect) -> bool {
 }
 
 #[must_use]
+/// Canonical live-decision contract: already-normalized detector boxes from
+/// the original nine classes. Offline replay must use exactly the same filter.
+pub fn valid_live_detect(d: &Detect) -> bool {
+    is_finite_detect(d) && (0..9).contains(&d.c)
+        && (0.0..=1.0).contains(&d.s) && d.w > 0.0 && d.h > 0.0
+        && d.x < 1.0 && d.y < 1.0 && d.x + d.w > 0.0 && d.y + d.h > 0.0
+}
+
+#[must_use]
 pub fn grouped_lines(words: &[Word]) -> Vec<Vec<&Word>> {
     let mut sorted: Vec<&Word> = words.iter().filter(|w| is_finite_word(w)).collect();
     sorted.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));

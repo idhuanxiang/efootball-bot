@@ -1158,6 +1158,14 @@ impl Scenario for MyLeagueScenario {
         self.panel.interrupt();
     }
 
+    fn permits_unrelated_submenu_exit(&self) -> bool {
+        self.mode_id == "intl" && self.phase == PurchasePhase::Idle
+            && self.pending_target.is_none() && self.item_dialog_deadline.is_none()
+            && !self.swap_active && !self.swap_test_only
+            && !self.pm.is_active() && self.difficulty_launch_deadline.is_none()
+            && !self.entered_from_hub
+    }
+
     fn clear_dialog_navigation(&mut self) {
         self.panel.interrupt();
         self.seq.clear();

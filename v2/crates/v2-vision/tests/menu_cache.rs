@@ -132,3 +132,47 @@ fn check_focus(tier: OcrModelTier) -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+#[test]
+fn exact_menu_reuses_successful_weekly_line_only_until_frame_or_mode_changes() -> Result<(), Box<dyn Error>> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut v = Vision::from_models_dir_with_threads(
+        root.join("src/EfootballBot/models"), Ep::Cpu,
+        VisionOptions { tier: OcrModelTier::Tiny, ..Default::default() }, 4,
+    )?;
+    assert_eq!(v.ocr_tier(), OcrModelTier::Tiny);
+    for (fixture, required) in [
+        ("weekly_home_titani_done", "获得的主要奖励"),
+        ("weekly_intro_vsai_body", "对阵AI"),
+    ] {
+        let (mut pixels, w, h) = load_image_bgra(&root.join("tests/EfootballBot.Tests/TestData/weekly")
+            .join(format!("{fixture}.png")))?;
+        let image = Bgra { data: &pixels, w, h, stride: w*4 };
+        let reference = v.recognize_frame(&image, false)?;
+        assert!(reference.iter().any(|w| w.text.contains(required)));
+        let expected = format!("{reference:?}");
+        let before = v.ocr_cache_stats().unwrap().reread_hits;
+        assert_eq!(format!("{:?}", v.recognize_frame(&image, true)?), expected);
+        assert_eq!(v.ocr_cache_stats().unwrap().reread_hits, before);
+        assert_eq!(format!("{:?}", v.recognize_frame(&image, true)?), expected);
+        let hit = v.ocr_cache_stats().unwrap().reread_hits;
+        assert!(hit > before, "fixture must exercise a real cached OCR reread");
+        assert_eq!(format!("{:?}", v.recognize_frame(&image, false)?), expected);
+        assert_eq!(v.ocr_cache_stats().unwrap().reread_hits, hit);
+        assert_eq!(format!("{:?}", v.recognize_frame(&image, true)?), expected);
+        assert_eq!(v.ocr_cache_stats().unwrap().reread_hits, hit);
+        // A changed pixel invisible to the RGB model must still invalidate
+        // the full-resolution snapshot and cannot reuse the previous reread.
+        pixels[3] ^= 1;
+        let changed = Bgra { data: &pixels, w, h, stride: w*4 };
+        assert_eq!(format!("{:?}", v.recognize_frame(&changed, true)?), expected);
+        assert_eq!(v.ocr_cache_stats().unwrap().reread_hits, hit);
+        assert_eq!(format!("{:?}", v.recognize_frame(&changed, true)?), expected);
+        assert!(v.ocr_cache_stats().unwrap().reread_hits > hit);
+        // The blank/control frame must not inherit completed-reward or AI text.
+        let blank = vec![0u8; pixels.len()];
+        let empty = Bgra { data: &blank, w, h, stride: w*4 };
+        assert!(v.recognize_frame(&empty, false)?.is_empty());
+    }
+    Ok(())
+}

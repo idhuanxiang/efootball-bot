@@ -24,7 +24,7 @@ impl BotEngine {
     // ---- 热键 / 暂停（Ctrl+T 语义走 v2_input::HotkeyState）----
 
     pub(super) fn clear_liveness(&mut self) {
-        if self.session.paused { self.dialog_review = Default::default(); }
+        if self.session.paused { self.dialog_review.pause_reset(); }
         self.page_transition.focus_review = None;
         self.page_transition.difficulty_review = None;
         self.field_review = field_review::FieldReview::default();

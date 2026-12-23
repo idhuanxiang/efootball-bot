@@ -340,9 +340,16 @@ fn validate_model(
     classes: &[String],
 ) -> Result<contract::ModelSpec, Box<dyn std::error::Error>> {
     if classes == YOLO_CLASSES {
-        // Old exports can have missing or nonstandard metadata. The original
-        // nine-class path trusts the canonical labels and validated tensor shape.
-        return Ok(contract::validate(session, classes.len(), None)?);
+        // End-to-end [1,N,6] does not encode class count. Keep legacy exports
+        // without structured names, but never ignore a conflicting class map.
+        let metadata = session.metadata()?;
+        if let Some(names) = metadata.custom("names") {
+            if names.trim_start().starts_with(['{', '[']) && !names_match(&names, classes) {
+                return Err("YOLO names 与九类顺序不匹配".into());
+            }
+        }
+        let end2end = parse_end2end(metadata.custom("end2end").as_deref())?;
+        return Ok(contract::validate(session, classes.len(), end2end)?);
     }
     if classes != YOLO_CLASSES_16 {
         return Err("YOLO 类别须按项目九类或十六类顺序排列".into());
@@ -354,13 +361,17 @@ fn validate_model(
     if !names_match(&names, classes) {
         return Err("YOLO names 与类别文件不匹配".into());
     }
-    let end2end = match metadata.custom("end2end") {
-        Some(v) if v.trim().eq_ignore_ascii_case("true") => Some(true),
-        Some(v) if v.trim().eq_ignore_ascii_case("false") => Some(false),
-        Some(_) => return Err("YOLO end2end 元数据须为 true 或 false".into()),
-        None => None,
-    };
+    let end2end = parse_end2end(metadata.custom("end2end").as_deref())?;
     Ok(contract::validate(session, classes.len(), end2end)?)
+}
+
+fn parse_end2end(value: Option<&str>) -> Result<Option<bool>, &'static str> {
+    match value {
+        Some(v) if v.trim().eq_ignore_ascii_case("true") => Ok(Some(true)),
+        Some(v) if v.trim().eq_ignore_ascii_case("false") => Ok(Some(false)),
+        Some(_) => Err("YOLO end2end 元数据须为 true 或 false"),
+        None => Ok(None),
+    }
 }
 
 #[test]
@@ -626,6 +637,43 @@ mod onnx_contract_tests {
             .unwrap()
             .to_string()
             .contains("顺序"));
+    }
+
+    #[test]
+    fn nine_class_end_to_end_does_not_accept_conflicting_names() {
+        let fixture = Fixture::new(&YOLO_CLASSES);
+        let mut swapped = YOLO_CLASSES;
+        swapped.swap(7, 8);
+        for names in [
+            serde_json::to_string(&swapped).unwrap(),
+            serde_json::to_string(&YOLO_CLASSES_16).unwrap(),
+        ] {
+            let data = model(&[1, 1, 6], &[0.0; 6], &[("names", &names)]);
+            assert!(fixture.engine(&data, 2).err().unwrap().to_string().contains("names"));
+        }
+    }
+
+    #[test]
+    fn nine_class_explicit_head_metadata_cannot_disagree_with_shape() {
+        let fixture = Fixture::new(&YOLO_CLASSES);
+        for (shape, declared) in [
+            ([1, 1, 6], "false"),
+            ([1, 13, 1], "true"),
+            ([1, 13, 1], "invalid"),
+        ] {
+            let data = model(&shape, &vec![0.0; shape.iter().product()], &[("end2end", declared)]);
+            assert!(fixture.engine(&data, 2).is_err());
+        }
+        // An explicit conventional head must win over the legacy six-column
+        // heuristic when the proposal dimension happens to be six.
+        let mut boxes = [0.0f32; 78];
+        boxes[..4].copy_from_slice(&[6.0, 7.0, 8.0, 8.0]);
+        boxes[12] = 0.9;
+        let data = model(&[1, 6, 13], &boxes, &[("end2end", "false")]);
+        let mut engine = fixture.engine(&data, 2).unwrap();
+        let actual = detect(&mut engine).unwrap();
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].c, 8);
     }
 
     #[test]
