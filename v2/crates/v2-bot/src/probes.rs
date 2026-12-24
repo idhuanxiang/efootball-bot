@@ -158,6 +158,8 @@ pub struct ScreenProbes {
     pub weekly_list_card_edge: Option<usize>,
     /// 周活动主页右栏主要奖励绿勾（C# `WeeklyBrain.IsMainRewardDone` 像素备份）。
     pub weekly_main_reward_green_check: bool,
+    /// Completed non-points challenge: title and main-reward green badges.
+    pub weekly_completed_challenge_checks: bool,
     /// 未登录页焦点按钮（C# `MatchBrain.DetectNotLoggedInFocus`）。
     pub not_logged_in_focus: LoginButtonFocus,
     /// 挑战清单左右卡位灰锁探针（C# `WeeklyBrain.DetectChallengeLock`）。

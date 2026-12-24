@@ -1707,6 +1707,28 @@ impl Scenario for WeeklyScenario {
                 return BotAction::Wait(650);
             }
         }
+        // A finished non-points challenge must own the next input before any
+        // settings/launch queue. Ordinary 100 GP completion stays unchanged.
+        if wk == WkScreen::EventHome
+            && !matches!(self.phase, WkPhase::Retreating | WkPhase::Handoff)
+            && classify::verified_completed_challenge_home(obs)
+        {
+            self.clear_dialog_navigation();
+            self.difficulty_moves.clear();
+            self.difficulty_active = false;
+            if self.challenge_pending.is_some() || self.challenge_active.is_some()
+                || self.phase == WkPhase::ChallengeList
+            {
+                if let Some(index) = self.challenge_pending.take().or(self.challenge_active.take()) {
+                    self.challenge_checked.insert(index);
+                }
+                self.challenge_entry_tries = 0;
+                self.challenge_entry_waits = 0;
+                self.set_phase(WkPhase::ChallengeList);
+                return BotAction::Back;
+            }
+            return self.retire_completed_event();
+        }
         self.seq.reset_main_menu_on_exit(ml);
         if let Some(action) = self.seq.wait_for_match_hub() {
             return action;

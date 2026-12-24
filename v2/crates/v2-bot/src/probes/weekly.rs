@@ -104,6 +104,15 @@ pub fn weekly_main_reward_green_check(frame: &Frame) -> bool {
     ) >= 50
 }
 
+/// The challenge completion layout places its title badge and main reward
+/// above the ordinary points activity's reward ROI. Keep the probes separate.
+pub(super) fn weekly_completed_challenge_checks(frame: &Frame) -> bool {
+    [(0.362, 0.394, 0.207, 0.256), (0.941, 0.978, 0.475, 0.542)]
+        .into_iter().all(|(x0, x1, y0, y1)| {
+            to_reference(count_green(frame, x0, x1, y0, y1), frame.w, frame.h) >= 40
+        })
+}
+
 /// 区域内灰色像素计数（2px 步进采样，C# `RegionProbe.CountGray`）。
 #[must_use]
 pub fn count_gray(frame: &Frame, x0: f64, x1: f64, y0: f64, y1: f64) -> usize {

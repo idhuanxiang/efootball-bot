@@ -920,6 +920,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         weekly_list_card_edge: (weekly_focus == WeeklyListFocus::AiCard)
             .then(|| weekly_list_card_edge(&v, frame)).flatten(),
         weekly_main_reward_green_check: weekly_main_reward_green_check(frame),
+        weekly_completed_challenge_checks: challenge_hint && weekly_completed_challenge_checks(frame),
         not_logged_in_focus: detect_not_logged_in_focus(frame),
         weekly_challenge_locks: weekly_challenge_locks(frame),
         weekly_challenge_checks: weekly_challenge_checks(frame),

@@ -1617,6 +1617,61 @@
         assert_eq!(s.take_handoff(), Some("intl".to_string()));
     }
 
+    #[test]
+    fn release_replay_weekly_completed_challenge_returns_instead_of_confirming() {
+        let completed = || {
+            let mut o = obs(vec![
+                w("前往比赛", 0.10, 0.23), w("活动信息", 0.36, 0.36),
+                w("完成挑战1", 0.40, 0.215), w("不要忘记从收件箱领取奖励哦。", 0.37, 0.26),
+                w("进度", 0.37, 0.42), w("1/1", 0.37, 0.46), w("赛事等级", 0.37, 0.53),
+                w("主要奖励", 0.68, 0.42), w("返回", 0.08, 0.93),
+            ]);
+            o.probes.has_pixels = true;
+            o.probes.weekly_completed_challenge_checks = true;
+            o
+        };
+        let cfg = AppConfig::default();
+        for phase in [WkPhase::Flow, WkPhase::Settings, WkPhase::AtHome, WkPhase::LaunchReady] {
+            let mut s = WeeklyScenario::new();
+            s.set_phase(phase);
+            s.seq.push(BotAction::Confirm);
+            let home = completed();
+            assert_eq!(classify_weekly(&home), WkScreen::EventHome);
+            assert!(classify::verified_completed_challenge_home(&home));
+            assert!(!is_main_reward_done(&home));
+            assert_eq!(s.step(&home, &cfg), BotAction::Back);
+            assert!(s.done_slots().contains(&0));
+            assert_eq!(s.phase, WkPhase::Retreating);
+            assert!(s.seq.is_empty());
+        }
+        let mut s = WeeklyScenario::new();
+        s.set_phase(WkPhase::Settings);
+        s.challenge_active = Some(2);
+        assert_eq!(s.step(&completed(), &cfg), BotAction::Back);
+        assert!(s.challenge_checked.contains(&2));
+        assert!(s.done_slots().is_empty());
+        assert_eq!(s.phase, WkPhase::ChallengeList);
+
+        for (idx, replacement) in [(2, "挑战1"), (3, "获得奖励"), (4, "目标"),
+            (5, "0/1"), (5, "1/2"), (5, "0/0"), (5, "11"), (7, "等级奖励"), (8, "下一步")]
+        {
+            let mut o = completed();
+            o.words[idx].text = replacement.into();
+            assert!(!classify::verified_completed_challenge_home(&o), "{replacement}");
+        }
+        for case in 0..5 {
+            let mut o = completed();
+            match case {
+                0 => o.probes.weekly_completed_challenge_checks = false,
+                1 => o.evidence_stale = true,
+                2 => o.mostly_black = true,
+                3 => o.probes.unlabelled_popup_button = true,
+                _ => o.words.push(w("距离下个奖励还差100点积分", 0.66, 0.43)),
+            }
+            assert!(!classify::verified_completed_challenge_home(&o), "{case}");
+        }
+    }
+
     fn event_reward_home(next: &str, amount_width: f32, green: bool) -> Observation {
         let mut o = obs(vec![
             w("前往比赛", 0.15, 0.20), w("总活动积分", 0.37, 0.20),

@@ -701,6 +701,50 @@ pub fn scan_challenge_cards(obs: &Observation) -> Vec<WkChallengeCard> {
     cards
 }
 
+/// Non-points activity home showing an explicitly completed challenge.
+/// The progress and two green badges belong to this layout, not the 100 GP
+/// points-reward gate or a dialog laid over the home.
+pub(super) fn verified_completed_challenge_home(obs: &Observation) -> bool {
+    if !obs.probes.has_pixels || !obs.probes.weekly_completed_challenge_checks
+        || obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black
+        || obs.probes.unlabelled_popup_button || !obs.popup_buttons.is_empty()
+        || obs.contains_joined("距离下个奖励") || !obs.contains_joined("前往比赛")
+        || !obs.contains_joined("活动信息")
+    {
+        return false;
+    }
+    let merged = obs.merged_words();
+    let words = || obs.words.iter().chain(merged.iter())
+        .filter(|w| crate::perception::is_finite_word(w));
+    let title = words().any(|w| {
+        (0.38..=0.70).contains(&w.x) && (0.18..=0.27).contains(&cy(w))
+            && crate::ocr_norm::normalize_text(&w.text).strip_prefix("完成挑战")
+                .is_some_and(|n| !n.is_empty() && n.len() <= 3 && n.bytes().all(|c| c.is_ascii_digit()))
+    });
+    let inbox = words().any(|w| {
+        (0.35..=0.72).contains(&w.x) && (0.24..=0.32).contains(&cy(w))
+            && word_contains(w, "收件箱领取奖励")
+    });
+    let progress_label = words().any(|w| {
+        (0.34..=0.55).contains(&w.x) && (0.39..=0.46).contains(&cy(w)) && word_contains(w, "进度")
+    });
+    let progress = words().any(|w| {
+        if !(0.34..=0.55).contains(&w.x) || !(0.45..=0.53).contains(&cy(w)) { return false; }
+        let text: String = w.text.chars().map(crate::ocr_norm::normalize_char)
+            .filter(|c| !c.is_whitespace()).collect();
+        text.split_once('/').is_some_and(|(a, b)| {
+            a.parse::<u16>().ok().zip(b.parse::<u16>().ok())
+                .is_some_and(|(a, b)| a > 0 && a == b)
+        })
+    });
+    let main_reward = words().any(|w| {
+        (0.65..=0.87).contains(&w.x) && (0.39..=0.48).contains(&cy(w))
+            && word_contains(w, "主要奖励")
+    });
+    let back = words().any(|w| cx(w) < 0.25 && cy(w) > 0.88 && word_contains(w, "返回"));
+    title && inbox && progress_label && progress && main_reward && back
+}
+
 /// 挑战卡详情页判定（C# `WeeklyBrain.IsChallengeCardHome`）。
 #[must_use]
 pub fn is_challenge_card_home(obs: &Observation) -> bool {
