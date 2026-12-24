@@ -676,6 +676,10 @@ impl WeeklyScenario {
             return None;
         }
         if age >= Duration::from_secs(8) {
+            if is_team_confirm_popup(obs) && obs.popup_buttons.len() == 1 {
+                self.intro_pending = Some((Instant::now(), false));
+                return Some(self.handle_popup(obs));
+            }
             return Some(self.stop_intro_entry("按 A 后未确认到达下一页"));
         }
         Some(BotAction::Wait(250))
