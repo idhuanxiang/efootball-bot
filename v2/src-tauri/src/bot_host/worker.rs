@@ -838,6 +838,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             if let Some(a) = archive.as_ref() {
                 let _ = a.wait_until_empty(Duration::from_millis(300));
             }
+            crate::audio::restore_game_audio_before_exit();
             file_log::sync();
             std::process::exit(0);
         }

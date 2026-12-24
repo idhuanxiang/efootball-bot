@@ -71,6 +71,7 @@ fn shutdown_and_exit(app: &tauri::AppHandle) {
         if let Some(host) = app.try_state::<BotHost>() {
             host.shutdown();
         }
+        crate::audio::restore_game_audio_before_exit();
         app.exit(0);
     });
 }

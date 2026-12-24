@@ -11,6 +11,8 @@ use std::sync::{Mutex, OnceLock};
 #[derive(Debug, Default)]
 pub(crate) struct AudioMuteTracker {
     muted_by_bot: HashSet<(u32, String)>,
+    // A final process exit cannot race with a late startup/restart mute.
+    closing: bool,
 }
 
 impl AudioMuteTracker {
@@ -19,6 +21,9 @@ impl AudioMuteTracker {
     where
         F: FnOnce() -> bool,
     {
+        if self.closing {
+            return false;
+        }
         match current_muted {
             Some(false) => {
                 if apply_mute() {
@@ -70,6 +75,14 @@ impl AudioMuteTracker {
         self.muted_by_bot.retain(|(pid, _)| live_pids.contains(pid));
     }
 
+    fn has_pending(&self) -> bool {
+        !self.muted_by_bot.is_empty()
+    }
+
+    fn begin_exit(&mut self) {
+        self.closing = true;
+    }
+
     #[cfg(test)]
     pub(crate) fn tracked_len(&self) -> usize {
         self.muted_by_bot.len()
@@ -85,20 +98,66 @@ fn mute_tracker() -> &'static Mutex<AudioMuteTracker> {
 #[cfg(target_os = "windows")]
 fn session_instance_key(
     control2: &windows::Win32::Media::Audio::IAudioSessionControl2,
-    pid: u32,
-    index: i32,
-) -> String {
-    match unsafe { control2.GetSessionInstanceIdentifier() } {
-        Ok(pwstr) => {
-            let s = unsafe { pwstr.to_string() }.unwrap_or_default();
-            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as _)) };
-            if s.is_empty() {
-                format!("pid:{pid}:idx:{index}")
-            } else {
-                s
-            }
+) -> Option<String> {
+    // Enumeration indices can change after switching devices or sessions.
+    // Never claim ownership of a session without a stable identity.
+    let pwstr = unsafe { control2.GetSessionInstanceIdentifier() }.ok()?;
+    let s = unsafe { pwstr.to_string() }.ok();
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as _)) };
+    s.filter(|s| !s.is_empty())
+}
+
+#[cfg(target_os = "windows")]
+fn has_pending_restore() -> bool {
+    mute_tracker().lock().unwrap_or_else(|e| e.into_inner()).has_pending()
+}
+
+/// Retry only while the tracker still owns a muted session. Never change
+/// volume or touch anything already muted by the user.
+#[cfg(target_os = "windows")]
+pub(crate) fn restore_pending_game_audio() -> Option<(bool, String)> {
+    restore_with_retry(
+        has_pending_restore,
+        || set_game_muted(false).1,
+        || std::thread::sleep(std::time::Duration::from_millis(100)),
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn restore_with_retry(
+    pending: impl Fn() -> bool,
+    mut attempt: impl FnMut() -> String,
+    wait: impl FnOnce(),
+) -> Option<(bool, String)> {
+    if !pending() {
+        return None;
+    }
+    let mut message = attempt();
+    if pending() {
+        wait();
+        message = attempt();
+    }
+    if pending() {
+        Some((false, format!("关闭应用时仍有游戏音频会话未能恢复：{message}")))
+    } else {
+        Some((true, format!("关闭应用时：{message}")))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn restore_pending_game_audio() -> Option<(bool, String)> {
+    None
+}
+
+/// Invoke only once the process is definitely exiting, including the
+/// AutoCloseWhenDone and successful update routes that skip Drop.
+pub(crate) fn restore_game_audio_before_exit() {
+    #[cfg(target_os = "windows")]
+    {
+        mute_tracker().lock().unwrap_or_else(|e| e.into_inner()).begin_exit();
+        if let Some((ok, message)) = restore_pending_game_audio() {
+            crate::file_log::write_sync(if ok { "info" } else { "warn" }, &message);
         }
-        Err(_) => format!("pid:{pid}:idx:{index}"),
     }
 }
 
@@ -111,7 +170,7 @@ pub fn set_game_muted(mute: bool) -> (bool, String) {
     use windows::core::Interface;
     use windows::Win32::Media::Audio::{
         eConsole, eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-        ISimpleAudioVolume, MMDeviceEnumerator,
+        ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -137,7 +196,10 @@ pub fn set_game_muted(mute: bool) -> (bool, String) {
         dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
         ..Default::default()
     };
-    if unsafe { Process32First(snap, &mut entry) }.is_ok() {
+    if let Err(e) = unsafe { Process32First(snap, &mut entry) } {
+        return (false, format!("读取游戏进程失败：{e}"));
+    }
+    {
         loop {
             let end = entry
                 .szExeFile
@@ -167,57 +229,71 @@ pub fn set_game_muted(mute: bool) -> (bool, String) {
             Ok(e) => e,
             Err(e) => return (false, format!("静音失败：音频设备枚举器打不开：{e}")),
         };
-    let device = match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
-        Ok(d) => d,
-        Err(e) => return (false, format!("静音失败：默认播放设备打不开：{e}")),
-    };
-    let manager: IAudioSessionManager2 = match unsafe { device.Activate(CLSCTX_ALL, None) } {
-        Ok(m) => m,
-        Err(e) => return (false, format!("静音失败：音频会话管理器打不开：{e}")),
-    };
-    let sessions = match unsafe { manager.GetSessionEnumerator() } {
-        Ok(s) => s,
-        Err(e) => return (false, format!("静音失败：音频会话枚举失败：{e}")),
-    };
-    let count = match unsafe { sessions.GetCount() } {
-        Ok(c) => c,
-        Err(e) => return (false, format!("静音失败：会话计数失败：{e}")),
+    // Mute retains the current default-device behavior. Restore scans active
+    // render endpoints, because the default device may have changed since mute.
+    let devices = if mute {
+        match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
+            Ok(device) => vec![device],
+            Err(e) => return (false, format!("静音失败：默认播放设备打不开：{e}")),
+        }
+    } else {
+        let collection = match unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) } {
+            Ok(c) => c,
+            Err(e) => return (false, format!("恢复游戏音频失败：播放设备枚举失败：{e}")),
+        };
+        let count = match unsafe { collection.GetCount() } {
+            Ok(c) => c,
+            Err(e) => return (false, format!("恢复游戏音频失败：播放设备计数失败：{e}")),
+        };
+        (0..count).filter_map(|i| unsafe { collection.Item(i) }.ok()).collect()
     };
     let mut tracker = mute_tracker().lock().unwrap_or_else(|e| e.into_inner());
     tracker.retain_live_pids(&pids);
-
+    if mute && tracker.closing {
+        return (false, "应用正在退出，不再静音游戏".to_string());
+    }
     let mut matched = 0usize;
     let mut changed = 0usize;
-    for i in 0..count {
-        let Ok(control) = (unsafe { sessions.GetSession(i) }) else {
-            continue;
-        };
-        let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
-            continue;
-        };
-        let Ok(pid) = (unsafe { control2.GetProcessId() }) else {
-            continue;
-        };
-        if !pids.contains(&pid) {
-            continue;
-        }
-        let Ok(volume) = control.cast::<ISimpleAudioVolume>() else {
-            continue;
-        };
-        matched += 1;
-        let current_muted = unsafe { volume.GetMute() }.ok().map(|b| b.as_bool());
-        let key = (pid, session_instance_key(&control2, pid, i));
-        if mute {
-            if tracker.mute_session(key, current_muted, || {
-                unsafe { volume.SetMute(true, &windows::core::GUID::zeroed()) }.is_ok()
+    for device in devices {
+        let Ok(manager): windows::core::Result<IAudioSessionManager2> =
+            (unsafe { device.Activate(CLSCTX_ALL, None) }) else { continue };
+        let Ok(sessions) = (unsafe { manager.GetSessionEnumerator() }) else { continue };
+        let Ok(count) = (unsafe { sessions.GetCount() }) else { continue };
+        for i in 0..count {
+            let Ok(control) = (unsafe { sessions.GetSession(i) }) else {
+                continue;
+            };
+            let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let Ok(pid) = (unsafe { control2.GetProcessId() }) else {
+                continue;
+            };
+            if !pids.contains(&pid) {
+                continue;
+            }
+            let Ok(volume) = control.cast::<ISimpleAudioVolume>() else {
+                continue;
+            };
+            matched += 1;
+            let current_muted = unsafe { volume.GetMute() }.ok().map(|b| b.as_bool());
+            let Some(instance) = session_instance_key(&control2) else { continue };
+            let key = (pid, instance);
+            if mute {
+                if tracker.mute_session(key, current_muted, || {
+                    unsafe { volume.SetMute(true, &windows::core::GUID::zeroed()) }.is_ok()
+                }) {
+                    changed += 1;
+                }
+            } else if tracker.restore_session(&key, current_muted, || {
+                unsafe { volume.SetMute(false, &windows::core::GUID::zeroed()) }.is_ok()
             }) {
                 changed += 1;
             }
-        } else if tracker.restore_session(&key, current_muted, || {
-            unsafe { volume.SetMute(false, &windows::core::GUID::zeroed()) }.is_ok()
-        }) {
-            changed += 1;
         }
+    }
+    if !mute && tracker.has_pending() {
+        return (changed > 0, format!("已恢复 {changed} 个游戏音频会话，仍有未恢复的会话"));
     }
     if changed > 0 {
         (
@@ -308,6 +384,55 @@ mod tests {
 
         // Duplicate stop is idempotent.
         assert!(!tracker.restore_session(&unmuted, Some(true), || panic!("duplicate stop")));
+    }
+
+    #[test]
+    fn exit_retry_is_bounded_and_only_runs_for_pending_ownership() {
+        use std::cell::Cell;
+        for (initial, clear_after, expected_calls, expected_ok) in [
+            (false, 0, 0, None),
+            (true, 1, 1, Some(true)),
+            (true, 2, 2, Some(true)),
+            (true, 3, 2, Some(false)),
+        ] {
+            let pending = Cell::new(initial);
+            let calls = Cell::new(0);
+            let waits = Cell::new(0);
+            let result = restore_with_retry(
+                || pending.get(),
+                || {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == clear_after {
+                        pending.set(false);
+                    }
+                    "mock result".into()
+                },
+                || waits.set(waits.get() + 1),
+            );
+            assert_eq!(result.map(|(ok, _)| ok), expected_ok);
+            assert_eq!(calls.get(), expected_calls);
+            assert_eq!(waits.get(), u8::from(expected_calls == 2));
+        }
+    }
+
+    #[test]
+    fn final_exit_retries_owned_sessions_and_rejects_late_mutes() {
+        let owned = (200, "owned".into());
+        let manual = (200, "manual".into());
+        let late = (200, "late".into());
+        let mut tracker = AudioMuteTracker::default();
+        assert!(tracker.mute_session(owned.clone(), Some(false), || true));
+        assert!(!tracker.mute_session(manual.clone(), Some(true), || panic!("manual mute")));
+        assert!(!tracker.restore_session(&owned, Some(true), || false));
+        assert!(tracker.has_pending());
+        tracker.begin_exit();
+        assert!(!tracker.mute_session(late.clone(), Some(false), || panic!("late mute")));
+        assert!(!tracker.restore_session(&manual, Some(true), || panic!("unowned")));
+        assert!(!tracker.restore_session(&owned, None, || panic!("unreadable")));
+        assert!(tracker.has_pending());
+        assert!(tracker.restore_session(&owned, Some(true), || true));
+        assert!(!tracker.has_pending());
+        assert!(!tracker.restore_session(&owned, Some(true), || panic!("duplicate")));
     }
 
     #[test]

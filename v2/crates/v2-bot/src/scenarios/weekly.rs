@@ -81,6 +81,8 @@ enum WkPhase {
     Retreating,
     /// 挑战活动「挑战清单」。
     ChallengeList,
+    /// Only a challenge detail has completed; verify the parent before marking any event.
+    CompletedChallengeReturn,
     /// 挑战全部完成/异常放弃：B 退介绍页退活动列表。
     ChallengeRetreat,
     /// 全部活动刷完且配置了接力模块：先 B 退回中性页后换场景。
@@ -156,6 +158,8 @@ pub struct WeeklyScenario {
     challenge_checked: HashSet<i32>,
     challenge_highest: i32,
     challenge_tail_probes: u8,
+    challenge_pair_focus_moves: u8,
+    challenge_pair_right_probes: u8,
     challenge_attempts: i32,
     challenge_probe: ChallengeProbe,
     challenge_right_scan_waits: Option<u8>,
@@ -260,6 +264,8 @@ impl WeeklyScenario {
             challenge_checked: HashSet::new(),
             challenge_highest: 0,
             challenge_tail_probes: 0,
+            challenge_pair_focus_moves: 0,
+            challenge_pair_right_probes: 0,
             challenge_attempts: 0,
             challenge_probe: ChallengeProbe::Ready,
             challenge_right_scan_waits: None,
@@ -1399,6 +1405,8 @@ impl Scenario for WeeklyScenario {
             || self.track_confirm.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
             || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. })
             || self.challenge_right_scan_waits.is_some()
+            || self.phase == WkPhase::CompletedChallengeReturn
+            || self.challenge_pair_focus_moves != 0 || self.challenge_pair_right_probes != 0
             || self.difficulty_submit_deadline.is_some()
             || self.difficulty_modal_polls != 0
             || self.difficulty_modal_submitted
@@ -1410,6 +1418,7 @@ impl Scenario for WeeklyScenario {
         else if self.slot_submitted.is_some() { Some("每周活动卡 → 入场") }
         else if self.hub_submitted.is_some() { Some("比赛页 → 每周活动") }
         else if matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. }) { Some("挑战卡 → 入场") }
+        else if self.phase == WkPhase::CompletedChallengeReturn { Some("挑战详情 → 上一级") }
         else { self.intro_pending.map(|_| "每周活动介绍页 → 入场") }
     }
 
@@ -1707,8 +1716,12 @@ impl Scenario for WeeklyScenario {
                 return BotAction::Wait(650);
             }
         }
-        // A finished non-points challenge must own the next input before any
-        // settings/launch queue. Ordinary 100 GP completion stays unchanged.
+        // A completed detail is only a completed individual challenge. This is
+        // equally true when the user starts directly inside 01/02 without a
+        // previous card selection in our state machine.
+        if self.phase == WkPhase::CompletedChallengeReturn {
+            return self.handle_completed_challenge_return(wk, obs);
+        }
         if wk == WkScreen::EventHome
             && !matches!(self.phase, WkPhase::Retreating | WkPhase::Handoff)
             && classify::verified_completed_challenge_home(obs)
@@ -1716,18 +1729,18 @@ impl Scenario for WeeklyScenario {
             self.clear_dialog_navigation();
             self.difficulty_moves.clear();
             self.difficulty_active = false;
-            if self.challenge_pending.is_some() || self.challenge_active.is_some()
-                || self.phase == WkPhase::ChallengeList
-            {
-                if let Some(index) = self.challenge_pending.take().or(self.challenge_active.take()) {
-                    self.challenge_checked.insert(index);
-                }
-                self.challenge_entry_tries = 0;
-                self.challenge_entry_waits = 0;
-                self.set_phase(WkPhase::ChallengeList);
-                return BotAction::Back;
+            if let Some(index) = self.challenge_pending.take().or(self.challenge_active.take()) {
+                self.challenge_checked.insert(index);
             }
-            return self.retire_completed_event();
+            self.challenge_entry_tries = 0;
+            self.challenge_entry_waits = 0;
+            self.set_phase(WkPhase::CompletedChallengeReturn);
+            return BotAction::Back.with_wait(650);
+        }
+        if wk == WkScreen::ChallengeList && self.phase == WkPhase::ChallengeList {
+            if let Some(action) = self.handle_completed_pair(obs) {
+                return action;
+            }
         }
         self.seq.reset_main_menu_on_exit(ml);
         if let Some(action) = self.seq.wait_for_match_hub() {
@@ -2032,6 +2045,7 @@ impl Scenario for WeeklyScenario {
                 }
             },
             WkPhase::ChallengeList => self.handle_challenge_list(wk, obs),
+            WkPhase::CompletedChallengeReturn => Some(self.handle_completed_challenge_return(wk, obs)),
             WkPhase::ChallengeRetreat => self.handle_challenge_retreat(wk),
             WkPhase::Handoff => None,
         };

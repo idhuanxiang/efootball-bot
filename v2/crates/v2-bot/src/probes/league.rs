@@ -927,6 +927,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         weekly_challenge_first_focused: challenge_hint && weekly_challenge_slot_focused(&v, false),
         weekly_challenge_second_focused: challenge_hint && weekly_challenge_slot_focused(&v, true),
         weekly_challenge_second_visible: challenge_hint && weekly_challenge_second_card_present(&v),
+        weekly_challenge_third_visible: challenge_hint && weekly_challenge_third_card_present(&v),
         weekly_intro_focus: detect_weekly_intro_focus(frame, words),
         weekly_plan_badge: detect_weekly_plan_badge(frame, words),
         weekly_sidebar_focus: detect_weekly_sidebar_focus(frame, words),

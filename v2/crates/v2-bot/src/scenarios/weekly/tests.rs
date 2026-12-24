@@ -1639,18 +1639,18 @@
             assert_eq!(classify_weekly(&home), WkScreen::EventHome);
             assert!(classify::verified_completed_challenge_home(&home));
             assert!(!is_main_reward_done(&home));
-            assert_eq!(s.step(&home, &cfg), BotAction::Back);
-            assert!(s.done_slots().contains(&0));
-            assert_eq!(s.phase, WkPhase::Retreating);
+            assert_eq!(s.step(&home, &cfg), BotAction::Back.with_wait(650));
+            assert!(s.done_slots().is_empty());
+            assert_eq!(s.phase, WkPhase::CompletedChallengeReturn);
             assert!(s.seq.is_empty());
         }
         let mut s = WeeklyScenario::new();
         s.set_phase(WkPhase::Settings);
         s.challenge_active = Some(2);
-        assert_eq!(s.step(&completed(), &cfg), BotAction::Back);
+        assert_eq!(s.step(&completed(), &cfg), BotAction::Back.with_wait(650));
         assert!(s.challenge_checked.contains(&2));
         assert!(s.done_slots().is_empty());
-        assert_eq!(s.phase, WkPhase::ChallengeList);
+        assert_eq!(s.phase, WkPhase::CompletedChallengeReturn);
 
         for (idx, replacement) in [(2, "挑战1"), (3, "获得奖励"), (4, "目标"),
             (5, "0/1"), (5, "1/2"), (5, "0/0"), (5, "11"), (7, "等级奖励"), (8, "下一步")]
@@ -1670,6 +1670,118 @@
             }
             assert!(!classify::verified_completed_challenge_home(&o), "{case}");
         }
+    }
+
+    fn challenge_completion_detail(number: &str) -> Observation {
+        let mut o = obs(vec![
+            w("前往比赛", 0.10, 0.23), w("活动信息", 0.36, 0.36),
+            w(number, 0.40, 0.215), w("不要忘记从收件箱领取奖励哦。", 0.37, 0.26),
+            w("进度", 0.37, 0.42), w("1/1", 0.37, 0.46), w("赛事等级", 0.37, 0.53),
+            w("主要奖励", 0.68, 0.42), w("返回", 0.08, 0.93),
+        ]);
+        o.probes.has_pixels = true;
+        o.probes.weekly_completed_challenge_checks = true;
+        o
+    }
+
+    fn challenge_pair_list(left: Option<&str>, right: Option<&str>, checks: [bool; 2], focus_right: bool) -> Observation {
+        let mut o = obs(vec![w("挑战清单", 0.05, 0.08), w("以1胜为目标", 0.08, 0.40),
+            w("比赛次数上限:1", 0.08, 0.48), w("返回", 0.08, 0.93)]);
+        for (i, id) in [left, right].into_iter().enumerate() {
+            if let Some(id) = id {
+                o.words.push(Word { h: 0.10, ..w(id, if i == 0 { 0.09 } else { 0.40 }, 0.23) });
+            }
+        }
+        o.probes.has_pixels = true;
+        o.probes.weekly_challenge_checks = checks;
+        o.probes.weekly_challenge_first_focused = !focus_right;
+        o.probes.weekly_challenge_second_focused = focus_right;
+        o.probes.weekly_challenge_second_visible = true;
+        o
+    }
+
+    #[test]
+    fn release_replay_weekly_01_02_resume_and_finish_complete_chain() {
+        let cfg = AppConfig::default();
+        let mut s = WeeklyScenario::new();
+        let first_done = challenge_completion_detail("完成挑战1");
+        assert_eq!(s.step(&first_done, &cfg), BotAction::Back.with_wait(650));
+        assert!(s.done_slots().is_empty(), "starting inside 01 must not finish outer event");
+        let unlock = obs(vec![w("挑战2已解锁", 0.43, 0.40), w("OK", 0.45, 0.67)]);
+        assert_eq!(classify_weekly(&unlock), WkScreen::ChallengeUnlockPopup);
+        assert!(s.step(&unlock, &cfg).is_confirm());
+        assert!(s.done_slots().is_empty());
+        let next = challenge_pair_list(Some("01"), None, [true, false], false);
+        assert_eq!(s.step(&next, &cfg), BotAction::Wait(200));
+        assert_eq!(s.step(&next, &cfg), BotAction::DpadRight.with_wait(650));
+        let right = challenge_pair_list(None, Some("02"), [true, false], true);
+        assert!(s.step(&right, &cfg).is_confirm(), "enter incomplete 02, not return outer");
+        assert!(s.done_slots().is_empty());
+
+        let second_done = challenge_completion_detail("完成挑战2");
+        assert_eq!(s.step(&second_done, &cfg), BotAction::Back.with_wait(650));
+        assert!(s.done_slots().is_empty());
+        let both = challenge_pair_list(Some("01"), None, [true, true], true);
+        assert_eq!(s.step(&both, &cfg), BotAction::Wait(200));
+        assert_eq!(s.step(&both, &cfg), BotAction::DpadRight.with_wait(650));
+        let both_other_read = challenge_pair_list(None, Some("02"), [true, true], true);
+        assert_eq!(s.step(&both_other_read, &cfg), BotAction::DpadRight.with_wait(650));
+        assert_eq!(s.step(&both, &cfg), BotAction::Back);
+        assert!(s.done_slots().contains(&0));
+        let outer = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.58, 0.08)]);
+        assert_eq!(s.step(&outer, &cfg), BotAction::Wait(800));
+        assert_eq!(s.phase, WkPhase::Flow);
+        assert!(!s.should_stop());
+    }
+
+    #[test]
+    fn release_replay_weekly_two_checks_still_requires_real_tail() {
+        let mut s = WeeklyScenario::new();
+        s.set_phase(WkPhase::ChallengeList);
+        let both = challenge_pair_list(Some("01"), None, [true, true], true);
+        assert_eq!(s.handle_completed_pair(&both), Some(BotAction::DpadRight.with_wait(650)));
+        let third = challenge_pair_list(Some("02"), Some("03"), [true, false], true);
+        assert_eq!(s.handle_completed_pair(&third), None);
+        assert!(s.done_slots().is_empty());
+        assert_eq!(s.handle_challenge_list(WkScreen::ChallengeList, &third), Some(BotAction::Confirm));
+        assert_eq!(s.challenge_pending, Some(3));
+
+        for case in 0..6 {
+            let mut t = WeeklyScenario::new();
+            t.set_phase(WkPhase::ChallengeList);
+            let mut frame = both.clone();
+            match case {
+                0 => frame.probes.weekly_challenge_third_visible = true,
+                1 => frame.probes.weekly_challenge_checks[1] = false,
+                2 => frame.probes.weekly_challenge_locks[1] = true,
+                3 => frame.evidence_stale = true,
+                4 => frame.probes.unlabelled_popup_button = true,
+                _ => t.challenge_highest = 3,
+            }
+            assert_eq!(t.handle_completed_pair(&frame), None, "case {case}");
+            assert!(t.done_slots().is_empty());
+        }
+        // Starting directly with both complete and the left card selected.
+        let cfg = AppConfig::default();
+        let mut t = WeeklyScenario::new();
+        let left = challenge_pair_list(Some("01"), None, [true, true], false);
+        assert_eq!(t.step(&left, &cfg), BotAction::Wait(800));
+        assert_eq!(t.step(&left, &cfg), BotAction::DpadRight.with_wait(650));
+        assert_eq!(t.step(&both, &cfg), BotAction::DpadRight.with_wait(650));
+        assert_eq!(t.step(&both, &cfg), BotAction::DpadRight.with_wait(650));
+        assert_eq!(t.step(&both, &cfg), BotAction::Back);
+    }
+
+    #[test]
+    fn release_replay_weekly_readable_02_uses_direct_right_from_completed_01() {
+        let cfg = AppConfig::default();
+        let mut s = WeeklyScenario::new();
+        let list = challenge_pair_list(Some("01"), Some("02"), [true, false], false);
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(650));
+        let right = challenge_pair_list(Some("01"), Some("02"), [true, false], true);
+        assert_eq!(s.step(&right, &cfg), BotAction::Confirm);
+        assert!(s.done_slots().is_empty());
     }
 
     fn event_reward_home(next: &str, amount_width: f32, green: bool) -> Observation {

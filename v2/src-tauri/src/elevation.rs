@@ -129,6 +129,7 @@ pub fn relaunch_elevated(app: tauri::AppHandle) -> Result<(), String> {
         if let Some(host) = handle.try_state::<crate::bot_host::BotHost>() {
             host.shutdown();
         }
+        crate::audio::restore_game_audio_before_exit();
         handle.exit(0);
     });
     Ok(())

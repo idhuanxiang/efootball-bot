@@ -182,6 +182,8 @@ pub struct ScreenProbes {
     pub weekly_challenge_second_focused: bool,
     /// 右边确实有一张暗底或白底卡，而不是空白背景。
     pub weekly_challenge_second_visible: bool,
+    /// Positive evidence of another challenge card to the right of the first two.
+    pub weekly_challenge_third_visible: bool,
     /// 我的联赛居中难度弹窗的行焦点与已勾选项。二者不能混用。
     pub league_difficulty: LeagueDifficultyProbe,
     /// White fill on the labeled next-season card.

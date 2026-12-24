@@ -224,6 +224,24 @@ pub(super) fn weekly_challenge_second_card_present(v: &BgraView<'_>) -> bool {
     dark >= 18 || light >= 18
 }
 
+pub(super) fn weekly_challenge_third_card_present(v: &BgraView<'_>) -> bool {
+    // The lower body of a visible third card is neutral dark or white.
+    // Background artwork is not enough to assert a new card.
+    let mut dark = 0;
+    let mut light = 0;
+    for y in [0.57, 0.64, 0.71, 0.78] {
+        for x in [0.70, 0.75, 0.80, 0.85, 0.90] {
+            let (b, g, r) = v.px((v.w as f64 * x) as usize, (v.h as f64 * y) as usize);
+            let lo = b.min(g).min(r);
+            if b.max(g).max(r) - lo <= 20 {
+                dark += i32::from((26..=105).contains(&lo));
+                light += i32::from(lo >= 215);
+            }
+        }
+    }
+    dark >= 12 || light >= 12
+}
+
 /// 挑战清单左右卡位右下角灰锁图标（C# `WeeklyBrain.DetectChallengeLock`）。
 #[must_use]
 pub fn weekly_challenge_locks(frame: &Frame) -> [bool; 2] {

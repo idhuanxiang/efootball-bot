@@ -181,6 +181,7 @@ pub(super) fn schedule_sleep(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBoo
                 unsafe { windows::Win32::System::Power::SetSuspendState(false, false, false) }
             },
         ) {
+            crate::audio::restore_game_audio_before_exit();
             file_log::sync();
             std::process::exit(0);
         }
@@ -227,6 +228,7 @@ pub(super) fn schedule_shutdown(state: &Arc<Mutex<HostState>>, stop: &Arc<Atomic
             "系统拒绝关机请求，保留应用以便排查",
             run_nonforced_shutdown,
         ) {
+            crate::audio::restore_game_audio_before_exit();
             file_log::sync();
             std::process::exit(0);
         }

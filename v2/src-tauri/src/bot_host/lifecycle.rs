@@ -652,10 +652,11 @@ impl BotHost {
         let _ = self.stop_net_monitor();
         // 手柄：把临时禁用的物理手柄恢复回去（未运行过也调一次，幂等）。
         self.restore_pending_pads("关闭应用时");
-        let restore_audio = std::mem::take(&mut lock(&self.state).game_muted_by_bot);
-        if restore_audio {
-            let (ok, msg) = audio::set_game_muted(false);
-            self.log(if ok { "info" } else { "warn" }, format!("关闭应用时：{msg}"));
+        // A failed stop restoration may already have cleared the host flag.
+        // The audio tracker, not the flag, is the source of ownership.
+        lock(&self.state).game_muted_by_bot = false;
+        if let Some((ok, msg)) = audio::restore_pending_game_audio() {
+            self.log(if ok { "info" } else { "warn" }, msg);
         }
         // 兜底：worker 若在 join 超时内没退，停靠的窗口可能还停在屏外。
         #[cfg(target_os = "windows")]

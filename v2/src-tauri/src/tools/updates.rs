@@ -940,6 +940,7 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
     emit("新版已就绪", 0, info.size);
     append_update_log(&data_dir, "新版主窗口已确认就绪，保留旧版备份，当前进程退出");
     drop(handoff);
+    crate::audio::restore_game_audio_before_exit();
     std::process::exit(0)
 }
 

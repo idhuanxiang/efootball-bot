@@ -17,6 +17,8 @@ impl WeeklyScenario {
         self.challenge_checked.clear();
         self.challenge_highest = 0;
         self.challenge_tail_probes = 0;
+        self.challenge_pair_focus_moves = 0;
+        self.challenge_pair_right_probes = 0;
         self.challenge_probe = ChallengeProbe::Ready;
         self.challenge_right_scan_waits = None;
         self.challenge_right_tried = false;
@@ -110,6 +112,95 @@ impl WeeklyScenario {
         Some(BotAction::Wait(650))
     }
 
+    /// A successful individual challenge only authorizes B to its parent.
+    /// Never blacklist the entire activity merely because 01/02 is complete.
+    pub(super) fn handle_completed_challenge_return(&mut self, wk: WkScreen, obs: &Observation) -> BotAction {
+        if obs.evidence_stale || obs.mostly_black {
+            return BotAction::Wait(300);
+        }
+        match wk {
+            WkScreen::ChallengeList => {
+                self.set_phase(WkPhase::ChallengeList);
+                BotAction::Wait(200)
+            }
+            WkScreen::EventsList => {
+                // A direct return is possible on a single-stage activity.
+                // Let the actual outer green badge identify completion.
+                self.clear_challenge_scan();
+                self.set_phase(WkPhase::Flow);
+                BotAction::Wait(800)
+            }
+            WkScreen::ChallengeUnlockPopup | WkScreen::EntryPopup => {
+                self.handle_popup_with_page(obs, Some(wk))
+            }
+            WkScreen::EventHome if classify::verified_completed_challenge_home(obs) => {
+                self.attempts += 1;
+                if self.attempts == 2 {
+                    BotAction::Back.with_wait(650)
+                } else if self.attempts <= 3 {
+                    BotAction::Wait(650)
+                } else {
+                    self.stop_challenge_probe("挑战详情返回后仍未进入上一级，已停止周活动")
+                }
+            }
+            WkScreen::EventIntro if self.attempts < 2 => {
+                self.attempts += 1;
+                BotAction::Back.with_wait(650)
+            }
+            _ => {
+                self.attempts += 1;
+                if self.attempts > 8 {
+                    self.stop_challenge_probe("挑战完成后未核实上一级页面，已停止周活动")
+                } else {
+                    BotAction::Wait(650)
+                }
+            }
+        }
+    }
+
+    /// When 01 and 02 both visibly have a green check, a missed number must
+    /// not turn either completed card into an unverified one. Probe right only
+    /// at the focused end; never assume that a third hidden card is complete.
+    pub(super) fn handle_completed_pair(&mut self, obs: &Observation) -> Option<BotAction> {
+        let cards = scan_challenge_cards(obs);
+        let verified = self.challenge_pending.is_none()
+            && self.challenge_highest <= 2
+            && obs.probes.has_pixels
+            && Self::challenge_probe_context(obs)
+            && obs.popup_buttons.is_empty() && !obs.probes.unlabelled_popup_button
+            && obs.probes.weekly_challenge_checks == [true, true]
+            && obs.probes.weekly_challenge_locks == [false, false]
+            && obs.probes.weekly_challenge_second_visible
+            && !obs.probes.weekly_challenge_third_visible
+            && (obs.probes.weekly_challenge_first_focused ^ obs.probes.weekly_challenge_second_focused)
+            && !cards.is_empty()
+            && cards.iter().all(|c| c.index == c.slot + 1 && c.checked);
+        if !verified {
+            self.challenge_pair_focus_moves = 0;
+            self.challenge_pair_right_probes = 0;
+            return None;
+        }
+        self.clear_dialog_navigation();
+        if obs.probes.weekly_challenge_first_focused {
+            if self.challenge_pair_focus_moves >= 3 {
+                return Some(self.stop_challenge_probe("两张挑战卡有绿勾，但未核实末卡焦点，已停止周活动"));
+            }
+            self.challenge_pair_focus_moves += 1;
+            self.challenge_pair_right_probes = 0;
+            return Some(BotAction::DpadRight.with_wait(650));
+        }
+        if self.challenge_pair_right_probes < 2 {
+            self.challenge_pair_right_probes += 1;
+            return Some(BotAction::DpadRight.with_wait(650));
+        }
+        self.challenge_checked.extend([1, 2]);
+        self.challenge_highest = 2;
+        self.done_slots.insert(self.slot_index);
+        self.logs.push("[周活动] 挑战清单 01、02 均有绿勾，右侧末尾已核实，按 B 返回活动列表".into());
+        self.set_phase(WkPhase::ChallengeRetreat);
+        Some(BotAction::Back)
+    }
+
     /// ChallengeList 阶段：逐卡进卡，确认右侧没有更多卡后再退出。
     pub(super) fn handle_challenge_list(&mut self, wk: WkScreen, obs: &Observation) -> Option<BotAction> {
         if matches!(
@@ -175,6 +266,9 @@ impl WeeklyScenario {
                 return Some(BotAction::Wait(1200));
             }
         }
+        if let Some(action) = self.handle_completed_pair(obs) {
+            return Some(action);
+        }
         let cards = scan_challenge_cards(obs);
         // If the completed left card is selected, try one reversible right
         // move to recover an unreadable second card. Never infer a card ID.
@@ -207,12 +301,15 @@ impl WeeklyScenario {
                 self.challenge_probe = ChallengeProbe::Awaiting { polls: 0, wrong: None };
                 self.logs.push("[周活动] 挑战卡：已完成左卡，右卡高亮、无锁无勾，试按一次 A".into());
                 return Some(BotAction::Confirm);
-            } else if !self.challenge_right_tried && right_unread
+            } else if !self.challenge_right_tried
                 && obs.probes.weekly_challenge_first_focused
                 && obs.probes.weekly_challenge_second_visible
                 && obs.probes.weekly_challenge_checks[0]
                 && !obs.probes.weekly_challenge_checks[1]
                 && !obs.probes.weekly_challenge_locks[1]
+                && cards.iter().find(|card| card.slot == 1)
+                    .is_none_or(|card| !card.locked && !card.checked
+                        && !self.challenge_tried.contains(&card.index))
             {
                 self.challenge_right_scan_waits = Some(0);
                 return Some(BotAction::DpadRight.with_wait(650));
@@ -351,6 +448,12 @@ impl WeeklyScenario {
             && Self::challenge_first_focus(obs)
         {
             self.challenge_probe = ChallengeProbe::Consumed;
+            return Some(BotAction::Confirm);
+        }
+        if card.slot == 1 && !card.locked && !card.checked
+            && Self::challenge_probe_context(obs)
+            && obs.probes.weekly_challenge_second_focused
+        {
             return Some(BotAction::Confirm);
         }
         // 卡号是全清单编号，滚屏后也从首卡按编号定位。
