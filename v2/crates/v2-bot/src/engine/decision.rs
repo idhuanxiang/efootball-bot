@@ -330,6 +330,18 @@ impl BotEngine {
                 return BotAction::Back.with_wait(1200);
             }
         }
+        // Generic single-OK review can dismiss the rejection before the
+        // purchase state machine sees it. Latch the skip first, without input.
+        if fresh_ocr && !matches!(page, PageKind::InMatch | PageKind::MatchPause) && !self.collection_guard
+            && self.active_scenario_id() == Some("intl")
+        {
+            if let Some(i) = self.active {
+                if self.scenarios[i].note_item_purchase_unavailable(obs, &self.cfg) {
+                    self.dialog_review.clear_league_debit();
+                    self.match_brain.clear_sequence();
+                }
+            }
+        }
         // Only a pending EXP purchase owns this review. The condition/coach
         // items can have the same price but must keep their own behavior.
         let league_debit_price = if self.active_scenario_id() == Some("intl") && !self.collection_guard {
@@ -972,6 +984,27 @@ impl BotEngine {
         if self.queue_return.is_some() {
             // Do not let a previous scenario's focus verification send input during handoff.
             return self.tick_frame(frame_page, fresh_ocr, reread);
+        }
+        if self.page_transition.menu_settle.is_some() {
+            let mode = self.active.map(|i| self.scenarios[i].id());
+            let owned = self.page_transition.menu_settle.as_ref().and_then(|r| r.label())
+                .is_some_and(|label| self.active.is_some_and(|i| {
+                    let scenario = &self.scenarios[i];
+                    scenario.pending_ui_transition() == Some(label)
+                        && scenario.transition_reached_on_frame(&frame_page.scenario)
+                }));
+            let now = Instant::now();
+            match input_review::MenuSettleReview::check(&mut self.page_transition.menu_settle,
+                mode, frame_page.get(&self.match_brain), obs, fresh_ocr, owned, now)
+            {
+                input_review::Outcome::Wait => {
+                    self.diagnostic_reason("menu_transition_review", "按键已松开，短间隔复核目标页面，不重复发送指令。");
+                    return BotAction::Wait(self.page_transition.menu_settle.as_ref().map(|r| r.poll_ms(now)).unwrap_or(120));
+                }
+                input_review::Outcome::Proceed => self.diag_logs.push("[输入复核] 新画面已核实目标页，提前结束切页等待".into()),
+                input_review::Outcome::Unexpected => self.diag_logs.push("[输入复核] 原等待预算结束，尚未核实目标页，交原流程继续判断".into()),
+                input_review::Outcome::Unchanged => {},
+            }
         }
         let reviewing_difficulty = self.page_transition.difficulty_review.is_some();
         let focus_outcome = if reviewing_difficulty {

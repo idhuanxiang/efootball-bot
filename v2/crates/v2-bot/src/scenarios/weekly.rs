@@ -56,7 +56,7 @@ pub use reward::is_main_reward_done;
 pub use classify::{WkScreen, is_weekly_only, is_activity_completed, is_team_effort_home, is_player_card_restrict_popup, is_match_plan_invalid_popup, is_squad_lineup_edit, is_auto_config_options_popup, is_challenge_unlock_popup, has_challenge_list_card_numbers, is_advice_panel, is_event_difficulty_page, is_team_confirm_popup, is_region_select_page, is_team_select_page, is_tournament_page, classify_weekly, WkActivitySettings, parse_activity_settings, WkChallengeCard, scan_challenge_cards, is_challenge_card_home, challenge_progress_done, is_intro_detail_panel};
 pub(crate) use classify::{is_pause_without_skip, verified_footer_notice, is_verified_activity_points_award};
 #[allow(unused_imports)]
-use classify::{INTRO_RECHECK_MS, is_intro_destination, has_squad_sidebar, has_match_tab_row, is_event_difficulty_confirm_popup, has_random_chip, challenge_list_visual_evidence, setup_over_contract_reward, home_notice, verified_home_notice, activity_points_receipt_title, activity_settings_switch_rows, verified_next_opponent, next_opponent_title};
+use classify::{INTRO_RECHECK_MS, is_intro_destination, has_squad_sidebar, has_match_tab_row, is_event_difficulty_confirm_popup, has_random_chip, challenge_list_visual_evidence, setup_over_contract_reward, home_notice, verified_home_notice, activity_points_receipt_title, activity_settings_switch_rows, verified_next_opponent, next_opponent_title, verified_loan_players, loan_players_title};
 use challenge::ChallengeProbe;
 use popup::{PopupFocusWait, WeeklyPopupId, WeeklyPopupSubmission};
 
@@ -181,6 +181,7 @@ pub struct WeeklyScenario {
     difficulty_modal_deadline: Option<Instant>,
     difficulty_modal_submitted: bool,
     difficulty_submit_deadline: Option<Instant>,
+    difficulty_submit_retried: bool,
     difficulty_moves: Seq,
     handoff_target: Option<String>,
     handoff_done: bool,
@@ -287,6 +288,7 @@ impl WeeklyScenario {
             difficulty_modal_deadline: None,
             difficulty_modal_submitted: false,
             difficulty_submit_deadline: None,
+            difficulty_submit_retried: false,
             difficulty_moves: Seq::new(),
             handoff_target: None,
             handoff_done: false,
@@ -1418,6 +1420,8 @@ impl Scenario for WeeklyScenario {
         else if self.slot_submitted.is_some() { Some("每周活动卡 → 入场") }
         else if self.hub_submitted.is_some() { Some("比赛页 → 每周活动") }
         else if matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. }) { Some("挑战卡 → 入场") }
+        else if self.difficulty_modal_submitted { Some("赛事等级确认 → 下一页") }
+        else if self.difficulty_submit_deadline.is_some() { Some("赛事等级选择 → 确认页") }
         else if self.phase == WkPhase::CompletedChallengeReturn { Some("挑战详情 → 上一级") }
         else { self.intro_pending.map(|_| "每周活动介绍页 → 入场") }
     }
@@ -1438,6 +1442,12 @@ impl Scenario for WeeklyScenario {
             is_weekly_only(wk) && wk != WkScreen::EntryPopup
         } else if matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. }) {
             Self::challenge_destination(wk, ml, obs)
+        } else if self.difficulty_modal_submitted || self.difficulty_submit_deadline.is_some() {
+            (!self.difficulty_modal_submitted && is_event_difficulty_confirm_popup(obs))
+                || verified_next_opponent(obs) || verified_loan_players(obs)
+                || matches!(wk, WkScreen::EventHome | WkScreen::EventSettings | WkScreen::RegionSelect
+                    | WkScreen::TeamSelect | WkScreen::TeamEffortHome | WkScreen::PlayerCardRestrictPopup)
+                || matches!(ml, MenuScreen::MatchStartPage | MenuScreen::InMatch)
         } else {
             self.intro_pending.is_some() && is_intro_destination(wk)
         }
@@ -1548,7 +1558,7 @@ impl Scenario for WeeklyScenario {
             return action;
         }
         // A verified next-opponent notice is distinct from the difficulty modal.
-        if verified_next_opponent(obs) {
+        if verified_next_opponent(obs) || verified_loan_players(obs) {
             self.difficulty_active = false;
             self.difficulty_attempts = 0;
             self.difficulty_moves.clear();
@@ -1559,7 +1569,9 @@ impl Scenario for WeeklyScenario {
             self.clear_dialog_navigation();
             self.popup_focus_wait = None;
             self.footer_stall = None;
-            self.logs.push("[周活动] 下个对手：唯一高亮 OK，按 A".into());
+            self.logs.push(if verified_loan_players(obs) {
+                "[周活动] 租借加盟的球员：唯一高亮 OK，按 A".into()
+            } else { "[周活动] 下个对手：唯一高亮 OK，按 A".into() });
             return self.handle_popup_with_page(obs, Some(WkScreen::EntryPopup));
         }
         if let Some(action) = self.verify_slot_entry(wk, obs) {
@@ -1707,10 +1719,24 @@ impl Scenario for WeeklyScenario {
                 || matches!(ml, MenuScreen::MatchStartPage | MenuScreen::InMatch)
             {
                 self.difficulty_submit_deadline = None;
+            } else if !self.difficulty_submit_retried && wk == WkScreen::EventDifficulty
+                && obs.probes.has_pixels && !obs.probes.dialog_panel_on_black
+                && !obs.probes.unlabelled_popup_button && obs.popup_buttons.is_empty()
+                && !has_ocr_ok_button(obs) && !obs.contains_joined("取消")
+                && obs.probes.weekly_difficulty_focus.and_then(|i| DIFFICULTIES.get(usize::from(i)).copied())
+                    == Some(cfg.weekly.event_level.as_str())
+                && obs.words.iter().any(|w| cx(w) < 0.25 && word_contains(w, &cfg.weekly.event_level))
+                && deadline.saturating_duration_since(Instant::now())
+                    <= cfg.timing.verify_timeout().saturating_sub(Duration::from_secs(3))
+            {
+                self.difficulty_submit_retried = true;
+                self.difficulty_submit_deadline = Some(Instant::now() + cfg.timing.verify_timeout());
+                self.logs.push("[周活动] 赛事等级仍在目标高亮，核验新画面后补按一次 A".into());
+                return BotAction::Confirm.with_wait(if self.phase == WkPhase::ChallengeList { 800 } else { 2400 });
             } else if Instant::now() >= deadline {
                 self.difficulty_submit_deadline = None;
                 self.stop_requested = true;
-                self.stop_reason = Some("赛事等级确认后未识别到下一页，已停止，未重复按 A".into());
+                self.stop_reason = Some("赛事等级确认后未识别到下一页，已停止，未继续按 A".into());
                 return BotAction::Nothing;
             } else {
                 return BotAction::Wait(650);

@@ -437,9 +437,14 @@ impl BotHost {
             }
         }).clone();
         let mute_game = engine.config().audio.mute_game;
+        let policy = Arc::clone(&lock(&self.state).audio_maintain);
+        policy.store(mute_game, Ordering::Release);
         let (registered, muted_ok) = if check_cancel(&lock(&self.state)).is_ok() {
             let registered = self.register_hotkey(&engine);
             let muted_ok = if mute_game && check_cancel(&lock(&self.state)).is_ok() {
+                #[cfg(windows)]
+                let (ok, msg) = audio::set_game_muted_if(true, || policy.load(Ordering::Acquire) && !stop.load(Ordering::Acquire));
+                #[cfg(not(windows))]
                 let (ok, msg) = audio::set_game_muted(true);
                 if ok {
                     lock(&self.state).game_muted_by_bot = true;

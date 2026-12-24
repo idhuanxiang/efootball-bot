@@ -83,6 +83,12 @@ $expectedLibReplays = @(
     'engine::visual_policy::tests::release_replay_defer_only_unusable_menu_detections',
     'engine::dialog_review::tests::release_replay_queue_returns_only_on_fresh_safe_frames',
     'engine::dialog_review::tests::release_replay_late_dialog_over_foreign_menu_preempts_back',
+    'engine::input_review::release_replay_adaptive_menu_wait_targets_all_modes_and_never_guesses',
+    'engine::tests::release_replay_adaptive_menu_wait_sends_one_key_and_rechecks_until_destination',
+    'engine::tests::release_replay_league_shop_unavailable_skips_purchase_until_next_match',
+    'scenarios::weekly::tests::release_replay_weekly_next_opponent_then_loan_players_each_own_their_ok',
+    'scenarios::weekly::tests::release_replay_weekly_difficulty_retries_only_once_on_verified_unchanged_target',
+    'scenarios::weekly::tests::release_replay_difficulty_confirm_then_next_opponent_notice',
     'scenarios::weekly::tests::release_replay_weekly_retries_are_bounded'
 )
 

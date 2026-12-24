@@ -275,6 +275,15 @@ impl BotEngine {
         {
             input_review::DifficultyReview::target(obs, &action)
         } else { None };
+        let capture_settle = wait_for_page_capture(self.last_page, &action, scenario_transition.is_some());
+        let mut menu_review = if !is_deferred && destination.is_none() && difficulty.is_none()
+            && !self.cfg.dry_run && !self.collection_guard && !self.match_active && !league_debit_input
+            && evidence.ocr == EvidenceOrigin::CurrentFrame
+        {
+            input_review::MenuSettleReview::begin(self.active.map(|i| self.scenarios[i].id()), self.last_page, obs,
+                &action, scenario_transition, capture_settle, Instant::now())
+        } else { None };
+        let adaptive_menu = menu_review.is_some();
         let mut timing_release = None;
         let action = if is_deferred {
             if let Some((released_at, gap)) = self.press_and_release(&BotAction::Confirm, &mut measured) {
@@ -289,10 +298,21 @@ impl BotEngine {
             }
             BotAction::Confirm
         } else {
-            let tap = if destination.is_some() || difficulty.is_some() { action.inner().clone() } else { action.clone() };
+            let tap = if destination.is_some() || difficulty.is_some() || adaptive_menu { action.inner().clone() } else { action.clone() };
             self.execute(tap, &mut measured);
             action
         };
+        if let (Some(mut review), Some(released)) = (menu_review.take(), measured.released_at) {
+            if !self.step_interrupted() {
+                review.until = (Instant::now() + Duration::from_millis(action.wait_ms()))
+                    .max(if capture_settle { released + PAGE_CAPTURE_SETTLE } else { released });
+                self.page_transition.menu_settle = Some(review);
+                // Do not accept a pre-release capture or wait the old full second.
+                let ready = released + Duration::from_millis(200);
+                source.discard_frames_before(ready);
+                self.page_transition.capture_not_before = Some(ready);
+            }
+        }
         if let Some(pressed) = measured.pressed_at {
             self.loop_watch.pressed(self.last_page, obs, &action, pressed);
             self.note_submenu_navigation_press(obs, &action, pressed);
@@ -343,7 +363,7 @@ impl BotEngine {
             self.navigation_events.push(event.clone());
             self.page_transition.observation = Some(event);
         }
-        if !foreground_notice_confirm && (!is_deferred || scenario_transition.is_some())
+        if !adaptive_menu && !foreground_notice_confirm && (!is_deferred || scenario_transition.is_some())
             && wait_for_page_capture(self.last_page, &action, scenario_transition.is_some())
         {
             if let Some(released) = measured.released_at {

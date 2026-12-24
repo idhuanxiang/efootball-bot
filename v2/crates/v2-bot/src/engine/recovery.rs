@@ -87,6 +87,7 @@ impl BotEngine {
         if let Some(i) = self.active { self.scenarios[i].discard_frame_review(); }
         self.page_transition.focus_review = None;
         self.page_transition.difficulty_review = None;
+        self.page_transition.menu_settle = None;
         self.pitch_pressure = 0;
         self.field_review = Default::default();
         self.page_transition.capture_not_before = None;

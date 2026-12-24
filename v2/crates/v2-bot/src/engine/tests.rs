@@ -2707,3 +2707,103 @@ fn release_replay_evidence_reports_soft_yolo_timeout_as_unavailable() {
     assert_eq!(FrameEvidence::from_observation(&recovered, false, true, true).yolo,
         EvidenceOrigin::CurrentFrame);
 }
+
+
+#[test]
+fn release_replay_league_shop_unavailable_skips_purchase_until_next_match() {
+    let mut cfg = AppConfig::default();
+    cfg.my_league.buy_exp_boost = true;
+    let mut engine = BotEngine::new(cfg);
+    engine.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+    assert!(engine.set_active("intl"));
+    let mut notice = generic_popup_observation(false);
+    notice.words[0].y = 0.58;
+    notice.words.extend([
+        Word { text: "我的联赛物品".into(), x: 0.14, y: 0.08, w: 0.2, h: 0.05, score: 0.98 },
+        Word { text: "无法使用".into(), x: 0.44, y: 0.38, w: 0.12, h: 0.04, score: 0.98 },
+        Word { text: "我的联赛积分不足。".into(), x: 0.44, y: 0.48, w: 0.12, h: 0.03, score: 0.98 },
+    ]);
+    notice.replace_words(notice.words.clone());
+    notice.popup_buttons = PopupBrain::find_buttons(&notice);
+    notice.popup_buttons[0].luma = 145;
+    notice.popup_buttons[0].accent = 0.9;
+    let stale = Observation { evidence_stale: true, ..notice.clone() };
+    assert!(!engine.tick(&stale).is_confirm());
+    assert_ne!(engine.pre_match_status(), Some("积分不足，本场跳过购买"));
+    assert!(notice.contains_joined("我的联赛物品") && notice.contains_joined("无法使用"));
+    assert!(engine.tick(&notice).is_confirm());
+    assert_eq!(engine.pre_match_status(), Some("积分不足，本场跳过购买"), "page={:?} buttons={:?}", MatchBrain::new().classify(&notice), notice.popup_buttons);
+    let mut list = words_obs(&["我的联赛物品", "经验值:4x", "有效场数:5场", "商品详情", "返回"]);
+    list.probes.has_pixels = true;
+    list.probes.league_item_focus = Some(crate::probes::LeagueItemFocus { row: 6, in_use: false });
+    assert!(!engine.tick(&list).is_confirm());
+    assert_eq!(engine.pre_match_status(), Some("积分不足，本场跳过购买"));
+    engine.scenarios[engine.active.unwrap()].on_match_ended(&engine.cfg);
+    assert_ne!(engine.pre_match_status(), Some("积分不足，本场跳过购买"));
+}
+
+
+#[test]
+fn release_replay_adaptive_menu_wait_sends_one_key_and_rechecks_until_destination() {
+    #[derive(Default)]
+    struct Source(Vec<Instant>);
+    impl Capturer for Source {
+        fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> { Ok(None) }
+        fn backend_name(&self) -> &'static str { "local replay" }
+        fn recycle(&mut self, _: Vec<u8>) {}
+        fn discard_frames_before(&mut self, at: Instant) { self.0.push(at); }
+    }
+    #[derive(Default)]
+    struct Pad(Vec<(PadState, Instant)>);
+    impl PadSink for Pad {
+        fn publish(&mut self, state: &PadState) { self.0.push((*state, Instant::now())); }
+        fn heartbeat(&mut self, _: u64) {}
+        fn panic_release(&mut self) {}
+    }
+    let mut cfg = AppConfig::default();
+    cfg.dry_run = false;
+    cfg.timing.human_pacing_enabled = false;
+    cfg.timing.tap_hold_ms = 30;
+    cfg.timing.tap_gap_ms = 40;
+    let mut e = BotEngine::new(cfg);
+    e.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+    assert!(e.set_active("intl"));
+    let mut main = words_obs(&["游戏主菜单", "商店", "我的球队", "比赛"]);
+    main.probes.has_pixels = true;
+    e.last_page = PageKind::MainMenu;
+    let action = BotAction::Confirm.with_wait(3000);
+    let evidence = FrameEvidence::from_observation(&main, true, false, false);
+    let mut source = Source::default();
+    let mut pad = Pad::default();
+    let started = Instant::now();
+    let _ = e.execute_on_observation(action, &main, evidence, 0, &mut source, &mut pad);
+    assert!(started.elapsed() < Duration::from_millis(2500), "did not block for 3 s");
+    assert!(e.page_transition.menu_settle.is_some());
+    assert_eq!(pad.0.len(), 2, "one press and one release");
+    assert_eq!(pad.0[0].0, PadState::neutral().with_button(buttons::A));
+    assert_eq!(pad.0[1].0, PadState::neutral());
+    assert!(source.0.iter().any(|at| *at >= pad.0[1].1));
+    assert!(e.page_transition.capture_not_before.is_some_and(|at| at >= pad.0[1].1));
+    let page = FramePage::for_scenario(&main, Some("intl"));
+    for _ in 0..3 {
+        assert_eq!(e.reviewed_decision(&page, true, &mut |_| None), BotAction::Wait(120));
+    }
+    assert_eq!(pad.0.len(), 2);
+    let mut hub = words_obs(&["比赛", "活动", "eFootball联赛", "我的联赛"]);
+    hub.probes.has_pixels = true;
+    assert_eq!(input_review::MenuSettleReview::check(&mut e.page_transition.menu_settle,
+        Some("intl"), PageKind::MatchHub, &hub, false, false, Instant::now()), input_review::Outcome::Wait);
+    assert_eq!(input_review::MenuSettleReview::check(&mut e.page_transition.menu_settle,
+        Some("intl"), PageKind::MatchHub, &hub, true, false, Instant::now()), input_review::Outcome::Proceed);
+    assert!(e.page_transition.menu_settle.is_none());
+    // Pure A also used to force a one-second capture delay. It should use
+    // the same short-review budget, not a blind immediate second key.
+    e.last_page = PageKind::MainMenu;
+    let mut pad = Pad::default();
+    let _ = e.execute_on_observation(BotAction::Confirm, &main, evidence, 0, &mut source, &mut pad);
+    assert_eq!(pad.0.len(), 2);
+    assert!(e.page_transition.menu_settle.is_some());
+    assert_eq!(e.reviewed_decision(&page, true, &mut |_| None), BotAction::Wait(120));
+    assert_eq!(input_review::MenuSettleReview::check(&mut e.page_transition.menu_settle,
+        Some("intl"), PageKind::MatchHub, &hub, true, false, Instant::now()), input_review::Outcome::Proceed);
+}

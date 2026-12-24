@@ -6,6 +6,7 @@ pub(super) struct WeeklyPopupId {
     pub(super) setup_notice: bool,
     pub(super) activity_points_award: bool,
     pub(super) next_opponent: bool,
+    pub(super) loan_players: bool,
     pub(super) footer_notice: bool,
 }
 
@@ -17,6 +18,7 @@ impl WeeklyPopupId {
             setup_notice: entry && obs.contains_joined("专用比赛计划"),
             activity_points_award: entry && is_verified_activity_points_award(obs),
             next_opponent: entry && verified_next_opponent(obs),
+            loan_players: entry && verified_loan_players(obs),
             footer_notice: entry && verified_footer_notice(obs),
         }
     }
@@ -255,6 +257,7 @@ impl WeeklyScenario {
                 (now.setup_notice && !previous.setup_notice)
                     || (now.activity_points_award && !previous.activity_points_award)
                     || (now.next_opponent && !previous.next_opponent)
+                    || (now.loan_players && !previous.loan_players)
                     || (now.footer_notice && !previous.footer_notice)
             } else {
                 now.screen != previous.screen
@@ -273,6 +276,7 @@ impl WeeklyScenario {
 
     pub(super) fn pending_popup_destination(previous: WeeklyPopupSubmission, wk: WkScreen, ml: MenuScreen, obs: &Observation) -> bool {
         if previous.id.next_opponent && next_opponent_title(obs) { return false; }
+        if previous.id.loan_players && loan_players_title(obs) { return false; }
         // A dimmed home is not a destination if the receipt title or a
         // centered confirm control is still visible, even with missing OCR.
         if previous.id.activity_points_award && wk == WkScreen::EventHome
@@ -364,8 +368,9 @@ impl WeeklyScenario {
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
         if next.is_some() { return Some(wait); }
         // Only repeat A on the same verified notice, never direction or B.
-        if previous.id.next_opponent {
-            if fresh && verified_next_opponent(obs) && previous.receipt_retries < 2
+        if previous.id.next_opponent || previous.id.loan_players {
+            if fresh && ((previous.id.next_opponent && verified_next_opponent(obs))
+                || (previous.id.loan_players && verified_loan_players(obs))) && previous.receipt_retries < 2
                 && previous.receipt_last_a_at.unwrap_or(previous.since).elapsed() >= Duration::from_secs(2)
             {
                 previous.receipt_retries += 1;

@@ -1140,6 +1140,43 @@ impl Scenario for MyLeagueScenario {
             && self.pending_target.as_ref().is_some_and(|target| Self::configured_items(cfg).contains(target))
     }
 
+    fn note_item_purchase_unavailable(&mut self, obs: &Observation, cfg: &AppConfig) -> bool {
+        // Store-specific terminal notice. The ordinary verified single-OK
+        // handler still owns input; record the rejection before it dismisses it.
+        if self.mode_id != "intl" || obs.evidence_stale || obs.mostly_black
+            || Self::configured_items(cfg).is_empty()
+            || !obs.contains_joined("我的联赛物品")
+            || !obs.words.iter().chain(&obs.merged_words()).any(|w|
+                (0.30..=0.70).contains(&cx(w)) && (0.31..=0.48).contains(&cy(w))
+                    && word_contains(w, "无法使用"))
+            || obs.probes.unlabelled_popup_button
+        {
+            return false;
+        }
+        let buttons = crate::popup_brain::PopupBrain::button_candidates(obs);
+        if !matches!(buttons.as_ref(), [ok] if ok.is_confirm && ok.label.eq_ignore_ascii_case("ok")
+            && (0.35..=0.65).contains(&ok.center_x) && (0.50..=0.75).contains(&ok.center_y)) {
+            return false;
+        }
+        let insufficient = obs.contains_joined("积分不足");
+        if !self.purchase_satisfied {
+            self.logs.push(if insufficient {
+                "[我的联赛] 我的联赛积分不足，跳过本场道具购买，返回主页继续比赛".into()
+            } else {
+                "[我的联赛] 道具无法使用，跳过本场道具购买，返回主页继续比赛".into()
+            });
+        }
+        self.purchase_satisfied = true;
+        self.insufficient_points |= insufficient;
+        self.phase = PurchasePhase::Idle;
+        self.pending_target = None;
+        self.item_dialog_deadline = None;
+        self.nav_attempts = 0;
+        self.item_aim = ItemAim::default();
+        self.clear_dialog_navigation();
+        true
+    }
+
     fn pending_exp_charge(&self, cfg: &AppConfig) -> Option<u32> {
         if self.mode_id != "intl" || !self.accepts_item_replacement(cfg) { return None; }
         let target = self.pending_target.as_ref()?;

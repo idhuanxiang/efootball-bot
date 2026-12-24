@@ -139,7 +139,8 @@ impl BotEngine {
         let prior_field = std::mem::take(&mut self.field_review);
         let review = self.active.filter(|&i| self.scenarios[i].needs_frame_review());
         let force_ocr = force_ocr || prior_field.pending() || review.is_some()
-            || self.page_transition.focus_review.as_ref().is_some_and(|r| r.needs_refresh());
+            || self.page_transition.focus_review.as_ref().is_some_and(|r| r.needs_refresh())
+            || self.page_transition.menu_settle.is_some();
         let base_interval = self.cfg.timing.ocr_interval_ms.max(0) as u128;
         self.steady_observation_skipped = false;
         self.costs = Default::default();

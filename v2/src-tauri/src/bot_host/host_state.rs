@@ -154,6 +154,9 @@ pub(crate) struct HostState {
     pub(super) session_terminal_written: bool,
     /// G35：本次会话是否由助手主动静音了游戏（停机 / 自停 / 退出时据此恢复）。
     pub(super) game_muted_by_bot: bool,
+    /// Per-session live audio policy. Old monitor tokens are never reused.
+    pub(super) audio_maintain: Arc<AtomicBool>,
+    pub(super) audio_stop_restored: bool,
     /// G35：启动时缓存的警告（HDR/独显检测，Windows DXGI；检测不到为空）。
     pub(super) warnings: Vec<String>,
     /// 应用句柄（`main.rs` 的 `setup` 里由 `BotHost::set_app_handle` 置入；
@@ -372,11 +375,20 @@ pub(super) enum SessionEvent {
 }
 
 impl HostState {
+    pub(super) fn claim_audio_stop_restore(&mut self) -> bool {
+        self.audio_maintain.store(false, Ordering::Release);
+        self.game_muted_by_bot = false;
+        !std::mem::replace(&mut self.audio_stop_restored, true)
+    }
+
     pub(super) fn transition(&mut self, event: SessionEvent) {
         match event {
             SessionEvent::Begin => {
                 self.session_generation = self.session_generation.saturating_add(1);
                 self.stop = Arc::new(AtomicBool::new(false));
+                self.audio_maintain.store(false, Ordering::Release);
+                self.audio_maintain = Arc::new(AtomicBool::new(false));
+                self.audio_stop_restored = false;
                 self.worker_activity = WorkerActivity::Waiting;
                 self.starting = true;
                 self.paused = false;
@@ -387,7 +399,10 @@ impl HostState {
                     self.running = true;
                 }
             }
-            SessionEvent::StartFailed => self.starting = false,
+            SessionEvent::StartFailed => {
+                self.starting = false;
+                self.audio_maintain.store(false, Ordering::Release);
+            },
             SessionEvent::Activity(activity) => {
                 if !self.stopping {
                     self.worker_activity = activity;
@@ -397,8 +412,10 @@ impl HostState {
             SessionEvent::StopRequested => {
                 self.stopping = true;
                 self.stop.store(true, Ordering::Release);
+                self.audio_maintain.store(false, Ordering::Release);
             }
             SessionEvent::Finished => {
+                self.audio_maintain.store(false, Ordering::Release);
                 self.running = false;
                 self.paused = false;
                 self.finish_current_pending = false;
@@ -517,6 +534,8 @@ impl Default for HostState {
             pending_scenario: None,
             engine_stopped: false,
             game_muted_by_bot: false,
+            audio_maintain: Arc::new(AtomicBool::new(false)),
+            audio_stop_restored: false,
             maxed_count: 0,
             division: 0,
             rating: 0,
@@ -767,4 +786,29 @@ mod event_emitter_tests {
         );
         let _ = block_tx.send(());
     }
+}
+
+
+#[test]
+fn audio_maintenance_token_cannot_rearm_after_stop_or_new_session() {
+    let mut st = HostState::default();
+    st.transition(SessionEvent::Begin);
+    st.audio_maintain.store(true, Ordering::Release);
+    let old = Arc::clone(&st.audio_maintain);
+    st.transition(SessionEvent::Started);
+    assert!(old.load(Ordering::Acquire));
+    st.transition(SessionEvent::Finished);
+    assert!(!old.load(Ordering::Acquire));
+    st.transition(SessionEvent::Joined);
+    st.transition(SessionEvent::Begin);
+    assert!(!Arc::ptr_eq(&old, &st.audio_maintain));
+    st.audio_maintain.store(true, Ordering::Release);
+    assert!(!old.load(Ordering::Acquire));
+    assert!(st.audio_maintain.load(Ordering::Acquire));
+    st.transition(SessionEvent::StopRequested);
+    assert!(!st.audio_maintain.load(Ordering::Acquire));
+    assert!(st.claim_audio_stop_restore());
+    assert!(!st.claim_audio_stop_restore());
+    st.transition(SessionEvent::Begin);
+    assert!(st.claim_audio_stop_restore());
 }

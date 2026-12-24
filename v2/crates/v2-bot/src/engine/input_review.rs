@@ -423,3 +423,207 @@ mod tests {
         assert!(p.is_none());
     }
 }
+
+
+// Menu-only adaptive post-tap settling. The old sleep is the maximum budget,
+// not permission to send another input. A verified destination releases it
+// early; unknown/same-page frames retain the old budget and original recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuIdentity {
+    Main, Hub, LeagueHome, LeaguePoints, LeagueItems, LeagueInfo, LeagueSquad,
+    Weekly(crate::scenarios::weekly::WkScreen),
+    Ladder(crate::scenarios::ai_ladder::AlScreen),
+    Stud(crate::scenarios::stud::StudScreen),
+    Swap(crate::max_level::SwapScreen),
+}
+
+fn menu_identity(mode: &str, page: PageKind, obs: &Observation) -> Option<MenuIdentity> {
+    use crate::scenarios::{ai_ladder::{classify_ai_ladder, AlScreen}, stud::{classify_stud, StudScreen}, weekly::{classify_weekly, WkScreen}};
+    use MenuIdentity::*;
+    if !usable(obs) || obs.words.is_empty() { return None; }
+    if page == PageKind::MainMenu && crate::match_brain::has_main_menu_top_bar(obs) { return Some(Main); }
+    if page == PageKind::MatchHub && crate::hub_tiles::is_real_match_hub(obs, true) { return Some(Hub); }
+    match mode {
+        "intlweekly" => match classify_weekly(obs) {
+            wk @ (WkScreen::EventsList | WkScreen::EventIntro | WkScreen::ChallengeList | WkScreen::EventHome
+                | WkScreen::EventSettings | WkScreen::EventDifficulty | WkScreen::RegionSelect | WkScreen::TeamSelect
+                | WkScreen::TeamEffortHome | WkScreen::MatchHistory | WkScreen::AdvicePanel) => Some(Weekly(wk)),
+            _ => None,
+        },
+        "intlladder" => match classify_ai_ladder(obs) {
+            al @ (AlScreen::CategorySelect | AlScreen::DivisionHome) => Some(Ladder(al)),
+            _ => None,
+        },
+        "intlstudbuy" | "intlstudtrain" => match classify_stud(obs) {
+            st @ (StudScreen::ContractHome | StudScreen::ContractPlayerList | StudScreen::MyTeamHome
+                | StudScreen::SquadList | StudScreen::Filter | StudScreen::PositionFilter | StudScreen::TrainingFilter
+                | StudScreen::RatingFilter | StudScreen::TrainingPlayerDetail | StudScreen::SkillTraining) => Some(Stud(st)),
+            _ => None,
+        },
+        "intl" => match page {
+            PageKind::LeaguePage if crate::match_brain::has_my_league_home_layout(obs) => Some(LeagueHome),
+            PageKind::PointsPage if obs.contains_joined("我的联赛积分") && obs.contains_joined("我的联赛物品") => Some(LeaguePoints),
+            PageKind::ItemList if crate::match_brain::has_league_item_list_layout(obs) => Some(LeagueItems),
+            PageKind::LeagueInfoPage => Some(LeagueInfo),
+            PageKind::LeagueSquadPage if crate::max_level::is_lineup(obs) => Some(Swap(crate::max_level::SwapScreen::Lineup)),
+            PageKind::LeagueSquadPage => Some(LeagueSquad),
+            _ => match crate::max_level::classify_swap_screen(obs) {
+                st @ (crate::max_level::SwapScreen::Lineup | crate::max_level::SwapScreen::Detail
+                    | crate::max_level::SwapScreen::Bench | crate::max_level::SwapScreen::Filter
+                    | crate::max_level::SwapScreen::CardType) => Some(Swap(st)),
+                _ => None,
+            },
+        },
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuKey { Confirm, Back, X, Y }
+
+pub(super) struct MenuSettleReview {
+    mode: &'static str,
+    from: Option<MenuIdentity>,
+    key: MenuKey,
+    label: Option<&'static str>,
+    pub(super) until: Instant,
+}
+
+impl MenuSettleReview {
+    pub(super) fn begin(mode: Option<&'static str>, page: PageKind, obs: &Observation,
+        action: &BotAction, label: Option<&'static str>, capture_settle: bool, now: Instant) -> Option<Self> {
+        let mode = mode?;
+        let budget = action.wait_ms().max(if capture_settle { 1000 } else { 0 });
+        if !(1000..=4500).contains(&budget) || !obs.probes.has_pixels
+            || obs.evidence_stale || obs.mostly_black || obs.probes.pitch_like
+            || matches!(page, PageKind::PurchaseDialog | PageKind::PaymentConfirmDialog | PageKind::GachaPage
+                | PageKind::InMatch | PageKind::MatchPause | PageKind::FullTime | PageKind::MatchStartPage
+                | PageKind::KeyMatchDialog | PageKind::TitleScreen | PageKind::BootSplash | PageKind::NotLoggedIn)
+        { return None; }
+        let key = match action.inner() {
+            BotAction::Confirm => MenuKey::Confirm,
+            BotAction::Back => MenuKey::Back,
+            BotAction::PressX => MenuKey::X,
+            BotAction::PressY => MenuKey::Y,
+            _ => return None,
+        };
+        let from = menu_identity(mode, page, obs);
+        // Only an explicit scenario-owned transition can supersede a generic
+        // modal; all other prompts and financial/skill consumption keep their
+        // existing timing and confirmation ownership.
+        if from.is_none() && label.is_none() { return None; }
+        Some(Self { mode, from, key, label, until: now + Duration::from_millis(budget) })
+    }
+
+    fn expected(&self, to: MenuIdentity) -> bool {
+        use crate::scenarios::{ai_ladder::AlScreen as A, stud::StudScreen as S, weekly::WkScreen as W};
+        use MenuIdentity::*;
+        let Some(from) = self.from else { return false };
+        if from == to { return false; }
+        match (self.key, from, to) {
+            (MenuKey::Confirm, Main, Hub) => matches!(self.mode,"intl"|"intlweekly"|"intlladder"),
+            (MenuKey::Confirm, Main, Stud(S::ContractHome)) => self.mode == "intlstudbuy",
+            (MenuKey::Confirm, Main, Stud(S::MyTeamHome)) => self.mode == "intlstudtrain",
+            (MenuKey::Confirm, Hub, LeagueHome) => self.mode == "intl",
+            (MenuKey::Confirm, Hub, Weekly(W::EventsList)) => self.mode == "intlweekly",
+            (MenuKey::Confirm, Hub, Ladder(A::CategorySelect | A::DivisionHome)) => self.mode == "intlladder",
+            (MenuKey::Confirm, Ladder(A::CategorySelect), Ladder(A::DivisionHome)) => true,
+            (MenuKey::Confirm, Stud(S::ContractHome), Stud(S::ContractPlayerList)) => true,
+            (MenuKey::Confirm, Stud(S::MyTeamHome), Stud(S::SquadList)) => true,
+            (MenuKey::Confirm, LeagueHome, LeaguePoints) | (MenuKey::Confirm, LeaguePoints, LeagueItems) => true,
+            (MenuKey::Back, Hub, Main) => true,
+            (MenuKey::Back, LeagueItems, LeaguePoints) | (MenuKey::Back, LeaguePoints | LeagueInfo | LeagueSquad, LeagueHome) => true,
+            (MenuKey::Back, LeagueHome, Hub) => true,
+            (MenuKey::Back, Ladder(A::DivisionHome), Ladder(A::CategorySelect)) | (MenuKey::Back, Ladder(A::CategorySelect), Hub) => true,
+            (MenuKey::Back, Weekly(W::EventHome | W::TeamEffortHome | W::EventIntro | W::ChallengeList), Weekly(W::EventsList)) => true,
+            (MenuKey::Back, Weekly(W::EventSettings | W::MatchHistory | W::AdvicePanel), Weekly(W::EventHome | W::TeamEffortHome)) => true,
+            (MenuKey::Back, Weekly(W::EventsList), Hub) => true,
+            (MenuKey::Back, Stud(S::ContractPlayerList), Stud(S::ContractHome)) | (MenuKey::Back, Stud(S::SquadList), Stud(S::MyTeamHome)) => true,
+            (MenuKey::Back, Stud(S::ContractHome | S::MyTeamHome), Main) => true,
+            (MenuKey::Back, Stud(S::PositionFilter | S::TrainingFilter | S::RatingFilter), Stud(S::Filter)) => true,
+            (MenuKey::Back, Stud(S::Filter | S::TrainingPlayerDetail), Stud(S::SquadList)) => true,
+            (MenuKey::Y, LeagueHome, Swap(crate::max_level::SwapScreen::Lineup)) => true,
+            (MenuKey::X, Swap(crate::max_level::SwapScreen::Lineup), Swap(crate::max_level::SwapScreen::Detail)) => true,
+            (MenuKey::Back, Swap(crate::max_level::SwapScreen::Detail | crate::max_level::SwapScreen::Bench), Swap(crate::max_level::SwapScreen::Lineup)) => true,
+            (MenuKey::Back, Swap(crate::max_level::SwapScreen::Lineup), LeagueHome) => true,
+            (MenuKey::Back, Swap(crate::max_level::SwapScreen::CardType), Swap(crate::max_level::SwapScreen::Filter)) => true,
+            (MenuKey::Back, Swap(crate::max_level::SwapScreen::Filter), Swap(crate::max_level::SwapScreen::Bench)) => true,
+            // A visible, scenario-owned selection still has to be validated
+            // by the original state machine before any further input.
+            _ => false,
+        }
+    }
+
+    pub(super) fn label(&self) -> Option<&'static str> { self.label }
+
+    pub(super) fn check(pending: &mut Option<Self>, mode: Option<&str>, page: PageKind,
+        obs: &Observation, fresh: bool, owned_reached: bool, now: Instant) -> Outcome {
+        let Some(review) = pending.as_ref() else { return Outcome::Proceed };
+        if mode != Some(review.mode) {
+            *pending = None;
+            return Outcome::Unchanged;
+        }
+        if fresh && obs.probes.has_pixels && !obs.evidence_stale && !obs.mostly_black && !obs.probes.unlabelled_popup_button
+            && ((review.label.is_some() && owned_reached) || menu_identity(review.mode, page, obs).is_some_and(|to| review.expected(to)))
+        {
+            *pending = None;
+            return Outcome::Proceed;
+        }
+        if now >= review.until {
+            *pending = None;
+            return Outcome::Unexpected;
+        }
+        Outcome::Wait
+    }
+
+    pub(super) fn poll_ms(&self, now: Instant) -> u64 {
+        self.until.saturating_duration_since(now).as_micros().div_ceil(1000).clamp(1, 120) as u64
+    }
+}
+
+
+#[test]
+fn release_replay_adaptive_menu_wait_targets_all_modes_and_never_guesses() {
+    use crate::scenarios::{ai_ladder::AlScreen as A, stud::StudScreen as S, weekly::WkScreen as W};
+    use MenuIdentity::*;
+    let now = Instant::now();
+    for (mode, from, key, to) in [
+        ("intl", Main, MenuKey::Confirm, Hub),
+        ("intl", Hub, MenuKey::Confirm, LeagueHome),
+        ("intl", LeagueItems, MenuKey::Back, LeaguePoints),
+        ("intlweekly", Hub, MenuKey::Confirm, Weekly(W::EventsList)),
+        ("intlweekly", Weekly(W::EventSettings), MenuKey::Back, Weekly(W::EventHome)),
+        ("intlladder", Hub, MenuKey::Confirm, Ladder(A::CategorySelect)),
+        ("intlladder", Ladder(A::CategorySelect), MenuKey::Confirm, Ladder(A::DivisionHome)),
+        ("intlstudbuy", Stud(S::ContractHome), MenuKey::Confirm, Stud(S::ContractPlayerList)),
+        ("intlstudtrain", Stud(S::MyTeamHome), MenuKey::Confirm, Stud(S::SquadList)),
+        ("intl", LeagueHome, MenuKey::Y, Swap(crate::max_level::SwapScreen::Lineup)),
+    ] {
+        let r = MenuSettleReview { mode, from: Some(from), key, label: None, until: now + Duration::from_secs(3) };
+        assert!(r.expected(to), "{mode} {from:?} -> {to:?}");
+        assert!(!r.expected(from));
+        assert!(!r.expected(Stud(S::PaymentConfirm)));
+    }
+    let mut obs = Observation::default();
+    obs.probes.has_pixels = true;
+    obs.words = vec![crate::Word { text:"对阵AI类别".into(), x:0.1,y:0.3,w:0.2,h:0.05,score:0.98 }];
+    let make = || Some(MenuSettleReview { mode:"intlladder", from:Some(Hub), key:MenuKey::Confirm,
+        label:None, until:now + Duration::from_secs(3) });
+    let mut r = make();
+    assert_eq!(MenuSettleReview::check(&mut r, Some("intlladder"), PageKind::Unknown, &obs, false, false, now), Outcome::Wait);
+    obs.evidence_stale = true;
+    assert_eq!(MenuSettleReview::check(&mut r, Some("intlladder"), PageKind::Unknown, &obs, true, false, now), Outcome::Wait);
+    obs.evidence_stale = false;
+    obs.probes.unlabelled_popup_button = true;
+    assert_eq!(MenuSettleReview::check(&mut r, Some("intlladder"), PageKind::Unknown, &obs, true, false, now), Outcome::Wait);
+    obs.probes.unlabelled_popup_button = false;
+    assert_eq!(MenuSettleReview::check(&mut r, Some("intlladder"), PageKind::Unknown, &obs, true, false, now), Outcome::Proceed);
+    assert!(r.is_none());
+    let mut r = make();
+    let mut black = obs.clone(); black.mostly_black = true;
+    assert_eq!(MenuSettleReview::check(&mut r, Some("intlladder"), PageKind::Black, &black, true, false, now), Outcome::Wait);
+    assert_eq!(MenuSettleReview::check(&mut r, Some("intlladder"), PageKind::Black, &black, true, false, now + Duration::from_secs(3)), Outcome::Unexpected);
+    assert!(r.is_none());
+    assert!(MenuSettleReview::begin(Some("intl"),PageKind::PurchaseDialog,&obs,&BotAction::Confirm.with_wait(2500),None,true,now).is_none());
+    assert!(MenuSettleReview::begin(Some("intlstudbuy"),PageKind::PaymentConfirmDialog,&obs,&BotAction::Confirm.with_wait(2500),None,true,now).is_none());
+}

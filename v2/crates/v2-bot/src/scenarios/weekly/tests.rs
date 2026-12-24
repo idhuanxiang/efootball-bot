@@ -1068,7 +1068,7 @@
             button.accent = if button.label == "进入" { 0.9 } else { 0.0 };
         }
         s.difficulty_active = true;
-        assert_eq!(s.step(&modal, &cfg), BotAction::Confirm.with_wait(2600));
+        assert_eq!(s.step(&modal, &cfg), BotAction::Confirm.with_wait(800));
         assert!(s.difficulty_modal_submitted);
         assert_eq!(s.step(&modal, &cfg), BotAction::Wait(450));
         let mut next = obs(vec![w("前往比赛", 0.10, 0.23), w("赛事等级", 0.7, 0.50),
@@ -1101,6 +1101,67 @@
         let _ = s.step(&home, &cfg);
         assert!(s.popup_submitted.is_none());
         assert!(!s.should_stop());
+    }
+
+    #[test]
+    fn release_replay_weekly_next_opponent_then_loan_players_each_own_their_ok() {
+        let cfg = AppConfig::default();
+        let mut s = WeeklyScenario::new();
+        s.set_phase(WkPhase::ChallengeList);
+        let notice = |title, body| {
+            let mut o = obs(vec![w("前往比赛", 0.10, 0.23), w(title, 0.43, 0.55),
+                w(body, 0.43, 0.65), w("OK", 0.45, 0.75)]);
+            o.probes.has_pixels = true;
+            o.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&o);
+            assert_eq!(o.popup_buttons.len(), 1);
+            o.popup_buttons[0].accent = 0.9;
+            o.popup_buttons[0].luma = 180;
+            o
+        };
+        let next = notice("下个对手", "你将面对Piemonte BN。");
+        let loan = notice("租借加盟的球员", "租借球员只能在此活动中使用。");
+        assert_eq!(s.step(&next, &cfg), BotAction::Confirm);
+        let stale = Observation { evidence_stale: true, ..loan.clone() };
+        assert!(!s.step(&stale, &cfg).is_confirm());
+        let mut ambiguous = loan.clone();
+        ambiguous.probes.unlabelled_popup_button = true;
+        assert!(!s.step(&ambiguous, &cfg).is_confirm());
+        assert_eq!(s.step(&loan, &cfg), BotAction::Confirm);
+        assert!(s.popup_submitted.is_some_and(|p| p.id.loan_players));
+        assert_eq!(s.step(&loan, &cfg), BotAction::Wait(220));
+        s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(2);
+        assert_eq!(s.step(&loan, &cfg), BotAction::Confirm);
+        let home = obs(vec![w("前往比赛", 0.10, 0.23), w("总活动积分", 0.6, 0.54)]);
+        let _ = s.step(&home, &cfg);
+        assert!(s.popup_submitted.is_none());
+        assert!(!s.should_stop());
+    }
+
+    #[test]
+    fn release_replay_weekly_difficulty_retries_only_once_on_verified_unchanged_target() {
+        let mut s = WeeklyScenario::new();
+        let mut cfg = AppConfig::default();
+        s.set_phase(WkPhase::ChallengeList);
+        cfg.weekly.event_level = "传奇".into();
+        let rows = [("标准", 0.20), ("顶尖球员", 0.31), ("传奇", 0.42)];
+        let mut current = difficulty_obs(&rows, Some(6));
+        current.probes.has_pixels = true;
+        assert_eq!(s.step(&current, &cfg), BotAction::Confirm.with_wait(800));
+        assert_eq!(s.step(&current, &cfg), BotAction::Wait(650));
+        s.difficulty_submit_deadline = Some(Instant::now() + cfg.timing.verify_timeout().saturating_sub(Duration::from_secs(4)));
+        let stale = Observation { evidence_stale: true, ..current.clone() };
+        assert!(!s.step(&stale, &cfg).is_confirm());
+        let mut wrong_focus = current.clone();
+        wrong_focus.probes.weekly_difficulty_focus = Some(5);
+        assert!(!s.step(&wrong_focus, &cfg).is_confirm());
+        let mut overlay = current.clone();
+        overlay.probes.unlabelled_popup_button = true;
+        assert!(!s.step(&overlay, &cfg).is_confirm());
+        assert_eq!(s.step(&current, &cfg), BotAction::Confirm.with_wait(800));
+        assert!(s.difficulty_submit_retried);
+        s.difficulty_submit_deadline = Some(Instant::now());
+        assert_eq!(s.step(&current, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
     }
 
     #[test]

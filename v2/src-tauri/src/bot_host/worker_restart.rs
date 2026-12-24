@@ -186,11 +186,9 @@ pub(super) fn do_restart_game(
             Err(e) => log(state, "warn", format!("重启后重新停靠失败：{e}")),
         }
     }
-    let mute_game = lock(engine)
-        .as_ref()
-        .is_some_and(|e| e.config().audio.mute_game);
-    if mute_game {
-        let (ok, msg) = audio::set_game_muted(true);
+    let policy = Arc::clone(&lock(state).audio_maintain);
+    if policy.load(Ordering::Acquire) {
+        let (ok, msg) = audio::set_game_muted_if(true, || policy.load(Ordering::Acquire) && !stop.load(Ordering::Acquire));
         if ok {
             lock(state).game_muted_by_bot = true;
         }

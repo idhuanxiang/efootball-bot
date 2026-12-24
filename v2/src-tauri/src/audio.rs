@@ -2,7 +2,7 @@
 //!
 //! Windows Core Audio：按进程名找到 eFootball 进程 → 枚举音频会话 →
 //! 仅记录“原本未静音且由本工具静音”的 `(pid, session_instance_id)` 会话 →
-//! 停止挂机时仅恢复这些会话，绝不误取消用户原本手动静音的会话。
+//! 运行中仅接管未静音的会话；正常停机和退出时按用户要求解除全部游戏会话静音。
 //! Linux：返回明确说明（无 Core Audio 等价物），不假装静音.
 
 use std::collections::HashSet;
@@ -79,8 +79,10 @@ impl AudioMuteTracker {
         !self.muted_by_bot.is_empty()
     }
 
-    fn begin_exit(&mut self) {
+    fn begin_exit(&mut self) -> bool {
+        let first = !self.closing;
         self.closing = true;
+        first
     }
 
     #[cfg(test)]
@@ -138,9 +140,9 @@ fn restore_with_retry(
         message = attempt();
     }
     if pending() {
-        Some((false, format!("关闭应用时仍有游戏音频会话未能恢复：{message}")))
+        Some((false, format!("仍有游戏音频会话未能恢复：{message}")))
     } else {
-        Some((true, format!("关闭应用时：{message}")))
+        Some((true, message))
     }
 }
 
@@ -154,8 +156,9 @@ pub(crate) fn restore_pending_game_audio() -> Option<(bool, String)> {
 pub(crate) fn restore_game_audio_before_exit() {
     #[cfg(target_os = "windows")]
     {
-        mute_tracker().lock().unwrap_or_else(|e| e.into_inner()).begin_exit();
-        if let Some((ok, message)) = restore_pending_game_audio() {
+        let first = mute_tracker().lock().unwrap_or_else(|e| e.into_inner()).begin_exit();
+        if first {
+            let (ok, message) = restore_all_game_audio();
             crate::file_log::write_sync(if ok { "info" } else { "warn" }, &message);
         }
     }
@@ -166,6 +169,44 @@ pub(crate) fn restore_game_audio_before_exit() {
 /// 不应因此阻塞挂机启动。
 #[cfg(target_os = "windows")]
 pub fn set_game_muted(mute: bool) -> (bool, String) {
+    set_game_muted_if(mute, || true)
+}
+
+/// A background maintenance scan may have been queued before stop or a hot
+/// config change. Recheck the session policy immediately before modifying
+/// any audio session, while holding the ownership tracker.
+#[cfg(target_os = "windows")]
+pub(crate) fn set_game_muted_if(mute: bool, eligible: impl Fn() -> bool) -> (bool, String) {
+    if cfg!(test) { return (false, "测试：不修改真实音频会话".into()); }
+    set_game_audio(mute, eligible, false)
+}
+
+/// Explicit stop/normal exit restores eFootball sound regardless of prior
+/// mute ownership. No other process or volume value is modified.
+#[cfg(windows)]
+pub(crate) fn restore_all_game_audio() -> (bool, String) {
+    if cfg!(test) { return (true, "测试：不修改真实音频会话".into()); }
+    let (ok, message) = set_game_audio(false, || true, true);
+    if ok { return (ok, message); }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    set_game_audio(false, || true, true)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn restore_all_game_audio() -> (bool, String) {
+    if cfg!(test) { return (true, "测试：不修改真实音频会话".into()); }
+    (true, "无 Windows 游戏音频会话".into())
+}
+
+/// Idempotent for an already unmuted game session. For a confirmed game PID,
+/// a failed read does not prohibit requesting unmute on explicit stop/exit.
+fn restore_current_session<F: FnOnce() -> bool>(current: Option<bool>, apply: F) -> (bool, bool) {
+    if current == Some(false) { (false, true) } else { let ok = apply(); (ok, ok) }
+}
+
+#[cfg(windows)]
+fn set_game_audio(mute: bool, eligible: impl Fn() -> bool, restore_all: bool) -> (bool, String) {
+    if mute && !eligible() { return (false, "本次静音维护已失效".into()); }
     use crate::restart::GAME_EXE;
     use windows::core::Interface;
     use windows::Win32::Media::Audio::{
@@ -217,10 +258,11 @@ pub fn set_game_muted(mute: bool) -> (bool, String) {
         }
     }
     if pids.is_empty() {
+        if mute && !eligible() { return (false, "本次静音维护已失效".into()); }
         if let Ok(mut tracker) = mute_tracker().lock() {
-            tracker.retain_live_pids(&[]);
+            if !mute || eligible() { tracker.retain_live_pids(&[]); }
         }
-        return (false, "游戏进程未运行，跳过静音".to_string());
+        return (restore_all, if restore_all { "游戏进程未运行，无需恢复音频".into() } else { "游戏进程未运行，跳过静音".into() });
     }
     // 2. COM + 音频会话枚举。
     let _com = ComGuard::init();
@@ -229,31 +271,28 @@ pub fn set_game_muted(mute: bool) -> (bool, String) {
             Ok(e) => e,
             Err(e) => return (false, format!("静音失败：音频设备枚举器打不开：{e}")),
         };
-    // Mute retains the current default-device behavior. Restore scans active
-    // render endpoints, because the default device may have changed since mute.
-    let devices = if mute {
-        match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
+    // The game can recreate its session on another output device after a
+    // match. Both mute and restore enumerate active render endpoints; PID
+    // and the stable session instance ID still constrain every modification.
+    let devices = match unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) } {
+        Ok(collection) => match unsafe { collection.GetCount() } {
+            Ok(count) => (0..count).filter_map(|i| unsafe { collection.Item(i) }.ok()).collect::<Vec<_>>(),
+            Err(e) => return (false, format!("游戏音频：播放设备计数失败：{e}")),
+        },
+        Err(_) if mute => match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
             Ok(device) => vec![device],
             Err(e) => return (false, format!("静音失败：默认播放设备打不开：{e}")),
-        }
-    } else {
-        let collection = match unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) } {
-            Ok(c) => c,
-            Err(e) => return (false, format!("恢复游戏音频失败：播放设备枚举失败：{e}")),
-        };
-        let count = match unsafe { collection.GetCount() } {
-            Ok(c) => c,
-            Err(e) => return (false, format!("恢复游戏音频失败：播放设备计数失败：{e}")),
-        };
-        (0..count).filter_map(|i| unsafe { collection.Item(i) }.ok()).collect()
+        },
+        Err(e) => return (false, format!("恢复游戏音频失败：播放设备枚举失败：{e}")),
     };
     let mut tracker = mute_tracker().lock().unwrap_or_else(|e| e.into_inner());
-    tracker.retain_live_pids(&pids);
-    if mute && tracker.closing {
-        return (false, "应用正在退出，不再静音游戏".to_string());
+    if mute && (tracker.closing || !eligible()) {
+        return (false, "本次静音维护已失效".to_string());
     }
+    tracker.retain_live_pids(&pids);
     let mut matched = 0usize;
     let mut changed = 0usize;
+    let mut restore_failures = 0usize;
     for device in devices {
         let Ok(manager): windows::core::Result<IAudioSessionManager2> =
             (unsafe { device.Activate(CLSCTX_ALL, None) }) else { continue };
@@ -272,15 +311,28 @@ pub fn set_game_muted(mute: bool) -> (bool, String) {
             if !pids.contains(&pid) {
                 continue;
             }
+            matched += 1;
             let Ok(volume) = control.cast::<ISimpleAudioVolume>() else {
+                if restore_all { restore_failures += 1; }
                 continue;
             };
-            matched += 1;
             let current_muted = unsafe { volume.GetMute() }.ok().map(|b| b.as_bool());
+            if restore_all {
+                let (did_change, ok) = restore_current_session(current_muted, || {
+                    unsafe { volume.SetMute(false, &windows::core::GUID::zeroed()) }.is_ok()
+                });
+                if did_change { changed += 1; }
+                if ok {
+                    if let Some(id) = session_instance_key(&control2) { tracker.muted_by_bot.remove(&(pid, id)); }
+                } else { restore_failures += 1; }
+                continue;
+            }
             let Some(instance) = session_instance_key(&control2) else { continue };
             let key = (pid, instance);
             if mute {
+                if !eligible() { break; }
                 if tracker.mute_session(key, current_muted, || {
+                    if !eligible() { return false; }
                     unsafe { volume.SetMute(true, &windows::core::GUID::zeroed()) }.is_ok()
                 }) {
                     changed += 1;
@@ -291,6 +343,15 @@ pub fn set_game_muted(mute: bool) -> (bool, String) {
                 changed += 1;
             }
         }
+    }
+    if restore_all {
+        return if matched == 0 {
+            (false, "游戏正在运行，但未找到可恢复的游戏音频会话".into())
+        } else if restore_failures == 0 {
+            (true, format!("已恢复游戏声音（解除 {changed} 个会话静音，检查 {matched} 个游戏会话）"))
+        } else {
+            (false, format!("已解除 {changed} 个游戏会话静音，仍有 {restore_failures} 个未恢复"))
+        };
     }
     if !mute && tracker.has_pending() {
         return (changed > 0, format!("已恢复 {changed} 个游戏音频会话，仍有未恢复的会话"));
@@ -459,4 +520,40 @@ mod tests {
         assert_eq!(tracker.tracked_len(), 0);
         assert!(!tracker.restore_session(&sess_b, Some(true), || panic!("stale pid pruned")));
     }
+}
+
+
+#[test]
+fn audio_maintenance_new_session_tracks_only_owned_mutes() {
+    let mut t = AudioMuteTracker::default();
+    let manual = (42, "manual".into());
+    let old = (42, "old".into());
+    let new = (42, "new-after-match".into());
+    assert!(!t.mute_session(manual.clone(), Some(true), || panic!("manual mute must never be claimed")));
+    assert!(t.mute_session(old.clone(), Some(false), || true));
+    assert!(t.mute_session(new.clone(), Some(false), || true));
+    assert_eq!(t.tracked_len(), 2);
+    assert!(!t.mute_session((42, "late".into()), Some(false), || false));
+    assert!(!t.restore_session(&manual, Some(true), || panic!("manual mute must not be restored")));
+    assert!(t.restore_session(&new, Some(true), || true));
+    assert!(t.restore_session(&old, Some(true), || true));
+    assert_eq!(t.tracked_len(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn audio_maintenance_disabled_scan_never_opens_core_audio() {
+    let (changed, _) = set_game_muted_if(true, || false);
+    assert!(!changed);
+}
+
+
+#[test]
+fn normal_stop_restores_even_manual_mute_and_unreadable_state() {
+    let mut calls = 0;
+    assert_eq!(restore_current_session(Some(true), || {calls += 1; true}), (true, true));
+    assert_eq!(restore_current_session(Some(false), || panic!("already audible")), (false, true));
+    assert_eq!(restore_current_session(None, || {calls += 1; true}), (true, true));
+    assert_eq!(restore_current_session(Some(true), || false), (false, false));
+    assert_eq!(calls, 2);
 }

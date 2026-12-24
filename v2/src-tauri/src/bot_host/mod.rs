@@ -640,8 +640,9 @@ fn stop_inner_with_timeout(
     };
     notify.stopped(&summary);
     notify.session_stop();
-    if std::mem::take(&mut lock(state).game_muted_by_bot) {
-        let (ok, msg) = audio::set_game_muted(false);
+    let restore_audio = lock(state).claim_audio_stop_restore();
+    if restore_audio {
+        let (ok, msg) = audio::restore_all_game_audio();
         lock(state).push_log(if ok { "info" } else { "warn" }, msg);
     }
     lock(state).transition(SessionEvent::Joined);
@@ -854,19 +855,18 @@ impl Drop for BotHost {
     /// 注意：`std::process::exit` 会跳过 `Drop`（AutoCloseWhenDone 路径
     /// 已由 `finish_worker` 写过终态行，不依赖这里）。
     fn drop(&mut self) {
-        let (should_write, msg, restore_audio) = {
+        let (should_write, msg) = {
             let mut st = lock(&self.state);
-            let restore_audio = std::mem::take(&mut st.game_muted_by_bot);
+            st.audio_maintain.store(false, Ordering::Release);
+            st.game_muted_by_bot = false;
             if st.running && st.session_start.is_some() && !st.session_terminal_written {
                 let (_, msg) = session_terminal_line(&st, StopReason::AppExit);
-                (true, msg, restore_audio)
+                (true, msg)
             } else {
-                (false, String::new(), restore_audio)
+                (false, String::new())
             }
         };
-        if restore_audio {
-            let _ = audio::set_game_muted(false);
-        }
+        audio::restore_game_audio_before_exit();
         if should_write {
             file_log::write_sync("info", &msg);
         }
@@ -1455,12 +1455,19 @@ impl BotHost {
             self.log("info", message);
         }
         if old_mute != cfg.audio.mute_game {
-            if lock(&self.state).running {
+            let (running, policy, stop_token) = {
+                let st = lock(&self.state);
+                let active = st.running && !st.stopping;
+                st.audio_maintain.store(cfg.audio.mute_game && active, Ordering::Release);
+                (active, Arc::clone(&st.audio_maintain), Arc::clone(&st.stop))
+            };
+            if running {
                 // 运行中拨动：立即静音/恢复（`apply_hot_config` 不同步 audio，
                 // 这里直接调才有即时效果；Linux 无 Core Audio 时跳过，不刷 warn）。
                 #[cfg(target_os = "windows")]
                 {
-                    let (ok, msg) = audio::set_game_muted(cfg.audio.mute_game);
+                    let (ok, msg) = audio::set_game_muted_if(cfg.audio.mute_game,
+                        || policy.load(Ordering::Acquire) && !stop_token.load(Ordering::Acquire));
                     {
                         let mut st = lock(&self.state);
                         if cfg.audio.mute_game {
@@ -1592,7 +1599,7 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
         st.resume_hotkey_active = None;
         st.hotkey.take()
     };
-    let restore_audio = std::mem::take(&mut st.game_muted_by_bot);
+    let restore_audio = st.claim_audio_stop_restore();
     let terminal = st.session_start.is_some() && !st.session_terminal_written;
     if terminal {
         st.session_terminal_written = true;
@@ -1603,7 +1610,7 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
     #[cfg(target_os = "windows")]
     drop(hotkey);
     if restore_audio {
-        let (ok, msg) = audio::set_game_muted(false);
+        let (ok, msg) = audio::restore_all_game_audio();
         lock(state).push_log(if ok { "info" } else { "warn" }, msg);
     }
     if terminal {

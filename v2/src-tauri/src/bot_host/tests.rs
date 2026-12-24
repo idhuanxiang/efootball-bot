@@ -635,7 +635,8 @@ fn finish_worker_writes_terminal_line_once() {
     }
     finish_worker(&state, &stop, StopReason::UserStop);
     assert!(!lock(&state).running);
-    let logs = logs_inner(&state, 10);
+    let terminal_logs = || logs_inner(&state, 10).into_iter().filter(|l| l.message.contains("=== 会话结束")).collect::<Vec<_>>();
+    let logs = terminal_logs();
     assert_eq!(logs.len(), 1);
     assert!(
         logs[0].message.contains("=== 会话结束：原因=用户停止"),
@@ -647,11 +648,11 @@ fn finish_worker_writes_terminal_line_once() {
     assert!(logs[0].message.contains("运行时长"));
     // 再调一次不重复写。
     finish_worker(&state, &stop, StopReason::UserStop);
-    assert_eq!(logs_inner(&state, 10).len(), 1);
+    assert_eq!(terminal_logs().len(), 1);
     // 旧代线程的 finish_worker 不动新会话的状态。
     let other_stop = Arc::new(AtomicBool::new(false));
     finish_worker(&state, &other_stop, StopReason::EngineStop);
-    assert_eq!(logs_inner(&state, 10).len(), 1);
+    assert_eq!(terminal_logs().len(), 1);
 }
 
 #[test]

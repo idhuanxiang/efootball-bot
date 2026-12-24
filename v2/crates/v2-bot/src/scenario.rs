@@ -209,6 +209,9 @@ pub trait Scenario: Send {
         false
     }
 
+    /// Record a verified, non-spending shop rejection before generic OK consumes it.
+    fn note_item_purchase_unavailable(&mut self, _obs: &Observation, _cfg: &AppConfig) -> bool { false }
+
     /// Exact points price for a pending EXP purchase only.
     fn pending_exp_charge(&self, _cfg: &AppConfig) -> Option<u32> {
         None

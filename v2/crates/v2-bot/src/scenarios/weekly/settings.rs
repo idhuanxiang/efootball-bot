@@ -19,7 +19,8 @@ impl WeeklyScenario {
         if is_event_difficulty_confirm_popup(obs) {
             self.difficulty_moves.clear();
             self.difficulty_attempts = 0;
-            let action = crate::popup_brain::PopupBrain::decide_verified_pair(obs, "进入", "取消", 2600);
+            let wait = if self.phase == WkPhase::ChallengeList { 800 } else { 2600 };
+            let action = crate::popup_brain::PopupBrain::decide_verified_pair(obs, "进入", "取消", wait);
             if action.is_confirm() && !self.difficulty_modal_submitted {
                 self.difficulty_modal_submitted = true;
                 self.difficulty_modal_polls = 0;
@@ -65,8 +66,9 @@ impl WeeklyScenario {
             self.difficulty_moves.clear();
             self.difficulty_attempts = 0;
             self.logs.push(format!("[周活动] 赛事等级已选「{wanted}」，A 确认"));
+            self.difficulty_submit_retried = false;
             self.difficulty_submit_deadline = Some(Instant::now() + verify_timeout);
-            return BotAction::Confirm.with_wait(2400);
+            return BotAction::Confirm.with_wait(if self.phase == WkPhase::ChallengeList { 800 } else { 2400 });
         }
         if let Some(a) = self.difficulty_moves.next() {
             return a;

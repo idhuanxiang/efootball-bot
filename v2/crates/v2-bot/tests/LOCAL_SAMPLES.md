@@ -12,6 +12,7 @@ The following ignored integration tests require real, private game-window screen
 | `weekly_ocr::local_plan_notice` | `PLAN_NOTICE` | Weekly entry game-window screenshot |
 | `weekly_ocr::local_inbox_fullscreen` | `WEEKLY_INBOX` | Fullscreen activity inbox reward screenshot |
 | `item_scroll` / `shop_pad_replay` | `ITEM_FRAMES` | Directory containing `first.png`, `three.png`, `four.png` |
+| `local_challenge_notice::local_challenge_notice_replay` | `EFB_CHALLENGE_DIAG` | Four diagnostic frames: before-3/before-2 next-opponent, before-1/screenshot loan-player notice |
 | `local_annotated` | (local corpus) | Local annotated screenshot corpus |
 
 Store private fixtures in a stable local directory (never `%TEMP%`) and pass the corresponding environment variables when running individual ignored tests. The three WEEKLY_FRAMES groups require different file lists. Run `tools/run_private_replay.ps1 -Root <private-directory>` from the repository root to isolate their inputs. Use `-RequireAll` to fail on missing groups.

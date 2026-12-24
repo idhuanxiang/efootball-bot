@@ -27,6 +27,7 @@ impl BotEngine {
         if self.session.paused { self.dialog_review.pause_reset(); }
         self.page_transition.focus_review = None;
         self.page_transition.difficulty_review = None;
+        self.page_transition.menu_settle = None;
         self.field_review = field_review::FieldReview::default();
         self.progress = progress::Progress::default();
         self.stale_watch = Default::default();
