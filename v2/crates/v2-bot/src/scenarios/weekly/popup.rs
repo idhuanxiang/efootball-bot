@@ -5,6 +5,7 @@ pub(super) struct WeeklyPopupId {
     pub(super) screen: WkScreen,
     pub(super) setup_notice: bool,
     pub(super) activity_points_award: bool,
+    pub(super) next_opponent: bool,
     pub(super) footer_notice: bool,
 }
 
@@ -15,6 +16,7 @@ impl WeeklyPopupId {
             screen,
             setup_notice: entry && obs.contains_joined("专用比赛计划"),
             activity_points_award: entry && is_verified_activity_points_award(obs),
+            next_opponent: entry && verified_next_opponent(obs),
             footer_notice: entry && verified_footer_notice(obs),
         }
     }
@@ -252,6 +254,7 @@ impl WeeklyScenario {
                 // Only a distinct, positively verified subtype proves a transition.
                 (now.setup_notice && !previous.setup_notice)
                     || (now.activity_points_award && !previous.activity_points_award)
+                    || (now.next_opponent && !previous.next_opponent)
                     || (now.footer_notice && !previous.footer_notice)
             } else {
                 now.screen != previous.screen
@@ -269,6 +272,7 @@ impl WeeklyScenario {
     }
 
     pub(super) fn pending_popup_destination(previous: WeeklyPopupSubmission, wk: WkScreen, ml: MenuScreen, obs: &Observation) -> bool {
+        if previous.id.next_opponent && next_opponent_title(obs) { return false; }
         // A dimmed home is not a destination if the receipt title or a
         // centered confirm control is still visible, even with missing OCR.
         if previous.id.activity_points_award && wk == WkScreen::EventHome
@@ -359,6 +363,18 @@ impl WeeklyScenario {
         }
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
         if next.is_some() { return Some(wait); }
+        // Only repeat A on the same verified notice, never direction or B.
+        if previous.id.next_opponent {
+            if fresh && verified_next_opponent(obs) && previous.receipt_retries < 2
+                && previous.receipt_last_a_at.unwrap_or(previous.since).elapsed() >= Duration::from_secs(2)
+            {
+                previous.receipt_retries += 1;
+                previous.receipt_last_a_at = Some(Instant::now());
+                self.popup_submitted = Some(previous);
+                return Some(BotAction::Confirm);
+            }
+            return Some(wait);
+        }
         // The points receipt owns its own retries before generic recovery.
         // Keep the original deadline, and never send a direction or B here.
         if previous.id.activity_points_award {
