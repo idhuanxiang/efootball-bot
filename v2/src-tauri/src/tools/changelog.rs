@@ -96,3 +96,72 @@ pub(super) fn parse_changelog(text: &str) -> Vec<(String, String)> {
     out
 }
 
+
+/// Prefer the current executable's extracted payload to a stale installation
+/// resource left by a portable/differential updater. Never return an older log
+/// as though it belonged to the running version.
+pub(super) fn load_changelog_sections(
+    embedded_dir: Option<&std::path::Path>,
+    resource_dir: Option<&std::path::Path>,
+    fallback_files: &[std::path::PathBuf],
+    current: &str,
+    mut read: impl FnMut(&std::path::Path) -> std::io::Result<String>,
+) -> Result<Vec<(String, String)>, String> {
+    let current = current.trim().trim_start_matches(['v', 'V']);
+    let candidates = embedded_dir.into_iter().chain(resource_dir)
+        .map(|dir| dir.join("CHANGELOG.md"))
+        .chain(fallback_files.iter().cloned());
+    for path in candidates {
+        let Ok(text) = read(&path) else { continue; };
+        let sections = parse_changelog(&text);
+        if sections.iter().any(|(v, body)| v == current && !body.trim().is_empty()) {
+            return Ok(sections);
+        }
+    }
+    Err(format!("更新日志缺少当前版本 {current}，请重新获取完整资源"))
+}
+
+#[cfg(test)]
+mod resource_selection_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn portable_update_prefers_current_embedded_log() {
+        let install = Path::new("install");
+        let bundle = Path::new("bundle");
+        let sections = load_changelog_sections(Some(bundle), Some(install), &[], "4.0.5", |path| {
+            Ok(if path.starts_with(bundle) {
+                "## v4.0.5\ncurrent\n## v4.0.4\nprevious\n".into()
+            } else {
+                "## v4.0.3\nstale\n".into()
+            })
+        }).unwrap();
+        assert_eq!(sections[0].0, "4.0.5");
+        assert!(sections[0].1.contains("current"));
+    }
+
+    #[test]
+    fn installed_and_development_resources_must_match_current_version() {
+        let install = Path::new("install");
+        let fallback = PathBuf::from("repo/CHANGELOG.md");
+        let read = |path: &Path| Ok(if path == fallback.as_path() {
+            "## v4.0.5\nnew\n".into()
+        } else {
+            "## v4.0.4\nold\n".into()
+        });
+        assert_eq!(load_changelog_sections(None, Some(install), &[fallback.clone()], "4.0.5", read).unwrap()[0].0, "4.0.5");
+        assert_eq!(load_changelog_sections(None, Some(install), &[], "4.0.4", read).unwrap()[0].0, "4.0.4");
+    }
+
+    #[test]
+    fn stale_missing_or_empty_current_log_is_an_error() {
+        let install = Path::new("install");
+        for text in ["## v4.0.4\nold\n", "## v4.0.5\n\n", ""] {
+            assert!(load_changelog_sections(None, Some(install), &[], "4.0.5",
+                |_| Ok(text.into())).is_err());
+        }
+        assert!(load_changelog_sections(None, Some(install), &[], "4.0.5",
+            |_| Err(std::io::ErrorKind::NotFound.into())).is_err());
+    }
+}
