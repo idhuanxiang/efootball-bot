@@ -94,8 +94,70 @@ fn has_filter_done_button(obs: &Observation) -> bool {
         .any(|w| cy(w) > 0.85 && norm(&w.text).ends_with("完成"))
 }
 
+/// Player details share two footer controls. A signed-player detail has a blue
+/// right A control, whereas an owned player has a left B return. Tiny can split
+/// "下一步" into "下-" and "步"; only accept this in the purchased-player layout.
+fn verified_post_acquire_footer(obs: &Observation) -> bool {
+    if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
+        || !obs.probes.blue_advance_button || obs.probes.dialog_panel_on_black
+        || obs.contains_joined("商品详情") || obs.contains_joined("付款确认")
+        || obs.contains_joined("取消")
+        || obs.popup_buttons.iter().any(|b| (0.24..0.83).contains(&b.center_y))
+    { return false; }
+    let footer = |label: &str, x0: f32, x1: f32| obs.words.iter().any(|w|
+        cy(w) > 0.86 && (x0..x1).contains(&cx(w)) && norm(&w.text).contains(label));
+    if !footer("球员动作", 0.22, 0.50) || !footer("切换显示", 0.50, 0.77)
+        || footer("返回", 0.0, 0.22)
+        || !obs.contains_joined("能力点") || !obs.contains_joined("卡牌类型")
+    { return false; }
+    let split_next = footer("下", 0.78, 0.99) && footer("步", 0.78, 0.99);
+    let confirm_box = obs.detects.iter().any(|d| d.c == 2 && d.s >= 0.45
+        && (0.78..0.99).contains(&(d.x + d.w * 0.5))
+        && d.y + d.h * 0.5 > 0.86);
+    split_next || confirm_box
+}
+
+/// Actual failure dialog on the skill-item chooser. Never confuse the
+/// dimmed chooser behind this foreground notice with a successful result.
+fn skill_card_shortage(obs: &Observation) -> bool {
+    !obs.evidence_stale && !obs.mostly_black
+        && obs.contains_joined("技巧训练") && obs.contains_joined("选择要使用的物品")
+        && obs.contains_joined("无法执行动作") && obs.contains_joined("物品不足")
+        && obs.contains_joined("OK")
+}
+
+/// Two independent counters in the upper-right inventory strip. The right
+/// counter belongs to random skill tokens. A missing or ambiguous read is
+/// not zero; never substitute the more expensive left-hand item.
+fn random_skill_stock(obs: &Observation) -> Option<u32> {
+    if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
+        || !obs.contains_joined("技巧训练") { return None; }
+    let counter = |x0: f32, x1: f32| {
+        let mut values = obs.words.iter().filter(|w| {
+            (0.035..0.15).contains(&cy(w)) && (x0..x1).contains(&cx(w))
+                && w.score.is_finite() && w.score >= 0.70
+        }).filter_map(|w| {
+            let t = w.text.trim();
+            (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit()))
+                .then(|| t.parse::<u32>().ok()).flatten()
+        });
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    };
+    counter(0.58, 0.66)?;
+    counter(0.72, 0.80)
+}
+
+/// A verified shortage is a stop-only decision, not a generic modal.
+pub(crate) fn training_inventory_exhausted(obs: &Observation) -> bool {
+    skill_card_shortage(obs)
+        || (matches!(classify_stud(obs), StudScreen::SkillTraining | StudScreen::SkillItemSelect)
+            && random_skill_stock(obs) == Some(0))
+}
+
 /// Verified training menus, separate from spend/confirmation/result dialogs.
 pub(crate) fn owns_training_menu(obs: &Observation) -> bool {
+    if training_inventory_exhausted(obs) { return true; }
     if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black
         || obs.probes.unlabelled_popup_button
         || obs.popup_buttons.iter().any(|b| b.is_confirm && (0.24..0.79).contains(&b.center_y))
@@ -109,7 +171,13 @@ pub(crate) fn owns_training_menu(obs: &Observation) -> bool {
             }) && obs.words.iter().any(|w| {
                 (0.53..0.72).contains(&w.x) && (0.24..0.52).contains(&w.y) && norm(&w.text) == "技巧训练"
             })),
-        StudScreen::Filter => obs.probes.stud_filter_focus_y.is_some(),
+        StudScreen::Filter => obs.probes.stud_filter_focus_y.is_some()
+            || (obs.probes.has_pixels && has_filter_done_button(obs)
+                && obs.contains_joined("筛选") && obs.contains_joined("俱乐部球队")),
+        StudScreen::TrainingPlayerDetail => obs.probes.has_pixels
+            && obs.words.iter().any(|w| cy(w) > 0.86 && cx(w) < 0.22 && norm(&w.text).contains("返回"))
+            && obs.words.iter().any(|w| cy(w) > 0.86 && (0.22..0.50).contains(&cx(w))
+                && norm(&w.text).contains("球员动作")),
         StudScreen::PositionFilter | StudScreen::TrainingFilter | StudScreen::RatingFilter
         | StudScreen::SkillTraining => obs.probes.has_pixels,
         _ => false,
@@ -167,6 +235,9 @@ pub fn classify_stud(obs: &Observation) -> StudScreen {
         && obs.contains_joined("取消"))
     {
         return StudScreen::PlayerActions;
+    }
+    if verified_post_acquire_footer(obs) {
+        return StudScreen::PostAcquireDetail;
     }
     if obs.contains_joined("球员动作")
         && obs.contains_joined("切换显示")
@@ -406,7 +477,7 @@ pub const MAX_NO_PROGRESS_DURATION: Duration = Duration::from_secs(90);
 pub const MAX_CONSECUTIVE_SKIPS_WHEN_COUNT_UNKNOWN: i32 = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TrainingEnd { QuotaMet, ListExhausted, UnverifiedEnd }
+enum TrainingEnd { QuotaMet, ListExhausted, UnverifiedEnd, InsufficientSkillCards }
 
 /// 种马场景（购买 `training=false` / 培训 `training=true` 共用一个状态机）。
 pub struct StudScenario {
@@ -552,6 +623,7 @@ impl StudScenario {
             Phase::TrainStopped => Some(match self.training_end {
                 Some(TrainingEnd::QuotaMet) => format!("已完成 {} 次球员培训，达到设定数量", self.trained_runs),
                 Some(TrainingEnd::ListExhausted) => format!("已检查可见筛选列表，完成 {} 次培训，未继续处理其他球员", self.trained_runs),
+                Some(TrainingEnd::InsufficientSkillCards) => "技能卡数量不足，已停止本次培训".to_string(),
                 _ => format!("未核验筛选列表末尾，完成 {} 次培训后已停止", self.trained_runs),
             }),
             _ => None,
@@ -658,6 +730,10 @@ impl StudScenario {
 
     fn buy_go_contract(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
+            // Exit an already acquired detail on restart without counting it.
+            StudScreen::PostAcquireDetail => BotAction::Confirm,
+            StudScreen::TrainingPlayerDetail | StudScreen::PlayerActions
+            | StudScreen::SquadList | StudScreen::MyTeamHome => BotAction::Back,
             StudScreen::ContractHome => {
                 self.phase = Phase::BuyGoNormal;
                 BotAction::Wait(300)
@@ -946,6 +1022,9 @@ impl StudScenario {
 
     fn train_go_my_team(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
+            StudScreen::PostAcquireDetail => BotAction::Confirm,
+            StudScreen::TrainingPlayerDetail | StudScreen::PlayerActions
+            | StudScreen::ContractHome | StudScreen::ContractPlayerList => BotAction::Back,
             StudScreen::MyTeamHome => {
                 self.phase = Phase::TrainGoPlayers;
                 BotAction::Wait(300)
@@ -969,6 +1048,7 @@ impl StudScenario {
 
     fn train_go_players(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
+            StudScreen::TrainingPlayerDetail | StudScreen::PlayerActions => BotAction::Back,
             StudScreen::SquadList => {
                 self.phase = Phase::TrainOpenAction;
                 BotAction::Wait(300)
@@ -1236,6 +1316,12 @@ impl StudScenario {
 
     fn train_filter_complete(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
+            // A premature confirm can open the first detail before the
+            // filtered list was seen. Return and initialize its quota/index.
+            StudScreen::TrainingPlayerDetail | StudScreen::PlayerActions => {
+                self.phase = Phase::TrainApplied;
+                BotAction::Back
+            }
             StudScreen::SquadList => {
                 self.phase = Phase::TrainApplied;
                 BotAction::Wait(300)
@@ -1257,7 +1343,11 @@ impl StudScenario {
 
     fn train_applied(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
+            StudScreen::TrainingPlayerDetail | StudScreen::PlayerActions => BotAction::Back,
             StudScreen::Filter => {
+                if let Some(action) = filter_focus_action(obs, "完成") {
+                    return action;
+                }
                 // A 没点到「完成」：再下移饱和后按一次。
                 self.seq.push_n(BotAction::DpadDown, 8);
                 self.seq.push(BotAction::Confirm);
@@ -1611,11 +1701,11 @@ impl Scenario for StudScenario {
     }
 
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
-        matches!(
-            classify_stud(obs),
-            StudScreen::AcquiredPopup | StudScreen::PaymentConfirm
-                | StudScreen::SkillResult | StudScreen::SkillConfirm
-        )
+        let screen = classify_stud(obs);
+        matches!(screen, StudScreen::AcquiredPopup | StudScreen::PaymentConfirm
+                | StudScreen::SkillResult | StudScreen::SkillConfirm)
+            || (!self.training && screen == StudScreen::PostAcquireDetail)
+            || (self.training && owns_training_menu(obs))
     }
 
     fn wants_fresh_ocr(&self) -> bool {
@@ -1625,6 +1715,12 @@ impl Scenario for StudScenario {
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         self.ensure_cfg(cfg);
         let mut screen = classify_stud(obs);
+        if self.training && !self.stop_requested && training_inventory_exhausted(obs) {
+            // No input, no alternate token and no success count. Also works
+            // when the user restarts while the shortage modal is still open.
+            self.clear_dialog_navigation();
+            return self.finish_training(TrainingEnd::InsufficientSkillCards);
+        }
         if screen == StudScreen::Unknown {
             use crate::match_brain::{MatchBrain, PageKind};
             let page = MatchBrain::new().classify(obs);
@@ -1800,6 +1896,218 @@ mod is_at_menu_tests {
         Observation {
             words: texts.iter().map(|t| w(t)).collect(),
             ..Default::default()
+        }
+    }
+
+    fn detail_frame(purchase: bool) -> Observation {
+        let mut o = obs(&["球员动作", "切换显示", "能力点", "卡牌类型"]);
+        o.words[0].x = 0.28; o.words[0].y = 0.92; o.words[0].w = 0.07;
+        o.words[1].x = 0.55; o.words[1].y = 0.92; o.words[1].w = 0.08;
+        o.probes.has_pixels = true;
+        if purchase {
+            o.probes.blue_advance_button = true;
+            let mut left = w("下-"); left.x = 0.87; left.y = 0.92; left.w = 0.02;
+            let mut right = w("步"); right.x = 0.90; right.y = 0.92; right.w = 0.02;
+            o.words.extend([left,right]);
+        } else {
+            let mut back = w("返回"); back.x = 0.07; back.y = 0.92; back.w = 0.04;
+            o.words.push(back);
+        }
+        o
+    }
+
+    #[test]
+    fn release_replay_stud_purchase_split_next_is_owned_and_advances_without_generic_footer() {
+        use crate::BotAction;
+        let cfg = v2_core::AppConfig::default();
+        let o = detail_frame(true);
+        assert_eq!(super::classify_stud(&o), super::StudScreen::PostAcquireDetail);
+        let mut s = StudScenario::buy();
+        s.ensure_cfg(&cfg);
+        let remaining = (s.gk_left, s.outfield_left);
+        assert_eq!(s.step(&o, &cfg), BotAction::Confirm);
+        assert_eq!((s.gk_left, s.outfield_left), remaining);
+        s.phase = super::Phase::BuyPostAcquire;
+        assert!(s.suppress_popup_brain(&o));
+        let mut engine = crate::engine::BotEngine::new(cfg);
+        engine.register(Box::new(s));
+        assert_eq!(engine.active_scenario_id(), Some("intlstudbuy"));
+        assert_eq!(*engine.tick(&o).inner(), BotAction::Confirm);
+        let mut wrong = detail_frame(true);
+        wrong.probes.blue_advance_button = false;
+        assert_ne!(super::classify_stud(&wrong), super::StudScreen::PostAcquireDetail);
+        let mut wrong = detail_frame(true);
+        wrong.words.push(w("付款确认"));
+        assert_eq!(super::classify_stud(&wrong), super::StudScreen::PaymentConfirm);
+        let mut wrong = detail_frame(true);
+        wrong.words[0].y = 0.2;
+        assert_ne!(super::classify_stud(&wrong), super::StudScreen::PostAcquireDetail);
+        assert_eq!(super::classify_stud(&detail_frame(false)), super::StudScreen::TrainingPlayerDetail);
+    }
+
+    #[test]
+    fn release_replay_stud_training_rejoins_filtered_list_and_dispatches_x_from_player_detail() {
+        use crate::BotAction;
+        let mut cfg = v2_core::AppConfig::default();
+        cfg.stud_training.skill_card_count = 1;
+        let o = detail_frame(false);
+        assert!(super::owns_training_menu(&o));
+        let mut s = StudScenario::train();
+        s.ensure_cfg(&cfg);
+        assert_eq!(s.step(&o, &cfg), BotAction::Back);
+        assert_eq!(s.trained_runs, 0);
+        assert_eq!(s.step(&detail_frame(true), &cfg), BotAction::Confirm);
+        assert_eq!(s.trained_runs, 0);
+        s.phase = super::Phase::TrainApplied;
+        assert_eq!(s.step(&o, &cfg), BotAction::Back);
+        assert_eq!(s.phase, super::Phase::TrainApplied);
+        let list = obs(&["储备球员", "数量"]);
+        assert!(matches!(s.step(&list, &cfg), BotAction::Wait(_)));
+        assert_eq!(s.phase, super::Phase::TrainPickPlayer);
+        assert!(matches!(s.step(&o, &cfg), BotAction::Wait(_)));
+        assert_eq!(s.phase, super::Phase::TrainPlayerDetail);
+        let mut engine = crate::engine::BotEngine::new(cfg);
+        engine.register(Box::new(s));
+        assert_eq!(engine.active_scenario_id(), Some("intlstudtrain"));
+        assert_eq!(*engine.tick(&o).inner(), BotAction::PressX);
+    }
+
+    #[test]
+    fn release_replay_stud_purchase_receipt_detail_list_chain_counts_once() {
+        use crate::BotAction;
+        let mut cfg = v2_core::AppConfig::default();
+        cfg.stud_training.buy_goalkeeper_count = 0;
+        cfg.stud_training.buy_outfield_count = 1;
+        let mut s = StudScenario::buy();
+        s.ensure_cfg(&cfg);
+        s.buying_gk = false;
+        s.phase = super::Phase::BuyAcquired;
+        let receipt = obs(&["获得", "OK"]);
+        assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
+        assert_eq!(s.outfield_left, 0);
+        s.step(&receipt, &cfg);
+        s.step(&receipt, &cfg);
+        assert_eq!(s.outfield_left, 0);
+        let detail = detail_frame(true);
+        if s.phase == super::Phase::BuyAcquired {
+            s.step(&detail, &cfg);
+        }
+        assert_eq!(s.step(&detail, &cfg), BotAction::Confirm);
+        let list = obs(&["普通球员", "排序", "筛选"]);
+        s.step(&list, &cfg);
+        assert!(s.should_stop());
+        assert!(s.goal_completed());
+    }
+
+    fn stock_frame(right: &str) -> Observation {
+        let mut o = obs(&["技巧训练", "附加技巧", "技巧列表"]);
+        o.probes.has_pixels = true;
+        let mut left = w("40"); left.x = 0.59; left.y = 0.055; left.w = 0.028;
+        let mut random = w(right); random.x = 0.72; random.y = 0.055; random.w = 0.02;
+        o.words.extend([left, random]);
+        o
+    }
+
+    #[test]
+    fn release_replay_stud_skill_card_shortage_stops_without_input_or_completion() {
+        use crate::BotAction;
+        let mut cfg = v2_core::AppConfig::default();
+        cfg.stud_training.skill_card_count = 1;
+        cfg.stud_training.skill_card_all = false;
+        let mut zero = stock_frame("0");
+        // Even queued input must be discarded before it can press A.
+        let mut s = StudScenario::train();
+        s.ensure_cfg(&cfg);
+        s.phase = super::Phase::TrainSkillPage;
+        s.seq.push(BotAction::Confirm);
+        assert_eq!(super::random_skill_stock(&zero), Some(0));
+        assert_eq!(s.step(&zero, &cfg), BotAction::Nothing);
+        assert!(s.should_stop() && !s.goal_completed());
+        assert_eq!(s.trained_runs(), 0);
+        assert_eq!(s.train_remaining, 1);
+        assert!(s.seq.is_empty());
+        assert!(s.stop_reason().unwrap().contains("技能卡数量不足"));
+        // A foreground error over the chooser is not a successful skill result.
+        let mut shortage = obs(&["技巧训练", "选择要使用的物品", "无法执行动作", "物品不足。", "OK", "取消"]);
+        shortage.probes.has_pixels = true;
+        shortage.probes.dialog_panel_on_black = true;
+        assert!(super::skill_card_shortage(&shortage));
+        let mut scenario = StudScenario::train();
+        scenario.phase = super::Phase::TrainSkillConfirm;
+        let mut bot = crate::engine::BotEngine::new(cfg.clone());
+        bot.register(Box::new(scenario));
+        assert_eq!(*bot.tick(&shortage).inner(), BotAction::Nothing);
+        let side = bot.poll_side_channels();
+        assert!(side.stop_requested);
+        // Positive and incomplete observations must not be mistaken for zero.
+        assert_eq!(super::random_skill_stock(&stock_frame("20")), Some(20));
+        assert_eq!(super::random_skill_stock(&stock_frame("?")), None);
+        let mut missing = stock_frame("0");
+        missing.words.remove(3);
+        assert_eq!(super::random_skill_stock(&missing), None);
+        let mut wrong = stock_frame("0");
+        wrong.words[4].y = 0.5;
+        assert_eq!(super::random_skill_stock(&wrong), None);
+        zero.evidence_stale = true;
+        assert_eq!(super::random_skill_stock(&zero), None);
+        assert!(!super::skill_card_shortage(&obs(&["技巧训练", "选择要使用的物品", "OK"])));
+        assert!(!super::skill_card_shortage(&obs(&["无法执行动作", "物品不足", "OK"])));
+        let mut buy = StudScenario::buy();
+        let _ = buy.step(&shortage, &cfg);
+        assert!(!buy.should_stop());
+    }
+
+    // Local-only actual screenshot replay. Never check private files in.
+    #[test]
+    #[ignore = "requires local private frames and ONNX Runtime"]
+    fn stud_private_real_detail_replay() {
+        use crate::{BotAction, popup_brain::PopupBrain, probes::compute_screen_probes};
+        use v2_core::config::OcrModelTier;
+        use v2_vision::{load_image_bgra, Frame, Ep, Vision, VisionOptions,
+            YOLO_DEFAULT_SCORE_THRESH, YOLO_DEFAULT_IOU_THRESH};
+        let models = std::env::var("STUD_REPLAY_MODELS").unwrap();
+        let purchase = std::env::var("STUD_REPLAY_PURCHASE").unwrap();
+        let training = std::env::var("STUD_REPLAY_TRAINING").unwrap();
+        let filter = std::env::var("STUD_REPLAY_FILTER").unwrap();
+        for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+            let mut vision = Vision::from_models_dir(&models, Ep::Cpu, VisionOptions { tier, ..Default::default() }).unwrap();
+            assert!(vision.has_ocr() && vision.ocr_tier() == tier && vision.yolo.is_some());
+            let mut read = |path: &str| {
+                let (bgra,w,h)=load_image_bgra(std::path::Path::new(path)).unwrap();
+                let frame=Frame{bgra,w,h,stride:w*4,dbg:String::new()};
+                let words=vision.recognize(&frame.as_bgra()).unwrap();
+                let detects=vision.detect(&frame.as_bgra(),YOLO_DEFAULT_SCORE_THRESH,YOLO_DEFAULT_IOU_THRESH).unwrap();
+                let mut o=Observation{probes:compute_screen_probes(&frame,&words),
+                    mostly_black:frame.mostly_black(),width:w,height:h,words,detects,..Default::default()};
+                PopupBrain::observe_buttons(&mut o,&frame);
+                o
+            };
+            let p=read(&purchase);
+            assert_eq!(super::classify_stud(&p),super::StudScreen::PostAcquireDetail);
+            let cfg=v2_core::AppConfig::default();
+            let mut buy=StudScenario::buy(); buy.ensure_cfg(&cfg); buy.phase=super::Phase::BuyPostAcquire;
+            let mut bot=crate::engine::BotEngine::new(cfg.clone()); bot.register(Box::new(buy));
+            assert_eq!(*bot.tick(&p).inner(),BotAction::Confirm);
+            let t=read(&training);
+            assert_eq!(super::classify_stud(&t),super::StudScreen::TrainingPlayerDetail);
+            let mut train=StudScenario::train(); train.ensure_cfg(&cfg); train.phase=super::Phase::TrainPlayerDetail;
+            let mut bot=crate::engine::BotEngine::new(cfg.clone()); bot.register(Box::new(train));
+            assert_eq!(*bot.tick(&t).inner(),BotAction::PressX);
+            let mut train=StudScenario::train(); train.ensure_cfg(&cfg); train.phase=super::Phase::TrainApplied;
+            let mut bot=crate::engine::BotEngine::new(cfg.clone()); bot.register(Box::new(train));
+            assert_eq!(*bot.tick(&t).inner(),BotAction::Back);
+            let f=read(&filter);
+            assert_eq!(super::classify_stud(&f),super::StudScreen::Filter);
+            assert!(super::owns_training_menu(&f));
+            if let Ok(path) = std::env::var("STUD_REPLAY_SHORTAGE") {
+                let o=read(&path);
+                assert!(super::skill_card_shortage(&o));
+                let mut train=StudScenario::train(); train.ensure_cfg(&cfg);
+                train.phase=super::Phase::TrainSkillItem;
+                let mut bot=crate::engine::BotEngine::new(cfg.clone()); bot.register(Box::new(train));
+                assert_eq!(*bot.tick(&o).inner(),BotAction::Nothing);
+                assert!(bot.poll_side_channels().stop_requested);
+            }
         }
     }
 
