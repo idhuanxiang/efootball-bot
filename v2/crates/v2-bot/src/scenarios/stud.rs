@@ -148,14 +148,16 @@ fn random_skill_stock(obs: &Observation) -> Option<u32> {
     counter(0.72, 0.80)
 }
 
-/// Verified training menus, separate from spend/confirmation/result dialogs.
-pub(crate) fn owns_training_menu(obs: &Observation) -> bool {
-    // Unlike an ordinary generic modal, a verified shortage must stop the
-    // training task before any other handler can send a key.
-    if skill_card_shortage(obs)
+/// A verified shortage is a stop-only decision, not a generic modal.
+pub(crate) fn training_inventory_exhausted(obs: &Observation) -> bool {
+    skill_card_shortage(obs)
         || (matches!(classify_stud(obs), StudScreen::SkillTraining | StudScreen::SkillItemSelect)
             && random_skill_stock(obs) == Some(0))
-    { return true; }
+}
+
+/// Verified training menus, separate from spend/confirmation/result dialogs.
+pub(crate) fn owns_training_menu(obs: &Observation) -> bool {
+    if training_inventory_exhausted(obs) { return true; }
     if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black
         || obs.probes.unlabelled_popup_button
         || obs.popup_buttons.iter().any(|b| b.is_confirm && (0.24..0.79).contains(&b.center_y))
@@ -1713,11 +1715,7 @@ impl Scenario for StudScenario {
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         self.ensure_cfg(cfg);
         let mut screen = classify_stud(obs);
-        if self.training && !self.stop_requested
-            && (skill_card_shortage(obs)
-                || (matches!(screen, StudScreen::SkillTraining | StudScreen::SkillItemSelect)
-                    && random_skill_stock(obs) == Some(0)))
-        {
+        if self.training && !self.stop_requested && training_inventory_exhausted(obs) {
             // No input, no alternate token and no success count. Also works
             // when the user restarts while the shortage modal is still open.
             self.clear_dialog_navigation();
