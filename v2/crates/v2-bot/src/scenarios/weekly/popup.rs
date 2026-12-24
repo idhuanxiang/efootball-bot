@@ -77,7 +77,7 @@ impl WeeklyScenario {
         // team confirmation. Only its own title and single centered OK disambiguate it.
         let team_notice = matches!(buttons, [b] if b.is_confirm && b.label == "ok"
             && (0.40..=0.60).contains(&b.center_x) && (0.54..=0.72).contains(&b.center_y))
-            && obs.contains_joined("更改选择的球队")
+            && (obs.contains_joined("更改选择的球队") || (obs.contains_joined("活动期间") && obs.contains_joined("选择的球队")))
             && obs.words.iter().any(|w| w.text.trim() == "选择活动球队"
                 && (0.35..=0.65).contains(&cx(w)) && (0.32..=0.49).contains(&cy(w)))
             && !obs.contains_any(&["要使用", "取消", "购买", "付款", "消耗", "覆盖", "删除"]);
