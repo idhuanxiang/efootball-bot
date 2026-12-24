@@ -1,3 +1,28 @@
+    #[test]
+    fn release_replay_team_notice_single_ok_is_not_team_choice() {
+        let notice = |title: &str, extra: &str| {
+            let mut o = obs(vec![w(title, 0.45, 0.40), w("活动期间可更改选择的球队。", 0.42, 0.50),
+                w("OK", 0.45, 0.60), w(extra, 0.46, 0.71)]);
+            o.probes.has_pixels = true;
+            o.popup_buttons.push(crate::popup_brain::PopupButton { label: "ok".into(),
+                is_confirm: true, center_x: 0.5, center_y: 0.61, w: 0.05, h: 0.03, luma: 180, accent: 0.9 });
+            o
+        };
+        let mut o = notice("选择活动球队", "随机");
+        assert!(WeeklyScenario::ordinary_popup_choice(&o, true).0.is_confirm());
+        let mut s = WeeklyScenario::new();
+        s.set_phase(WkPhase::IntroPopups);
+        let cfg = AppConfig::default();
+        assert!(s.step(&o, &cfg).is_confirm());
+        assert!(!s.step(&o, &cfg).is_confirm());
+        o.evidence_stale = true;
+        assert!(!WeeklyScenario::ordinary_popup_choice(&o, false).0.is_confirm());
+        for extra in ["取消", "消耗", "购买", "覆盖", "删除"] {
+            assert!(!WeeklyScenario::ordinary_popup_choice(&notice("选择活动球队", extra), false).0.is_confirm());
+        }
+        assert!(!WeeklyScenario::ordinary_popup_choice(&notice("要使用曼联吗？", ""), false).0.is_confirm());
+    }
+
     use super::*;
     use crate::Word;
 

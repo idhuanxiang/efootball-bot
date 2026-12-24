@@ -73,7 +73,15 @@ impl WeeklyScenario {
         } else {
             obs.popup_buttons.as_slice()
         };
-        let requires_multiple = require_pair || is_team_confirm_popup(obs)
+        // The selection notice shares its explanatory line with the two-button
+        // team confirmation. Only its own title and single centered OK disambiguate it.
+        let team_notice = matches!(buttons, [b] if b.is_confirm && b.label == "ok"
+            && (0.40..=0.60).contains(&b.center_x) && (0.54..=0.72).contains(&b.center_y))
+            && obs.contains_joined("更改选择的球队")
+            && obs.words.iter().any(|w| w.text.trim() == "选择活动球队"
+                && (0.35..=0.65).contains(&cx(w)) && (0.32..=0.49).contains(&cy(w)))
+            && !obs.contains_any(&["要使用", "取消", "购买", "付款", "消耗", "覆盖", "删除"]);
+        let requires_multiple = ((require_pair || is_team_confirm_popup(obs)) && !team_notice)
             || obs.probes.unlabelled_popup_button || buttons.len() > 1
             || buttons.iter().any(|b| !b.is_confirm);
         let action = PopupBrain::ordinary_choice(obs, buttons, requires_multiple);
@@ -449,6 +457,17 @@ impl WeeklyScenario {
         }
         let (choice, _) = Self::ordinary_popup_choice(obs, previous.requires_multiple);
         let confirm = choice.is_confirm();
+        // A single OK has no directional focus to repair. Allow one delayed
+        // retry while the same notice remains, then use the normal timeout.
+        if previous.id.screen == WkScreen::TeamConfirm && !previous.requires_multiple
+            && obs.contains_joined("选择活动球队")
+        {
+            if !matches!(previous.stage, PopupRetryStage::FirstA)
+                || age < Duration::from_secs(2) || !confirm
+            {
+                return Some(wait);
+            }
+        }
         let direction = Self::popup_direction(&choice);
         let (stage, action) = match previous.stage {
             PopupRetryStage::FirstA if confirm => (PopupRetryStage::SecondA, choice),
