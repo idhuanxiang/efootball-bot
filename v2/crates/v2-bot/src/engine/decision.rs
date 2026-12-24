@@ -330,21 +330,56 @@ impl BotEngine {
                 return BotAction::Back.with_wait(1200);
             }
         }
+        // The 4x item charge is the one approved league transaction whose
+        // numeric button is not a generic popup label. The old Up+A queue
+        // could confirm Cancel while the game's focus was still settling.
+        let league_debit_pending = self.active_scenario_id() == Some("intl")
+            && self.active.is_some_and(|i| self.scenarios[i].accepts_item_charge(9000, &self.cfg)
+                && !self.scenarios[i].accepts_item_charge(6000, &self.cfg));
+        if !league_debit_pending || (fresh_ocr
+            && (matches!(page, PageKind::LeaguePage | PageKind::PointsPage | PageKind::ItemList)
+                || PopupBrain::is_replace_dialog(obs)))
+        {
+            self.dialog_review.clear_league_debit();
+        }
         if matches!(page, PageKind::PurchaseDialog | PageKind::HasConfirm)
             && super::menu_labels::spend_prompt(&obs.words)
         {
             if !fresh_ocr || obs.evidence_stale {
                 return BotAction::Wait(150);
             }
+            let price = super::menu_labels::dialog_price(&obs.words);
+            if league_debit_pending && (price == Some(9000) || price.is_none()) {
+                self.match_brain.clear_sequence();
+                self.popup.clear_regular_dialog();
+                let focus = if price == Some(9000) && page == PageKind::PurchaseDialog && obs.probes.has_pixels {
+                    obs.probes.league_debit_focus
+                } else { None };
+                self.wait_watch.force_read = true;
+                let action = self.dialog_review.review_league_debit(focus, now);
+                self.diagnostic_reason("league_debit_focus_review",
+                    "4倍经验付款确认：只在本帧核实9000积分按钮高亮后确认。");
+                return action;
+            }
             let approved = page == PageKind::PurchaseDialog && self.active.is_some_and(|i| {
-                super::menu_labels::dialog_price(&obs.words)
-                    .is_some_and(|price| self.scenarios[i].accepts_item_charge(price, &self.cfg))
+                price.is_some_and(|price| self.scenarios[i].accepts_item_charge(price, &self.cfg))
             });
             if !approved {
                 self.match_brain.clear_sequence();
                 self.popup.clear_regular_dialog();
                 return BotAction::Back.with_wait(1200);
             }
+        }
+        if league_debit_pending && page == PageKind::PurchaseDialog
+            && !PopupBrain::is_replace_dialog(obs)
+            && !super::menu_labels::spend_prompt(&obs.words)
+        {
+            // Incomplete payment text cannot fall through to the blind
+            // purchase queue. Reobserve without using a cached price.
+            self.match_brain.clear_sequence();
+            self.wait_watch.force_read = true;
+            if !fresh_ocr { return BotAction::Wait(150); }
+            return self.dialog_review.review_league_debit(None, now);
         }
         if !matches!(page, PageKind::Unknown | PageKind::Black | PageKind::HasConfirm)
             && !obs.probes.dialog_panel_on_black

@@ -190,6 +190,8 @@ pub struct ScreenProbes {
     pub league_points_focus: Option<LeaguePointsFocus>,
     /// Unique focus in the league-home purchase route.
     pub league_purchase_focus: Option<LeaguePurchaseFocus>,
+    /// Verified current focus of the 9000-point league debit prompt: true = pay, false = cancel.
+    pub league_debit_focus: Option<bool>,
     /// One uniquely highlighted, semantically identified store row.
     pub league_item_focus: Option<LeagueItemFocus>,
     /// Focused EXP label and status independently verified by same-frame ROI.

@@ -12,6 +12,75 @@ pub(super) struct DialogReview {
     track: Option<(Instant, u8)>,
     campaign: Option<(CampaignPage, Instant, u8)>,
     inbox_pending: Option<Instant>,
+    league_debit: Option<LeagueDebitReview>,
+}
+
+/// Dedicated 4x debit confirmation. Never queue A after a direction.
+struct LeagueDebitReview {
+    started: Instant,
+    moved: Option<Instant>,
+    moves: u8,
+    submitted: Option<Instant>,
+}
+
+impl LeagueDebitReview {
+    fn step(&mut self, focus: Option<bool>, now: Instant) -> BotAction {
+        if let Some(at) = self.submitted {
+            // A delayed debit must not be submitted twice.
+            return if now.saturating_duration_since(at) >= Duration::from_secs(6) {
+                BotAction::Back.with_wait(1200)
+            } else { BotAction::Wait(150) };
+        }
+        if focus == Some(true) {
+            self.submitted = Some(now);
+            return BotAction::Confirm.with_wait(2500);
+        }
+        if now.saturating_duration_since(self.started) >= Duration::from_secs(4) {
+            return BotAction::Back.with_wait(1200);
+        }
+        if focus == Some(false) && self.moves < 2
+            && self.moved.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(1200))
+        {
+            self.moves += 1;
+            self.moved = Some(now);
+            return BotAction::DpadUp.with_wait(250);
+        }
+        BotAction::Wait(120)
+    }
+}
+
+impl DialogReview {
+    pub(super) fn clear_league_debit(&mut self) { self.league_debit = None; }
+
+    pub(super) fn review_league_debit(&mut self, focus: Option<bool>, now: Instant) -> BotAction {
+        self.league_debit.get_or_insert_with(|| LeagueDebitReview {
+            started: now, moved: None, moves: 0, submitted: None,
+        }).step(focus, now)
+    }
+}
+
+#[test]
+fn league_debit_slow_focus_change_is_bounded_and_never_queues_confirm() {
+    let start = Instant::now();
+    let mut review = DialogReview::default();
+    let at = |ms| start + Duration::from_millis(ms);
+    assert_eq!(review.review_league_debit(Some(false), at(0)).inner(), &BotAction::DpadUp);
+    for ms in [250, 400, 800, 1199] {
+        assert_eq!(review.review_league_debit(Some(false), at(ms)), BotAction::Wait(120));
+    }
+    assert_eq!(review.review_league_debit(None, at(1200)), BotAction::Wait(120));
+    assert!(review.review_league_debit(Some(true), at(1500)).is_confirm());
+    for ms in [1600, 2400, 4000, 7499] {
+        assert_eq!(review.review_league_debit(Some(true), at(ms)), BotAction::Wait(150));
+    }
+    assert!(review.review_league_debit(Some(true), at(7500)).is_back());
+    review.clear_league_debit();
+    assert_eq!(review.review_league_debit(Some(false), at(0)).inner(), &BotAction::DpadUp);
+    assert_eq!(review.review_league_debit(Some(false), at(1200)).inner(), &BotAction::DpadUp);
+    assert_eq!(review.review_league_debit(Some(false), at(2400)), BotAction::Wait(120));
+    assert!(review.review_league_debit(None, at(4000)).is_back());
+    review.clear_league_debit();
+    assert!(review.review_league_debit(Some(true), at(0)).is_confirm());
 }
 
 const SUBMENU_SAME_LIMIT: u8 = 3;
@@ -211,7 +280,7 @@ impl DialogReview {
     }
 
     pub(super) fn needs_read(&self) -> bool {
-        self.inbox_pending.is_some() || self.submenu.needs_read() || self.current.is_some() || self.track.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
+        self.league_debit.is_some() || self.inbox_pending.is_some() || self.submenu.needs_read() || self.current.is_some() || self.track.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
             || self.campaign.is_some_and(|(_, at, _)| at.elapsed() < Duration::from_secs(3))
     }
 
@@ -226,7 +295,8 @@ impl DialogReview {
     pub(super) fn pause_reset(&mut self) {
         let mut submenu = std::mem::take(&mut self.submenu);
         submenu.departure = None;
-        *self = Self { submenu, ..Default::default() };
+        let league_debit = self.league_debit.take();
+        *self = Self { submenu, league_debit, ..Default::default() };
     }
 
     pub(super) fn invalidate_frame(&mut self) {

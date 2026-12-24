@@ -286,13 +286,35 @@
         assert!(!scenario.accepts_item_charge(6000, &cfg));
         let mut buying = crate::engine::BotEngine::new(cfg);
         buying.register(Box::new(scenario));
-        for frame in [debit, replace] {
-            let first = buying.tick(&frame);
-            let second = buying.tick(&frame);
-            eprintln!("item dialog: {first:?} -> {second:?}");
-            assert_eq!(first.inner(), &BotAction::DpadUp);
-            assert!(second.is_confirm());
+        // The captured debit is cancel-focused; repeating it must never
+        // authorize A. Only a new observation proving the price-button
+        // focus is allowed to submit. The replacement path is unchanged.
+        let mut debit = debit;
+        if debit.probes.has_pixels {
+            assert_eq!(debit.probes.league_debit_focus, Some(false), "real cancel-focused debit");
+        } else {
+            assert!(matches!(buying.tick(&debit), BotAction::Wait(_)));
+            debit.probes.league_debit_focus = Some(false);
+            debit.probes.has_pixels = true;
         }
+        assert_eq!(buying.tick(&debit).inner(), &BotAction::DpadUp);
+        for _ in 0..6 {
+            assert!(matches!(buying.tick(&debit), BotAction::Wait(_)), "same cancel focus must not confirm");
+        }
+        let mut unknown = debit.clone();
+        unknown.probes.league_debit_focus = None;
+        assert!(matches!(buying.tick(&unknown), BotAction::Wait(_)));
+        let mut selected = debit.clone();
+        selected.probes.league_debit_focus = Some(true);
+        selected.evidence_stale = true;
+        assert!(matches!(buying.tick(&selected), BotAction::Wait(_)));
+        selected.evidence_stale = false;
+        assert!(buying.tick(&selected).is_confirm());
+        assert!(matches!(buying.tick(&selected), BotAction::Wait(_)), "no duplicate debit");
+        let first = buying.tick(&replace);
+        let second = buying.tick(&replace);
+        assert_eq!(first.inner(), &BotAction::DpadUp);
+        assert!(second.is_confirm());
     }
 
     #[test]
