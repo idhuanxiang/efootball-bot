@@ -208,7 +208,9 @@ mod proxy;
 mod readiness;
 mod window_ops;
 
-use changelog::{compare_versions, parse_changelog};
+use changelog::compare_versions;
+#[cfg(test)]
+use changelog::parse_changelog;
 pub(crate) use game_paths::{locate_game_bin_dir, try_launch_game};
 use game_paths::{
     exe_dir, game_not_found_note, locate_game_exe, locate_game_exe_with_cfg,
@@ -439,46 +441,24 @@ pub async fn ensure_model_pack(app: AppHandle) -> Result<OkMessage, String> {
 }
 
 
-/// 读 `CHANGELOG.md`（`get_changelog`）：仓库根文件以 Tauri resource
-/// 形式打包（`tauri.conf.json` 的 `bundle.resources`，相对 src-tauri 为
-/// `../../CHANGELOG.md`），运行时从 `resource_dir` 读；读不到时返回 Err。
-/// `version` 为空时取最新一节；`versions` 为全部解析到的版本号。
+/// Read the changelog belonging to the running executable. An unpacked
+/// installation resource may be stale after a differential/portable update.
 #[tauri::command(rename_all = "snake_case")]
 pub fn get_changelog(app: AppHandle, version: Option<String>) -> Result<Changelog, String> {
-    let candidates: Vec<PathBuf> = {
-        let mut v = Vec::new();
-        if let Ok(dir) = app.path().resource_dir() {
-            v.push(dir.join("CHANGELOG.md"));
-        }
-        if let Some(dir) = crate::embedded_assets::extracted_dir() {
-            v.push(dir.join("CHANGELOG.md"));
-        }
-        if let Some(exe) = exe_dir() {
-            v.push(exe.join("..").join("..").join("CHANGELOG.md"));
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            v.push(cwd.join("..").join("CHANGELOG.md"));
-            v.push(cwd.join("CHANGELOG.md"));
-        }
-        v
-    };
-    let mut text: Option<String> = None;
-    for p in &candidates {
-        if let Ok(t) = fs::read_to_string(p) {
-            text = Some(t);
-            break;
-        }
+    let embedded = crate::embedded_assets::extracted_dir();
+    let resources = app.path().resource_dir().ok();
+    let mut fallback = Vec::new();
+    if let Some(exe) = exe_dir() {
+        fallback.push(exe.join("..").join("..").join("CHANGELOG.md"));
     }
-    let Some(text) = text else {
-        return Err(
-            "读不到 CHANGELOG.md（resource 未打包或路径不对，请检查 tauri.conf.json 的 resources）"
-                .to_string(),
-        );
-    };
-    let sections = parse_changelog(&text);
-    if sections.is_empty() {
-        return Err("CHANGELOG.md 里没有解析到任何版本节".to_string());
+    if let Ok(cwd) = std::env::current_dir() {
+        fallback.push(cwd.join("..").join("CHANGELOG.md"));
+        fallback.push(cwd.join("CHANGELOG.md"));
     }
+    let sections = changelog::load_changelog_sections(
+        embedded.as_deref(), resources.as_deref(), &fallback,
+        crate::app_version::current(), |path| fs::read_to_string(path),
+    )?;
     let versions: Vec<String> = sections.iter().map(|(v, _)| v.clone()).collect();
     let body = match version.as_deref() {
         Some(want) => {
