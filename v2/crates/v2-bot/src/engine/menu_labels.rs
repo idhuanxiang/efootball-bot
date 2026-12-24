@@ -117,6 +117,10 @@ pub(super) fn spend_prompt(words: &[Word]) -> bool {
 }
 
 pub(super) fn dialog_price(words: &[Word]) -> Option<u32> {
+    dialog_price_word(words).map(|(price, _)| price)
+}
+
+fn dialog_price_word(words: &[Word]) -> Option<(u32, &Word)> {
     // Exclude the balance, underlying item rows and ambiguous multiple amounts.
     let mut prices = words.iter().filter(|w| in_band(w, (0.42, 0.58), (0.51, 0.60)))
         .filter_map(|w| {
@@ -132,10 +136,40 @@ pub(super) fn dialog_price(words: &[Word]) -> Option<u32> {
                 if !s.bytes().all(|b| b.is_ascii_digit()) { return None; }
                 s.parse::<u32>().ok()?
             };
-            (n >= 100).then_some(n)
+            (n >= 100).then_some((n, w))
         });
     let price = prices.next()?;
     prices.next().is_none().then_some(price)
+}
+
+/// The debit's amount is the upper button label, not a generic confirm word.
+pub(crate) fn league_debit_focus(frame: &v2_vision::Frame, words: &[Word]) -> Option<bool> {
+    if !spend_prompt(words) { return None; }
+    let (price, pay) = dialog_price_word(words)?;
+    if !matches!(price, 3000 | 6000 | 9000) { return None; }
+    let mut cancel = words.iter().filter(|w| in_band(w, (0.40, 0.60), (0.60, 0.76))
+        && crate::ocr_norm::normalize_text(&w.text) == "取消");
+    let cancel = cancel.next().filter(|_| cancel.next().is_none())?;
+    let gap = (cancel.y + cancel.h * 0.5) - (pay.y + pay.h * 0.5);
+    if !(0.045..=0.18).contains(&gap) { return None; }
+    let pay_luma = crate::probes::band_luma(frame, pay);
+    let cancel_luma = crate::probes::band_luma(frame, cancel);
+    let pay_blue = crate::probes::accent_share(frame, pay);
+    let cancel_blue = crate::probes::accent_share(frame, cancel);
+    // A unique cyan fill surrounded by a neutral white companion, or a
+    // unique white fill against a dark companion. Neither brightness alone
+    // nor a price label is sufficient, and conflicting colors abstain.
+    match (pay_blue >= 0.35 && cancel_blue < 0.175 && cancel_luma >= 200,
+           cancel_blue >= 0.35 && pay_blue < 0.175 && pay_luma >= 200) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ if pay_blue < 0.175 && cancel_blue < 0.175 => match (pay_luma, cancel_luma) {
+            (210..=255, 0..=115) => Some(true),
+            (0..=115, 210..=255) => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -190,6 +224,49 @@ mod tests {
         repair_menu_labels(&mut shop, &mut vec![]);
         assert_eq!(shop[1].text, "经验值:2x");
         assert_eq!(shop[3].text, "经轮值:4x");
+    }
+
+    #[test]
+    fn league_debit_focus_requires_unique_price_and_two_distinct_button_fills() {
+        use v2_vision::Frame;
+        let words = vec![word("使用物品", 0.44, 0.31),
+            word("消耗我的联赛积分以使用物品", 0.40, 0.43),
+            word("9,000", 0.47, 0.53), word("取消", 0.47, 0.64)];
+        for (w, h) in [(1280usize, 720usize), (1920, 1080), (2560, 1440)] {
+            let make = |pay: [u8; 4], cancel: [u8; 4]| {
+                let mut bgra = vec![0; w * h * 4];
+                for (lo, hi, color) in [(0.50, 0.59, pay), (0.61, 0.70, cancel)] {
+                    for y in (lo * h as f64) as usize..(hi * h as f64) as usize {
+                        for x in w * 32 / 100..w * 68 / 100 {
+                            let i = (y * w + x) * 4;
+                            bgra[i..i+4].copy_from_slice(&color);
+                        }
+                    }
+                }
+                Frame { w: w as u32, h: h as u32, stride: (w * 4) as u32, bgra, dbg: String::new() }
+            };
+            let white = [245,245,245,255];
+            let blue = [243,150,33,255];
+            let dark = [42,42,42,255];
+            for (pay, cancel, expected) in [(blue, white, Some(true)), (white, blue, Some(false)),
+                (white, dark, Some(true)), (dark, white, Some(false)),
+                (blue, blue, None), (white, white, None), (dark, dark, None)] {
+                let f = make(pay, cancel);
+                assert_eq!(league_debit_focus(&f, &words), expected);
+                assert_eq!(league_debit_focus(&f, &words[..3]), None);
+                let mut duplicate = words.clone();
+                duplicate.push(word("6,000",0.45,0.53));
+                assert_eq!(league_debit_focus(&f, &duplicate), None);
+                for price in ["3,000", "6,000", "9,000"] {
+                    let mut exp = words.clone();
+                    exp[2].text = price.into();
+                    assert_eq!(league_debit_focus(&f, &exp), expected);
+                }
+                let mut wrong = words.clone();
+                wrong[2].text = "1,000".into();
+                assert_eq!(league_debit_focus(&f, &wrong), None);
+            }
+        }
     }
 
     #[test]

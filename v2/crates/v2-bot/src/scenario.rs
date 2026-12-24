@@ -209,6 +209,11 @@ pub trait Scenario: Send {
         false
     }
 
+    /// Exact points price for a pending EXP purchase only.
+    fn pending_exp_charge(&self, _cfg: &AppConfig) -> Option<u32> {
+        None
+    }
+
     /// Only a scenario with an outstanding item selection can authorize a points debit.
     fn accepts_item_charge(&self, _price: u32, _cfg: &AppConfig) -> bool {
         false
