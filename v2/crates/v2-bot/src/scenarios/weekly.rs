@@ -56,7 +56,7 @@ pub use reward::is_main_reward_done;
 pub use classify::{WkScreen, is_weekly_only, is_activity_completed, is_team_effort_home, is_player_card_restrict_popup, is_match_plan_invalid_popup, is_squad_lineup_edit, is_auto_config_options_popup, is_challenge_unlock_popup, has_challenge_list_card_numbers, is_advice_panel, is_event_difficulty_page, is_team_confirm_popup, is_region_select_page, is_team_select_page, is_tournament_page, classify_weekly, WkActivitySettings, parse_activity_settings, WkChallengeCard, scan_challenge_cards, is_challenge_card_home, challenge_progress_done, is_intro_detail_panel};
 pub(crate) use classify::{is_pause_without_skip, verified_footer_notice, is_verified_activity_points_award};
 #[allow(unused_imports)]
-use classify::{INTRO_RECHECK_MS, is_intro_destination, has_squad_sidebar, has_match_tab_row, is_event_difficulty_confirm_popup, has_random_chip, challenge_list_visual_evidence, setup_over_contract_reward, home_notice, verified_home_notice, activity_points_receipt_title, activity_settings_switch_rows};
+use classify::{INTRO_RECHECK_MS, is_intro_destination, has_squad_sidebar, has_match_tab_row, is_event_difficulty_confirm_popup, has_random_chip, challenge_list_visual_evidence, setup_over_contract_reward, home_notice, verified_home_notice, activity_points_receipt_title, activity_settings_switch_rows, verified_next_opponent, next_opponent_title};
 use challenge::ChallengeProbe;
 use popup::{PopupFocusWait, WeeklyPopupId, WeeklyPopupSubmission};
 
@@ -1537,6 +1537,21 @@ impl Scenario for WeeklyScenario {
                     "弹窗确认后仍未核验到下一页，等待新画面。");
             }
             return action;
+        }
+        // A verified next-opponent notice is distinct from the difficulty modal.
+        if verified_next_opponent(obs) {
+            self.difficulty_active = false;
+            self.difficulty_attempts = 0;
+            self.difficulty_moves.clear();
+            self.difficulty_submit_deadline = None;
+            self.difficulty_modal_submitted = false;
+            self.difficulty_modal_deadline = None;
+            self.difficulty_modal_polls = 0;
+            self.clear_dialog_navigation();
+            self.popup_focus_wait = None;
+            self.footer_stall = None;
+            self.logs.push("[周活动] 下个对手：唯一高亮 OK，按 A".into());
+            return self.handle_popup_with_page(obs, Some(WkScreen::EntryPopup));
         }
         if let Some(action) = self.verify_slot_entry(wk, obs) {
             return action;

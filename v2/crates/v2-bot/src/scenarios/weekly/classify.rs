@@ -331,6 +331,28 @@ pub(super) fn setup_over_contract_reward(obs: &Observation) -> bool {
             && word_contains(w, "合约"))
 }
 
+/// The next-opponent notice has a large team image above its low title.
+pub(super) fn next_opponent_title(obs: &Observation) -> bool {
+    obs.words.iter().chain(&obs.merged_words()).any(|w|
+        (0.35..=0.65).contains(&cx(w)) && (0.48..=0.63).contains(&cy(w))
+        && crate::ocr_norm::normalize_text(&w.text) == "下个对手")
+        && obs.words.iter().chain(&obs.merged_words()).any(|w|
+            (0.30..=0.70).contains(&cx(w)) && (0.59..=0.73).contains(&cy(w))
+            && word_contains(w, "你将面对"))
+}
+
+pub(super) fn verified_next_opponent(obs: &Observation) -> bool {
+    if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
+        || obs.probes.pitch_like || obs.probes.unlabelled_popup_button
+        || obs.probes.weekly_footer_unlabelled_button
+        || obs.contains_any(&["取消", "购买", "付款", "选择要使用的物品", "消耗", "删除", "覆盖"])
+        || !next_opponent_title(obs) || !obs.contains_joined("前往比赛")
+    { return false; }
+    matches!(obs.popup_buttons.as_slice(), [ok] if ok.is_confirm && ok.label == "ok"
+        && (0.43..=0.57).contains(&ok.center_x) && (0.69..=0.83).contains(&ok.center_y)
+        && ok.accent >= crate::popup_brain::FOCUSED_ACCENT_SHARE)
+}
+
 pub(super) fn home_notice(obs: &Observation) -> bool {
     if !obs.probes.has_pixels || obs.mostly_black || obs.evidence_stale
         || obs.probes.pitch_like || is_team_confirm_popup(obs)
@@ -438,6 +460,9 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
     }
     if is_reward_track(obs) {
         return WkScreen::RewardTrack;
+    }
+    if verified_next_opponent(obs) {
+        return WkScreen::EntryPopup;
     }
     if crate::match_brain::has_main_menu_top_bar(obs) {
         return WkScreen::None;

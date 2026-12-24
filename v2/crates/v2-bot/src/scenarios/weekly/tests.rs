@@ -1056,6 +1056,54 @@
     }
 
     #[test]
+    fn release_replay_difficulty_confirm_then_next_opponent_notice() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        s.set_phase(WkPhase::ChallengeList);
+        let mut modal = obs(vec![w("是否要选择传奇？", 0.40, 0.38),
+            w("进入", 0.45, 0.52), w("取消", 0.45, 0.64)]);
+        modal.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&modal);
+        for button in &mut modal.popup_buttons {
+            button.luma = 230;
+            button.accent = if button.label == "进入" { 0.9 } else { 0.0 };
+        }
+        s.difficulty_active = true;
+        assert_eq!(s.step(&modal, &cfg), BotAction::Confirm.with_wait(2600));
+        assert!(s.difficulty_modal_submitted);
+        assert_eq!(s.step(&modal, &cfg), BotAction::Wait(450));
+        let mut next = obs(vec![w("前往比赛", 0.10, 0.23), w("赛事等级", 0.7, 0.50),
+            w("下个对手", 0.45, 0.55), w("你将面对Piemonte BN。", 0.43, 0.65),
+            w("OK", 0.45, 0.75)]);
+        next.probes.has_pixels = true;
+        next.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&next);
+        assert_eq!(next.popup_buttons.len(), 1);
+        next.popup_buttons[0].accent = 0.9;
+        next.popup_buttons[0].luma = 180;
+        let mut stale = next.clone();
+        stale.evidence_stale = true;
+        assert!(!s.step(&stale, &cfg).is_confirm());
+        let mut ambiguous = next.clone();
+        ambiguous.words.push(w("取消", 0.45, 0.81));
+        assert!(!s.step(&ambiguous, &cfg).is_confirm());
+        let mut unrelated = next.clone();
+        unrelated.words.retain(|w| w.text != "下个对手");
+        assert!(!s.step(&unrelated, &cfg).is_confirm());
+        assert!(s.difficulty_modal_submitted);
+        assert_eq!(classify_weekly(&next), WkScreen::EntryPopup);
+        assert_eq!(s.step(&next, &cfg), BotAction::Confirm);
+        assert!(!s.difficulty_modal_submitted);
+        assert!(s.popup_submitted.is_some_and(|p| p.id.next_opponent));
+        assert_eq!(s.step(&next, &cfg), BotAction::Wait(220));
+        s.popup_submitted.as_mut().unwrap().since -= Duration::from_secs(2);
+        assert_eq!(s.step(&stale, &cfg), BotAction::Wait(220));
+        assert_eq!(s.step(&next, &cfg), BotAction::Confirm);
+        let home = obs(vec![w("前往比赛", 0.10, 0.23), w("总活动积分", 0.6, 0.54)]);
+        let _ = s.step(&home, &cfg);
+        assert!(s.popup_submitted.is_none());
+        assert!(!s.should_stop());
+    }
+
+    #[test]
     fn weekly_difficulty_stops_after_twelve_moves_without_focus() {
         let mut scenario = WeeklyScenario::new();
         let cfg = AppConfig::default();
