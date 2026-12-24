@@ -226,6 +226,8 @@ impl BotEngine {
     ) -> (BotAction, Duration) {
         self.last_feedback_submitted = false;
         let timing = self.timing_frame.take();
+        let league_debit_input = self.last_decision_reason.as_ref()
+            .is_some_and(|reason| reason.code == "league_debit_focus_review");
         let foreground_notice_confirm = std::mem::take(&mut self.foreground_notice_confirm_this_tick)
             && action.is_confirm() && evidence.ocr == EvidenceOrigin::CurrentFrame;
         // Re-check at the hardware boundary as well as at scenario decision.
@@ -296,7 +298,7 @@ impl BotEngine {
             self.note_submenu_navigation_press(obs, &action, pressed);
             self.wait_watch.force_read |= self.loop_watch.needs_review();
         }
-        if let Some(released_at) = measured.released_at.filter(|_| scenario_transition.is_some()) {
+        if let Some(released_at) = measured.released_at.filter(|_| scenario_transition.is_some() || league_debit_input) {
             source.discard_frames_before(released_at);
         }
         if let (Some(pressed_at), Some(expected)) = (measured.pressed_at, expected) {

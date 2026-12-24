@@ -146,7 +146,7 @@ fn dialog_price_word(words: &[Word]) -> Option<(u32, &Word)> {
 pub(crate) fn league_debit_focus(frame: &v2_vision::Frame, words: &[Word]) -> Option<bool> {
     if !spend_prompt(words) { return None; }
     let (price, pay) = dialog_price_word(words)?;
-    if price != 9_000 { return None; }
+    if !matches!(price, 3000 | 6000 | 9000) { return None; }
     let mut cancel = words.iter().filter(|w| in_band(w, (0.40, 0.60), (0.60, 0.76))
         && crate::ocr_norm::normalize_text(&w.text) == "取消");
     let cancel = cancel.next().filter(|_| cancel.next().is_none())?;
@@ -257,8 +257,13 @@ mod tests {
                 let mut duplicate = words.clone();
                 duplicate.push(word("6,000",0.45,0.53));
                 assert_eq!(league_debit_focus(&f, &duplicate), None);
+                for price in ["3,000", "6,000", "9,000"] {
+                    let mut exp = words.clone();
+                    exp[2].text = price.into();
+                    assert_eq!(league_debit_focus(&f, &exp), expected);
+                }
                 let mut wrong = words.clone();
-                wrong[2].text = "6,000".into();
+                wrong[2].text = "1,000".into();
                 assert_eq!(league_debit_focus(&f, &wrong), None);
             }
         }

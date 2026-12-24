@@ -318,6 +318,61 @@
     }
 
     #[test]
+    fn release_replay_exp_debit_all_multipliers_and_identical_price_non_exp() {
+        let word = |text: &str, y| crate::Word {
+            text: text.into(), x: 0.45, y, w: 0.1, h: 0.03, score: 0.99,
+        };
+        let prompt = |price: &str, focus| {
+            let mut o = Observation::default();
+            o.replace_words(vec![word("使用物品",0.33), word("消耗我的联赛积分以使用物品",0.43),
+                word(price,0.53), word("取消",0.63)]);
+            o.probes.has_pixels = true;
+            o.probes.league_debit_focus = focus;
+            o
+        };
+        for (level, price, label, wrong) in [
+            ("2x",3000,"3,000","6,000"), ("3x",6000,"6,000","9,000"), ("4x",9000,"9,000","3,000")
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.my_league.buy_exp_boost = true;
+            cfg.my_league.exp_boost_level = level.into();
+            let mut scenario = MyLeagueScenario::new();
+            scenario.phase = PurchasePhase::Buying;
+            scenario.pending_target = Some(MlItemTarget { kind: MlItemKind::ExpBoost, level: level.into() });
+            assert_eq!(scenario.pending_exp_charge(&cfg), Some(price));
+            let mut e = crate::engine::BotEngine::new(cfg);
+            e.register(Box::new(scenario));
+            assert!(e.tick(&prompt(wrong,Some(true))).is_back(), "wrong amount {level}");
+            let cancel = prompt(label,Some(false));
+            assert_eq!(e.tick(&cancel).inner(), &BotAction::DpadUp);
+            assert!(matches!(e.tick(&cancel),BotAction::Wait(_)));
+            let mut missing = prompt("",Some(true));
+            missing.probes.league_debit_focus = Some(true);
+            assert!(matches!(e.tick(&missing),BotAction::Wait(_)), "missing price {level}");
+            let mut stale = prompt(label,Some(true));
+            stale.evidence_stale = true;
+            assert!(matches!(e.tick(&stale),BotAction::Wait(_)));
+            let target = prompt(label,Some(true));
+            assert!(e.tick(&target).is_confirm(), "verified price {level}");
+            assert!(matches!(e.tick(&target),BotAction::Wait(_)), "duplicate {level}");
+        }
+        // 3000 points are also the good condition boost; it is not EXP.
+        let mut cfg = AppConfig::default();
+        cfg.my_league.buy_condition_boost = true;
+        cfg.my_league.condition_level = "好+".into();
+        let mut scenario = MyLeagueScenario::new();
+        scenario.phase = PurchasePhase::Buying;
+        scenario.pending_target = Some(MlItemTarget { kind: MlItemKind::ConditionBoost, level: "好+".into() });
+        assert!(scenario.accepts_item_charge(3000, &cfg));
+        assert!(scenario.pending_exp_charge(&cfg).is_none());
+        let mut e = crate::engine::BotEngine::new(cfg);
+        e.register(Box::new(scenario));
+        let same = prompt("3,000", Some(false));
+        assert_eq!(e.tick(&same).inner(), &BotAction::DpadUp);
+        assert!(e.tick(&same).is_confirm(), "non-EXP route unchanged");
+    }
+
+    #[test]
     #[ignore = "LEAGUE_PURCHASE_WINDOW and LEAGUE_REPLACE_WINDOW: 1280x759 window captures"]
     fn local_league_purchase_then_replace() {
         use v2_core::config::OcrModelTier;
