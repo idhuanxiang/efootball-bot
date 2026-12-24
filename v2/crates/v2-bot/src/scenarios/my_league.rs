@@ -1140,6 +1140,18 @@ impl Scenario for MyLeagueScenario {
             && self.pending_target.as_ref().is_some_and(|target| Self::configured_items(cfg).contains(target))
     }
 
+    fn pending_exp_charge(&self, cfg: &AppConfig) -> Option<u32> {
+        if self.mode_id != "intl" || !self.accepts_item_replacement(cfg) { return None; }
+        let target = self.pending_target.as_ref()?;
+        if target.kind != MlItemKind::ExpBoost { return None; }
+        match expected_item_row(target) {
+            4 => Some(3000),
+            5 => Some(6000),
+            6 => Some(9000),
+            _ => None,
+        }
+    }
+
     fn accepts_item_charge(&self, price: u32, cfg: &AppConfig) -> bool {
         let Some(target) = &self.pending_target else { return false; };
         if !self.accepts_item_replacement(cfg) { return false; }

@@ -452,8 +452,40 @@ pub(super) fn league_purchase_focus(v: &BgraView<'_>, words: &[Word]) -> Option<
         (Advice, label(&["建议"], 0.41, 0.755) && fill(0.54, 0.796)),
     ];
     let mut found = candidates.into_iter().filter_map(|(focus, selected)| selected.then_some(focus));
-    let unique = found.next()?;
-    found.next().is_none().then_some(unique)
+    match (found.next(), found.next()) {
+        (Some(unique), None) => Some(unique),
+        // Only absence of evidence permits this local fallback. Competing
+        // original candidates must remain ambiguous.
+        (None, None) if league_info_icon_fallback(v) => Some(InfoIcon),
+        _ => None,
+    }
+}
+
+/// Bounded local recheck for the tiny i tile: two white interior strips
+/// bracketing its cyan glyph, at a consistent horizontal offset. Neither a
+/// bright patch nor the cyan glyph by itself can establish focus.
+fn league_info_icon_fallback(v: &BgraView<'_>) -> bool {
+    let white = |x: f64, y: f64| {
+        let (b, g, r) = v.px((x * v.w as f64) as usize, (y * v.h as f64) as usize);
+        let lo = b.min(g).min(r);
+        lo >= 210 && b.max(g).max(r) - lo <= 30
+    };
+    [-0.0125, -0.00625, 0.0, 0.00625, 0.0125].into_iter().any(|dx| {
+        let cx = 0.300 + dx;
+        if ![0.207, 0.285].into_iter().all(|y| {
+            [-0.022, -0.011, 0.0, 0.011, 0.022].into_iter().all(|x| white(cx + x, y))
+        }) {
+            return false;
+        }
+        let mut cyan = 0;
+        for x in [-0.020, -0.015, -0.010, 0.0, 0.010, 0.015, 0.020] {
+            for y in [0.225, 0.240, 0.255, 0.270] {
+                let (b, g, r) = v.px(((cx + x) * v.w as f64) as usize, (y * v.h as f64) as usize);
+                cyan += usize::from(b >= 140 && g >= 95 && b.saturating_sub(r) >= 70);
+            }
+        }
+        cyan >= 5
+    })
 }
 
 /// Recognize both tile labels and compare the white/gray card fills beneath
@@ -906,6 +938,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         ),
         league_points_focus: league_points_focus(&v, words),
         league_purchase_focus: league_purchase_focus(&v, words),
+        league_debit_focus: crate::engine::menu_labels::league_debit_focus(frame, words),
         league_item_focus: league_item_focus(&v, words),
         league_item_reread_row: None,
         league_item_directional_row: None,

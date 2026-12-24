@@ -12,6 +12,103 @@ pub(super) struct DialogReview {
     track: Option<(Instant, u8)>,
     campaign: Option<(CampaignPage, Instant, u8)>,
     inbox_pending: Option<Instant>,
+    league_debit: Option<LeagueDebitReview>,
+}
+
+/// Dedicated EXP debit confirmation. Never queue A after a direction.
+struct LeagueDebitReview {
+    price: u32,
+    started: Instant,
+    moved: Option<Instant>,
+    moves: u8,
+    submitted: Option<Instant>,
+    backed: Option<Instant>,
+    backs: u8,
+}
+
+impl LeagueDebitReview {
+    fn back(&mut self, now: Instant) -> BotAction {
+        if self.backed.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(1200)) {
+            return BotAction::Wait(150);
+        }
+        if self.backs >= 2 { return BotAction::Nothing; }
+        self.backs += 1;
+        self.backed = Some(now);
+        BotAction::Back.with_wait(1200)
+    }
+
+    fn step(&mut self, focus: Option<bool>, now: Instant) -> BotAction {
+        // Once recovery sent B, a late highlight must not revive this charge.
+        if self.backed.is_some() { return self.back(now); }
+        if let Some(at) = self.submitted {
+            // A delayed debit must not be submitted twice.
+            return if now.saturating_duration_since(at) >= Duration::from_secs(6) {
+                self.back(now)
+            } else { BotAction::Wait(150) };
+        }
+        if focus == Some(true) {
+            self.submitted = Some(now);
+            return BotAction::Confirm.with_wait(2500);
+        }
+        if now.saturating_duration_since(self.started) >= Duration::from_secs(4) {
+            return self.back(now);
+        }
+        if focus == Some(false) && self.moves < 2
+            && self.moved.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(1200))
+        {
+            self.moves += 1;
+            self.moved = Some(now);
+            return BotAction::DpadUp.with_wait(250);
+        }
+        BotAction::Wait(120)
+    }
+}
+
+impl DialogReview {
+    pub(super) fn clear_league_debit(&mut self) { self.league_debit = None; }
+    pub(super) fn league_debit_active(&self) -> bool { self.league_debit.is_some() }
+
+    pub(super) fn review_league_debit(&mut self, price: u32, focus: Option<bool>, now: Instant) -> BotAction {
+        if self.league_debit.as_ref().is_some_and(|review| review.price != price) {
+            self.clear_league_debit();
+        }
+        self.league_debit.get_or_insert_with(|| LeagueDebitReview {
+            price, started: now, moved: None, moves: 0, submitted: None, backed: None, backs: 0,
+        }).step(focus, now)
+    }
+}
+
+#[test]
+fn league_debit_slow_focus_change_is_bounded_and_never_queues_confirm() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    for price in [3000, 6000, 9000] {
+        let mut review = DialogReview::default();
+        assert_eq!(review.review_league_debit(price, Some(false), at(0)).inner(), &BotAction::DpadUp);
+        for ms in [250, 400, 800, 1199] {
+            assert_eq!(review.review_league_debit(price, Some(false), at(ms)), BotAction::Wait(120));
+        }
+        assert_eq!(review.review_league_debit(price, None, at(1200)), BotAction::Wait(120));
+        assert!(review.review_league_debit(price, Some(true), at(1500)).is_confirm());
+        for ms in [1600, 2400, 4000, 7499] {
+            assert_eq!(review.review_league_debit(price, Some(true), at(ms)), BotAction::Wait(150));
+        }
+        assert!(review.review_league_debit(price, Some(true), at(7500)).is_back());
+        assert_eq!(review.review_league_debit(price, Some(true), at(7599)), BotAction::Wait(150));
+        assert!(review.review_league_debit(price, Some(true), at(8700)).is_back());
+        assert_eq!(review.review_league_debit(price, Some(true), at(9900)), BotAction::Nothing);
+        review.clear_league_debit();
+        assert_eq!(review.review_league_debit(price, Some(false), at(0)).inner(), &BotAction::DpadUp);
+        assert_eq!(review.review_league_debit(price, Some(false), at(1200)).inner(), &BotAction::DpadUp);
+        assert_eq!(review.review_league_debit(price, Some(false), at(2400)), BotAction::Wait(120));
+        assert!(review.review_league_debit(price, None, at(4000)).is_back());
+        assert_eq!(review.review_league_debit(price, Some(true), at(4100)), BotAction::Wait(150));
+        review.clear_league_debit();
+        assert!(review.review_league_debit(price, Some(true), at(0)).is_confirm());
+        // Even a pause must not replay a submitted charge.
+        review.pause_reset();
+        assert_eq!(review.review_league_debit(price, Some(true), at(100)), BotAction::Wait(150));
+    }
 }
 
 const SUBMENU_SAME_LIMIT: u8 = 3;
@@ -211,7 +308,7 @@ impl DialogReview {
     }
 
     pub(super) fn needs_read(&self) -> bool {
-        self.inbox_pending.is_some() || self.submenu.needs_read() || self.current.is_some() || self.track.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
+        self.league_debit.is_some() || self.inbox_pending.is_some() || self.submenu.needs_read() || self.current.is_some() || self.track.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
             || self.campaign.is_some_and(|(_, at, _)| at.elapsed() < Duration::from_secs(3))
     }
 
@@ -226,7 +323,8 @@ impl DialogReview {
     pub(super) fn pause_reset(&mut self) {
         let mut submenu = std::mem::take(&mut self.submenu);
         submenu.departure = None;
-        *self = Self { submenu, ..Default::default() };
+        let league_debit = self.league_debit.take();
+        *self = Self { submenu, league_debit, ..Default::default() };
     }
 
     pub(super) fn invalidate_frame(&mut self) {

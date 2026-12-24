@@ -317,9 +317,9 @@ impl BotEngine {
             );
             return BotAction::Wait(150);
         }
-        if !matches!(self.active_scenario_id(), Some("intlstudbuy" | "intlstudtrain"))
-            && PopupBrain::is_replace_dialog(obs)
-        {
+        let replacement = !matches!(self.active_scenario_id(), Some("intlstudbuy" | "intlstudtrain"))
+            && PopupBrain::is_replace_dialog(obs);
+        if replacement {
             if !fresh_ocr || obs.evidence_stale || obs.mostly_black {
                 return BotAction::Wait(150);
             }
@@ -330,17 +330,35 @@ impl BotEngine {
                 return BotAction::Back.with_wait(1200);
             }
         }
-        if matches!(page, PageKind::PurchaseDialog | PageKind::HasConfirm)
-            && super::menu_labels::spend_prompt(&obs.words)
+        // Only a pending EXP purchase owns this review. The condition/coach
+        // items can have the same price but must keep their own behavior.
+        let league_debit_price = if self.active_scenario_id() == Some("intl") && !self.collection_guard {
+            self.active.and_then(|i| self.scenarios[i].pending_exp_charge(&self.cfg))
+        } else { None };
+        let spend_prompt = matches!(page, PageKind::PurchaseDialog | PageKind::HasConfirm)
+            && super::menu_labels::spend_prompt(&obs.words);
+        let price = spend_prompt.then(|| super::menu_labels::dialog_price(&obs.words)).flatten();
+        if league_debit_price.is_none() || (fresh_ocr
+            && (replacement || (matches!(page, PageKind::LeaguePage | PageKind::PointsPage | PageKind::ItemList)
+                && obs.popup_buttons.is_empty() && !obs.probes.dialog_panel_on_black
+                && !obs.probes.unlabelled_popup_button)))
         {
+            self.dialog_review.clear_league_debit();
+        }
+        let league_debit_owned = league_debit_price.is_some() && !replacement
+            && ((matches!(page, PageKind::PurchaseDialog | PageKind::HasConfirm)
+                && spend_prompt && (price == league_debit_price || price.is_none()))
+                || (page == PageKind::PurchaseDialog && !spend_prompt)
+                || (page == PageKind::HasConfirm && self.dialog_review.league_debit_active()
+                    && obs.contains_joined("取消") && !spend_prompt));
+        if matches!(page, PageKind::PurchaseDialog | PageKind::HasConfirm) && spend_prompt {
             if !fresh_ocr || obs.evidence_stale {
                 return BotAction::Wait(150);
             }
             let approved = page == PageKind::PurchaseDialog && self.active.is_some_and(|i| {
-                super::menu_labels::dialog_price(&obs.words)
-                    .is_some_and(|price| self.scenarios[i].accepts_item_charge(price, &self.cfg))
+                price.is_some_and(|price| self.scenarios[i].accepts_item_charge(price, &self.cfg))
             });
-            if !approved {
+            if !approved && !league_debit_owned {
                 self.match_brain.clear_sequence();
                 self.popup.clear_regular_dialog();
                 return BotAction::Back.with_wait(1200);
@@ -474,7 +492,7 @@ impl BotEngine {
         let (verdict, text_evidence) = self.reconnect_watch.observe_with_probes(obs, &obs.probes);
         match verdict {
             ReconnectVerdict::Act | ReconnectVerdict::Pending
-                if !text_evidence && (obs.probes.unlabelled_popup_button
+                if !text_evidence && ((league_debit_owned && spend_prompt) || obs.probes.unlabelled_popup_button
                     || PopupBrain::is_current_known_notice(obs, self.active_scenario_id() == Some("intl"),
                         self.active_scenario_id() == Some("intlladder") && page == PageKind::HasConfirm)) =>
             {
@@ -519,6 +537,29 @@ impl BotEngine {
             None
         };
         if let Some(action) = self.teaching.tick(obs, pad) {
+            return action;
+        }
+
+        // Page history, session/progress guards, textual reconnect and teaching
+        // all run first. Do not let the former page leak into input tracking.
+        if let Some(expected_price) = league_debit_price.filter(|_| league_debit_owned) {
+            // Purchase dialogs are excluded from ordinary menu-loop recovery.
+            self.loop_watch = Default::default();
+            self.match_brain.clear_sequence();
+            self.popup.clear_regular_dialog();
+            self.wait_watch.force_read = true;
+            if !fresh_ocr || obs.evidence_stale { return BotAction::Wait(150); }
+            let focus = if price == Some(expected_price) && page == PageKind::PurchaseDialog
+                && obs.probes.has_pixels && !obs.probes.unlabelled_popup_button
+            {
+                obs.probes.league_debit_focus
+            } else { None };
+            let action = self.dialog_review.review_league_debit(expected_price, focus, now);
+            if action == BotAction::Nothing {
+                self.stop_for_fault("经验道具付款弹窗未能安全退出，已停止自动按键。".to_string());
+            }
+            self.diagnostic_reason("league_debit_focus_review",
+                "经验道具付款确认：只在本帧核实目标积分按钮高亮后确认。");
             return action;
         }
 

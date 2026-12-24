@@ -141,6 +141,55 @@ use super::weekly::*;
     }
 
     #[test]
+    fn league_info_icon_fallback_recovers_shift_without_confusing_other_tiles() {
+        use LeaguePurchaseFocus::*;
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/EfootballBot.Tests/TestData");
+        for (index, (suffix, expected)) in [
+            ("go", Go), ("i", InfoIcon), ("schedule", Schedule), ("points", Points),
+            ("season", Record), ("advice", Advice), ("info", Info),
+        ].into_iter().enumerate() {
+            for name in [format!("focus_state_{}.png", index + 1), format!("user_focus_{suffix}.png")] {
+                let (bgra, w, h) = v2_vision::load_image_bgra(&fixtures.join(&name)).unwrap();
+                for dx in [-12_isize, -8, 0, 8, 12] {
+                    let stride = w as usize * 4;
+                    let mut shifted = vec![0; bgra.len()];
+                    for y in 0..h as usize {
+                        let (src, dst) = if dx >= 0 { (0, dx as usize * 4) } else { (dx.unsigned_abs() * 4, 0) };
+                        let len = stride - dx.unsigned_abs() * 4;
+                        shifted[y*stride+dst..y*stride+dst+len]
+                            .copy_from_slice(&bgra[y*stride+src..y*stride+src+len]);
+                    }
+                    let x = dx as f32 / w as f32;
+                    let word = |text: &str, wx, wy| Word {
+                        text: text.into(), x: wx + x, y: wy, w: 0.04, h: 0.03, score: 0.9
+                    };
+                    let words = [word("前往比赛",0.10,0.23),word("赛程表",0.08,0.36),
+                        word("兑换积分",0.39,0.37),word("赛季纪录",0.40,0.555),
+                        word("建议",0.39,0.74),word("赛事信息",0.09,0.74)];
+                    let frame = Frame { w, h, stride: w * 4, bgra: shifted, dbg: String::new() };
+                    let v = BgraView::from_frame(&frame).unwrap();
+                    assert_eq!(league_purchase_focus(&v, &words), Some(expected), "{name} offset {dx}");
+                    if expected == InfoIcon {
+                        assert_eq!(league_purchase_focus(&v, &words[..2]), None, "{name} missing OCR anchor");
+                    }
+                }
+            }
+        }
+        // An isolated white patch is not the actual cyan i glyph.
+        let words = [
+            Word { text: "前往比赛".into(), x: 0.10, y: 0.23, w: 0.04, h: 0.03, score: 0.9 },
+            Word { text: "赛程表".into(), x: 0.08, y: 0.36, w: 0.04, h: 0.03, score: 0.9 },
+            Word { text: "兑换积分".into(), x: 0.39, y: 0.37, w: 0.04, h: 0.03, score: 0.9 },
+        ];
+        // Shift the patch away from the original sparse sample, so only
+        // the fallback could claim it.
+        let mut shifted = solid_frame(1280, 720, 0, 0, 0);
+        paint_rect(&mut shifted, 0.252, 0.322, 0.185, 0.306, 255, 255, 255);
+        assert_eq!(league_purchase_focus(&BgraView::from_frame(&shifted).unwrap(), &words), None);
+    }
+
+    #[test]
     fn league_points_highlight_is_relative_to_the_two_cards() {
         use LeaguePointsFocus::*;
         let w = |text: &str, x: f32, y: f32| Word {

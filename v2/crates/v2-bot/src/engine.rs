@@ -216,7 +216,7 @@ mod detection;
 mod side_channels;
 mod telemetry;
 mod execution;
-mod menu_labels;
+pub(crate) mod menu_labels;
 mod observation;
 mod visual_policy;
 mod frame_costs;
