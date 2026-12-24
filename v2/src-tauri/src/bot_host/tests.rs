@@ -1373,3 +1373,45 @@ fn stop_cancels_pending_power_action_token() {
     assert_eq!(status.pending_power_action, None);
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+/// Reproduce a game that was already muted before the bot started: switching
+/// OFF must use the all-game restore route, even with no ownership flag.
+#[cfg(windows)]
+#[test]
+fn audio_hot_toggle_restores_preexisting_mute_and_disables_maintenance() {
+    let dir = std::env::temp_dir().join(format!("v2-hot-audio-{}-{}",
+        std::process::id(), SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir_all(&dir).unwrap();
+    let mut host = BotHost::new();
+    host.data_dir = dir.clone();
+    let mut cfg = AppConfig::default();
+    cfg.audio.mute_game = true;
+    cfg.save_to(&config_path(&dir)).unwrap();
+    {
+        let mut st = lock(&host.state);
+        st.running = true;
+        st.game_muted_by_bot = false;
+        st.audio_maintain.store(true, Ordering::Release);
+    }
+    let policy = Arc::clone(&lock(&host.state).audio_maintain);
+    cfg.audio.mute_game = false;
+    host.save_config(serde_json::to_value(&cfg).unwrap()).unwrap();
+    assert!(!policy.load(Ordering::Acquire));
+    assert!(!lock(&host.state).game_muted_by_bot);
+    assert!(host.logs(10).iter().any(|l| l.message.contains("恢复全部游戏音频会话（模拟）")));
+    assert!(!AppConfig::load_from(&config_path(&dir), false).unwrap().audio.mute_game);
+    cfg.audio.mute_game = true;
+    host.save_config(serde_json::to_value(&cfg).unwrap()).unwrap();
+    assert!(policy.load(Ordering::Acquire));
+    cfg.audio.mute_game = false;
+    host.save_config(serde_json::to_value(&cfg).unwrap()).unwrap();
+    assert!(!policy.load(Ordering::Acquire));
+    assert_eq!(host.logs(20).iter().filter(|l| l.message.contains("恢复全部游戏音频会话（模拟）")).count(), 2);
+    // Saving an unrelated config while OFF must not perform another audio operation.
+    host.save_config(serde_json::to_value(&cfg).unwrap()).unwrap();
+    assert_eq!(host.logs(20).iter().filter(|l| l.message.contains("恢复全部游戏音频会话（模拟）")).count(), 2);
+    lock(&host.state).running = false;
+    drop(host);
+    let _ = fs::remove_dir_all(dir);
+}

@@ -1466,8 +1466,15 @@ impl BotHost {
                 // 这里直接调才有即时效果；Linux 无 Core Audio 时跳过，不刷 warn）。
                 #[cfg(target_os = "windows")]
                 {
-                    let (ok, msg) = audio::set_game_muted_if(cfg.audio.mute_game,
-                        || policy.load(Ordering::Acquire) && !stop_token.load(Ordering::Acquire));
+                    let (ok, msg) = if cfg.audio.mute_game {
+                        audio::set_game_muted_if(true,
+                            || policy.load(Ordering::Acquire) && !stop_token.load(Ordering::Acquire))
+                    } else {
+                        // An explicit OFF means restore game sound, even for a session
+                        // already muted before the bot started. Policy is disabled above
+                        // before scanning, so an in-flight maintainer cannot re-mute it.
+                        audio::restore_all_game_audio()
+                    };
                     {
                         let mut st = lock(&self.state);
                         if cfg.audio.mute_game {

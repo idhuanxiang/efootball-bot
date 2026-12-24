@@ -2,7 +2,7 @@
 //!
 //! Windows Core Audio：按进程名找到 eFootball 进程 → 枚举音频会话 →
 //! 仅记录“原本未静音且由本工具静音”的 `(pid, session_instance_id)` 会话 →
-//! 运行中仅接管未静音的会话；正常停机和退出时按用户要求解除全部游戏会话静音。
+//! 运行中仅接管未静音的会话；关闭静音开关、正常停机和退出时按用户要求解除全部游戏会话静音。
 //! Linux：返回明确说明（无 Core Audio 等价物），不假装静音.
 
 use std::collections::HashSet;
@@ -185,7 +185,7 @@ pub(crate) fn set_game_muted_if(mute: bool, eligible: impl Fn() -> bool) -> (boo
 /// mute ownership. No other process or volume value is modified.
 #[cfg(windows)]
 pub(crate) fn restore_all_game_audio() -> (bool, String) {
-    if cfg!(test) { return (true, "测试：不修改真实音频会话".into()); }
+    if cfg!(test) { return (true, "测试：恢复全部游戏音频会话（模拟）".into()); }
     let (ok, message) = set_game_audio(false, || true, true);
     if ok { return (ok, message); }
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -194,7 +194,7 @@ pub(crate) fn restore_all_game_audio() -> (bool, String) {
 
 #[cfg(not(windows))]
 pub(crate) fn restore_all_game_audio() -> (bool, String) {
-    if cfg!(test) { return (true, "测试：不修改真实音频会话".into()); }
+    if cfg!(test) { return (true, "测试：恢复全部游戏音频会话（模拟）".into()); }
     (true, "无 Windows 游戏音频会话".into())
 }
 
