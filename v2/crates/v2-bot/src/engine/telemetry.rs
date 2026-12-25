@@ -23,7 +23,7 @@ impl BotEngine {
     }
 
     /// 运行日志独立于识别/派发，不重复做推理或分类。
-    pub(super) fn log_runtime_observation(&mut self, previous: PageKind, obs: &Observation, now: Instant) {
+    pub(super) fn log_runtime_observation(&mut self, _previous: PageKind, obs: &Observation, now: Instant) {
         if self.steady_observation_skipped || self.perf_trace_sink.is_none() {
             return;
         }
@@ -46,8 +46,9 @@ impl BotEngine {
                 self.emit_perf_trace(&format!("[感知] 同帧识别已恢复（等待 {ms}ms）"));
             }
         }
-        if previous != self.last_page {
-            let page = self.last_page.describe();
+        let page = self.last_page_label();
+        if self.last_logged_screen != Some(page) {
+            self.last_logged_screen = Some(page);
             self.emit_perf_trace(&format!(
                 "界面：{page}（OCR {} 词 / YOLO {} 框）", obs.words.len(), obs.detects.len()
             ));

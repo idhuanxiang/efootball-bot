@@ -421,7 +421,7 @@ export default function HomePage({
     { id: "intl", name: "我的联赛", desc: "核对难度 → 开赛 → 满级自动换人", icon: "trophy" },
     { id: "intlweekly", name: "每周活动", desc: "按活动地图推进，刷满自动换活动", icon: "calendar" },
     { id: "intlladder", name: "AI排位", desc: "组别循环冲级，可设达到组别停止", icon: "trend" },
-    { id: "stud", name: "种马培训", desc: "批量买入 0GP 种马或筛人练技巧", icon: "user" },
+    { id: "stud", name: "技巧工坊", desc: "批量买入 0GP 胚子或筛人练技巧", icon: "user" },
   ];
 
   return (

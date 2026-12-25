@@ -237,6 +237,9 @@ export function LanPanel({
         <summary className="cursor-pointer select-none font-medium">手机怎么打开？</summary>
         <p className="mt-1.5">启动后点「复制地址」，用同一网络下手机的浏览器打开。若已设置令牌，打开后手动输入，地址不含令牌。只在可信局域网使用，不会上传日志或对局数据。</p>
       </details>
+      <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+        首次开启或更新版本后可能弹出 Windows 防火墙提示，允许专用网络即可手机访问；不用遥控时可保持关闭。
+      </p>
     </div>
   );
 }

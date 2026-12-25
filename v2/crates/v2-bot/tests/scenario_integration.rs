@@ -873,7 +873,7 @@ fn stud_buy_two_outfield_full_run_then_stops() {
     assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Back);
     assert_eq!(
-        pump(&mut s, &st_contract_list(), &c, 11),
+        pump(&mut s, &st_contract_list(), &c, 4),
         BotAction::Confirm
     );
     assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
@@ -884,7 +884,7 @@ fn stud_buy_two_outfield_full_run_then_stops() {
     // 第 2 张：回列表 → 再选第 2 张 → 同链买完 → 停机。
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(600));
     assert_eq!(
-        pump(&mut s, &st_contract_list(), &c, 11),
+        pump(&mut s, &st_contract_list(), &c, 4),
         BotAction::Confirm
     );
     assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);

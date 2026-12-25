@@ -254,9 +254,17 @@ pub(super) fn worker_loop_windows_tick(
                     e.run_step_with_sample(&mut tick.capturer, vision, &mut probe, collect)
                 };
                 probe.sample();
-                input = probe.at.map(|at| {
-                    e.note_pad_delivery(!probe.failed, probe.read);
-                    (at, !probe.failed, probe.read)
+                let probe_at = probe.at;
+                let probe_failed = probe.failed;
+                let probe_read = probe.read;
+                drop(probe);
+                let proxy_fresh = probe_read.or_else(|| {
+                    pad.timed_proxy_reply()
+                        .map(|(reply, now_ms)| reply.fresh(now_ms, 5_000))
+                });
+                input = probe_at.map(|at| {
+                    e.note_pad_delivery(!probe_failed, proxy_fresh);
+                    (at, !probe_failed, probe_read)
                 });
                 observed = seq != e.observed_page_seq();
                 popup = e.last_popup_basis().cloned();

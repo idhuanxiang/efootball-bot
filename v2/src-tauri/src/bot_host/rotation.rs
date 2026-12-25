@@ -404,9 +404,9 @@ mod runner {
             }
             "intl" => "请在「我的联赛」设置要完成的场次或关键场次",
             "intlladder" => "请在「AI 天梯联赛」设置场次、目标组别或实力评分",
-            "intlstudbuy" => "请在「种马培训」设置要购买的数量",
-            "intlstudtrain" => "请在「种马培训」设置训练卡数量或选择全部",
-            "intlstud" => "请在「种马培训」同时设置购买数量和训练卡数量（或选择全部）",
+            "intlstudbuy" => "请在「技巧工坊」设置要购买的数量",
+            "intlstudtrain" => "请在「技巧工坊」设置训练卡数量或选择全部",
+            "intlstud" => "请在「技巧工坊」同时设置购买数量和训练卡数量（或选择全部）",
             _ => "队列包含未知任务",
         };
         Err(error.into())
@@ -423,6 +423,12 @@ mod runner {
         assert!(has_goal(&cfg, "intlweekly").is_ok());
         cfg.my_league.stop_after_key_matches = 1;
         cfg.ai_ladder.stop_at_division = 3;
+        let mut stud_cfg = AppConfig::default();
+        stud_cfg.stud_training.buy_outfield_count = 1;
+        stud_cfg.stud_training.skill_card_count = 0;
+        assert!(has_goal(&stud_cfg, "intlstud").is_err());
+        stud_cfg.stud_training.skill_card_count = 2;
+        assert!(has_goal(&stud_cfg, "intlstud").is_ok());
         assert!(has_goal(&cfg, "intl").is_ok());
         assert!(has_goal(&cfg, "intlladder").is_ok());
     }
@@ -881,6 +887,7 @@ mod tests {
             assert_eq!(recover(policy, "intlweekly", false, 0), Stop);
             assert_eq!(recover(policy, "intlstudbuy", true, 0), Stop);
             assert_eq!(recover(policy, "intlstudtrain", true, 0), Stop);
+            assert_eq!(recover(policy, "intlstud", true, 0), Stop);
             assert_eq!(recover(policy, "intl", true, 2), policy);
         }
         assert_eq!(recover(Retry, "intlladder", true, 3), Stop);
@@ -975,7 +982,10 @@ mod tests {
     fn parser_rejects_repeated_cards_and_unknown_modes() {
         let list = |values: &[&str]| values.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(validate_tasks(&list(&["intlweekly", "intl", "intlstudtrain"])).is_ok());
+        assert!(validate_tasks(&list(&["intlweekly", "intlstud"])).is_ok());
         assert!(validate_tasks(&list(&["intlstudbuy", "intlstudtrain"])).is_err());
+        assert!(validate_tasks(&list(&["intlstud", "intlstudtrain"])).is_err());
+        assert!(validate_tasks(&list(&["intlstud", "intlstudbuy"])).is_err());
         assert!(validate_tasks(&list(&["custom"])).is_err());
         for id in ["intlswaptest", "intlmanualsample"] {
             assert!(validate_tasks(&list(&[id])).is_err());

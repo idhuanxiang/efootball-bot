@@ -344,7 +344,7 @@ impl BotEngine {
                 frame: self.observation_sequence,
                 captured_at_ms,
                 scenario: self.active_scenario_id().unwrap_or_default().to_string(),
-                from: self.last_page.describe(),
+                from: self.last_page_label(),
                 expected,
                 action: format!("{:?}", action.inner()),
                 dequeue_to_pad_ms: timing.and_then(|t| pressed_at.checked_duration_since(t.dequeued))

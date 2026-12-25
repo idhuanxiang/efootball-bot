@@ -686,6 +686,10 @@ pub struct BotEngine {
     skipped_matches: u32,
     /// 最近一次分类出的游戏画面（H5：预览“当前画面：xxx”芯片的来源）。
     last_page: PageKind,
+    /// 种马场景下更精确的页面中文名（避免球员列表等被误报为“联赛主页”）。
+    last_screen_label: Option<&'static str>,
+    /// 上一次写入运行日志的页面标签（配合 `last_screen_label` 去重）。
+    last_logged_screen: Option<&'static str>,
     observation_sequence: u64,
     page_transition: PageTransition,
     navigation_events: Vec<NavigationEvent>,
@@ -896,6 +900,8 @@ impl BotEngine {
             key_matches: 0,
             skipped_matches: 0,
             last_page: PageKind::Unknown,
+            last_screen_label: None,
+            last_logged_screen: None,
             observation_sequence: 0,
             page_transition: PageTransition::default(),
             navigation_events: Vec::new(),
@@ -1031,6 +1037,8 @@ impl BotEngine {
             Some(i) => {
                 self.clear_liveness();
                 self.active = Some(i);
+                self.last_screen_label = None;
+                self.last_logged_screen = None;
                 self.page_transition.observation = None;
                 self.hub_focus_waited = false;
                 self.scenarios[i].reset();
@@ -1199,7 +1207,7 @@ impl BotEngine {
     /// 最近一次分类出的游戏画面的中文名（H5 预览芯片用）。
     #[must_use]
     pub fn last_page_label(&self) -> &'static str {
-        self.last_page.describe()
+        self.last_screen_label.unwrap_or_else(|| self.last_page.describe())
     }
 
     /// 最近一次分类出的游戏画面（采样标注的反标整帧丢弃判定用）。

@@ -1295,7 +1295,7 @@ fn stud_buy_full_chain_one_outfield() {
     assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Back);
     assert_eq!(
-        pump(&mut s, &st_contract_list(), &c, 11),
+        pump(&mut s, &st_contract_list(), &c, 4),
         BotAction::Confirm
     );
     assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
@@ -1307,7 +1307,7 @@ fn stud_buy_full_chain_one_outfield() {
     assert_eq!(s.remaining(), (0, 0));
 }
 
-/// 门将优先：先买第 1 张（门将，上×9 A），再买第 2 张（非门将，上×9 下×1 A）。
+/// 门将优先：先买第 1 张（门将，上×2 A），再买第 2 张（非门将，上×2 下×1 A）。
 #[test]
 fn stud_buy_goalkeeper_first_then_outfield() {
     let mut s = StudScenario::buy();
@@ -1322,9 +1322,9 @@ fn stud_buy_goalkeeper_first_then_outfield() {
     assert_eq!(pump(&mut s, &st_sort_popup(), &c, 12), BotAction::DpadDown);
     assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Back);
-    // 门将：第 1 张（上×9 A，共 10 键）。
+    // 门将：第 1 张（上×2 A，共 3 键）。
     assert_eq!(
-        pump(&mut s, &st_contract_list(), &c, 10),
+        pump(&mut s, &st_contract_list(), &c, 3),
         BotAction::Confirm
     );
     assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
@@ -1335,7 +1335,7 @@ fn stud_buy_goalkeeper_first_then_outfield() {
     // 回列表：还有 1 张非门将待买 → 等一拍再进选人。
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(600));
     assert_eq!(
-        pump(&mut s, &st_contract_list(), &c, 11),
+        pump(&mut s, &st_contract_list(), &c, 4),
         BotAction::Confirm
     );
     assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
@@ -1460,6 +1460,71 @@ fn stud_train_full_chain_one_skill_card() {
     assert_eq!(s.step(&st_squad_list(), &c), BotAction::Nothing);
     assert!(s.should_stop());
     assert_eq!(s.trained_runs(), 1);
+}
+
+#[test]
+fn stud_buy_and_train_transitions_from_buy_to_train_and_stops_on_empty_list() {
+    let mut s = StudScenario::buy_and_train();
+    let mut c = cfg();
+    c.stud_training.buy_goalkeeper_count = 0;
+    c.stud_training.buy_outfield_count = 1;
+    c.stud_training.skill_card_count = 1;
+    c.stud_training.train_goalkeepers = false;
+    assert_eq!(s.id(), "intlstud");
+    // 购买阶段：主菜单 → 合同 → 球员列表 → 排序价格升序 → 购买 1 名非门将。
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm.with_wait(1800));
+    assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
+    assert_stud_submenu_entry(&mut s, &st_contract_home(), &c);
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::PressX);
+    assert_eq!(pump(&mut s, &st_sort_popup(), &c, 12), BotAction::DpadDown);
+    assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Back);
+    assert_eq!(pump(&mut s, &st_contract_list(), &c, 4), BotAction::Confirm);
+    assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
+    assert_eq!(pump(&mut s, &st_payment(), &c, 2), BotAction::Confirm);
+    assert_eq!(s.step(&st_acquired(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&st_post_acquire(), &c), BotAction::Confirm);
+    // 买完不直接停机，而是自动切入培训阶段并返回主菜单。
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(400));
+    assert!(!s.should_stop());
+    assert_eq!(s.step(&st_contract_list(), &c), BotAction::Back);
+    assert_eq!(s.step(&st_contract_home(), &c), BotAction::Back);
+    // 主菜单 → 我的球队 → 球员列表 → 空列表安全停机。
+    assert_eq!(pump(&mut s, &st_main_menu(), &c, 12), BotAction::Confirm.with_wait(1800));
+    assert_eq!(s.step(&st_myteam_home(), &c), BotAction::Wait(300));
+    assert_stud_submenu_entry(&mut s, &st_myteam_home(), &c);
+    assert_eq!(s.step(&st_squad_list(), &c), BotAction::Wait(300));
+    assert_eq!(s.step(&st_squad_list(), &c), BotAction::PressX);
+    assert_eq!(pump(&mut s, &st_action_menu(), &c, 3), BotAction::Confirm);
+    assert_eq!(s.step(&st_filter(), &c), BotAction::PressY);
+    assert_eq!(s.step(&st_filter(), &c), BotAction::Wait(300));
+    // 筛选完成直接回到空球员列表（无可用球员卡），应安全停机。
+    assert_eq!(pump(&mut s, &st_filter(), &c, 13), BotAction::Confirm);
+    assert_eq!(s.step(&st_position_filter(), &c), BotAction::Wait(300));
+    assert_eq!(pump(&mut s, &st_position_filter(), &c, 9), BotAction::DpadUp);
+    assert_eq!(pump(&mut s, &st_position_filter(), &c, 24), BotAction::Confirm);
+    assert_eq!(s.step(&st_position_filter(), &c), BotAction::Back);
+    assert_eq!(pump(&mut s, &st_filter(), &c, 19), BotAction::Confirm);
+    assert_eq!(s.step(&st_training_filter(), &c), BotAction::Wait(300));
+    assert_eq!(pump(&mut s, &st_training_filter(), &c, 9), BotAction::DpadUp);
+    assert_eq!(s.step(&st_training_filter(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&st_training_filter(), &c), BotAction::Back);
+    assert_eq!(pump(&mut s, &st_filter(), &c, 20), BotAction::Confirm);
+    assert_eq!(s.step(&st_rating_filter(), &c), BotAction::Wait(300));
+    assert_eq!(pump(&mut s, &st_rating_filter(), &c, 9), BotAction::DpadUp);
+    assert_eq!(pump(&mut s, &st_rating_filter(), &c, 4), BotAction::DpadDown);
+    assert_eq!(s.step(&st_rating_filter(), &c), BotAction::Confirm);
+    assert_eq!(s.step(&st_rating_filter(), &c), BotAction::Back);
+    assert_eq!(pump(&mut s, &st_filter(), &c, 21), BotAction::Confirm);
+    let mut empty_list = st_squad_list();
+    for word in &mut empty_list.words {
+        if word.text.contains("数量") {
+            word.text = "数量:0/900".into();
+        }
+    }
+    assert_eq!(s.step(&empty_list, &c), BotAction::Nothing);
+    assert!(s.should_stop());
 }
 
 // ---------- 实机帧离线对照 ----------

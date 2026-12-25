@@ -798,9 +798,14 @@ fn try_delta(
     let mut downloaded = false;
     for (url, name) in &candidates {
         let dest = tmp_dir.join(name);
-        emit("差量下载中", 0, info.size);
+        let phase = if name.ends_with(".ebdp2") {
+            "下载增量补丁（EBDP2）"
+        } else {
+            "下载增量补丁"
+        };
+        emit(phase, 0, None);
         match crate::http_client::http_download(url, &dest, 60, |d, total| {
-            emit("差量下载中", d, total.or(info.size));
+            emit(phase, d, total);
         }) {
             Ok(()) => {
                 patch_path = dest;
@@ -830,7 +835,7 @@ fn try_delta(
         return None;
     }
     let out_exe = tmp_dir.join("delta_new.exe");
-    emit("打补丁中", 0, info.size);
+    emit("校验补丁并合成新版", 0, info.size);
     let started = std::time::Instant::now();
     if let Err(e) = crate::delta_patch::apply(current_exe, &patch_path, &out_exe) {
         append_update_log(data_dir, &format!("差量补丁应用失败，回退整包：{e}"));
@@ -1029,9 +1034,9 @@ fn prepare_verified_update(
         .unwrap_or("update.bin");
     let file_name = raw_name.to_string();
     let tmp_file = tmp_dir.join(&file_name);
-    emit("下载中", 0, info.size);
+    emit("下载完整更新包", 0, info.size);
     // ①' 差量优先（C# `UpdateApplier.TryDeltaAsync` 同款）：从同一发布源取
-    // `patch-<当前版本>-to-<新版本>.bin`，打到当前 exe 上；产物必须与整包
+    // `patch-<当前版本>-to-<新版本>.ebdp2/.bin`，打到当前 exe 上；产物必须与整包
     // SHA256 完全一致才算数，任何失败都静默回落整包下载（用户无感）。
     // 差量只加速，不承担正确性。
     let new_exe = match try_delta(info, current, data_dir, tmp_dir, emit) {
@@ -1040,11 +1045,12 @@ fn prepare_verified_update(
             delta_exe
         }
         None => {
-            let download_result = crate::http_client::http_download(
+            let download_result = crate::http_client::http_download_resumable(
                 &info.download_url,
                 &tmp_file,
                 300,
-                |downloaded, total| emit("下载中", downloaded, total.or(info.size)),
+                2,
+                |downloaded, total| emit("下载完整更新包", downloaded, total.or(info.size)),
             );
             if let Err(e) = download_result {
                 append_update_log(data_dir, &format!("下载失败：{e}"));

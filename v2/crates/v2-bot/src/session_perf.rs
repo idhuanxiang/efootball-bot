@@ -120,6 +120,10 @@ pub struct SessionPerformance {
     ocr_early_count: AtomicU64,
     yolo_runs: AtomicU64,
     steady_skips: AtomicU64,
+    menu_settle_early: AtomicU64,
+    menu_settle_timeout: AtomicU64,
+    menu_settle_saved_ms: AtomicU64,
+    menu_settle_elapsed: Window,
 }
 
 impl Default for SessionPerformance {
@@ -148,6 +152,10 @@ impl Default for SessionPerformance {
             ocr_early_sum_us: AtomicU64::new(0),
             ocr_early_count: AtomicU64::new(0),
             yolo_runs: AtomicU64::new(0),
+            menu_settle_early: AtomicU64::new(0),
+            menu_settle_timeout: AtomicU64::new(0),
+            menu_settle_saved_ms: AtomicU64::new(0),
+            menu_settle_elapsed: Window::default(),
             yolo_stages: Default::default(),
             yolo_rejected: AtomicU64::new(0),
             yolo_timeouts: AtomicU64::new(0),
@@ -252,6 +260,16 @@ impl SessionPerformance {
             ring.pop_front();
         }
         ring.push_back(event);
+    }
+
+    pub fn record_menu_settle(&self, early: bool, elapsed_ms: u64, saved_ms: u64) {
+        if early {
+            self.menu_settle_early.fetch_add(1, Relaxed);
+            self.menu_settle_saved_ms.fetch_add(saved_ms, Relaxed);
+        } else {
+            self.menu_settle_timeout.fetch_add(1, Relaxed);
+        }
+        self.menu_settle_elapsed.record(Duration::from_millis(elapsed_ms));
     }
 
     pub(crate) fn yolo_timeout(&self, escalated: bool) {
@@ -373,8 +391,19 @@ impl SessionPerformance {
                 )
             }
         };
+        let settle_early = self.menu_settle_early.load(Relaxed);
+        let settle_timeout = self.menu_settle_timeout.load(Relaxed);
+        let settle_line = if settle_early + settle_timeout > 0 {
+            format!(
+                "\n动态切页：提前放行 {settle_early} 次 / 超时 {settle_timeout} 次，累计节省 {} ms，耗时 {}",
+                self.menu_settle_saved_ms.load(Relaxed),
+                self.menu_settle_elapsed.summary()
+            )
+        } else {
+            String::new()
+        };
         Some(format!(
-            "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计，平均 {:.2} fps）\n取到的帧：{}\n完成识别流程的帧：{}（稳态跳过推理：{} 帧）\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n{trend_line}\n{cache_line}\n{ocr_stage_summary}\n取帧等待 {}\nOCR {}\nYOLO {}\n{detector}\n{recovery_line}\n{switch_line}\n原生帧到手柄提交：{}\n取帧返回到手柄提交：{}\n按每次动作最后一次非中立提交计，不代表游戏已响应。\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
+            "{}\n会话起点到最后一次取帧：{:.2} 秒\n取帧请求：{}\n已完成捕获：{}（包含未交给识别的原生读回；同步后端按返回帧计，平均 {:.2} fps）\n取到的帧：{}\n完成识别流程的帧：{}（稳态跳过推理：{} 帧）\n取帧等待峰值：{}\nOCR 峰值：{}（{} 帧有识别计时）\nYOLO 峰值：{}（{} 帧有检测计时）\n{trend_line}\n{cache_line}\n{ocr_stage_summary}\n取帧等待 {}\nOCR {}\nYOLO {}\n{detector}{settle_line}\n{recovery_line}\n{switch_line}\n原生帧到手柄提交：{}\n取帧返回到手柄提交：{}\n按每次动作最后一次非中立提交计，不代表游戏已响应。\n不含显卡利用率、全系统负载或鼠标输入延迟。\n",
             self.latest_provider.lock().unwrap_or_else(|e| e.into_inner()).as_deref().or_else(|| self.provider.get().map(String::as_str)).unwrap_or("推理后端：未采到"),
             elapsed_ms as f64 / 1000.0, requests,
             readbacks, fps, self.delivered.load(Relaxed),
@@ -513,5 +542,16 @@ mod tests {
         }
         let rendered = perf.render().expect("performance summary should render");
         assert!(rendered.contains("长测趋势：初期均值 20.00 ms（前 32 次） vs 最近均值 40.00 ms / P95 40.00 ms"));
+    }
+
+    #[test]
+    fn menu_settle_metrics_appear_in_performance_report() {
+        let perf = SessionPerformance::default();
+        perf.capture(Duration::from_millis(5), true);
+        perf.record_menu_settle(true, 320, 1180);
+        perf.record_menu_settle(true, 480, 1020);
+        perf.record_menu_settle(false, 2500, 0);
+        let rendered = perf.render().expect("performance summary should render");
+        assert!(rendered.contains("动态切页：提前放行 2 次 / 超时 1 次，累计节省 2200 ms"));
     }
 }

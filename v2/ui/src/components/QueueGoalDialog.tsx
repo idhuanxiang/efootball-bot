@@ -3,7 +3,7 @@ import { Modal } from "./Modal";
 const prefix = "[自动换号/结束条件]";
 export interface QueueGoalIssue {
   messages: string[];
-  target: "intl" | "intlladder" | "intlstudbuy" | "intlstudtrain";
+  target: "intl" | "intlladder" | "intlstudbuy" | "intlstudtrain" | "intlstud";
 }
 export function queueGoalIssue(error: string): QueueGoalIssue | null {
   const start = error.indexOf(prefix);
@@ -11,8 +11,9 @@ export function queueGoalIssue(error: string): QueueGoalIssue | null {
   const messages = error.slice(start + prefix.length).trim().split("；").filter(Boolean);
   const first = messages[0] ?? "";
   const target = /AI\s*天梯联赛|AI\s*排位/.test(first) ? "intlladder"
+    : (first.includes("购买") && first.includes("训练")) || first.includes("同时设置") ? "intlstud"
     : first.includes("购买") ? "intlstudbuy"
-    : first.includes("种马") ? "intlstudtrain" : "intl";
+    : first.includes("技巧工坊") || first.includes("种马") ? "intlstudtrain" : "intl";
   return { messages: messages.map((message) => message.replace(/AI\s*天梯联赛/g, "AI排位")), target };
 }
 

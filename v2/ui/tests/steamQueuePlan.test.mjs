@@ -16,8 +16,9 @@ test("only selected tasks need goals, weekly can finish naturally", () => {
 });
 
 test("single-account summary preserves the actual order and training mode", () => {
-  assert.equal(taskOrderLabel(["intlweekly", "intl", "intlstudbuy"]), "每周活动 → 我的联赛 → 种马购买");
-  assert.equal(taskOrderLabel(["intlladder", "intlstudtrain"]), "AI排位 → 种马培训");
+  assert.equal(taskOrderLabel(["intlweekly", "intl", "intlstudbuy"]), "每周活动 → 我的联赛 → 胚子购买");
+  assert.equal(taskOrderLabel(["intlladder", "intlstudtrain"]), "AI排位 → 技巧工坊");
+  assert.equal(taskOrderLabel(["intlweekly", "intlstud"]), "每周活动 → 技巧买+训");
   assert.equal(taskOrderLabel([]), "");
 });
 
@@ -29,6 +30,10 @@ test("dragging reorders exactly four cards without mutating the prior order", ()
   assert.deepEqual(moveCard(order, "missing", "intl"), order);
   assert.equal(coreKey("intlstudtrain"), "stud");
   assert.equal(coreKey("intlstudbuy"), "stud");
+  assert.equal(coreKey("intlstud"), "stud");
+  assert.equal(taskSummary({ StudTraining: { BuyGoalkeeperCount: 0, BuyOutfieldCount: 1, SkillCardCount: 2 } }, "stud", "intlstud"), "买 0+1 → 训 2 张");
+  assert.equal(taskSummary({ StudTraining: { BuyGoalkeeperCount: 0, BuyOutfieldCount: 1, SkillCardCount: 0 } }, "stud", "intlstud"), "");
+  assert.deepEqual(missingTaskGoals({ StudTraining: { BuyGoalkeeperCount: 0, BuyOutfieldCount: 0, SkillCardAll: true } }, ["intlstud"]), ["intlstud"]);
 });
 
 test("both unlimited leagues have no usable finish condition", () => {

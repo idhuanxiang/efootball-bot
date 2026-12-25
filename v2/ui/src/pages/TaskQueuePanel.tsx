@@ -52,7 +52,7 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
       try { stored = JSON.parse(localStorage.getItem(taskDisplayOrderKey) ?? "null"); }
       catch { /* Missing or invalid UI preference is safe to ignore. */ }
       setOrder(restoreTaskDisplayOrder(selections, stored));
-      setStud(tasks.includes("intlstudbuy") ? "intlstudbuy" : "intlstudtrain");
+      setStud(tasks.includes("intlstud") ? "intlstud" : tasks.includes("intlstudbuy") ? "intlstudbuy" : "intlstudtrain");
     }).catch((e) => { if (!gone) setError(friendlyInvokeError(e)); });
     return () => { gone = true; };
   }, [onPlan]);
@@ -231,17 +231,35 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
                     <span aria-hidden="true" className="flex w-5 shrink-0 items-center justify-center tabular-nums" style={{ color: "var(--accent)" }}>
                       {position >= 0 ? String(position + 1).padStart(2, "0") : <ModuleIcon icon={meta.icon} size={18} />}
                     </span>
-                    <span className="min-w-0"><span className="block font-medium">{meta.title}</span>
+                    <span className="min-w-0">
+                      <span className="flex flex-wrap items-center gap-2 font-medium">
+                        <span>{meta.title}</span>
+                        {current ? (
+                          <span className="rounded-full px-2 py-0.5 text-[11px] font-medium" style={{ color: "var(--accent)", border: "1px solid var(--accent)", background: "color-mix(in srgb, var(--accent) 12%, transparent)" }}>
+                            进行中
+                          </span>
+                        ) : active && complete ? (
+                          <span className="rounded-full px-2 py-0.5 text-[11px] font-medium" style={{ color: "var(--success)", border: "1px solid var(--success)", background: "color-mix(in srgb, var(--success) 10%, transparent)" }}>
+                            已完成
+                          </span>
+                        ) : active && skipped ? (
+                          <span className="rounded-full px-2 py-0.5 text-[11px] font-medium" style={{ color: "var(--warn)", border: "1px solid var(--warn)", background: "color-mix(in srgb, var(--warn) 10%, transparent)" }}>
+                            已跳过
+                          </span>
+                        ) : null}
+                      </span>
                       <span className="block break-words text-sm leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                         {active && skipped ? "已跳过" : active && complete ? "已完成" : current ? "正在处理" : goals ? taskSummary(goals, key, stud) || "需到功能页设定目标" : "读取设定中"}
                       </span>
                     </span>
                   </label>
                   {seconds != null && <span className="text-sm tabular-nums">{!active && (skipped ? "上次跳过 · " : "上次 · ")}{Math.floor(seconds / 60)} 分 {seconds % 60} 秒</span>}
-                  {key === "stud" && <select aria-label="种马任务方式" disabled={locked} value={stud}
+                  {key === "stud" && <select aria-label="技巧工坊任务方式" disabled={locked} value={stud}
                     onChange={(e) => setStud(e.currentTarget.value as StudTask)} draggable={false}
                     className="rounded-md p-1.5 text-xs" style={{ border: panelBorder, background: "var(--surface-elevated)", color: "var(--text-primary)" }}>
-                    <option value="intlstudtrain">培训</option><option value="intlstudbuy">购买</option>
+                    <option value="intlstudtrain">仅培训</option>
+                    <option value="intlstudbuy">仅购买</option>
+                    <option value="intlstud">买完自动培训</option>
                   </select>}
                   <GhostButton small onClick={() => onOpenTask(id)}>{current ? "查看运行" : "设置"}</GhostButton>
                   <span aria-hidden="true" data-testid="task-drag-grip" title={locked ? undefined : "按住拖动排序"}

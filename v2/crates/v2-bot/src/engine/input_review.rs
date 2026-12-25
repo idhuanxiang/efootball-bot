@@ -605,6 +605,45 @@ impl MenuSettleReview {
 
     pub(super) fn label(&self) -> Option<&'static str> { self.label }
 
+    /// 纯读判断：当前 `menu_settle` 过渡帧是否必然继续 `Wait`（非弹窗、未到期、且尚未识别到目标页）。
+    /// 供 `observation.rs` 延后中间动画帧上的无效 YOLO 检测；不会改变任何释放或按键决策。
+    pub(super) fn can_defer_yolo(
+        &self,
+        mode: Option<&str>,
+        page: PageKind,
+        words: &[crate::Word],
+        probes: &crate::probes::ScreenProbes,
+        fresh_ocr: bool,
+        frame_changed: bool,
+        now: Instant,
+    ) -> bool {
+        if self.label.is_some() || mode != Some(self.mode) || now >= self.until {
+            return false;
+        }
+        // Once pixels settle identically across frames, run YOLO promptly so
+        // YOLO-dependent popups or destinations never stall until the deadline.
+        if !frame_changed {
+            return false;
+        }
+        if !probes.has_pixels
+            || probes.dialog_panel_on_black
+            || probes.unlabelled_popup_button
+            || probes.activity_inbox_overlay
+        {
+            return false;
+        }
+        if !fresh_ocr {
+            return true;
+        }
+        if page == PageKind::HasConfirm {
+            return false;
+        }
+        let mut lite = Observation::default();
+        lite.probes = *probes;
+        lite.words = words.to_vec();
+        !menu_identity(self.mode, page, &lite).is_some_and(|to| self.expected(to))
+    }
+
     pub(super) fn check(pending: &mut Option<Self>, mode: Option<&str>, page: PageKind,
         obs: &Observation, fresh: bool, owned_reached: bool, now: Instant) -> Outcome {
         let Some(review) = pending.as_ref() else { return Outcome::Proceed };

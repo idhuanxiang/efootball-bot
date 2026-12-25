@@ -9,6 +9,7 @@ import {
   AccentButton,
   Card,
   GhostButton,
+  InlineNotice,
   Muted,
   PageContainer,
   SectionTitle,
@@ -66,6 +67,7 @@ export default function GithubSpeedPage() {
           : "测量完成。",
       );
     } catch (err) {
+      setRows(null);
       setMsg(friendlyInvokeError(err));
     } finally {
       setMeasuring(false);
@@ -82,10 +84,32 @@ export default function GithubSpeedPage() {
     }
   };
 
+  const okCount = rows ? rows.filter((r) => r.status === "正常").length : 0;
+  const badge = measuring
+    ? { label: "测速中…", color: "var(--accent)" }
+    : rows
+      ? {
+          label: `${okCount}/${rows.length} 正常`,
+          color: okCount === rows.length ? "var(--success)" : okCount > 0 ? "var(--warn)" : "var(--danger)",
+        }
+      : { label: "未测", color: "var(--text-muted)" };
+
   return (
     <PageContainer>
       <Card>
-        <SectionTitle>域名测速</SectionTitle>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <SectionTitle>域名测速</SectionTitle>
+          <span
+            className="rounded-full px-2.5 py-0.5 text-xs font-medium tabular-nums"
+            style={{
+              color: badge.color,
+              border: `1px solid ${badge.color}`,
+              background: "var(--surface-subtle)",
+            }}
+          >
+            {badge.label}
+          </span>
+        </div>
         <Muted>
           先看这张表：域名延迟都在 200ms 以上或大量无响应 =
           该开加速了；加速后再测一遍对比。「内核测速」走 FastGithub 的 TCP+HTTPS
@@ -107,9 +131,11 @@ export default function GithubSpeedPage() {
           </GhostButton>
         </div>
         {msg ? (
-          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-            {msg}
-          </p>
+          <div className="mt-3">
+            <InlineNotice level={msg.includes("失败") ? "error" : msg.includes("取消") ? "warn" : "info"}>
+              {msg}
+            </InlineNotice>
+          </div>
         ) : null}
         {rows ? (
           <div className="mt-3 overflow-x-auto">
@@ -136,7 +162,16 @@ export default function GithubSpeedPage() {
                   <td className="py-2 pr-2" style={{ color: "var(--text-secondary)" }}>
                     {r.ip ?? "—"}
                   </td>
-                  <td className="py-2 pr-2 tabular-nums">
+                  <td
+                    className="py-2 pr-2 tabular-nums"
+                    style={{
+                      color: r.latency_ms === null
+                        ? "var(--text-muted)"
+                        : r.latency_ms >= 200
+                          ? "var(--warn)"
+                          : "var(--success)",
+                    }}
+                  >
                     {r.latency_ms === null ? "—" : `${r.latency_ms}ms`}
                   </td>
                   <td className="py-2">

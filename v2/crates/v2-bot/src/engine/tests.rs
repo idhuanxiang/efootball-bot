@@ -2829,3 +2829,56 @@ fn release_replay_adaptive_menu_wait_sends_one_key_and_rechecks_until_destinatio
     assert_eq!(input_review::MenuSettleReview::check(&mut e.page_transition.menu_settle,
         Some("intl"), PageKind::MatchHub, &hub, true, false, Instant::now()), input_review::Outcome::Proceed);
 }
+
+#[test]
+fn progress_stop_detail_uses_proxy_receipt_state() {
+    let mut e = BotEngine::new(AppConfig::default());
+    let base = "连续 45 秒识别文字未变，期间记录 9 次操作（界面=LeaguePage）；采样的画面特征与焦点提示未观察到变化。无法据此确认游戏是否收到输入。";
+    let (_, unknown) = e.progress_stop_detail(base);
+    assert!(unknown.contains("无法据此确认游戏是否收到输入。"));
+
+    e.note_pad_delivery(true, Some(false));
+    e.note_pad_delivery(true, None); // None must not wipe known receipt state
+    let (s_stale, d_stale) = e.progress_stop_detail(base);
+    assert!(s_stale.contains("未读取手柄代理输入"));
+    assert!(d_stale.contains("禁用 Steam 输入"));
+
+    e.note_pad_delivery(true, Some(true));
+    let (s_ok, d_ok) = e.progress_stop_detail(base);
+    assert!(s_ok.contains("已读取代理输入"));
+    assert!(d_ok.contains("焦点偏移"));
+
+    e.note_pad_delivery(false, Some(true));
+    let (s_fail, d_fail) = e.progress_stop_detail(base);
+    assert!(s_fail.contains("提交失败"));
+    assert!(d_fail.contains("手柄输入提交失败"));
+}
+
+#[test]
+fn stud_buy_on_contract_list_misclassified_as_league_page_never_freezes() {
+    let mut cfg = AppConfig::default();
+    cfg.stud_training.buy_goalkeeper_count = 0;
+    cfg.stud_training.buy_outfield_count = 1;
+    let mut e = BotEngine::new(cfg);
+    e.register(Box::new(crate::scenarios::stud::StudScenario::buy_and_train()));
+    let mut obs = Observation::default();
+    obs.probes.has_pixels = true;
+    obs.replace_words(vec![
+        Word { text: "普通球员".into(), x: 0.1, y: 0.08, w: 0.18, h: 0.04, score: 0.99 },
+        Word { text: "筛选".into(), x: 0.72, y: 0.91, w: 0.06, h: 0.04, score: 0.99 },
+        Word { text: "排序".into(), x: 0.80, y: 0.91, w: 0.06, h: 0.04, score: 0.99 },
+        Word { text: "返回".into(), x: 0.06, y: 0.91, w: 0.06, h: 0.04, score: 0.99 },
+    ]);
+    assert!(crate::scenarios::stud::owns_buy_menu(&obs));
+    let page = FramePage::new(&obs);
+    // Simulate Progress already holding input on a misclassified LeaguePage.
+    let now = Instant::now();
+    e.progress.observe(PageKind::LeaguePage, &obs, now);
+    for _ in 0..3 { e.progress.note_press(now); }
+    let _ = e.progress.observe(PageKind::LeaguePage, &obs, now + Duration::from_secs(4));
+    assert!(e.progress.hold_input());
+    // Decision must reset Progress and keep dispatching instead of returning Nothing.
+    let action = e.reviewed_decision(&page, true, &mut |_| None);
+    assert!(!e.progress.hold_input());
+    assert_ne!(action, BotAction::Nothing);
+}

@@ -17,12 +17,14 @@ import {
   AccentButton,
   Card,
   GhostButton,
+  InlineNotice,
   Muted,
   PageContainer,
   SectionTitle,
   SettingRow,
   SkeletonLine,
   Toggle,
+  cardStyle,
 } from "../components/ui";
 
 /**
@@ -196,6 +198,16 @@ export default function UpdatePage({
   const [applyProgress, setApplyProgress] = useState<UpdateProgress | null>(
     null,
   );
+  const [notesOpen, setNotesOpen] = useState(false);
+
+  useEffect(() => {
+    if (!notesOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setNotesOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [notesOpen]);
   // J3：更新开关直接放在自动更新卡内（原版同款），切换立即写配置。
   const [upd, setUpd] = useState<{
     CheckOnStartup: boolean;
@@ -208,7 +220,6 @@ export default function UpdatePage({
     key: "CheckOnStartup" | "IncludePrerelease" | "AutoDownloadInstall",
     value: boolean,
   ) => {
-    const prevUpd = upd;
     setUpd((prev) => (prev ? { ...prev, [key]: value } : prev));
     setUpdMsg(null);
     void patchConfig({ Update: { [key]: value } })
@@ -216,7 +227,7 @@ export default function UpdatePage({
         if (key === "IncludePrerelease") void doCheck();
       })
       .catch((err) => {
-        setUpd(prevUpd);
+        setUpd((prev) => (prev ? { ...prev, [key]: !value } : prev));
         setUpdMsg(`保存失败：${friendlyInvokeError(err)}`);
       });
   };
@@ -302,6 +313,7 @@ export default function UpdatePage({
       if (!mountedRef.current || seq !== logSeqRef.current) return;
       setChangelog(c);
       if (v) setVersion(v);
+      else if (c.versions.length > 0) setVersion(c.versions[0]);
     } catch (err) {
       if (!mountedRef.current || seq !== logSeqRef.current) return;
       setChangelogError(friendlyInvokeError(err));
@@ -382,70 +394,142 @@ export default function UpdatePage({
     <PageContainer>
       {view !== "log" ? (
       <Card>
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <SectionTitle>自动更新</SectionTitle>
-              <span
-                className="rounded-full px-2.5 py-0.5 text-xs font-medium"
-                style={{
-                  color: statusTone,
-                  border: `1px solid ${statusTone}`,
-                  background: "var(--surface-subtle)",
-                }}
-              >
-                {statusLabel}
-              </span>
-            </div>
-            <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
-              <span className="font-mono font-semibold tabular-nums">
-                {currentVersion ? `v${currentVersion}` : "未读取"}
-              </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <SectionTitle>自动更新</SectionTitle>
+          <span
+            className="rounded-full px-2.5 py-0.5 text-xs font-medium"
+            style={{
+              color: statusTone,
+              border: `1px solid ${statusTone}`,
+              background: "var(--surface-subtle)",
+            }}
+          >
+            {statusLabel}
+          </span>
+        </div>
+
+        <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <div
+            className="rounded-xl px-3.5 py-2.5"
+            style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+          >
+            <div className="text-xs" style={{ color: "var(--text-muted)" }}>当前版本</div>
+            <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-sm font-semibold tabular-nums">
+              <span>{currentVersion ? `v${currentVersion}` : "未读取"}</span>
               {info?.available && info.latest_version ? (
                 <>
                   <span style={{ color: "var(--text-muted)" }}>→</span>
-                  <span className="font-mono font-semibold tabular-nums" style={{ color: "var(--accent)" }}>
-                    v{info.latest_version}
-                  </span>
+                  <span style={{ color: "var(--accent)" }}>v{info.latest_version}</span>
                 </>
               ) : null}
               {info?.size ? (
                 <span
-                  className="rounded-md px-1.5 py-0.5 font-mono text-xs tabular-nums"
-                  style={{ background: "var(--surface-subtle)", color: "var(--text-muted)", border: "1px solid var(--border)" }}
+                  className="rounded-md px-1.5 py-0.5 text-xs font-normal"
+                  style={{ background: "var(--side-left)", color: "var(--text-muted)", border: "1px solid var(--border)" }}
                 >
                   {formatBytes(info.size)}
                 </span>
               ) : null}
-              <span className="text-xs" style={{ color: "var(--text-muted)" }}>
-                · {repo}
-              </span>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <GhostButton onClick={() => void doCheck()} disabled={checking || applying}>
-              {checking ? "检查中…" : "检查更新"}
-            </GhostButton>
-            <AccentButton
-              onClick={() => void onApply()}
-              disabled={!info?.can_install || applying || checking}
-            >
-              {applying ? "更新中…" : "立即更新"}
-            </AccentButton>
-            {info?.release_url ? (
-              <GhostButton
-                disabled={checking}
-                onClick={() => {
-                  const url = info.release_url;
-                  if (url) void openUrl(url).catch((err) =>
-                    setApplyMsg(`打开链接失败：${friendlyInvokeError(err)}`),
-                  );
-                }}
-              >
-                打开发布页
-              </GhostButton>
+          <div
+            className="rounded-xl px-3.5 py-2.5"
+            style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+          >
+            <div className="text-xs" style={{ color: "var(--text-muted)" }}>GitHub 仓库</div>
+            <div className="mt-0.5 truncate font-mono text-sm font-medium">{repo}</div>
+            {info?.source ? (
+              <div className="mt-0.5 text-xs" style={{ color: "var(--text-muted)" }}>
+                来源：{info.source}
+              </div>
             ) : null}
           </div>
+          <div
+            className="rounded-xl px-3.5 py-2.5 sm:col-span-2"
+            style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+          >
+            <div className="text-xs" style={{ color: "var(--text-muted)" }}>下载通道</div>
+            <div className="mt-0.5 text-xs leading-5" style={{ color: "var(--text-secondary)" }}>
+              首选下载源不可用时会尝试 GitHub，安装前会校验更新包完整性。
+              {info ? (
+                <span className="mt-0.5 block" style={{ color: "var(--text-muted)" }}>
+                  {info.accelerated
+                    ? `GitHub 加速：已加速（${info.accelerated_domains} 个域名，hosts 已写加速 IP）`
+                    : "GitHub 加速：未加速（直连；可在「工具 > 访问加速」启用）"}
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </div>
+
+        {upd ? (
+          <div className="mt-3">
+            <SettingRow
+              title="启动时自动检查更新"
+              desc="应用启动时立即检查新版本。"
+            >
+              <Toggle
+                label="启动时自动检查更新"
+                checked={upd.CheckOnStartup}
+                onChange={(v) => onUpdToggle("CheckOnStartup", v)}
+              />
+            </SettingRow>
+            <SettingRow
+              title="接收测试版更新"
+              desc="开启后也会检查测试版。日常使用建议只接收正式版。"
+            >
+              <Toggle
+                label="接收测试版更新"
+                checked={upd.IncludePrerelease}
+                onChange={(v) => onUpdToggle("IncludePrerelease", v)}
+              />
+            </SettingRow>
+            <SettingRow
+              title="发现更新后自动下载安装"
+              desc="发现新版本后自动下载并安装，安装完成后重启助手。"
+            >
+              <Toggle
+                label="发现更新后自动下载安装"
+                checked={upd.AutoDownloadInstall}
+                onChange={(v) => onUpdToggle("AutoDownloadInstall", v)}
+              />
+            </SettingRow>
+            {updMsg ? (
+              <p className="mt-2 text-xs" style={{ color: "var(--danger)" }}>
+                {updMsg}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <GhostButton onClick={() => void doCheck()} disabled={checking || applying}>
+            {checking ? "检查中…" : "检查更新"}
+          </GhostButton>
+          <AccentButton
+            onClick={() => void onApply()}
+            disabled={!info?.can_install || applying || checking}
+          >
+            {applying ? "更新中…" : "立即更新"}
+          </AccentButton>
+          <GhostButton onClick={() => setNotesOpen(true)}>
+            {hasRealRemoteNotes && info?.latest_version
+              ? `查看 v${info.latest_version} 更新内容`
+              : "查看更新内容"}
+          </GhostButton>
+          {info?.release_url ? (
+            <GhostButton
+              disabled={checking}
+              onClick={() => {
+                const url = info.release_url;
+                if (url) void openUrl(url).catch((err) =>
+                  setApplyMsg(`打开链接失败：${friendlyInvokeError(err)}`),
+                );
+              }}
+            >
+              打开发布页
+            </GhostButton>
+          ) : null}
         </div>
 
         {infoError ? (
@@ -506,91 +590,113 @@ export default function UpdatePage({
         ) : null}
 
         {applyMsg ? (
-          <p className="mt-3 text-sm" style={{ color: "var(--warn)" }}>
-            {applyMsg}
-          </p>
-        ) : null}
-
-        <div className="mt-4">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <span className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
-              {autoNotesTitle}
-            </span>
-            {info?.source ? (
-              <span className="text-xs" style={{ color: "var(--text-muted)" }}>
-                来源：{info.source}
-              </span>
-            ) : null}
-          </div>
-          {autoNotesBody ? (
-            <ReleaseNotesView text={autoNotesBody} maxHeightClass="max-h-[38vh]" />
-          ) : !infoError && (checking || loadingLog) ? (
-            <div className="flex flex-col gap-2 rounded-xl px-4 py-3" style={{ background: "var(--side-left)", border: "1px solid var(--border)" }}>
-              <SkeletonLine width="42%" height={14} />
-              <SkeletonLine width="78%" height={12} />
-              <SkeletonLine width="64%" height={12} />
-            </div>
-          ) : (
-            <div className="rounded-xl px-4 py-3 text-xs" style={{ background: "var(--side-left)", border: "1px solid var(--border)", color: "var(--text-muted)" }}>
-              {info?.notes || "暂无更新说明，可切换到「更新日志」查看历史版本。"}
-            </div>
-          )}
-        </div>
-
-        {upd ? (
-          <div className="mt-4 border-t pt-2" style={{ borderColor: "var(--border)" }}>
-            <SettingRow
-              title="启动时自动检查更新"
-              desc="应用启动时立即检查新版本。"
-            >
-              <Toggle
-                label="启动时自动检查更新"
-                checked={upd.CheckOnStartup}
-                onChange={(v) => onUpdToggle("CheckOnStartup", v)}
-              />
-            </SettingRow>
-            <SettingRow
-              title="接收测试版更新"
-              desc="开启后也会检查测试版。日常使用建议只接收正式版。"
-            >
-              <Toggle
-                label="接收测试版更新"
-                checked={upd.IncludePrerelease}
-                onChange={(v) => onUpdToggle("IncludePrerelease", v)}
-              />
-            </SettingRow>
-            <SettingRow
-              title="发现更新后自动下载安装"
-              desc="发现新版本后自动下载并安装，安装完成后重启助手。"
-            >
-              <Toggle
-                label="发现更新后自动下载安装"
-                checked={upd.AutoDownloadInstall}
-                onChange={(v) => onUpdToggle("AutoDownloadInstall", v)}
-              />
-            </SettingRow>
-            {updMsg ? (
-              <p className="mt-2 text-xs" style={{ color: "var(--danger)" }}>
-                {updMsg}
-              </p>
-            ) : null}
+          <div className="mt-3">
+            <InlineNotice level={applyMsg.includes("失败") ? "warn" : "info"}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="min-w-0 break-words">{applyMsg}</span>
+                {!applying && info?.can_install && applyMsg.includes("失败") ? (
+                  <GhostButton small onClick={() => void onApply()}>
+                    重试更新
+                  </GhostButton>
+                ) : null}
+              </div>
+            </InlineNotice>
           </div>
         ) : null}
-
-        <div
-          className="mt-3 rounded-xl px-3.5 py-2 text-xs leading-5"
-          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)", color: "var(--text-muted)" }}
-        >
-          首选下载源不可用时会尝试 GitHub，安装前会校验更新包完整性。
-          {info ? (
-            <span className="block mt-0.5">
-              {info.accelerated
-                ? `GitHub 加速：已加速（${info.accelerated_domains} 个域名，hosts 已写加速 IP）`
-                : "GitHub 加速：未加速（直连；可在「工具 > 访问加速」启用）"}
-            </span>
-          ) : null}
-        </div>
       </Card>
+      ) : null}
+
+      {notesOpen ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ background: "rgba(0, 0, 0, 0.55)" }}
+          onClick={() => setNotesOpen(false)}
+          role="presentation"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={autoNotesTitle}
+            className="w-full max-w-xl p-5"
+            style={{
+              ...cardStyle(),
+              background: "var(--surface-elevated)",
+              backdropFilter: "blur(18px)",
+              WebkitBackdropFilter: "blur(18px)",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <SectionTitle>{autoNotesTitle}</SectionTitle>
+                {info?.source ? (
+                  <p className="mt-1 text-xs" style={{ color: "var(--text-muted)" }}>
+                    来源：{info.source}
+                  </p>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                aria-label="关闭"
+                onClick={() => setNotesOpen(false)}
+                className="shrink-0 rounded-lg px-2 py-1 text-sm leading-none transition-colors hover:bg-white/10"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                ×
+              </button>
+            </div>
+            <div className="mt-3">
+              {autoNotesBody ? (
+                <ReleaseNotesView text={autoNotesBody} maxHeightClass="max-h-[56vh]" />
+              ) : !infoError && (checking || loadingLog) ? (
+                <div
+                  className="flex flex-col gap-2 rounded-xl px-4 py-3"
+                  style={{ background: "var(--side-left)", border: "1px solid var(--border)" }}
+                >
+                  <SkeletonLine width="42%" height={14} />
+                  <SkeletonLine width="78%" height={12} />
+                  <SkeletonLine width="64%" height={12} />
+                </div>
+              ) : changelogError ? (
+                <div
+                  className="rounded-xl px-4 py-3 text-xs"
+                  style={{
+                    background: "var(--side-left)",
+                    border: "1px solid var(--border)",
+                    color: "var(--danger)",
+                  }}
+                >
+                  读取更新日志失败：{changelogError}
+                </div>
+              ) : (
+                <div
+                  className="rounded-xl px-4 py-3 text-xs"
+                  style={{
+                    background: "var(--side-left)",
+                    border: "1px solid var(--border)",
+                    color: "var(--text-muted)",
+                  }}
+                >
+                  {info?.notes || "暂无更新说明，可切换到「更新日志」查看历史版本。"}
+                </div>
+              )}
+            </div>
+            <div className="mt-4 flex justify-end gap-2">
+              <GhostButton onClick={() => setNotesOpen(false)}>关闭</GhostButton>
+              {info?.available && info.can_install ? (
+                <AccentButton
+                  onClick={() => {
+                    setNotesOpen(false);
+                    void onApply();
+                  }}
+                  disabled={applying || checking}
+                >
+                  立即更新
+                </AccentButton>
+              ) : null}
+            </div>
+          </div>
+        </div>
       ) : null}
 
       {view !== "auto" ? (

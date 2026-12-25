@@ -2,7 +2,7 @@ import { useQueueProgress } from "../useQueueProgress";
 import { resumeLabel } from "../steamQueuePlan";
 import "./botWorkspace.css";
 import TaskQueuePanel from "./TaskQueuePanel";
-import { missingTaskGoals, taskOrderLabel } from "../steamQueuePlan";
+import { missingTaskGoals, taskOrderLabel, taskSummary } from "../steamQueuePlan";
 import { botRailStats } from "../botRailStats";
 import { recoveryText, taskPresentation } from "../eta";
 import { resolveRecentIssue } from "../recentIssue";
@@ -76,20 +76,20 @@ const FALLBACK_MODULES: BotModule[] = [
   },
   {
     id: "intlstudbuy",
-    display_name: "种马购买",
-    summary: "种马购买：合同页筛选/购买/到手确认",
+    display_name: "胚子购买",
+    summary: "胚子购买：合同页筛选/购买/到手确认",
     handoff_eligible: false,
   },
   {
     id: "intlstudtrain",
-    display_name: "种马培训",
-    summary: "种马培训：筛选 + 技巧训练",
+    display_name: "技巧工坊",
+    summary: "技巧工坊：筛选 + 技巧训练",
     handoff_eligible: true,
   },
   {
     id: "intlstud",
-    display_name: "种马买+训",
-    summary: "种马买+训：先购买 0GP 种马，再自动筛选并技巧培训",
+    display_name: "技巧买+训",
+    summary: "技巧买+训：先购买 0GP 胚子，再自动筛选并技巧培训",
     handoff_eligible: true,
   },
 ];
@@ -108,7 +108,7 @@ const LEFT_ITEMS: { id: LeftId; name: string; icon: string }[] = [
   { id: "intl", name: "我的联赛", icon: "trophy" },
   { id: "intlweekly", name: "每周活动", icon: "calendar" },
   { id: "intlladder", name: "AI排位", icon: "trend" },
-  { id: "stud", name: "种马培训", icon: "user" },
+  { id: "stud", name: "技巧工坊", icon: "user" },
 ];
 
 const MODULE_META: Record<
@@ -128,16 +128,16 @@ const MODULE_META: Record<
     desc: "对阵 AI，达到场次、组别或评分目标后停止。",
   },
   intlstudbuy: {
-    title: "种马球员培训（购买）",
-    desc: "按价格从低到高选择前两张 0 GP 球员卡，第一张用于门将。",
+    title: "技巧工坊（仅购买）",
+    desc: "按价格从低到高选择前两张 0 GP 胚子球员卡，第一张用于门将。",
   },
   intlstudtrain: {
-    title: "种马球员培训（培训）",
+    title: "技巧工坊（仅培训）",
     desc: "筛选符合条件的球员。开始后会消耗随机技巧训练道具。",
   },
   intlstud: {
-    title: "种马球员培训（购买并培训）",
-    desc: "先按设定数量买入 0 GP 种马，完成后自动返回主菜单执行筛选与技巧培训。",
+    title: "技巧工坊（买完自动培训）",
+    desc: "先按设定数量买入 0 GP 胚子球员，完成后自动返回主菜单执行筛选与技巧培训。",
   },
 };
 
@@ -819,7 +819,8 @@ export default function BotPage({
               running &&
               status?.active_scenario &&
               (item.id === "stud"
-                ? status.active_scenario === "intlstudbuy" ||
+                ? status.active_scenario === "intlstud" ||
+                  status.active_scenario === "intlstudbuy" ||
                   status.active_scenario === "intlstudtrain"
                 : status.active_scenario === item.id);
             return {
@@ -912,82 +913,30 @@ export default function BotPage({
           ) : meta && selectedModule ? (
             <>
               <Card className="run-console">
-                <div className="run-heading">
-                  <span className="run-symbol"><ModuleIcon icon={LEFT_ITEMS.find(it => it.id === selected)?.icon ?? "monitor"} size={25} /></span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-xl font-bold">{meta.title}</h2>
-                      <span className="run-state text-xs" data-tone={statusError || recovery || paused ? "warn" : running ? "live" : "idle"}>{stateLabel}</span>
-                    </div>
-                <p
-                  className="mt-1 text-sm"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  {meta.desc}
-                </p>
-                  </div>
-                </div>
-                <RunStepIndicator
-                  active={running && !paused && !pausePending && !status?.stop_pending && !recovery && !statusError}
-                  label={statusError ?? recovery ?? (!running && !status?.steam_rotation_active && missingGoals.length > 0 && !transition
-                    ? `还有 ${missingGoals.length} 项任务需要设置结束目标`
-                    : describeRunStep(status, modules.find((m) => m.id === status?.active_scenario)?.display_name, transition))}
-                  meta={
-                    running &&
-                    !paused &&
-                    !statusError &&
-                    status?.task_status &&
-                    !status.active_scenario?.startsWith("intlstud")
-                      ? (taskPresentation(status.task_status, status.paused).eta ?? null)
-                      : null
-                  }
-                />
-                {running && !paused && !statusError && status?.last_fault_hint && (
-                  <p className="mt-1.5 text-xs" style={{ color: "var(--warning, #d99b26)" }}>
-                    当前卡点提示：{status.last_fault_hint}
-                  </p>
-                )}
-                {task && (
-                  <div className="run-progress text-sm">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <strong>{status?.active_scenario !== selectedModule.id ? modules.find(m => m.id === status?.active_scenario)?.display_name : "本次进度"}</strong>
-                      <span className="tabular-nums">{[task.counts, task.key].filter(Boolean).join(" · ")}</span>
-                    </div>
-                    {task.percent != null && <progress aria-label="已完成场次" max={100} value={task.percent} />}
-                  </div>
-                )}
-                {!running && !status?.steam_rotation_active && (
-                  <div className="my-3 flex flex-wrap items-center justify-between gap-2 text-sm">
-                    <Muted>{autoTasks
-                      ? `${config?.SteamRotationEnabled ? "每个账号" : "当前账号"} · ${orderLabel || "请先选择任务"}`
-                      : config?.SteamRotationEnabled ? "每个账号只运行当前任务" : "当前账号 · 只运行当前任务"}</Muted>
-                    <GhostButton small onClick={() => pickModule("task-queue")}>任务顺序</GhostButton>
-                    {missingGoals.length > 0 && (
-                      <div className="flex w-full flex-wrap items-center gap-2" role="status">
-                        <span style={{ color: "var(--warn)" }}>前往设置</span>
-                        {missingGoals.map(id => (
-                          <GhostButton key={id} small onClick={() => openTask(id)}>{taskOrderLabel([id])} →</GhostButton>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-                {!running && queued && !status?.steam_rotation_active && !checkpoint && (
-                  <div className="run-resume text-sm" role="status">
-                    {resumeError ? <>
-                      <span>未能读取队列进度。重新开始可能清除原断点。</span>
-                      <GhostButton small onClick={retryResume}>重新检查</GhostButton>
-                    </> : "正在核对账号和任务进度…"}
-                  </div>
-                )}
-                {!running && queued && resumeCount > 0 && (
-                  <div className="run-resume text-sm">
-                    <span>{resumeLabel(checkpoint)}。重新开始会清除断点。</span>
-                    {checkpoint?.resume_preview && <GhostButton disabled={busy !== null || !!status?.steam_rotation_active} onClick={() => requestStart(true)}>继续队列</GhostButton>}
-                  </div>
-                )}
-                <div className="run-actions flex flex-wrap items-center gap-2">
-                  {!running && !status?.steam_rotation_active ? (
+                {(() => {
+                  const isIdle = !running && !status?.steam_rotation_active;
+                  const showRunStep = Boolean(
+                    !isIdle || statusError || recovery || missingGoals.length > 0 || transition,
+                  );
+                  const muteToggle = (
+                    <span className="run-mute flex items-center gap-2 text-sm">
+                      <Toggle
+                        label="挂机时静音游戏"
+                        checked={config?.Audio?.MuteGame ?? true}
+                        onChange={(v) => {
+                          if (!config) return;
+                          const next = structuredClone(config);
+                          next.Audio = { ...(next.Audio ?? {}), MuteGame: v };
+                          patch((c) => {
+                            c.Audio = { ...(c.Audio ?? {}), MuteGame: v };
+                          });
+                          void saveConfigNow(next);
+                        }}
+                      />
+                      挂机时静音游戏
+                    </span>
+                  );
+                  const primaryAction = isIdle ? (
                     <AccentButton
                       disabled={busy !== null || !selectedModule || status?.stop_pending || resumePending || !config}
                       onClick={() => requestStart()}
@@ -1004,62 +953,134 @@ export default function BotPage({
                     >
                       {busy === "stop" ? "停止中…" : "停止"}
                     </AccentButton>
-                  )}
-                  {running && (paused ? (
-                    <GhostButton
-                      disabled={busy !== null || pausePending}
-                      onClick={() => void run("resume", botResume, "继续")}
-                    >
-                      {busy === "resume" || pausePending ? "恢复中…" : resumeKey ? `继续（${resumeKey}）` : "继续"}
-                    </GhostButton>
-                  ) : (
-                    <GhostButton
-                      disabled={busy !== null || !running || pausePending}
-                      onClick={() => void run("pause", botPause, "暂停")}
-                    >
-                      {busy === "pause" || pausePending ? "暂停中…" : pauseKey ? `暂停（${pauseKey}）` : "暂停"}
-                    </GhostButton>
-                  ))}
-                  {running && (status?.match_id || status?.finish_current_pending) && (
-                    <GhostButton
-                      disabled={busy !== null || paused || pausePending || status?.finish_current_pending}
-                      onClick={() => void run("finish-current", botFinishCurrentMatch, "本场结束后停止")}
-                    >
-                      {status?.finish_current_pending ? "本场踢完后停止" : "踢完这场停止"}
-                    </GhostButton>
-                  )}
-                  {running && <button
-                    type="button"
-                    onClick={() => setShowManualStop(true)}
-                    disabled={busy !== null || !running}
-                    className="rounded-lg px-4 py-2 text-sm font-medium transition-colors hover:bg-red-500/15 disabled:opacity-50"
-                    style={{
-                      background: "transparent",
-                      color: "var(--danger)",
-                      border: "1px solid var(--danger)",
-                    }}
-                  >
-                    {busy === "manual-stop" ? "处理中…" : "停止并反馈"}
-                  </button>}
-                  <span className="run-mute flex items-center gap-2 text-sm">
-                    <Toggle
-                      label="挂机时静音游戏"
-                      checked={config?.Audio?.MuteGame ?? true}
-                      onChange={(v) => {
-                        // N3：拨动即写配置 + 立即生效（原版 ChkMuteGame_Toggled），
-                        // 不等“保存模块设置”；落盘日志行由后端 save_config 记。
-                        if (!config) return;
-                        const next = structuredClone(config);
-                        next.Audio = { ...(next.Audio ?? {}), MuteGame: v };
-                        patch((c) => {
-                          c.Audio = { ...(c.Audio ?? {}), MuteGame: v };
-                        });
-                        void saveConfigNow(next);
-                      }}
-                    />
-                    挂机时静音游戏
-                  </span>
-                </div>
+                  );
+                  return (
+                    <>
+                      <div className="run-heading">
+                        <span className="run-symbol"><ModuleIcon icon={LEFT_ITEMS.find(it => it.id === selected)?.icon ?? "monitor"} size={25} /></span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h2 className="text-xl font-bold">{meta.title}</h2>
+                            <span className="run-state text-xs" data-tone={statusError || recovery || paused ? "warn" : running ? "live" : "idle"}>{stateLabel}</span>
+                          </div>
+                          <p
+                            className="mt-0.5 text-sm"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {meta.desc}
+                          </p>
+                        </div>
+                        {isIdle ? <div className="shrink-0 self-center">{primaryAction}</div> : null}
+                      </div>
+                      {showRunStep ? (
+                        <RunStepIndicator
+                          active={running && !paused && !pausePending && !status?.stop_pending && !recovery && !statusError}
+                          label={statusError ?? recovery ?? (!running && !status?.steam_rotation_active && missingGoals.length > 0 && !transition
+                            ? `还有 ${missingGoals.length} 项任务需要设置结束目标`
+                            : describeRunStep(status, modules.find((m) => m.id === status?.active_scenario)?.display_name, transition))}
+                          meta={
+                            running &&
+                            !paused &&
+                            !statusError &&
+                            status?.task_status &&
+                            !status.active_scenario?.startsWith("intlstud")
+                              ? (taskPresentation(status.task_status, status.paused).eta ?? null)
+                              : null
+                          }
+                        />
+                      ) : null}
+                      {running && !paused && !statusError && status?.last_fault_hint && (
+                        <p className="mt-1.5 text-xs" style={{ color: "var(--warning, #d99b26)" }}>
+                          当前卡点提示：{status.last_fault_hint}
+                        </p>
+                      )}
+                      {task && (
+                        <div className="run-progress text-sm">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <strong>{status?.active_scenario !== selectedModule.id ? modules.find(m => m.id === status?.active_scenario)?.display_name : "本次进度"}</strong>
+                            <span className="tabular-nums">{[task.counts, task.key].filter(Boolean).join(" · ")}</span>
+                          </div>
+                          {task.percent != null && <progress aria-label="已完成场次" max={100} value={task.percent} />}
+                        </div>
+                      )}
+                      {isIdle ? (
+                        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t pt-2.5 text-sm" style={{ borderColor: "var(--border)" }}>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs" style={{ color: "var(--text-muted)" }}>{autoTasks
+                              ? `${config?.SteamRotationEnabled ? "每个账号" : "当前账号"} · ${orderLabel || "请先选择任务"}`
+                              : config?.SteamRotationEnabled ? "每个账号只运行当前任务" : "当前账号 · 只运行当前任务"}</span>
+                            <GhostButton small onClick={() => pickModule("task-queue")}>任务顺序</GhostButton>
+                          </div>
+                          {muteToggle}
+                          {missingGoals.length > 0 && (
+                            <div className="flex w-full flex-wrap items-center gap-2" role="status">
+                              <span style={{ color: "var(--warn)" }}>前往设置</span>
+                              {missingGoals.map(id => (
+                                <GhostButton key={id} small onClick={() => openTask(id)}>{taskOrderLabel([id])} →</GhostButton>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ) : null}
+                      {isIdle && queued && !checkpoint && (
+                        <div className="run-resume text-sm" role="status">
+                          {resumeError ? <>
+                            <span>未能读取队列进度。重新开始可能清除原断点。</span>
+                            <GhostButton small onClick={retryResume}>重新检查</GhostButton>
+                          </> : "正在核对账号和任务进度…"}
+                        </div>
+                      )}
+                      {isIdle && queued && resumeCount > 0 && (
+                        <div className="run-resume text-sm">
+                          <span>{resumeLabel(checkpoint)}。重新开始会清除断点。</span>
+                          {checkpoint?.resume_preview && <GhostButton disabled={busy !== null || !!status?.steam_rotation_active} onClick={() => requestStart(true)}>继续队列</GhostButton>}
+                        </div>
+                      )}
+                      {!isIdle ? (
+                        <div className="run-actions flex flex-wrap items-center gap-2">
+                          {primaryAction}
+                          {running && (paused ? (
+                            <GhostButton
+                              disabled={busy !== null || pausePending}
+                              onClick={() => void run("resume", botResume, "继续")}
+                            >
+                              {busy === "resume" || pausePending ? "恢复中…" : resumeKey ? `继续（${resumeKey}）` : "继续"}
+                            </GhostButton>
+                          ) : (
+                            <GhostButton
+                              disabled={busy !== null || !running || pausePending}
+                              onClick={() => void run("pause", botPause, "暂停")}
+                            >
+                              {busy === "pause" || pausePending ? "暂停中…" : pauseKey ? `暂停（${pauseKey}）` : "暂停"}
+                            </GhostButton>
+                          ))}
+                          {running && (status?.match_id || status?.finish_current_pending) && (
+                            <GhostButton
+                              disabled={busy !== null || paused || pausePending || status?.finish_current_pending}
+                              onClick={() => void run("finish-current", botFinishCurrentMatch, "本场结束后停止")}
+                            >
+                              {status?.finish_current_pending ? "本场踢完后停止" : "踢完这场停止"}
+                            </GhostButton>
+                          )}
+                          {running && <button
+                            type="button"
+                            onClick={() => setShowManualStop(true)}
+                            disabled={busy !== null || !running}
+                            className="rounded-lg px-4 py-2 text-sm font-medium transition-colors hover:bg-red-500/15 disabled:opacity-50"
+                            style={{
+                              background: "transparent",
+                              color: "var(--danger)",
+                              border: "1px solid var(--danger)",
+                            }}
+                          >
+                            {busy === "manual-stop" ? "处理中…" : "停止并反馈"}
+                          </button>}
+                          {muteToggle}
+                        </div>
+                      ) : null}
+                    </>
+                  );
+                })()}
                 {running &&
                   selectedModule &&
                   status?.active_scenario !== selectedModule.id && (
@@ -1091,59 +1112,52 @@ export default function BotPage({
                 ) : null}
               </Card>
 
-              {selected === "stud" ? (
-                <div
-                  className="grid grid-cols-1 gap-2 sm:grid-cols-3"
-                  role="tablist"
-                  aria-label="种马运行模式"
-                >
-                  {([
-                    { id: "buy", title: "仅购买", desc: "按数量买入 0 GP 种马" },
-                    { id: "train", title: "仅培训", desc: "筛选并执行技巧训练" },
-                    { id: "both", title: "买完自动培训", desc: "购买完成后自动切入培训" },
-                  ] as const).map((mode) => {
-                    const active = studTab === mode.id;
-                    return (
-                      <button
-                        key={mode.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        onClick={() => {
-                          lastUserPickRef.current = Date.now();
-                          setStudTab(mode.id);
-                        }}
-                        className="flex flex-col items-start gap-0.5 rounded-xl px-3.5 py-2.5 text-left transition-colors"
-                        style={{
-                          background: active ? "var(--surface-elevated)" : "var(--surface-subtle)",
-                          color: active ? "var(--text)" : "var(--text-secondary)",
-                          border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
-                        }}
-                      >
-                        <span className="flex w-full items-center justify-between gap-2 text-sm font-semibold">
-                          <span>{mode.title}</span>
-                          {mode.id === "both" ? (
-                            <span
-                              className="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
-                              style={{
-                                color: active ? "var(--accent)" : "var(--text-muted)",
-                                border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
-                              }}
-                            >
-                              串联
-                            </span>
-                          ) : null}
-                        </span>
-                        <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                          {mode.desc}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : null}
-
               <Card className="run-form">
+                {selected === "stud" ? (
+                  <div
+                    className="mb-3 flex flex-wrap gap-1 rounded-xl p-1"
+                    style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+                    role="tablist"
+                    aria-label="技巧工坊运行模式"
+                  >
+                    {([
+                      { id: "buy", title: "仅购买", desc: "0 GP" },
+                      { id: "train", title: "仅培训", desc: "技巧卡" },
+                      { id: "both", title: "买完自动培训", desc: "串联" },
+                    ] as const).map((mode) => {
+                      const active = studTab === mode.id;
+                      return (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => {
+                            lastUserPickRef.current = Date.now();
+                            setStudTab(mode.id);
+                          }}
+                          className="flex min-w-[6.5rem] flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors"
+                          style={{
+                            background: active ? "var(--surface-elevated)" : "transparent",
+                            color: active ? "var(--text)" : "var(--text-secondary)",
+                            border: `1px solid ${active ? "var(--accent)" : "transparent"}`,
+                          }}
+                        >
+                          <span>{mode.title}</span>
+                          <span
+                            className="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                            style={{
+                              color: active ? "var(--accent)" : "var(--text-muted)",
+                              background: active ? "color-mix(in srgb, var(--accent) 12%, transparent)" : "transparent",
+                            }}
+                          >
+                            {mode.desc}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
                 <div className="run-form-head flex flex-wrap items-center justify-between gap-2">
                 <SectionTitle>
                   {selected === "stud"
@@ -1320,6 +1334,40 @@ export default function BotPage({
                       );
                     })()}
                   </section>
+                  {!running && !status?.steam_rotation_active && config && selected !== "prematch" && selected !== "task-queue" && (
+                    <section className="bot-issue" aria-label="本次执行摘要">
+                      <h3 className="text-sm font-semibold">本次执行摘要</h3>
+                      {(() => {
+                        const studMode = studTab === "buy" ? "intlstudbuy" : studTab === "train" ? "intlstudtrain" : "intlstud";
+                        const coreKey = selected === "stud" ? "stud" : selected;
+                        const summaryText = taskSummary(config, coreKey, studMode);
+                        const gk = config.StudTraining?.BuyGoalkeeperCount ?? 0;
+                        const outfield = config.StudTraining?.BuyOutfieldCount ?? 1;
+                        return (
+                          <div className="mt-1.5 space-y-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+                            <div className="flex items-center justify-between gap-2">
+                              <span style={{ color: "var(--text-muted)" }}>当前任务</span>
+                              <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+                                {meta?.title ?? selected}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span style={{ color: "var(--text-muted)" }}>结束目标</span>
+                              <span className="text-right font-medium tabular-nums" style={{ color: summaryText ? "var(--text-primary)" : "var(--warn)" }}>
+                                {summaryText || "未设置目标"}
+                              </span>
+                            </div>
+                            {selected === "stud" && (studTab === "buy" || studTab === "both") ? (
+                              <div className="flex items-center justify-between gap-2">
+                                <span style={{ color: "var(--text-muted)" }}>买入明细</span>
+                                <span className="tabular-nums">门将 {gk} · 非门将 {outfield}</span>
+                              </div>
+                            ) : null}
+                          </div>
+                        );
+                      })()}
+                    </section>
+                  )}
                 </>
               )}
               {railTab === "stats" ? (
@@ -1354,10 +1402,15 @@ export default function BotPage({
       {queueIssue && <QueueGoalDialog issue={queueIssue} onClose={() => setQueueIssue(null)}
         onGo={(target) => {
           setQueueIssue(null);
-          if (target === "intlstudbuy" || target === "intlstudtrain") {
-            setSelected("stud");
+          if (target === "intlstud") {
+            setStudTab("both");
+            pickModule("stud");
+          } else if (target === "intlstudbuy" || target === "intlstudtrain") {
             setStudTab(target === "intlstudbuy" ? "buy" : "train");
-          } else setSelected(target);
+            pickModule("stud");
+          } else {
+            pickModule(target);
+          }
         }} />}
       {showConfirm && selectedModule ? (
         <StartConfirmDialog

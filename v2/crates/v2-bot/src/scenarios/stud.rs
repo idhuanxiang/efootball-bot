@@ -233,6 +233,62 @@ pub(crate) fn owns_training_menu(obs: &Observation) -> bool {
     }
 }
 
+/// Verified non-payment buy navigation menus (`ContractPlayerList`, `ContractHome`, `SortPopup`).
+/// Never claims `PaymentConfirm`, `AcquiredPopup`, `PostAcquire`, or `ContractDetail`.
+pub(crate) fn owns_buy_menu(obs: &Observation) -> bool {
+    if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black
+        || obs.probes.unlabelled_popup_button
+        || obs.popup_buttons.iter().any(|b| b.is_confirm && (0.24..0.79).contains(&b.center_y))
+    {
+        return false;
+    }
+    matches!(
+        classify_stud(obs),
+        StudScreen::ContractPlayerList | StudScreen::ContractHome | StudScreen::SortPopup
+    )
+}
+
+/// Human-readable Chinese label for stud screens, so engine logs, live status,
+/// and navigation telemetry report the actual stud page instead of falling back
+/// to generic labels like `"联赛主页"` or `"联赛说明页"`.
+pub(crate) fn describe_stud_screen(mode: &str, obs: &Observation) -> Option<&'static str> {
+    if !matches!(mode, "intlstud" | "intlstudbuy" | "intlstudtrain") {
+        return None;
+    }
+    if obs.evidence_stale || obs.mostly_black {
+        return None;
+    }
+    let screen = if mode == "intlstudbuy" {
+        classify_stud(obs)
+    } else {
+        classify_training_stud(obs)
+    };
+    Some(match screen {
+        StudScreen::Unknown => return None,
+        StudScreen::MainMenu => "技巧工坊·主菜单",
+        StudScreen::ContractHome => "技巧工坊·合约首页",
+        StudScreen::ContractPlayerList => "技巧工坊·标准球员列表",
+        StudScreen::SortPopup => "技巧工坊·排序弹窗",
+        StudScreen::ContractDetail => "技巧工坊·商品详情",
+        StudScreen::PaymentConfirm => "技巧工坊·付款确认",
+        StudScreen::AcquiredPopup => "技巧工坊·获得球员",
+        StudScreen::PostAcquireDetail => "技巧工坊·签下详情",
+        StudScreen::MyTeamHome => "技巧工坊·我的球队",
+        StudScreen::SquadList => "技巧工坊·球员列表",
+        StudScreen::ActionMenu => "技巧工坊·动作菜单",
+        StudScreen::Filter => "技巧工坊·筛选页",
+        StudScreen::PositionFilter => "技巧工坊·位置筛选",
+        StudScreen::TrainingFilter => "技巧工坊·培育筛选",
+        StudScreen::RatingFilter => "技巧工坊·评价筛选",
+        StudScreen::TrainingPlayerDetail => "技巧工坊·球员详情",
+        StudScreen::PlayerActions => "技巧工坊·球员动作",
+        StudScreen::SkillTraining => "技巧工坊·技巧训练",
+        StudScreen::SkillItemSelect => "技巧工坊·选择技能卡",
+        StudScreen::SkillConfirm => "技巧工坊·训练确认",
+        StudScreen::SkillResult => "技巧工坊·训练结果",
+    })
+}
+
 /// One verified move (or A only when the intended control is highlighted).
 fn filter_focus_action(obs: &Observation, label: &str) -> Option<BotAction> {
     if obs.evidence_stale || obs.mostly_black { return None; }
@@ -985,8 +1041,8 @@ impl StudScenario {
                 if !self.prepare_next_purchase() {
                     return self.buy_finish();
                 }
-                // 归顶 → 第 1 张（门将）/ 下 1 格第 2 张（非门将）→ A。
-                self.seq.push_n(BotAction::DpadUp, 9);
+                // 归顶（2 次上足以确保回到首行，避免盲按 9 次触发静态菜单误判）→ 第 1 张（门将）/ 下 1 格第 2 张（非门将）→ A。
+                self.seq.push_n(BotAction::DpadUp, 2);
                 if !self.buying_gk {
                     self.seq.push(BotAction::DpadDown);
                 }
@@ -2759,5 +2815,61 @@ mod is_at_menu_tests {
             crate::BotAction::Wait(_)
         ));
         assert_eq!(s.player_index, 1);
+    }
+
+    #[test]
+    fn owns_buy_menu_accepts_list_and_rejects_payment_and_popups() {
+        let mut list = obs(&["普通球员", "筛选", "排序", "返回"]);
+        list.probes.has_pixels = true;
+        assert!(super::owns_buy_menu(&list));
+
+        let mut sort = obs(&["排序", "价格", "取消"]);
+        sort.probes.has_pixels = true;
+        assert!(super::owns_buy_menu(&sort));
+
+        let mut stale = list.clone();
+        stale.evidence_stale = true;
+        assert!(!super::owns_buy_menu(&stale));
+
+        let mut payment = obs(&["付款确认", "购买", "取消"]);
+        payment.probes.has_pixels = true;
+        assert!(!super::owns_buy_menu(&payment));
+
+        let mut acquired = obs(&["获得", "OK"]);
+        acquired.probes.has_pixels = true;
+        assert!(!super::owns_buy_menu(&acquired));
+
+        let mut with_popup = list.clone();
+        with_popup.probes.unlabelled_popup_button = true;
+        assert!(!super::owns_buy_menu(&with_popup));
+    }
+
+    #[test]
+    fn describe_stud_screen_reports_stud_labels_and_ignores_other_modes() {
+        let mut contract_list = obs(&["普通球员", "筛选", "排序", "返回"]);
+        contract_list.probes.has_pixels = true;
+        assert_eq!(
+            super::describe_stud_screen("intlstudbuy", &contract_list),
+            Some("技巧工坊·标准球员列表")
+        );
+        assert_eq!(
+            super::describe_stud_screen("intlstud", &contract_list),
+            Some("技巧工坊·标准球员列表")
+        );
+        assert_eq!(
+            super::describe_stud_screen("intl", &contract_list),
+            None
+        );
+
+        let mut stale = contract_list.clone();
+        stale.evidence_stale = true;
+        assert_eq!(super::describe_stud_screen("intlstudbuy", &stale), None);
+
+        let mut squad_list = obs(&["球员", "储备球员", "数量:4/900", "返回", "动作", "切换显示"]);
+        squad_list.probes.has_pixels = true;
+        assert_eq!(
+            super::describe_stud_screen("intlstudtrain", &squad_list),
+            Some("技巧工坊·球员列表")
+        );
     }
 }

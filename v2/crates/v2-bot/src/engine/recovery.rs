@@ -112,6 +112,8 @@ impl BotEngine {
         self.runtime_stale_since = None;
         self.runtime_stale_reported = false;
         self.last_page = PageKind::Unknown;
+        self.last_screen_label = None;
+        self.last_logged_screen = None;
         self.page_transition.observation = None;
         self.steady_in_match_streak = 0;
         self.ocr_stale_failures = 0;

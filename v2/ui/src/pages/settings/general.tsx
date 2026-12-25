@@ -3,7 +3,7 @@ import { friendlyInvokeError } from "../../api";
 import { recognitionRows } from "./recognition";
 import { GhostButton, NumberField, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
-import { DecimalField, Select, TextInput } from "./fields";
+import { DecimalField, TextInput } from "./fields";
 
 interface ConfigTransfer {
   exportSettings: () => Promise<string | null>;
@@ -60,17 +60,35 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     warn: "全屏模式无法移出，请用无边框窗口",
     keywords: "后台 停靠 移出屏幕 透明穿透 background parking",
     paths: ["BackgroundParking.Enabled", "BackgroundParking.TransparentClickThrough"],
-    render: (d, p) => (
-      <Toggle
-        label="后台停靠"
-        checked={d.BackgroundParking?.Enabled ?? true}
-        onChange={(v) =>
-          p((c) => {
-            c.BackgroundParking = { ...(c.BackgroundParking ?? {}), Enabled: v };
-          })
-        }
-      />
-    ),
+    render: (d, p) => {
+      const enabled = d.BackgroundParking?.Enabled ?? true;
+      const mode = d.BackgroundParking?.TransparentClickThrough ? "透明穿透" : "移出屏幕";
+      return (
+        <div className="flex items-center gap-2">
+          {enabled ? (
+            <span
+              className="rounded-full px-2 py-0.5 text-[11px] font-medium"
+              style={{
+                color: "var(--success)",
+                border: "1px solid var(--border)",
+                background: "var(--surface-subtle)",
+              }}
+            >
+              {mode}
+            </span>
+          ) : null}
+          <Toggle
+            label="后台停靠"
+            checked={enabled}
+            onChange={(v) =>
+              p((c) => {
+                c.BackgroundParking = { ...(c.BackgroundParking ?? {}), Enabled: v };
+              })
+            }
+          />
+        </div>
+      );
+    },
     details: (d, p) => (d.BackgroundParking?.Enabled ?? true) && (
       <div className="tools-details flex flex-wrap items-center justify-between gap-3 text-sm">
         <span>透明穿透停靠 <span className="text-xs text-mut">实验功能 · 仅支持 WGC。持续黑屏时自动退出停靠。</span></span>
@@ -96,22 +114,43 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     desc: "菜单容易跳过选项时，选「稳定」。每次松开菜单按键后多等 100 毫秒，比赛中按键速度不变。",
     keywords: "丝滑 稳定 低帧率 按键 间隔 菜单",
     paths: ["Timing.MenuInputPace"],
-    render: (d, p) => (
-      <Select
-        value={d.Timing?.MenuInputPace ?? "Smooth"}
-        ariaLabel="按键模式"
-        options={[
-          { value: "Smooth", label: "丝滑（默认）" },
-          { value: "Stable", label: "稳定" },
-        ]}
-        onChange={(v) => {
-          if (v !== "Smooth" && v !== "Stable") return;
-          p((c) => {
-            c.Timing = { ...(c.Timing ?? {}), MenuInputPace: v };
-          });
-        }}
-      />
-    ),
+    render: (d, p) => {
+      const current = d.Timing?.MenuInputPace ?? "Smooth";
+      const options: { value: "Smooth" | "Stable"; label: string }[] = [
+        { value: "Smooth", label: "丝滑（默认）" },
+        { value: "Stable", label: "稳定" },
+      ];
+      return (
+        <div
+          className="inline-flex rounded-lg p-0.5"
+          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+          role="radiogroup"
+          aria-label="按键模式"
+        >
+          {options.map((opt) => {
+            const active = current === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                onClick={() => p((c) => { c.Timing = { ...(c.Timing ?? {}), MenuInputPace: opt.value }; })}
+                className="rounded-md px-3 py-1 text-xs font-medium transition-colors"
+                style={{
+                  background: active
+                    ? "color-mix(in srgb, var(--accent) 20%, var(--card))"
+                    : "transparent",
+                  color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                }}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      );
+    },
   },
   {
     id: "compat-mode",
@@ -160,17 +199,37 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     badge: "建议开启",
     keywords: "作息 调度 时间 上限 漂移 schedule 休息",
     paths: ["Schedule.Enabled", "Schedule.StartTime", "Schedule.EndTime", "Schedule.DailyCapHours", "Schedule.DriftMinutes"],
-    render: (d, p) => (
-      <Toggle
-        label="作息调度"
-        checked={d.Schedule?.Enabled ?? false}
-        onChange={(v) =>
-          p((c) => {
-            c.Schedule = { ...(c.Schedule ?? {}), Enabled: v };
-          })
-        }
-      />
-    ),
+    render: (d, p) => {
+      const enabled = d.Schedule?.Enabled ?? false;
+      const start = d.Schedule?.StartTime ?? "09:00";
+      const end = d.Schedule?.EndTime ?? "23:30";
+      const cap = d.Schedule?.DailyCapHours ?? 6;
+      return (
+        <div className="flex items-center gap-2">
+          {enabled ? (
+            <span
+              className="rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums"
+              style={{
+                color: "var(--accent)",
+                border: "1px solid var(--border)",
+                background: "var(--surface-subtle)",
+              }}
+            >
+              {start}–{end} · 上限 {cap}h
+            </span>
+          ) : null}
+          <Toggle
+            label="作息调度"
+            checked={enabled}
+            onChange={(v) =>
+              p((c) => {
+                c.Schedule = { ...(c.Schedule ?? {}), Enabled: v };
+              })
+            }
+          />
+        </div>
+      );
+    },
     details: (d, p) => d.Schedule?.Enabled && (
       <span className="tools-details flex flex-wrap items-center gap-x-4 gap-y-3 text-sm">
           <span className="flex flex-wrap items-center gap-1">
@@ -334,22 +393,54 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     desc: "每次按键按住的时间。",
     keywords: "按键 保持 时长 tap hold 按住",
     paths: ["Timing.TapHoldMs"],
-    render: (d, p) => (
-      <NumberField
-        value={d.Timing?.TapHoldMs ?? 130}
-        ariaLabel="单键保持时长（毫秒）"
-        min={50}
-        max={5000}
-        suffix="ms"
-        onChange={(v) =>
-          p((c) => {
-            // F3：clamp 不在这里做（NumberField 失焦时才 clamp），
-            // 否则逐位输入 130 会被每敲一键截断。
-            c.Timing = { ...(c.Timing ?? {}), TapHoldMs: v };
-          })
-        }
-      />
-    ),
+    render: (d, p) => {
+      const current = d.Timing?.TapHoldMs ?? 130;
+      const presets = [
+        { value: 100, label: "100ms 快" },
+        { value: 130, label: "130ms 默认" },
+        { value: 180, label: "180ms 稳" },
+      ];
+      return (
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="单键保持时长预设">
+            {presets.map((preset) => {
+              const active = current === preset.value;
+              return (
+                <button
+                  key={preset.value}
+                  type="button"
+                  onClick={() => p((c) => { c.Timing = { ...(c.Timing ?? {}), TapHoldMs: preset.value }; })}
+                  className="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+                  style={{
+                    background: active
+                      ? "color-mix(in srgb, var(--accent) 18%, var(--surface-subtle))"
+                      : "var(--surface-subtle)",
+                    color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                    border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                  }}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+          <NumberField
+            value={current}
+            ariaLabel="单键保持时长（毫秒）"
+            min={50}
+            max={5000}
+            suffix="ms"
+            onChange={(v) =>
+              p((c) => {
+                // F3：clamp 不在这里做（NumberField 失焦时才 clamp），
+                // 否则逐位输入 130 会被每敲一键截断。
+                c.Timing = { ...(c.Timing ?? {}), TapHoldMs: v };
+              })
+            }
+          />
+        </div>
+      );
+    },
   },
   {
     id: "tap-gap",
@@ -358,20 +449,52 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     desc: "两次按键之间的间隔。",
     keywords: "按键 间隔 tap gap",
     paths: ["Timing.TapGapMs"],
-    render: (d, p) => (
-      <NumberField
-        value={d.Timing?.TapGapMs ?? 220}
-        ariaLabel="按键间隔（毫秒）"
-        min={50}
-        max={5000}
-        suffix="ms"
-        onChange={(v) =>
-          p((c) => {
-            c.Timing = { ...(c.Timing ?? {}), TapGapMs: v };
-          })
-        }
-      />
-    ),
+    render: (d, p) => {
+      const current = d.Timing?.TapGapMs ?? 220;
+      const presets = [
+        { value: 180, label: "180ms 快" },
+        { value: 220, label: "220ms 默认" },
+        { value: 320, label: "320ms 稳" },
+      ];
+      return (
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="按键间隔预设">
+            {presets.map((preset) => {
+              const active = current === preset.value;
+              return (
+                <button
+                  key={preset.value}
+                  type="button"
+                  onClick={() => p((c) => { c.Timing = { ...(c.Timing ?? {}), TapGapMs: preset.value }; })}
+                  className="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+                  style={{
+                    background: active
+                      ? "color-mix(in srgb, var(--accent) 18%, var(--surface-subtle))"
+                      : "var(--surface-subtle)",
+                    color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                    border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                  }}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+          <NumberField
+            value={current}
+            ariaLabel="按键间隔（毫秒）"
+            min={50}
+            max={5000}
+            suffix="ms"
+            onChange={(v) =>
+              p((c) => {
+                c.Timing = { ...(c.Timing ?? {}), TapGapMs: v };
+              })
+            }
+          />
+        </div>
+      );
+    },
   },
   // ---- 启动与结束（已有） ----
   {
@@ -426,18 +549,44 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     desc: "达到目标后倒计时 60 秒，再让电脑睡眠或关机。请提前保存其他工作。",
     keywords: "关机 睡眠 电源 通宵 完成 结束 shutdown sleep",
     paths: ["PowerActionWhenDone"],
-    render: (d, p) => (
-      <Select
-        value={d.PowerActionWhenDone ?? ""}
-        ariaLabel="完成后电源动作"
-        options={[
-          { value: "", label: "不执行" },
-          { value: "sleep", label: "完成后 60 秒进入睡眠" },
-          { value: "shutdown", label: "完成后 60 秒自动关机" },
-        ]}
-        onChange={(v) => p((c) => { c.PowerActionWhenDone = String(v); })}
-      />
-    ),
+    render: (d, p) => {
+      const current = d.PowerActionWhenDone ?? "";
+      const options = [
+        { value: "", label: "不执行" },
+        { value: "sleep", label: "60秒睡眠" },
+        { value: "shutdown", label: "60秒关机" },
+      ];
+      return (
+        <div
+          className="inline-flex rounded-lg p-0.5"
+          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+          role="radiogroup"
+          aria-label="完成后电源动作"
+        >
+          {options.map((opt) => {
+            const active = current === opt.value;
+            return (
+              <button
+                key={opt.value || "none"}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                onClick={() => p((c) => { c.PowerActionWhenDone = opt.value; })}
+                className="rounded-md px-3 py-1 text-xs font-medium transition-colors"
+                style={{
+                  background: active
+                    ? "color-mix(in srgb, var(--accent) 20%, var(--card))"
+                    : "transparent",
+                  color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                }}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      );
+    },
   },
   {
     id: "sleep-on-outage",

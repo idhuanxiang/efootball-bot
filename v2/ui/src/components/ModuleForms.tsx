@@ -544,6 +544,61 @@ export function LadderRunSettings({
   );
 }
 
+function QtyStepper({
+  value,
+  ariaLabel,
+  onChange,
+  min = 0,
+  max = 999,
+}: {
+  value: number;
+  ariaLabel: string;
+  onChange: (v: number) => void;
+  min?: number;
+  max?: number;
+}) {
+  const clamp = (n: number) => {
+    const safe = Number.isFinite(n) ? Math.floor(n) : min;
+    return Math.max(min, Math.min(max, safe));
+  };
+  const current = clamp(value);
+  return (
+    <div
+      className="inline-flex items-center overflow-hidden rounded-lg"
+      style={{ border: "1px solid var(--border)", background: "var(--surface-subtle)" }}
+    >
+      <button
+        type="button"
+        aria-label={`减少${ariaLabel}`}
+        disabled={current <= min}
+        onClick={() => onChange(clamp(current - 1))}
+        className="flex h-8 w-8 items-center justify-center text-sm font-medium transition-colors hover:bg-white/10 disabled:opacity-35"
+      >
+        −
+      </button>
+      <input
+        type="number"
+        inputMode="numeric"
+        min={min}
+        max={max}
+        value={current}
+        aria-label={ariaLabel}
+        onChange={(e) => onChange(clamp(e.currentTarget.value === "" ? min : Number(e.currentTarget.value)))}
+        className="h-8 w-12 bg-transparent text-center text-sm font-semibold tabular-nums outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+      />
+      <button
+        type="button"
+        aria-label={`增加${ariaLabel}`}
+        disabled={current >= max}
+        onClick={() => onChange(clamp(current + 1))}
+        className="flex h-8 w-8 items-center justify-center text-sm font-medium transition-colors hover:bg-white/10 disabled:opacity-35"
+      >
+        +
+      </button>
+    </div>
+  );
+}
+
 export function StudBuySettings({
   draft,
   patch,
@@ -556,10 +611,10 @@ export function StudBuySettings({
   const outfield = s.BuyOutfieldCount ?? 1;
   const total = gk + outfield;
   return (
-    <div className="surface-stat space-y-2.5 rounded-xl p-3.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className="divide-y" style={{ borderColor: "var(--border)" }}>
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
         <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-          0 GP 种马购买数量
+          0 GP 胚子购买数量
         </span>
         <span
           className="rounded-full px-2 py-0.5 text-xs font-medium tabular-nums"
@@ -572,55 +627,41 @@ export function StudBuySettings({
           {total > 0 ? `本次共购 ${total} 名` : "暂不购买"}
         </span>
       </div>
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <div
-          className="flex items-center justify-between gap-2 rounded-lg px-3 py-2"
-          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
-        >
-          <div className="min-w-0">
-            <div className="text-xs font-semibold">门将种马</div>
-            <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>0 = 不买</div>
-          </div>
-          <NumberField
-            value={gk}
-            ariaLabel="买入门将种马数量"
-            min={0}
-            max={99}
-            suffix="个"
-            onChange={(v) =>
-              patch((c) => {
-                c.StudTraining = {
-                  ...(c.StudTraining ?? {}),
-                  BuyGoalkeeperCount: v,
-                };
-              })
-            }
-          />
+      <div className="flex items-center justify-between gap-3 py-2.5" style={{ borderColor: "var(--border)" }}>
+        <div className="min-w-0">
+          <div className="text-sm font-medium">门将胚子</div>
+          <div className="text-xs" style={{ color: "var(--text-muted)" }}>0 = 不买</div>
         </div>
-        <div
-          className="flex items-center justify-between gap-2 rounded-lg px-3 py-2"
-          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
-        >
-          <div className="min-w-0">
-            <div className="text-xs font-semibold">非门将种马</div>
-            <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>默认推荐</div>
-          </div>
-          <NumberField
-            value={outfield}
-            ariaLabel="买入非门将种马数量"
-            min={0}
-            max={99}
-            suffix="个"
-            onChange={(v) =>
-              patch((c) => {
-                c.StudTraining = {
-                  ...(c.StudTraining ?? {}),
-                  BuyOutfieldCount: v,
-                };
-              })
-            }
-          />
+        <QtyStepper
+          value={gk}
+          ariaLabel="买入门将胚子数量"
+          onChange={(v) =>
+            patch((c) => {
+              c.StudTraining = {
+                ...(c.StudTraining ?? {}),
+                BuyGoalkeeperCount: v,
+              };
+            })
+          }
+        />
+      </div>
+      <div className="flex items-center justify-between gap-3 py-2.5" style={{ borderColor: "var(--border)" }}>
+        <div className="min-w-0">
+          <div className="text-sm font-medium">非门将胚子</div>
+          <div className="text-xs" style={{ color: "var(--text-muted)" }}>默认推荐</div>
         </div>
+        <QtyStepper
+          value={outfield}
+          ariaLabel="买入非门将胚子数量"
+          onChange={(v) =>
+            patch((c) => {
+              c.StudTraining = {
+                ...(c.StudTraining ?? {}),
+                BuyOutfieldCount: v,
+              };
+            })
+          }
+        />
       </div>
     </div>
   );
@@ -638,20 +679,21 @@ export function StudTrainSettings({
   const count = s.SkillCardCount ?? 0;
   const setCount = (v: number) =>
     patch((c) => {
+      const safe = Number.isFinite(v) ? Math.floor(v) : 0;
       c.StudTraining = {
         ...(c.StudTraining ?? {}),
         SkillCardAll: false,
-        SkillCardCount: Math.max(0, Math.min(999, Math.floor(v))),
+        SkillCardCount: Math.max(0, Math.min(999, safe)),
       };
     });
 
   return (
-    <div className="space-y-3">
-      <div className="surface-stat space-y-3 rounded-xl p-3.5">
+    <div className="divide-y" style={{ borderColor: "var(--border)" }}>
+      <div className="space-y-2.5 pb-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <div className="text-xs font-semibold">技能卡消耗</div>
-            <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+            <div className="text-sm font-medium">技能卡消耗</div>
+            <div className="text-xs" style={{ color: "var(--text-muted)" }}>
               每名球员执行 1 次随机技巧训练；0 = 只筛选不训练
             </div>
           </div>
@@ -683,7 +725,7 @@ export function StudTrainSettings({
                   style={{
                     background: active ? "var(--surface-elevated)" : "transparent",
                     color: active ? "var(--text)" : "var(--text-secondary)",
-                    border: active ? "1px solid var(--border)" : "1px solid transparent",
+                    border: active ? "1px solid var(--accent)" : "1px solid transparent",
                   }}
                 >
                   {opt.label}
@@ -694,7 +736,7 @@ export function StudTrainSettings({
         </div>
 
         {!isAll ? (
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg px-3 py-2" style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}>
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
               {[0, 1, 5, 10].map((preset) => {
                 const active = count === preset;
@@ -705,7 +747,7 @@ export function StudTrainSettings({
                     onClick={() => setCount(preset)}
                     className="rounded-md px-2.5 py-1 text-xs font-medium tabular-nums transition-colors"
                     style={{
-                      background: active ? "var(--surface-elevated)" : "transparent",
+                      background: active ? "var(--surface-elevated)" : "var(--surface-subtle)",
                       color: active ? "var(--accent)" : "var(--text-secondary)",
                       border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
                     }}
@@ -728,32 +770,34 @@ export function StudTrainSettings({
             </div>
           </div>
         ) : (
-          <div className="rounded-lg px-3 py-2 text-xs" style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)", color: "var(--text-secondary)" }}>
+          <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
             将依次训练筛选列表中的全部球员，直到列表清空或技能卡不足自动停止。
           </div>
         )}
       </div>
 
-      <AdvancedSettings>
-        <SettingRow
-          title="培训门将种马"
-          desc="培训时是否也培训门将种马。"
-          warn="注意：开启「培训门将种马」后，筛选会保留全部位置（不再排除 GK）；游戏内无法单独设定只培训几个门将种马，请谨慎开启。"
-        >
-          <Toggle
-            label="培训门将种马"
-            checked={s.TrainGoalkeepers ?? false}
-            onChange={(v) =>
-              patch((c) => {
-                c.StudTraining = {
-                  ...(c.StudTraining ?? {}),
-                  TrainGoalkeepers: v,
-                };
-              })
-            }
-          />
-        </SettingRow>
-      </AdvancedSettings>
+      <div className="pt-1" style={{ borderColor: "var(--border)" }}>
+        <AdvancedSettings>
+          <SettingRow
+            title="培训门将胚子"
+            desc="培训时是否也培训门将胚子。"
+            warn="注意：开启「培训门将胚子」后，筛选会保留全部位置（不再排除 GK）；游戏内无法单独设定只培训几个门将胚子，请谨慎开启。"
+          >
+            <Toggle
+              label="培训门将胚子"
+              checked={s.TrainGoalkeepers ?? false}
+              onChange={(v) =>
+                patch((c) => {
+                  c.StudTraining = {
+                    ...(c.StudTraining ?? {}),
+                    TrainGoalkeepers: v,
+                  };
+                })
+              }
+            />
+          </SettingRow>
+        </AdvancedSettings>
+      </div>
     </div>
   );
 }

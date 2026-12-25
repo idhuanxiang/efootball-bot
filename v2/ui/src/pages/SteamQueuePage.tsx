@@ -165,7 +165,19 @@ function AccountRotation({ onGoBot }: Props) {
         <Card>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
-              <SectionTitle>自动换号</SectionTitle>
+              <div className="flex flex-wrap items-center gap-2">
+                <SectionTitle>自动换号</SectionTitle>
+                <span
+                  className="rounded-full px-2 py-0.5 text-xs font-medium"
+                  style={{
+                    color: active ? "var(--success)" : enabled ? "var(--accent)" : "var(--text-muted)",
+                    border: `1px solid ${active ? "var(--success)" : enabled ? "var(--accent)" : "var(--border)"}`,
+                    background: "var(--surface-subtle)",
+                  }}
+                >
+                  {active ? "运行中" : enabled ? "已启用" : "未启用"}
+                </span>
+              </div>
               <Muted>{enabled ? "每个账号完成后自动切换，最后一个账号完成后停止挂机。" : "当前只用已登录的账号。单号也能按顺序完成多项任务。"}</Muted>
             </div>
             <Toggle label="启用自动换号" checked={enabled} onChange={(value) => void switchEnabled(value)} disabled={busy || saving || !cfg || (!enabled && (!canEnable || saveFailed))} />

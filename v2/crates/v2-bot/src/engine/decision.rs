@@ -250,6 +250,7 @@ impl BotEngine {
 
         // 黑帧门控：捕获全黑时不识别不按键（单帧黑只是过场闪黑）。
         if obs.mostly_black {
+            self.last_screen_label = None;
             self.diagnostic_reason("black_frame", "捕获画面为黑帧，等待可用画面。");
             self.clear_liveness();
             // An actual black transition belongs to the capture recovery
@@ -310,6 +311,11 @@ impl BotEngine {
             && !self.collection_guard
             && matches!(page, PageKind::LeaguePage | PageKind::HasConfirm | PageKind::Unknown | PageKind::ItemList)
             && crate::scenarios::stud::owns_training_menu(obs);
+        let stud_buy_menu = matches!(self.active_scenario_id(), Some("intlstudbuy" | "intlstud"))
+            && !self.collection_guard
+            && matches!(page, PageKind::LeaguePage | PageKind::Unknown | PageKind::ItemList)
+            && crate::scenarios::stud::owns_buy_menu(obs);
+        let stud_owned_menu = stud_training_menu || stud_buy_menu;
         if is_high_risk_degraded_blocked(page, obs) {
             self.diagnostic_reason(
                 "degraded_high_risk_guard",
@@ -385,6 +391,9 @@ impl BotEngine {
             self.wait_watch = Default::default();
         }
         self.last_page = page;
+        self.last_screen_label = self
+            .active_scenario_id()
+            .and_then(|id| crate::scenarios::stud::describe_stud_screen(id, obs));
         if fresh_ocr && !obs.evidence_stale {
             self.observed_page_seq = self.observed_page_seq.wrapping_add(1);
         }
@@ -424,12 +433,14 @@ impl BotEngine {
                     return BotAction::Nothing;
                 }
             }
-            if self.outage_watch.is_active() {
+            if self.outage_watch.is_active() || stud_owned_menu {
                 // Prevent the 45s static-screen INPUT_DEAD guard from preempting
-                // OutageWatch's 5m/10m observation window or mislabeling an outage
-                // as dead gamepad input.
+                // OutageWatch's 5m/10m observation window or freezing stud navigation
+                // screens misclassified as `LeaguePage`. StudScenario owns its own fuse.
                 self.progress = progress::Progress::default();
-                self.diag.last_fault_cause = Some(fault_diag::FaultCause::ServerOutage);
+                if self.outage_watch.is_active() {
+                    self.diag.last_fault_cause = Some(fault_diag::FaultCause::ServerOutage);
+                }
             } else {
                 let status = self.progress.observe_frame(page, obs, Instant::now(), fresh_ocr);
                 if !matches!(&status, progress::Status::Running) {
@@ -453,17 +464,18 @@ impl BotEngine {
                         self.diag_logs.push(format!("[进度告警] {evidence} 原因未确认（模块={scenario}）"));
                     }
                     progress::Status::Stop(evidence) => {
-                        self.diagnostic_reason("progress_guard_stopped", "未核验到有效推进，进度保护停止；未确认游戏是否收到输入。");
+                        let (summary, detail) = self.progress_stop_detail(&evidence);
+                        self.diagnostic_reason("progress_guard_stopped", summary);
                         self.input_not_responding = true;
                         self.mark_recoverable_navigation_stop(obs);
-                        self.stop_for_fault(format!("{INPUT_DEAD_NOTE} 观测：{evidence}"));
+                        self.stop_for_fault(format!("{INPUT_DEAD_NOTE} 观测：{detail}"));
                         return BotAction::Nothing;
                     }
                 }
             }
         }
 
-        if !self.cfg.dry_run && !stud_training_menu && self.progress.needs_confirmation() {
+        if !self.cfg.dry_run && !stud_owned_menu && self.progress.needs_confirmation() {
             self.diagnostic_reason("progress_confirmation_pending", "正在复核页面推进，暂不操作。");
             return BotAction::Nothing;
         }
@@ -473,7 +485,7 @@ impl BotEngine {
             self.diag_logs.push("[进度恢复] 已复核比赛入口和焦点，返回上级重新定位一次".into());
             return BotAction::Back.with_wait(1200);
         }
-        if !self.cfg.dry_run && !stud_training_menu && self.progress.hold_input() {
+        if !self.cfg.dry_run && !stud_owned_menu && self.progress.hold_input() {
             self.diagnostic_reason("progress_holding_input", "进度保护暂缓按键，等待观测。");
             return BotAction::Nothing;
         }
@@ -615,7 +627,7 @@ impl BotEngine {
         if stud_training_menu {
             if let Some(i) = self.active {
                 let action = self.scenarios[i].step_on_frame(&frame_page.scenario, &self.cfg, reread);
-                self.diagnostic_reason("stud_training_menu", "专属菜单由种马训练流程处理。");
+                self.diagnostic_reason("stud_training_menu", "专属菜单由技巧工坊训练流程处理。");
                 return action;
             }
         }
@@ -992,6 +1004,32 @@ impl BotEngine {
 }
 
 impl BotEngine {
+    /// 将代理消费回执状态合入进度保护停止原因，避免「无法据此确认」盲猜。
+    pub(super) fn progress_stop_detail(&self, evidence: &str) -> (&'static str, String) {
+        const UNKNOWN_TAIL: &str = "无法据此确认游戏是否收到输入。";
+        if self.diag.last_pad_submit_failed_at.is_some() {
+            let detail = evidence.replace(UNKNOWN_TAIL, "手柄输入提交失败，请检查虚拟手柄驱动或重新连接。");
+            return ("未核验到有效推进，且最近一次手柄输入提交失败。", detail);
+        }
+        match self.diag.last_proxy_read_advanced {
+            Some(false) => {
+                let detail = evidence.replace(
+                    UNKNOWN_TAIL,
+                    "代理回执停滞（游戏未读取代理输入），请在 Steam 属性中禁用 Steam 输入并重启游戏。",
+                );
+                ("代理回执停滞，游戏未读取手柄代理输入。", detail)
+            }
+            Some(true) => {
+                let detail = evidence.replace(
+                    UNKNOWN_TAIL,
+                    "游戏已读取代理输入，但页面与焦点未推进（疑似焦点偏移、遮挡或游戏卡顿）。",
+                );
+                ("游戏已读取代理输入，但页面与焦点未推进。", detail)
+            }
+            None => ("未核验到有效推进，进度保护停止；未确认游戏是否收到输入。", evidence.to_string()),
+        }
+    }
+
     /// Resolve pending input reviews against this frame before dispatching a decision.
     pub(super) fn reviewed_decision(
         &mut self,
@@ -1023,6 +1061,9 @@ impl BotEngine {
                     return BotAction::Wait(self.page_transition.menu_settle.as_ref().map(|r| r.poll_ms(now)).unwrap_or(120));
                 }
                 input_review::Outcome::Proceed => {
+                    if let (Some(perf), Some((elapsed, _budget, saved))) = (self.session_performance.as_ref(), timing) {
+                        perf.record_menu_settle(true, elapsed, saved);
+                    }
                     if let Some((elapsed, budget, saved)) = timing {
                         self.diag_logs.push(format!("[输入复核] 新画面已核实目标页，提前结束切页等待（耗时 {elapsed}ms / 预算 {budget}ms，节省 {saved}ms）"));
                     } else {
@@ -1030,6 +1071,9 @@ impl BotEngine {
                     }
                 }
                 input_review::Outcome::Unexpected => {
+                    if let (Some(perf), Some((elapsed, _budget, _))) = (self.session_performance.as_ref(), timing) {
+                        perf.record_menu_settle(false, elapsed, 0);
+                    }
                     if let Some((_, budget, _)) = timing {
                         self.diag_logs.push(format!("[输入复核] 原等待预算结束（{budget}ms），尚未核实目标页，交原流程继续判断"));
                     } else {

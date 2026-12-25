@@ -159,9 +159,9 @@ export const MODE_OPTIONS: { id: ModeId; label: string }[] = [
   { id: "intl", label: "我的联赛" },
   { id: "intlweekly", label: "每周活动" },
   { id: "intlladder", label: "AI排位" },
-  { id: "intlstudbuy", label: "种马购买" },
-  { id: "intlstudtrain", label: "种马培训" },
-  { id: "intlstud", label: "种马买+训" },
+  { id: "intlstudbuy", label: "胚子购买" },
+  { id: "intlstudtrain", label: "技巧工坊" },
+  { id: "intlstud", label: "技巧买+训" },
 ];
 
 export const WeekChart = memo(function WeekChart({

@@ -82,7 +82,9 @@ impl BotEngine {
         } else {
             self.diag.last_pad_submit_failed_at = None;
         }
-        self.diag.last_proxy_read_advanced = proxy_read_advanced;
+        if proxy_read_advanced.is_some() {
+            self.diag.last_proxy_read_advanced = proxy_read_advanced;
+        }
     }
 
     #[must_use]

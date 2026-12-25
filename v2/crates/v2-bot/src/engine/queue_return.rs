@@ -26,6 +26,7 @@ impl BotEngine {
         let gap = self.input_gap_left(now);
         let Some(state) = &mut self.queue_return else { return BotAction::Nothing };
         self.last_page = PageKind::Unknown;
+        self.last_screen_label = None;
         if now.duration_since(state.start) >= Duration::from_secs(12) {
             self.session.stopped = true;
             self.session.failure_dump_requested = true;
@@ -51,6 +52,7 @@ impl BotEngine {
                 return wait;
             }
             self.last_page = page;
+            self.last_screen_label = None;
             self.session.stopped = true;
             self.diag_logs.push("[任务接力] 已核实主菜单，复用游戏窗口".into());
             return BotAction::Nothing;

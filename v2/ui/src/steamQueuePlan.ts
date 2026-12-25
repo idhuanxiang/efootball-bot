@@ -32,16 +32,17 @@ export const CORE_TASKS = [
   { key: "intl", title: "我的联赛", icon: "trophy" },
   { key: "intlweekly", title: "每周活动", icon: "calendar" },
   { key: "intlladder", title: "AI排位", icon: "trend" },
-  { key: "stud", title: "种马培训", icon: "user" },
+  { key: "stud", title: "技巧工坊", icon: "user" },
 ] as const;
 
 export type CoreTask = (typeof CORE_TASKS)[number]["key"];
-export type StudTask = "intlstudtrain" | "intlstudbuy";
+export type StudTask = "intlstudtrain" | "intlstudbuy" | "intlstud";
 export type QueueTask = Exclude<CoreTask, "stud"> | StudTask;
 
 export function taskOrderLabel(tasks: readonly string[]): string {
   return tasks.map(id => {
-    if (id === "intlstudbuy") return "种马购买";
+    if (id === "intlstud") return "技巧买+训";
+    if (id === "intlstudbuy") return "胚子购买";
     return CORE_TASKS.find(task => task.key === coreKey(id))?.title ?? id;
   }).join(" → ");
 }
@@ -49,12 +50,12 @@ export function taskOrderLabel(tasks: readonly string[]): string {
 export function missingTaskGoals(cfg: AppConfig, tasks: readonly string[]): string[] {
   return tasks.filter(id => {
     const key = coreKey(id);
-    return key && !taskSummary(cfg, key, id === "intlstudbuy" ? id : "intlstudtrain");
+    return key && !taskSummary(cfg, key, id === "intlstudbuy" || id === "intlstud" ? id : "intlstudtrain");
   });
 }
 
 export function coreKey(task: string): CoreTask | undefined {
-  if (task === "intlstudtrain" || task === "intlstudbuy") return "stud";
+  if (task === "intlstudtrain" || task === "intlstudbuy" || task === "intlstud") return "stud";
   return CORE_TASKS.find(({ key }) => key === task)?.key;
 }
 export function moveCard<T>(items: readonly T[], from: T, to: T): T[] {
@@ -122,9 +123,14 @@ export function taskSummary(cfg: AppConfig, key: CoreTask, stud: StudTask): stri
     ].filter(Boolean).join(" 或 ");
   }
   const c = cfg.StudTraining;
+  const gk = c?.BuyGoalkeeperCount ?? 0, outfield = c?.BuyOutfieldCount ?? 1;
+  const buyOk = gk + outfield > 0;
+  const trainLabel = c?.SkillCardAll ? "训全部" : positive(c?.SkillCardCount) ? `训 ${c?.SkillCardCount} 张` : "";
+  if (stud === "intlstud") {
+    return buyOk && trainLabel ? `买 ${gk}+${outfield} → ${trainLabel}` : "";
+  }
   if (stud === "intlstudbuy") {
-    const gk = c?.BuyGoalkeeperCount ?? 0, outfield = c?.BuyOutfieldCount ?? 1;
-    return gk + outfield > 0 ? `购买：门将 ${gk} 名、非门将 ${outfield} 名` : "";
+    return buyOk ? `购买：门将 ${gk} 名、非门将 ${outfield} 名` : "";
   }
   return c?.SkillCardAll ? "培训：使用全部可用技巧训练道具"
     : positive(c?.SkillCardCount) ? `培训：最多使用 ${c?.SkillCardCount} 张训练卡` : "";

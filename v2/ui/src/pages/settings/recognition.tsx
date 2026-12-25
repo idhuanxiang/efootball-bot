@@ -422,7 +422,7 @@ export const recognitionRows: RowDef[] = [
     id: "ocr-interval",
     section: "识别模型与设备",
     title: "识别间隔",
-    desc: "常规识别间隔（比赛平稳时至少 4 秒；关键弹窗可提前识别，相同菜单可复用结果）。",
+    desc: "比赛平稳时至少 4 秒；弹窗提前识别，相同菜单自动复用。",
     keywords: "识别 频率 间隔 ocr 屏幕 帧率",
     paths: ["Timing.OcrIntervalMs"],
     render: (d, p) => {
@@ -508,6 +508,7 @@ export const recognitionRows: RowDef[] = [
                     ? "color-mix(in srgb, var(--accent) 20%, var(--card))"
                     : "transparent",
                   color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                  border: `1px solid ${active ? "var(--accent)" : "transparent"}`,
                 }}
               >
                 {opt.label}

@@ -160,17 +160,19 @@ function Panel({
     return (
       <div
         className="surface-stat min-w-0 space-y-3 rounded-xl p-4"
-        style={{ borderLeft: `3px solid ${badgeColor}` }}
         aria-label="VIIPER 虚拟手柄"
       >
         <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <StatusBadge label={display.title} color={badgeColor} />
+          <div className="flex min-w-0 items-stretch gap-2.5">
+            <span className="w-1 shrink-0 self-stretch rounded-full" style={{ background: badgeColor }} aria-hidden="true" />
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusBadge label={display.title} color={badgeColor} />
+              </div>
+              <p className="text-sec text-xs leading-5">
+                USB/IP 虚拟 Xbox 360 手柄，占用玩家 1。
+              </p>
             </div>
-            <p className="text-sec text-xs leading-5">
-              通过 USB/IP 创建虚拟 Xbox 360 手柄，占用玩家 1，无需投放进程内代理。
-            </p>
           </div>
           {refreshButton}
         </div>
@@ -231,15 +233,17 @@ function Panel({
   return (
     <div
       className="surface-stat min-w-0 space-y-3 rounded-xl p-4"
-      style={{ borderLeft: `3px solid ${badge.color}` }}
       aria-label="XInput 进程内代理"
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0 space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <StatusBadge label={badge.label} color={badge.color} />
+        <div className="flex min-w-0 items-stretch gap-2.5">
+          <span className="w-1 shrink-0 self-stretch rounded-full" style={{ background: badge.color }} aria-hidden="true" />
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusBadge label={badge.label} color={badge.color} />
+            </div>
+            <p className="text-sec text-xs leading-5" role="status">{hint}</p>
           </div>
-          <p className="text-sec text-xs leading-5" role="status">{hint}</p>
         </div>
         {refreshButton}
       </div>
@@ -320,7 +324,7 @@ function Panel({
               {c.padBusy === "install" ? "投放中…" : status?.proxy_outdated_reason ? "更新代理" : "投放代理"}
             </AccentButton>
           ) : (
-            <GhostButton disabled={busy} onClick={() => void c.onProxyInstall()}>
+            <GhostButton small disabled={busy} onClick={() => void c.onProxyInstall()}>
               {c.padBusy === "install" ? "投放中…" : "重新投放"}
             </GhostButton>
           )}
@@ -335,7 +339,7 @@ function Panel({
             type="button"
             disabled={busy || !status?.proxy_installed}
             onClick={() => void c.onProxyRemove()}
-            className="min-h-[30px] rounded-lg px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45"
+            className="h-8 rounded-lg px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45"
             style={{
               color: !busy && status?.proxy_installed ? "var(--danger)" : "var(--text-muted)",
               background: "var(--surface-subtle)",
@@ -387,7 +391,7 @@ export function controllerRows(c: Context): RowDef[] {
       section: "手柄",
       title: "手柄输入方式",
       stack: true,
-      desc: "选择下次开始挂机时使用的输入方式。",
+      desc: "下次开始挂机生效。",
       keywords: "手柄 后端 代理 viiper xinput pad",
       paths: ["Pad.Backend"],
       render: (d, p) => {

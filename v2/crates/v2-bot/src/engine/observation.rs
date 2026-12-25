@@ -231,7 +231,11 @@ impl BotEngine {
         // Use the existing popup reread floor; do not busy-loop on short polls.
         let retry_due = self.ocr_stale_failures > 0
             && self.last_ocr_attempt_at.is_none_or(|t| t.elapsed().as_millis() >= POPUP_REREAD_MIN_MS);
-        let urgent = retry_due || force_ocr
+        // When only `menu_settle` requested a refresh and the frame is byte-identical
+        // to the last already-OCR'd frame, skip the redundant full-screen OCR.
+        let effective_force_ocr = other_force_ocr
+            || (self.page_transition.menu_settle.is_some() && ocr_changed);
+        let urgent = retry_due || effective_force_ocr
             || self.session.step_once
             || wakeup_now
             || (edge_wake && !mostly_black)
@@ -360,9 +364,48 @@ impl BotEngine {
         use super::detection::DetectionRead;
         // A failed OCR attempt cannot authorize input, even on an unchanged image.
         // Keep the old words for diagnostics, but never mix them with new boxes.
+        let precomputed_probes = if !mostly_black {
+            Some(
+                self.static_ocr_pixels
+                    .as_ref()
+                    .filter(|_| exact.is_some() && !ocr_changed)
+                    .map_or_else(|| compute_screen_probes(frame, &words), |s| s.probes),
+            )
+        } else {
+            None
+        };
+        let active_mode = self.active.map(|i| self.scenarios[i].id());
+        let defer_menu_settle_yolo = self.page_transition.menu_settle.as_ref().is_some_and(|review| {
+            !self.collection_guard
+                && !self.session.step_once
+                && !popup_or_transition
+                && !mostly_black
+                && precomputed_probes.as_ref().is_some_and(|probes| {
+                    let lite_page = if fresh_ocr {
+                        let mut lite = Observation::default();
+                        lite.probes = *probes;
+                        lite.words = words.clone();
+                        self.match_brain.classify_with_probes(&lite, probes)
+                    } else {
+                        self.last_page
+                    };
+                    review.can_defer_yolo(
+                        active_mode,
+                        lite_page,
+                        &words,
+                        probes,
+                        fresh_ocr,
+                        ocr_changed,
+                        Instant::now(),
+                    )
+                })
+        });
         let read = if self.ocr_stale_failures > 0 {
             self.last_detect_frame = None;
             self.last_detects.clear();
+            DetectionRead::Skipped
+        } else if detect_enabled && defer_menu_settle_yolo && self.last_detect_frame != Some(frame_key) {
+            if let Some(perf) = &self.session_performance { perf.defer_yolo(); }
             DetectionRead::Skipped
         } else if detect_enabled && !ocr_due && vision.has_ocr() && self.last_ocr_frame.is_some()
             && self.last_detect_frame != Some(frame_key)
@@ -392,9 +435,14 @@ impl BotEngine {
             DetectionRead::Disabled | DetectionRead::Skipped | DetectionRead::TimedOut => Vec::new(),
         };
         let evidence_stale = skipped || self.evidence_is_stale(frame_key, detect_enabled && !yolo_timed_out);
-        let probes = self.static_ocr_pixels.as_ref()
-            .filter(|_| exact.is_some() && !evidence_stale && !mostly_black && !ocr_changed)
-            .map_or_else(|| compute_screen_probes(frame, &words), |s| s.probes);
+        let probes = precomputed_probes
+            .filter(|_| !evidence_stale || defer_menu_settle_yolo)
+            .unwrap_or_else(|| {
+                self.static_ocr_pixels
+                    .as_ref()
+                    .filter(|_| exact.is_some() && !evidence_stale && !mostly_black && !ocr_changed)
+                    .map_or_else(|| compute_screen_probes(frame, &words), |s| s.probes)
+            });
         // This probe depends only on pixels. A changed stride or a single
         // changed byte invalidates it, even under sustained OCR pressure.
         let cached_focus = exact.and_then(|_| {

@@ -613,7 +613,28 @@ impl Snapshot {
         let input = input_summary(&self.diagnostic_telemetry);
         let guide = format!("{guide}\n{input}\n本次运行有 {} 条恢复记录，详见 timeline.json 的 recovery_events（相对毫秒、事件类型）。\n\n{}", recovery.len(), self.replay_guide());
         let (category, advice) = triage(unchanged, pending, ignored, first_divergence.is_some());
-        let guide = format!("导航初判 · {advice}\n\n{guide}");
+        let latest_page = status
+            .current_screen
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| latest.map(|n| n.observed.unwrap_or(n.from)))
+            .unwrap_or("未知");
+        let latest_action = status
+            .last_action
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| latest.map(|n| n.action.as_str()))
+            .unwrap_or("无");
+        let stall_overview = status
+            .stop_reason
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{advice}（末尾连续焦点未变 {unchanged} 次）"));
+        let stall_summary = format!(
+            "当前页面：{latest_page}\n最后动作：{latest_action}\n卡点概况：{stall_overview}"
+        );
+        let guide = format!("导航初判 · {advice}\n{stall_summary}\n\n{guide}");
         save("00-start-here.txt", &guide)?;
         // File identity at report time, never claim it is the loaded session.
         // Keep hashing out of both capture and the inference loop.
@@ -823,6 +844,9 @@ mod tests {
         assert!(timeline["parking_mode"].is_string());
         assert!(timeline["desktop_smooth_mode"].is_boolean());
         let guide = fs::read_to_string(base.join("00-start-here.txt")).unwrap();
+        assert!(guide.contains("当前页面："));
+        assert!(guide.contains("最后动作："));
+        assert!(guide.contains("卡点概况："));
         assert!(guide.contains("运行配置：停靠"));
         assert!(guide.contains("首个异常分歧帧："));
         assert!(!base.join("screenshot.png").exists());
