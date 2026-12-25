@@ -3,6 +3,10 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
+## v4.2.5
+
+- **修复 `scenarios.rs` 回归测试预期**：补齐注册表测试中新增的 `intlstud`（买完自动培训）条目，并同步 `stud_train_full_chain_one_skill_card` 的首张球员卡直接确认逻辑（不再盲按 9 次 `DpadUp`），使 `v2-bot` 与宿主全量测试通过。
+
 ## v4.2.4
 
 - **修复集成测试 `stud_train_two_skill_cards_full_run_then_stops` 预期**：同步 `v4.2.2`/`v4.2.3` 种马选人修复（首张球员卡直接确认，不再盲按 9 次 `DpadUp`），使 CI 回归门禁全绿并正常打包发布。

@@ -117,11 +117,13 @@ fn registry_lists_five_scenarios_in_catalog_order() {
             "intlladder",
             "intlstudbuy",
             "intlstudtrain",
+            "intlstud",
             "intlswaptest"
         ]
     );
     assert!(is_scenario_mode("intl"));
     assert!(is_scenario_mode("intlstudbuy"));
+    assert!(is_scenario_mode("intlstud"));
     assert!(is_scenario_mode("intlswaptest"));
     assert!(find_module("intlmanualsample").is_some());
     assert!(find_module("intlswaptest").is_some());
@@ -1435,8 +1437,8 @@ fn stud_train_full_chain_one_skill_card() {
     assert_eq!(pump(&mut s, &st_filter(), &c, 21), BotAction::Confirm);
     // 应用后回列表：读出 9 名，训 1 张。
     assert_eq!(s.step(&st_squad_list(), &c), BotAction::Wait(500));
-    // 选第 1 名：上×9 + A（10 键）。
-    assert_eq!(pump(&mut s, &st_squad_list(), &c, 10), BotAction::Confirm);
+    // 选第 1 名：焦点默认已在第 1 张，直接 A 确认。
+    assert_eq!(s.step(&st_squad_list(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_player_detail(), &c), BotAction::PressX);
     // 球员动作：上×9 下×2 A（12 键）。
     assert_eq!(
