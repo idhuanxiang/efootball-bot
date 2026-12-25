@@ -613,7 +613,6 @@ export default function SettingsPage({
 
   const rows: RowDef[] = useMemo(
     () => [
-      ...generalRows(transfer),
       ...controllerRows({
         padStatus,
         padMsg,
@@ -626,6 +625,7 @@ export default function SettingsPage({
         onProxyInstall,
         onProxyRemove,
       }),
+      ...generalRows(transfer),
       ...hotkeysRows({
         hotkeyText,
         hotkeyInvalid,

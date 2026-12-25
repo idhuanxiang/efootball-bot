@@ -94,6 +94,47 @@ function levelDotColor(level: string): string {
   return "var(--success)";
 }
 
+type StopNoticeLevel = "error" | "warn" | "success" | "info";
+
+function classifyStopLevel(lastErr: string | null, stopReason: string | null): StopNoticeLevel {
+  if (lastErr) return "error";
+  if (!stopReason) return "info";
+  if (/保护|超时|失败|异常|中断|黑屏|未确认|冻结|卡住|断网|维护|无法/.test(stopReason)) {
+    return "warn";
+  }
+  if (/达标|完成|目标/.test(stopReason)) return "success";
+  return "info";
+}
+
+function summarizeNoticeText(text: string): { summary: string; hasMore: boolean } {
+  const trimmed = text.trim();
+  const splitIdx = [
+    trimmed.indexOf("\n"),
+    trimmed.indexOf("观测："),
+    trimmed.indexOf("原因未确认"),
+    trimmed.indexOf("。"),
+  ]
+    .filter((i) => i > 0)
+    .sort((a, b) => a - b)[0];
+  const head = splitIdx ? trimmed.slice(0, splitIdx).replace(/[；;，,。\s]+$/, "").trim() : trimmed;
+  if (head.length > 0 && head.length < trimmed.length) {
+    return { summary: head, hasMore: true };
+  }
+  if (trimmed.length > 48) {
+    return { summary: trimmed, hasMore: true };
+  }
+  return { summary: trimmed, hasMore: false };
+}
+
+function stopNoticeColor(level: StopNoticeLevel): string {
+  switch (level) {
+    case "error": return "var(--danger)";
+    case "warn": return "var(--warn)";
+    case "success": return "var(--success)";
+    default: return "var(--text-secondary)";
+  }
+}
+
 /**
  * 首页（原版 v1.2.0 版式 1:1）：眉题 + 大标题 + 一行 4 张统计卡 +
  * 左列（快速开始 + 曲线 / 我的联赛·周活动入口）+ 右列（就绪检查 /
@@ -122,6 +163,8 @@ export default function HomePage({
   const [statsDays, setStatsDays] = useState<7 | 30>(7);
   const [statsMode, setStatsMode] = useState<ModeId>("all");
   const [statsRetry, setStatsRetry] = useState(0);
+  const [dismissedNoticeKey, setDismissedNoticeKey] = useState<string | null>(null);
+  const [noticeExpanded, setNoticeExpanded] = useState(false);
   const queryKey = `${statsDays}:${statsMode}`;
   const [statsResult, setStatsResult] = useState<{
     key: string;
@@ -361,6 +404,18 @@ export default function HomePage({
   const stopReason = !bot?.running ? bot?.stop_reason?.trim() || null : null;
   const lastErr = bot?.last_error?.trim() || null;
   const showSeparateStopReason = Boolean(stopReason && stopReason !== lastErr);
+  const noticeKey = lastErr || stopReason ? `${lastErr ?? ""}||${stopReason ?? ""}` : null;
+  const showNotice = Boolean(noticeKey && dismissedNoticeKey !== noticeKey);
+  const noticeLevel = classifyStopLevel(lastErr, stopReason);
+  const noticeAccent = stopNoticeColor(noticeLevel);
+  const primaryNoticeText = lastErr ?? stopReason ?? "";
+  const { summary: noticeSummary, hasMore: noticeTextHasMore } = summarizeNoticeText(primaryNoticeText);
+  const hasNoticeDetails = noticeTextHasMore || Boolean(showSeparateStopReason && lastErr);
+  const fullNoticeText = lastErr
+    ? showSeparateStopReason && stopReason
+      ? `${lastErr}\n停止原因：${stopReason}`
+      : lastErr
+    : stopReason ?? "";
 
   const moduleRows: { id: string; name: string; desc: string; icon: string }[] = [
     { id: "intl", name: "我的联赛", desc: "核对难度 → 开赛 → 满级自动换人", icon: "trophy" },
@@ -499,19 +554,74 @@ export default function HomePage({
           </div>
         </InlineNotice>
       ) : null}
-      {lastErr || stopReason ? (
-        <InlineNotice level={lastErr ? "error" : "info"}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="min-w-0 break-words whitespace-pre-wrap">
-              {lastErr ? `最近错误：${lastErr}` : `停止原因：${stopReason}`}
-              {showSeparateStopReason && lastErr ? `\n停止原因：${stopReason}` : ""}
-            </span>
+      {showNotice ? (
+        <div
+          role={noticeLevel === "error" ? "alert" : "status"}
+          className="rounded-xl px-3.5 py-2.5 text-xs"
+          style={{
+            border: `1px solid color-mix(in srgb, ${noticeAccent} 38%, var(--border))`,
+            borderLeft: `3px solid ${noticeAccent}`,
+            background: `color-mix(in srgb, ${noticeAccent} 10%, var(--card-glass))`,
+          }}
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <span
+                className="h-2 w-2 shrink-0 rounded-full"
+                style={{ background: noticeAccent }}
+                aria-hidden="true"
+              />
+              <span className="shrink-0 font-medium" style={{ color: "var(--text-primary)" }}>
+                {lastErr ? "最近错误：" : "上次停止："}
+              </span>
+              <span
+                className="min-w-0 truncate"
+                style={{ color: "var(--text-secondary)" }}
+                title={fullNoticeText}
+              >
+                {noticeSummary}
+              </span>
+            </div>
             <div className="flex shrink-0 items-center gap-1.5">
+              {hasNoticeDetails ? (
+                <button
+                  type="button"
+                  aria-expanded={noticeExpanded}
+                  onClick={() => setNoticeExpanded((prev) => !prev)}
+                  className="rounded-md px-2 py-1 text-xs font-medium transition-colors hover:bg-white/10"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {noticeExpanded ? "收起 ▴" : "详情 ▾"}
+                </button>
+              ) : null}
               {onGoLogs ? <GhostButton small onClick={onGoLogs}>查看日志</GhostButton> : null}
               {lastErr && onGoSettings ? <GhostButton small onClick={onGoSettings}>前往设置</GhostButton> : null}
+              <button
+                type="button"
+                aria-label="关闭提示"
+                onClick={() => {
+                  setDismissedNoticeKey(noticeKey);
+                  setNoticeExpanded(false);
+                }}
+                className="flex h-6 w-6 items-center justify-center rounded-md text-sm leading-none transition-colors hover:bg-white/10"
+                style={{ color: "var(--text-muted)" }}
+              >
+                ×
+              </button>
             </div>
           </div>
-        </InlineNotice>
+          {noticeExpanded ? (
+            <div
+              className="mt-2 whitespace-pre-wrap break-words border-t pt-2 leading-5"
+              style={{
+                borderColor: `color-mix(in srgb, ${noticeAccent} 24%, var(--border))`,
+                color: "var(--text-secondary)",
+              }}
+            >
+              {fullNoticeText}
+            </div>
+          ) : null}
+        </div>
       ) : null}
 
       {queueIssue && <QueueGoalDialog issue={queueIssue} onClose={() => setQueueIssue(null)}

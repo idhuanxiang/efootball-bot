@@ -460,13 +460,23 @@ fn menu_identity(mode: &str, page: PageKind, obs: &Observation) -> Option<MenuId
                 | StudScreen::Filter | StudScreen::PositionFilter | StudScreen::TrainingFilter
                 | StudScreen::RatingFilter | StudScreen::TrainingPlayerDetail
                 | StudScreen::PlayerActions | StudScreen::SkillTraining) => Some(Stud(st)),
-            _ => None,
+            _ if page == PageKind::LeaguePage && crate::match_brain::has_my_league_home_layout(obs) => Some(LeagueHome),
+            _ if matches!(classify_weekly(obs), WkScreen::EventsList) => Some(Weekly(WkScreen::EventsList)),
+            _ => match classify_ai_ladder(obs) {
+                al @ (AlScreen::CategorySelect | AlScreen::DivisionHome) => Some(Ladder(al)),
+                _ => None,
+            },
         },
         "intlstudbuy" => match classify_stud(obs) {
             st @ (StudScreen::ContractHome | StudScreen::ContractPlayerList | StudScreen::MyTeamHome
                 | StudScreen::SquadList | StudScreen::Filter | StudScreen::PositionFilter | StudScreen::TrainingFilter
                 | StudScreen::RatingFilter | StudScreen::TrainingPlayerDetail | StudScreen::SkillTraining) => Some(Stud(st)),
-            _ => None,
+            _ if page == PageKind::LeaguePage && crate::match_brain::has_my_league_home_layout(obs) => Some(LeagueHome),
+            _ if matches!(classify_weekly(obs), WkScreen::EventsList) => Some(Weekly(WkScreen::EventsList)),
+            _ => match classify_ai_ladder(obs) {
+                al @ (AlScreen::CategorySelect | AlScreen::DivisionHome) => Some(Ladder(al)),
+                _ => None,
+            },
         },
         "intl" => match page {
             PageKind::LeaguePage if crate::match_brain::has_my_league_home_layout(obs) => Some(LeagueHome),
@@ -494,6 +504,8 @@ pub(super) struct MenuSettleReview {
     from: Option<MenuIdentity>,
     key: MenuKey,
     label: Option<&'static str>,
+    started: Instant,
+    budget_ms: u64,
     pub(super) until: Instant,
 }
 
@@ -502,7 +514,7 @@ impl MenuSettleReview {
         action: &BotAction, label: Option<&'static str>, capture_settle: bool, now: Instant) -> Option<Self> {
         let mode = mode?;
         let budget = action.wait_ms().max(if capture_settle { 1000 } else { 0 });
-        if !(1000..=4500).contains(&budget) || !obs.probes.has_pixels
+        if !(600..=4500).contains(&budget) || !obs.probes.has_pixels
             || obs.evidence_stale || obs.mostly_black || obs.probes.pitch_like
             || matches!(page, PageKind::PurchaseDialog | PageKind::PaymentConfirmDialog | PageKind::GachaPage
                 | PageKind::InMatch | PageKind::MatchPause | PageKind::FullTime | PageKind::MatchStartPage
@@ -520,7 +532,27 @@ impl MenuSettleReview {
         // modal; all other prompts and financial/skill consumption keep their
         // existing timing and confirmation ownership.
         if from.is_none() && label.is_none() { return None; }
-        Some(Self { mode, from, key, label, until: now + Duration::from_millis(budget) })
+        Some(Self {
+            mode,
+            from,
+            key,
+            label,
+            started: now,
+            budget_ms: budget,
+            until: now + Duration::from_millis(budget),
+        })
+    }
+
+    pub(super) fn arm(&mut self, started: Instant, until: Instant) {
+        self.started = started;
+        self.until = until;
+        self.budget_ms = until.saturating_duration_since(started).as_millis() as u64;
+    }
+
+    pub(super) fn timing_summary(&self, now: Instant) -> (u64, u64, u64) {
+        let elapsed = now.saturating_duration_since(self.started).as_millis() as u64;
+        let saved = self.budget_ms.saturating_sub(elapsed);
+        (elapsed, self.budget_ms, saved)
     }
 
     fn expected(&self, to: MenuIdentity) -> bool {
@@ -541,8 +573,10 @@ impl MenuSettleReview {
             (MenuKey::X, Stud(S::SquadList), Stud(S::ActionMenu))
             | (MenuKey::Confirm, Stud(S::ActionMenu), Stud(S::Filter))
             | (MenuKey::Confirm, Stud(S::Filter), Stud(S::SquadList))
+            | (MenuKey::Confirm, Stud(S::Filter), Stud(S::PositionFilter | S::TrainingFilter | S::RatingFilter))
             | (MenuKey::Confirm, Stud(S::SquadList), Stud(S::TrainingPlayerDetail))
-            | (MenuKey::X, Stud(S::TrainingPlayerDetail), Stud(S::PlayerActions)) => matches!(self.mode, "intlstudtrain" | "intlstud"),
+            | (MenuKey::X, Stud(S::TrainingPlayerDetail), Stud(S::PlayerActions))
+            | (MenuKey::Confirm, Stud(S::PlayerActions), Stud(S::SkillTraining)) => matches!(self.mode, "intlstudtrain" | "intlstud"),
             (MenuKey::Confirm, LeagueHome, LeaguePoints) | (MenuKey::Confirm, LeaguePoints, LeagueItems) => true,
             (MenuKey::Back, Hub, Main) => true,
             (MenuKey::Back, LeagueItems, LeaguePoints) | (MenuKey::Back, LeaguePoints | LeagueInfo | LeagueSquad, LeagueHome) => true,
@@ -553,6 +587,8 @@ impl MenuSettleReview {
             (MenuKey::Back, Weekly(W::EventsList), Hub) => true,
             (MenuKey::Back, Stud(S::ContractPlayerList), Stud(S::ContractHome)) | (MenuKey::Back, Stud(S::SquadList), Stud(S::MyTeamHome)) => true,
             (MenuKey::Back, Stud(S::ContractHome | S::MyTeamHome), Main) => true,
+            (MenuKey::Back, Stud(S::ActionMenu), Stud(S::SquadList)) => true,
+            (MenuKey::Back, Stud(S::SkillTraining | S::PlayerActions), Stud(S::TrainingPlayerDetail)) => true,
             (MenuKey::Back, Stud(S::PositionFilter | S::TrainingFilter | S::RatingFilter), Stud(S::Filter)) => true,
             (MenuKey::Back, Stud(S::Filter | S::TrainingPlayerDetail), Stud(S::SquadList)) => true,
             (MenuKey::Y, LeagueHome, Swap(crate::max_level::SwapScreen::Lineup)) => true,
@@ -576,6 +612,10 @@ impl MenuSettleReview {
             *pending = None;
             return Outcome::Unchanged;
         }
+        if fresh_dialog(page, obs, fresh) {
+            *pending = None;
+            return Outcome::Proceed;
+        }
         if fresh && obs.probes.has_pixels && !obs.evidence_stale && !obs.mostly_black && !obs.probes.unlabelled_popup_button
             && ((review.label.is_some() && owned_reached) || menu_identity(review.mode, page, obs).is_some_and(|to| review.expected(to)))
         {
@@ -590,7 +630,12 @@ impl MenuSettleReview {
     }
 
     pub(super) fn poll_ms(&self, now: Instant) -> u64 {
-        self.until.saturating_duration_since(now).as_micros().div_ceil(1000).clamp(1, 120) as u64
+        let limit = if now.saturating_duration_since(self.started) < Duration::from_millis(600) {
+            120
+        } else {
+            220
+        };
+        self.until.saturating_duration_since(now).as_micros().div_ceil(1000).clamp(1, limit) as u64
     }
 }
 
@@ -617,7 +662,7 @@ fn release_replay_adaptive_menu_wait_targets_all_modes_and_never_guesses() {
         ("intlstudtrain", Stud(S::TrainingPlayerDetail), MenuKey::X, Stud(S::PlayerActions)),
         ("intl", LeagueHome, MenuKey::Y, Swap(crate::max_level::SwapScreen::Lineup)),
     ] {
-        let r = MenuSettleReview { mode, from: Some(from), key, label: None, until: now + Duration::from_secs(3) };
+        let r = MenuSettleReview { mode, from: Some(from), key, label: None, started: now, budget_ms: 3000, until: now + Duration::from_secs(3) };
         assert!(r.expected(to), "{mode} {from:?} -> {to:?}");
         assert!(!r.expected(from));
         assert!(!r.expected(Stud(S::PaymentConfirm)));
@@ -626,7 +671,7 @@ fn release_replay_adaptive_menu_wait_targets_all_modes_and_never_guesses() {
     obs.probes.has_pixels = true;
     obs.words = vec![crate::Word { text:"对阵AI类别".into(), x:0.1,y:0.3,w:0.2,h:0.05,score:0.98 }];
     let make = || Some(MenuSettleReview { mode:"intlladder", from:Some(Hub), key:MenuKey::Confirm,
-        label:None, until:now + Duration::from_secs(3) });
+        label:None, started:now, budget_ms:3000, until:now + Duration::from_secs(3) });
     let mut r = make();
     assert_eq!(MenuSettleReview::check(&mut r, Some("intlladder"), PageKind::Unknown, &obs, false, false, now), Outcome::Wait);
     obs.evidence_stale = true;
@@ -644,4 +689,62 @@ fn release_replay_adaptive_menu_wait_targets_all_modes_and_never_guesses() {
     assert!(r.is_none());
     assert!(MenuSettleReview::begin(Some("intl"),PageKind::PurchaseDialog,&obs,&BotAction::Confirm.with_wait(2500),None,true,now).is_none());
     assert!(MenuSettleReview::begin(Some("intlstudbuy"),PageKind::PaymentConfirmDialog,&obs,&BotAction::Confirm.with_wait(2500),None,true,now).is_none());
+}
+
+#[test]
+fn menu_settle_popup_interrupt_backoff_stud_edges_and_timing() {
+    use crate::scenarios::stud::StudScreen as S;
+    use MenuIdentity::*;
+    let now = Instant::now();
+    // 1. Fresh popup interrupts MenuSettleReview immediately; cached popup does not.
+    let mut popup = Observation::default();
+    popup.probes.has_pixels = true;
+    popup.popup_buttons.push(crate::popup_brain::PopupButton {
+        label: "ok".into(), is_confirm: true, center_x: 0.50, center_y: 0.72,
+        w: 0.06, h: 0.04, luma: 245, accent: 0.8,
+    });
+    let mut r = Some(MenuSettleReview {
+        mode: "intl", from: Some(Hub), key: MenuKey::Confirm, label: None,
+        started: now, budget_ms: 2500, until: now + Duration::from_millis(2500),
+    });
+    assert_eq!(MenuSettleReview::check(&mut r, Some("intl"), PageKind::HasConfirm, &popup, false, false, now), Outcome::Wait);
+    assert_eq!(MenuSettleReview::check(&mut r, Some("intl"), PageKind::HasConfirm, &popup, true, false, now), Outcome::Proceed);
+    assert!(r.is_none());
+
+    // 2. Two-stage poll backoff: 120ms within first 600ms, 220ms after 600ms.
+    let review = MenuSettleReview {
+        mode: "intl", from: Some(Hub), key: MenuKey::Confirm, label: None,
+        started: now, budget_ms: 2500, until: now + Duration::from_millis(2500),
+    };
+    assert_eq!(review.poll_ms(now + Duration::from_millis(200)), 120);
+    assert_eq!(review.poll_ms(now + Duration::from_millis(700)), 220);
+    assert_eq!(review.timing_summary(now + Duration::from_millis(450)), (450, 2500, 2050));
+
+    // 3. New stud & cross-module transitions.
+    for (mode, from, key, to) in [
+        ("intlstud", Stud(S::PlayerActions), MenuKey::Confirm, Stud(S::SkillTraining)),
+        ("intlstud", Stud(S::SkillTraining), MenuKey::Back, Stud(S::TrainingPlayerDetail)),
+        ("intlstud", Stud(S::ActionMenu), MenuKey::Back, Stud(S::SquadList)),
+        ("intlstud", Stud(S::Filter), MenuKey::Confirm, Stud(S::RatingFilter)),
+        ("intlstud", LeagueHome, MenuKey::Back, Hub),
+    ] {
+        let edge = MenuSettleReview {
+            mode, from: Some(from), key, label: None,
+            started: now, budget_ms: 1000, until: now + Duration::from_secs(1),
+        };
+        assert!(edge.expected(to), "{mode} {from:?} -> {to:?}");
+    }
+
+    // 4. Budget floor relaxed to 600ms.
+    let mut hub = Observation::default();
+    hub.probes.has_pixels = true;
+    hub.words = vec![crate::Word { text: "我的联赛".into(), x: 0.2, y: 0.4, w: 0.15, h: 0.05, score: 0.99 }];
+    let short = MenuSettleReview::begin(
+        Some("intl"), PageKind::MainMenu, &hub, &BotAction::Confirm.with_wait(600),
+        Some("enter_hub"), false, now,
+    );
+    assert!(short.is_some());
+    let mut short = short.unwrap();
+    short.arm(now + Duration::from_millis(50), now + Duration::from_millis(650));
+    assert_eq!(short.timing_summary(now + Duration::from_millis(250)), (200, 600, 400));
 }

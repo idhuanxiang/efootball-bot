@@ -1014,6 +1014,7 @@ impl BotEngine {
                         && scenario.transition_reached_on_frame(&frame_page.scenario)
                 }));
             let now = Instant::now();
+            let timing = self.page_transition.menu_settle.as_ref().map(|r| r.timing_summary(now));
             match input_review::MenuSettleReview::check(&mut self.page_transition.menu_settle,
                 mode, frame_page.get(&self.match_brain), obs, fresh_ocr, owned, now)
             {
@@ -1021,8 +1022,20 @@ impl BotEngine {
                     self.diagnostic_reason("menu_transition_review", "按键已松开，短间隔复核目标页面，不重复发送指令。");
                     return BotAction::Wait(self.page_transition.menu_settle.as_ref().map(|r| r.poll_ms(now)).unwrap_or(120));
                 }
-                input_review::Outcome::Proceed => self.diag_logs.push("[输入复核] 新画面已核实目标页，提前结束切页等待".into()),
-                input_review::Outcome::Unexpected => self.diag_logs.push("[输入复核] 原等待预算结束，尚未核实目标页，交原流程继续判断".into()),
+                input_review::Outcome::Proceed => {
+                    if let Some((elapsed, budget, saved)) = timing {
+                        self.diag_logs.push(format!("[输入复核] 新画面已核实目标页，提前结束切页等待（耗时 {elapsed}ms / 预算 {budget}ms，节省 {saved}ms）"));
+                    } else {
+                        self.diag_logs.push("[输入复核] 新画面已核实目标页，提前结束切页等待".into());
+                    }
+                }
+                input_review::Outcome::Unexpected => {
+                    if let Some((_, budget, _)) = timing {
+                        self.diag_logs.push(format!("[输入复核] 原等待预算结束（{budget}ms），尚未核实目标页，交原流程继续判断"));
+                    } else {
+                        self.diag_logs.push("[输入复核] 原等待预算结束，尚未核实目标页，交原流程继续判断".into());
+                    }
+                }
                 input_review::Outcome::Unchanged => {},
             }
         }

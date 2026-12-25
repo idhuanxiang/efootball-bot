@@ -367,13 +367,22 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
     // B7：加速状态以 `fastgithub_status`（hosts 标记段）为准，检查开始时
     // 取一次快照，随本次检查结果一起返回（三个返回点共用）。
     let (accelerated, accelerated_domains) = fastgithub_accelerated();
+    let base_prefix = base.clone();
+    let get_with_r2_retry = |url: &str, timeout: u64| -> Result<String, String> {
+        let first = crate::http_client::http_get(url, timeout);
+        if first.is_err() && url.starts_with(&base_prefix) {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            return crate::http_client::http_get(url, timeout);
+        }
+        first
+    };
     let mut info = check_update_sources(
         current,
         &base,
         &repo,
         cfg.update.include_prerelease,
         (accelerated, accelerated_domains),
-        crate::http_client::http_get,
+        get_with_r2_retry,
     )?;
     enrich_r2_release_notes(&mut info, &repo, crate::http_client::http_get);
     Ok(info)
@@ -874,6 +883,24 @@ fn try_delta(
     Some(out_exe)
 }
 
+fn validate_apply_target(info: &UpdateInfo) -> Result<String, String> {
+    if !info.available {
+        return Err("当前已是最新版本，无需更新".to_string());
+    }
+    if !info.source.starts_with("R2") {
+        return Err(
+            "GitHub 兜底通道只提供发布页链接，没有可下载的文件包；更新需要 R2 清单提供文件 + SHA256"
+                .to_string(),
+        );
+    }
+    if !info.can_install {
+        return Err("没有可安装的更新包：R2 清单必须提供支持的文件格式和有效 SHA256".to_string());
+    }
+    info.expected_sha256
+        .clone()
+        .ok_or_else(|| "清单缺 SHA256：宁可拒绝更新，不可装来源不明的包".to_string())
+}
+
 fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String> {
     if update_handoff::startup_pending() {
         return Err("上一次更新仍在确认启动，请稍后再试".into());
@@ -891,21 +918,7 @@ fn apply_update_inner(host: &BotHost, app: &AppHandle) -> Result<String, String>
     }
     let _apply_guard = ApplyGuard;
     let info = check_update_inner(host)?;
-    if !info.available {
-        return Err("当前已是最新版本，无需更新".to_string());
-    }
-    if info.release_url.is_some() {
-        return Err(
-            "GitHub 兜底通道只提供发布页链接，没有可下载的文件包；更新需要 R2 清单提供文件 + SHA256"
-                .to_string(),
-        );
-    }
-    if !info.can_install {
-        return Err("没有可安装的更新包：R2 清单必须提供支持的文件格式和有效 SHA256".to_string());
-    }
-    let Some(expected_sha256) = info.expected_sha256.clone() else {
-        return Err("清单缺 SHA256：宁可拒绝更新，不可装来源不明的包".to_string());
-    };
+    let expected_sha256 = validate_apply_target(&info)?;
     let version = info.latest_version.clone();
     let data_dir = host.data_dir().to_path_buf();
     let guid = format!(
@@ -2048,5 +2061,37 @@ mod installability_tests {
             other => Err(format!("unexpected url: {other}")),
         });
         assert!(enriched.notes.contains("维护守卫联动"));
+    }
+
+    #[test]
+    fn r2_update_with_release_url_is_allowed_to_apply() {
+        let sha = "a".repeat(64);
+        let r2_info = UpdateInfo {
+            available: true,
+            can_install: true,
+            release_url: Some("https://github.com/owner/repo/releases/tag/v4.2.5".into()),
+            current_version: "4.2.1".into(),
+            latest_version: "4.2.5".into(),
+            is_prerelease: false,
+            channel: "v2".into(),
+            notes: "notes".into(),
+            source: "R2（v2 清单）".into(),
+            download_url: "https://example.invalid/v2/EfootballBot-4.2.5.exe".into(),
+            size: Some(1234),
+            expected_sha256: Some(sha.clone()),
+            accelerated: false,
+            accelerated_domains: 0,
+        };
+        assert_eq!(validate_apply_target(&r2_info).unwrap(), sha);
+
+        let gh_fallback = UpdateInfo {
+            can_install: false,
+            source: "GitHub Releases（v2 兜底）".into(),
+            download_url: String::new(),
+            expected_sha256: None,
+            ..r2_info
+        };
+        let err = validate_apply_target(&gh_fallback).unwrap_err();
+        assert!(err.contains("GitHub 兜底通道"));
     }
 }

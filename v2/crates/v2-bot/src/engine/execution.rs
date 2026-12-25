@@ -304,8 +304,9 @@ impl BotEngine {
         };
         if let (Some(mut review), Some(released)) = (menu_review.take(), measured.released_at) {
             if !self.step_interrupted() {
-                review.until = (Instant::now() + Duration::from_millis(action.wait_ms()))
+                let until = (Instant::now() + Duration::from_millis(action.wait_ms()))
                     .max(if capture_settle { released + PAGE_CAPTURE_SETTLE } else { released });
+                review.arm(released, until);
                 self.page_transition.menu_settle = Some(review);
                 // Do not accept a pre-release capture or wait the old full second.
                 let ready = released + Duration::from_millis(200);

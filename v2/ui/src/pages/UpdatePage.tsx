@@ -61,7 +61,7 @@ function renderInline(text: string): ReactNode[] {
     if (token.startsWith("**") && token.endsWith("**")) {
       nodes.push(
         <strong key={k++} className="font-semibold" style={{ color: "var(--text-primary)" }}>
-          {token.slice(2, -2)}
+          {renderInline(token.slice(2, -2))}
         </strong>,
       );
     } else if (token.startsWith("`") && token.endsWith("`")) {

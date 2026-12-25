@@ -125,18 +125,50 @@ export function diagnosticsRows({
       desc: "数值越小，预览刷新越快。设为 50 毫秒时，每秒最多刷新约 20 次。",
       keywords: "预览 刷新 间隔 画面 preview",
       paths: ["PreviewIntervalMs"],
-      render: (d, p) => (
-        <NumberField
-          value={d.PreviewIntervalMs ?? 50}
-          ariaLabel="预览刷新间隔（毫秒）"
-          min={16}
-          max={1000}
-          suffix="ms"
-          onChange={(v) =>
-            p((c) => { c.PreviewIntervalMs = v; })
-          }
-        />
-      ),
+      render: (d, p) => {
+        const current = d.PreviewIntervalMs ?? 50;
+        const presets = [
+          { value: 50, label: "50ms 流畅" },
+          { value: 100, label: "100ms 均衡" },
+          { value: 250, label: "250ms 省电" },
+        ];
+        return (
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="预览刷新间隔预设">
+              {presets.map((preset) => {
+                const active = current === preset.value;
+                return (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    onClick={() => p((c) => { c.PreviewIntervalMs = preset.value; })}
+                    className="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+                    style={{
+                      background: active
+                        ? "color-mix(in srgb, var(--accent) 18%, var(--surface-subtle))"
+                        : "var(--surface-subtle)",
+                      color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                      border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+            <NumberField
+              value={current}
+              ariaLabel="预览刷新间隔（毫秒）"
+              min={16}
+              max={1000}
+              suffix="ms"
+              onChange={(v) =>
+                p((c) => { c.PreviewIntervalMs = v; })
+              }
+            />
+          </div>
+        );
+      },
     },
     {
       id: "show-runtime-log",
