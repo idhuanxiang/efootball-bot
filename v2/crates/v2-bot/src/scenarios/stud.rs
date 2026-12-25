@@ -155,6 +155,48 @@ pub(crate) fn training_inventory_exhausted(obs: &Observation) -> bool {
             && random_skill_stock(obs) == Some(0))
 }
 
+/// Owned-player list, including a filtered list whose small capacity header
+/// was not read by Tiny. Require independent title, all three bottom controls
+/// and actual card geometry; never infer the list from card detections alone.
+fn verified_training_squad_list(obs: &Observation) -> bool {
+    if !Seq::current_menu(obs) || !obs.probes.has_pixels
+        || obs.contains_joined("选择视图") || obs.contains_joined("取消")
+        || obs.contains_joined("普通球员") || obs.contains_joined("商品详情")
+        || obs.contains_joined("技巧训练") || has_filter_done_button(obs)
+        || obs.popup_buttons.iter().any(|b| (0.24..0.83).contains(&b.center_y))
+    { return false; }
+    let label = |text: &str, x0: f32, x1: f32, y0: f32, y1: f32| {
+        obs.words.iter().any(|w| (x0..x1).contains(&cx(w)) && (y0..y1).contains(&cy(w))
+            && norm(&w.text) == text)
+    };
+    let title = label("球员", 0.0, 0.20, 0.02, 0.18);
+    let footer = label("返回", 0.0, 0.22, 0.86, 1.0)
+        && label("动作", 0.22, 0.50, 0.86, 1.0)
+        && label("切换显示", 0.50, 0.77, 0.86, 1.0);
+    let card = obs.detects.iter().any(|d| d.c == 0 && d.s >= 0.45
+        && ((0.06..0.22).contains(&d.x) || (0.49..0.63).contains(&d.x))
+        && (0.16..0.86).contains(&d.y)
+        && (0.05..0.16).contains(&d.w) && (0.05..0.18).contains(&d.h));
+    title && footer && card
+}
+
+/// Training-specific recovery evidence. Keep the purchase classifier intact.
+pub(crate) fn classify_training_stud(obs: &Observation) -> StudScreen {
+    let screen = classify_stud(obs);
+    if screen == StudScreen::Unknown && verified_training_squad_list(obs) {
+        StudScreen::SquadList
+    } else if screen == StudScreen::TrainingPlayerDetail && obs.probes.has_pixels
+        && !(obs.contains_joined("能力点") || obs.contains_joined("卡牌类型")
+            || obs.contains_joined("进攻技能") || obs.contains_joined("防守技能"))
+    {
+        // During the return animation the footer remains on screen after the
+        // player body disappears. It is not evidence for a second B or X.
+        StudScreen::Unknown
+    } else {
+        screen
+    }
+}
+
 /// Verified training menus, separate from spend/confirmation/result dialogs.
 pub(crate) fn owns_training_menu(obs: &Observation) -> bool {
     if training_inventory_exhausted(obs) { return true; }
@@ -164,7 +206,14 @@ pub(crate) fn owns_training_menu(obs: &Observation) -> bool {
     {
         return false;
     }
-    match classify_stud(obs) {
+    match classify_training_stud(obs) {
+        StudScreen::SquadList => verified_training_squad_list(obs)
+            || (obs.probes.has_pixels && obs.contains_joined("储备球员") && obs.contains_joined("数量")),
+        StudScreen::ActionMenu => obs.probes.has_pixels
+            && obs.words.iter().any(|w| (0.51..0.77).contains(&cx(w))
+                && (0.02..0.16).contains(&cy(w)) && norm(&w.text) == "动作")
+            && obs.words.iter().any(|w| (0.53..0.78).contains(&cx(w))
+                && (0.16..0.41).contains(&cy(w)) && norm(&w.text) == "选择视图"),
         StudScreen::PlayerActions => obs.probes.stud_player_actions_panel
             || (obs.words.iter().any(|w| {
                 (0.53..0.72).contains(&w.x) && w.y < 0.22 && norm(&w.text) == "球员动作"
@@ -494,6 +543,7 @@ pub struct StudScenario {
     acquired_counted: bool,
     sort_flips: i32,
     filter_reset: bool,
+    training_entry_retries: u8,
     position_started: bool,
     position_index: i32,
     training_seek_started: bool,
@@ -561,6 +611,7 @@ impl StudScenario {
             acquired_counted: false,
             sort_flips: 0,
             filter_reset: false,
+            training_entry_retries: 0,
             position_started: false,
             position_index: 0,
             training_seek_started: false,
@@ -1066,7 +1117,7 @@ impl StudScenario {
         }
     }
 
-    fn train_open_action(&mut self, screen: StudScreen) -> BotAction {
+    fn train_open_action(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::ActionMenu => {
                 self.phase = Phase::TrainOpenFilter;
@@ -1078,22 +1129,34 @@ impl StudScenario {
             }
             StudScreen::SquadList => {
                 self.phase = Phase::TrainOpenFilter;
-                BotAction::PressX
+                if obs.probes.has_pixels { BotAction::PressX.with_wait(1000) } else { BotAction::PressX }
             }
             _ => self.wait(),
         }
     }
 
-    fn train_open_filter(&mut self, screen: StudScreen) -> BotAction {
+    fn train_open_filter(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
+            // The X tap may have been ignored. Re-enter via the list stage
+            // instead of waiting 90 seconds or confirming the first player.
+            StudScreen::SquadList => {
+                if self.training_entry_retries >= 2 {
+                    return self.abort("球员列表动作菜单未打开");
+                }
+                self.training_entry_retries += 1;
+                self.phase = Phase::TrainOpenAction;
+                BotAction::Wait(500)
+            }
             StudScreen::Filter => {
+                self.training_entry_retries = 0;
                 self.phase = Phase::TrainFilterReset;
                 BotAction::Wait(300)
             }
             StudScreen::ActionMenu => {
+                self.training_entry_retries = 0;
                 // 动作：下×2（筛选）→ A。
                 self.seq.push_n(BotAction::DpadDown, 2);
-                self.seq.push(BotAction::Confirm);
+                self.seq.push(if obs.probes.has_pixels { BotAction::Confirm.with_wait(1000) } else { BotAction::Confirm });
                 self.phase = Phase::TrainFilterReset;
                 self.seq.next().unwrap_or(BotAction::Nothing)
             }
@@ -1328,8 +1391,16 @@ impl StudScenario {
             }
             StudScreen::Filter => {
                 if let Some(action) = filter_focus_action(obs, "完成") {
-                    if action.is_confirm() { self.phase = Phase::TrainApplied; }
+                    if action.is_confirm() {
+                        self.phase = Phase::TrainApplied;
+                        return if obs.probes.has_pixels { action.with_wait(1000) } else { action };
+                    }
                     return action;
+                }
+                if obs.probes.has_pixels {
+                    return if !obs.evidence_stale && !obs.mostly_black && has_filter_done_button(obs) {
+                        BotAction::DpadDown
+                    } else { BotAction::Wait(150) };
                 }
                 // 筛选完成：下移光标至「完成」→ A 应用。
                 self.seq.push_n(BotAction::DpadDown, 20);
@@ -1346,7 +1417,12 @@ impl StudScenario {
             StudScreen::TrainingPlayerDetail | StudScreen::PlayerActions => BotAction::Back,
             StudScreen::Filter => {
                 if let Some(action) = filter_focus_action(obs, "完成") {
-                    return action;
+                    return if action.is_confirm() && obs.probes.has_pixels { action.with_wait(1000) } else { action };
+                }
+                if obs.probes.has_pixels {
+                    return if !obs.evidence_stale && !obs.mostly_black && has_filter_done_button(obs) {
+                        BotAction::DpadDown
+                    } else { BotAction::Wait(150) };
                 }
                 // A 没点到「完成」：再下移饱和后按一次。
                 self.seq.push_n(BotAction::DpadDown, 8);
@@ -1381,7 +1457,7 @@ impl StudScenario {
         }
     }
 
-    fn train_pick_player(&mut self, screen: StudScreen) -> BotAction {
+    fn train_pick_player(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::TrainingPlayerDetail => {
                 self.phase = Phase::TrainPlayerDetail;
@@ -1402,7 +1478,7 @@ impl StudScenario {
                     self.seq
                         .push_n(BotAction::DpadDown, self.player_index as usize);
                 }
-                self.seq.push(BotAction::Confirm);
+                self.seq.push(if obs.probes.has_pixels { BotAction::Confirm.with_wait(1000) } else { BotAction::Confirm });
                 self.phase = Phase::TrainPlayerDetail;
                 self.seq.next().unwrap_or(BotAction::Nothing)
             }
@@ -1410,7 +1486,7 @@ impl StudScenario {
         }
     }
 
-    fn train_player_detail(&mut self, screen: StudScreen) -> BotAction {
+    fn train_player_detail(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::PlayerActions => {
                 self.phase = Phase::TrainPlayerActions;
@@ -1423,7 +1499,7 @@ impl StudScenario {
             }
             StudScreen::TrainingPlayerDetail => {
                 self.phase = Phase::TrainPlayerActions;
-                BotAction::PressX
+                if obs.probes.has_pixels { BotAction::PressX.with_wait(1000) } else { BotAction::PressX }
             }
             _ => self.wait(),
         }
@@ -1637,7 +1713,8 @@ impl Default for StudScenario {
 impl Scenario for StudScenario {
     fn menu_wait_reason(&self, obs: &Observation) -> Option<&'static str> {
         if !self.seq.is_empty() { return None; }
-        match (self.phase, classify_stud(obs)) {
+        let screen = if self.training { classify_training_stud(obs) } else { classify_stud(obs) };
+        match (self.phase, screen) {
             (Phase::BuyGoContract | Phase::BuyGoNormal, StudScreen::MainMenu | StudScreen::ContractHome) => Some("合约入口定位"),
             (Phase::BuySortOpen | Phase::BuyPick, StudScreen::ContractPlayerList) => Some("合约列表定位"),
             (Phase::TrainGoMyTeam | Phase::TrainGoPlayers, StudScreen::MainMenu | StudScreen::MyTeamHome) => Some("培训入口定位"),
@@ -1709,12 +1786,15 @@ impl Scenario for StudScenario {
     }
 
     fn wants_fresh_ocr(&self) -> bool {
-        self.submenu_homing.is_some() && self.seq.is_empty()
+        self.seq.is_empty() && (self.submenu_homing.is_some() || (self.training
+            && matches!(self.phase, Phase::TrainOpenAction | Phase::TrainOpenFilter
+                | Phase::TrainFilterComplete | Phase::TrainApplied | Phase::TrainPickPlayer
+                | Phase::TrainPlayerDetail | Phase::TrainPlayerActions)))
     }
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         self.ensure_cfg(cfg);
-        let mut screen = classify_stud(obs);
+        let mut screen = if self.training { classify_training_stud(obs) } else { classify_stud(obs) };
         if self.training && !self.stop_requested && training_inventory_exhausted(obs) {
             // No input, no alternate token and no success count. Also works
             // when the user restarts while the shortage modal is still open.
@@ -1846,8 +1926,8 @@ impl Scenario for StudScenario {
             Phase::BuyDone => BotAction::Nothing,
             Phase::TrainGoMyTeam => self.train_go_my_team(screen, obs),
             Phase::TrainGoPlayers => self.train_go_players(screen, obs),
-            Phase::TrainOpenAction => self.train_open_action(screen),
-            Phase::TrainOpenFilter => self.train_open_filter(screen),
+            Phase::TrainOpenAction => self.train_open_action(screen, obs),
+            Phase::TrainOpenFilter => self.train_open_filter(screen, obs),
             Phase::TrainFilterReset => {
                 self.train_filter_reset(screen, cfg.stud_training.train_goalkeepers)
             }
@@ -1860,8 +1940,8 @@ impl Scenario for StudScenario {
             Phase::TrainRatingSelect => self.train_rating_select(screen),
             Phase::TrainFilterComplete => self.train_filter_complete(screen, obs),
             Phase::TrainApplied => self.train_applied(screen, obs),
-            Phase::TrainPickPlayer => self.train_pick_player(screen),
-            Phase::TrainPlayerDetail => self.train_player_detail(screen),
+            Phase::TrainPickPlayer => self.train_pick_player(screen, obs),
+            Phase::TrainPlayerDetail => self.train_player_detail(screen, obs),
             Phase::TrainPlayerActions => self.train_player_actions(screen, obs),
             Phase::TrainSkillPage => self.train_skill_page(screen, obs),
             Phase::TrainSkillItem => self.train_skill_item(screen),
@@ -1943,6 +2023,190 @@ mod is_at_menu_tests {
         wrong.words[0].y = 0.2;
         assert_ne!(super::classify_stud(&wrong), super::StudScreen::PostAcquireDetail);
         assert_eq!(super::classify_stud(&detail_frame(false)), super::StudScreen::TrainingPlayerDetail);
+    }
+
+    // v4.1.4 field report: Tiny did not provide both small capacity-header
+    // tokens on the owned-player list although card boxes were present. The
+    // same layout and footer are present on the checked-in stud screenshots.
+    fn training_list_without_capacity() -> Observation {
+        let mut o = obs(&[]);
+        o.probes.has_pixels = true;
+        for (label, x, y) in [("球员", 0.081, 0.087), ("返回", 0.086, 0.925),
+                              ("动作", 0.284, 0.925), ("切换显示", 0.552, 0.925),
+                              ("等级1/49", 0.196, 0.285)] {
+            let mut word = w(label);
+            word.x = x; word.y = y; word.w = 0.055; word.h = 0.024;
+            o.words.push(word);
+        }
+        o.detects.push(crate::Detect { c: 0, s: 0.974, x: 0.084, y: 0.213,
+            w: 0.094, h: 0.111 });
+        o.detects.push(crate::Detect { c: 0, s: 0.976, x: 0.517, y: 0.545,
+            w: 0.093, h: 0.110 });
+        o
+    }
+
+    #[test]
+    fn release_replay_stud_training_missing_capacity_header_keeps_list_and_quota() {
+        use crate::BotAction;
+        let mut cfg = v2_core::AppConfig::default();
+        cfg.stud_training.skill_card_count = 10;
+        cfg.stud_training.skill_card_all = false;
+        let list = training_list_without_capacity();
+        assert_eq!(super::classify_stud(&list), super::StudScreen::Unknown);
+        assert_eq!(super::classify_training_stud(&list), super::StudScreen::SquadList);
+        assert!(super::owns_training_menu(&list));
+        assert_eq!(super::read_visible_player_count(&list), None);
+        // Startup on owned list still goes through filters, not direct skill spend.
+        let mut s = StudScenario::train();
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(300));
+        assert_eq!(*s.step(&list, &cfg).inner(), BotAction::PressX);
+        assert_eq!(s.phase, super::Phase::TrainOpenFilter);
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(500));
+        assert_eq!(*s.step(&list, &cfg).inner(), BotAction::PressX);
+        // An early detail after applying filters goes back once, then the
+        // recognized list initializes its index and continues with X at detail.
+        let mut s = StudScenario::train();
+        s.ensure_cfg(&cfg);
+        s.phase = super::Phase::TrainApplied;
+        let detail = detail_frame(false);
+        assert_eq!(s.step(&detail, &cfg), BotAction::Back);
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(500));
+        assert_eq!(s.phase, super::Phase::TrainPickPlayer);
+        assert_eq!(s.train_remaining, 10);
+        assert_eq!(s.trained_runs, 0);
+        assert_eq!(s.step(&detail, &cfg), BotAction::Wait(300));
+        let mut engine = crate::engine::BotEngine::new(cfg);
+        engine.register(Box::new(s));
+        assert_eq!(*engine.tick(&detail).inner(), BotAction::PressX);
+    }
+
+    #[test]
+    fn release_replay_stud_training_ignored_x_is_bounded() {
+        use crate::BotAction;
+        let cfg = v2_core::AppConfig::default();
+        let list = training_list_without_capacity();
+        let mut s = StudScenario::train();
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(300));
+        for _ in 0..2 {
+            assert_eq!(*s.step(&list, &cfg).inner(), BotAction::PressX);
+            assert_eq!(s.step(&list, &cfg), BotAction::Wait(500));
+        }
+        assert_eq!(*s.step(&list, &cfg).inner(), BotAction::PressX);
+        assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+        assert_eq!(s.aborted_reason(), Some("球员列表动作菜单未打开"));
+    }
+
+    #[test]
+    fn release_replay_stud_training_list_fallback_rejects_overlay_detail_or_incomplete_frame() {
+        let mut list = training_list_without_capacity();
+        list.evidence_stale = true;
+        assert!(!super::verified_training_squad_list(&list));
+        list.evidence_stale = false;
+        list.mostly_black = true;
+        assert!(!super::verified_training_squad_list(&list));
+        list.mostly_black = false;
+        list.probes.dialog_panel_on_black = true;
+        assert!(!super::verified_training_squad_list(&list));
+        assert!(!super::verified_training_squad_list(&detail_frame(false)));
+        assert!(!super::verified_training_squad_list(&detail_frame(true)));
+        let mut no_card = training_list_without_capacity();
+        no_card.detects.clear();
+        assert!(!super::verified_training_squad_list(&no_card));
+        let mut overlay = training_list_without_capacity();
+        let mut words = overlay.words.clone();
+        words.push(w("选择视图"));
+        words.push(w("取消"));
+        overlay.replace_words(words);
+        assert!(!super::verified_training_squad_list(&overlay));
+        let mut buy = training_list_without_capacity();
+        let mut words = buy.words.clone();
+        words.push(w("普通球员"));
+        buy.replace_words(words);
+        assert!(!super::verified_training_squad_list(&buy));
+    }
+
+    #[test]
+    fn release_replay_stud_training_detail_footer_alone_is_not_ready() {
+        use crate::BotAction;
+        let mut s = StudScenario::train();
+        s.phase = super::Phase::TrainGoPlayers;
+        let cfg = v2_core::AppConfig::default();
+        let mut transition = detail_frame(false);
+        let words = transition.words.iter().filter(|w| w.text != "能力点" && w.text != "卡牌类型").cloned().collect();
+        transition.replace_words(words);
+        assert_eq!(super::classify_stud(&transition), super::StudScreen::TrainingPlayerDetail);
+        assert_eq!(super::classify_training_stud(&transition), super::StudScreen::Unknown);
+        assert!(!super::owns_training_menu(&transition));
+        assert!(matches!(s.step(&transition, &cfg), BotAction::Wait(_)));
+    }
+
+    #[test]
+    #[ignore = "requires local screenshot and OCR model assets"]
+    fn actual_training_list_missing_capacity_and_transition_both_tiers() {
+        use crate::{BotAction, popup_brain::PopupBrain, probes::compute_screen_probes};
+        use v2_core::config::OcrModelTier;
+        use v2_vision::{load_image_bgra, Frame, Ep, Vision, VisionOptions,
+            YOLO_DEFAULT_SCORE_THRESH, YOLO_DEFAULT_IOU_THRESH};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let model = root.join("src/EfootballBot/models");
+        let samples = root.join("tests/EfootballBot.Tests/TestData/stud");
+        for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+            let mut v = Vision::from_models_dir(&model, Ep::Cpu, VisionOptions { tier, ..Default::default() }).unwrap();
+            let mut read = |path: &std::path::Path| {
+                let (bgra,w,h)=load_image_bgra(path).unwrap();
+                let frame=Frame{bgra,w,h,stride:w*4,dbg:String::new()};
+                let words=v.recognize(&frame.as_bgra()).unwrap();
+                let detects=v.detect(&frame.as_bgra(),YOLO_DEFAULT_SCORE_THRESH,YOLO_DEFAULT_IOU_THRESH).unwrap();
+                let mut o=Observation{probes:compute_screen_probes(&frame,&words),
+                    mostly_black:frame.mostly_black(),width:w,height:h,words,detects,..Default::default()};
+                PopupBrain::observe_buttons(&mut o,&frame);
+                o
+            };
+            let mut cfg = v2_core::AppConfig::default();
+            cfg.stud_training.skill_card_count = 10;
+            for name in ["stud_15_squad_list.png", "stud_25_squad_after_filter.png"] {
+                let mut list=read(&samples.join(name));
+                let words = list.words.iter().filter(|w| !(w.y < 0.18 && w.x > 0.5)).cloned().collect();
+                list.replace_words(words);
+                assert!(super::verified_training_squad_list(&list), "{tier:?} {name}");
+                assert_eq!(super::classify_training_stud(&list), super::StudScreen::SquadList);
+                assert!(super::owns_training_menu(&list));
+                let mut s = StudScenario::train();
+                s.ensure_cfg(&cfg);
+                s.phase = super::Phase::TrainApplied;
+                assert_eq!(s.step(&list, &cfg), BotAction::Wait(500));
+                assert_eq!(s.train_remaining, 10);
+            }
+            if let Ok(path) = std::env::var("STUD_REPLAY_TRANSITION") {
+                let transition = read(std::path::Path::new(&path));
+                assert_ne!(super::classify_training_stud(&transition), super::StudScreen::TrainingPlayerDetail, "{tier:?}");
+                assert!(!super::owns_training_menu(&transition), "{tier:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn release_replay_stud_training_filter_done_needs_current_focus_before_confirm() {
+        use crate::BotAction;
+        let mut cfg = v2_core::AppConfig::default();
+        cfg.stud_training.skill_card_count = 10;
+        let mut filter = obs(&["筛选", "俱乐部球队", "完成"]);
+        filter.probes.has_pixels = true;
+        filter.words[2].x = 0.47;
+        filter.words[2].y = 0.92;
+        filter.words[2].w = 0.06;
+        filter.words[2].h = 0.02;
+        let mut s = StudScenario::train();
+        s.ensure_cfg(&cfg);
+        s.phase = super::Phase::TrainFilterComplete;
+        assert_eq!(s.step(&filter, &cfg), BotAction::DpadDown);
+        assert_eq!(s.phase, super::Phase::TrainFilterComplete);
+        filter.probes.stud_filter_focus_y = Some(0.93);
+        assert_eq!(*s.step(&filter, &cfg).inner(), BotAction::Confirm);
+        assert_eq!(s.phase, super::Phase::TrainApplied);
+        assert!(matches!(s.step(&training_list_without_capacity(), &cfg), BotAction::Wait(_)));
+        assert_eq!(s.phase, super::Phase::TrainPickPlayer);
     }
 
     #[test]

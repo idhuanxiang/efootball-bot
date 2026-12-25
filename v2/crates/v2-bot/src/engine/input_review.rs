@@ -438,7 +438,7 @@ enum MenuIdentity {
 }
 
 fn menu_identity(mode: &str, page: PageKind, obs: &Observation) -> Option<MenuIdentity> {
-    use crate::scenarios::{ai_ladder::{classify_ai_ladder, AlScreen}, stud::{classify_stud, StudScreen}, weekly::{classify_weekly, WkScreen}};
+    use crate::scenarios::{ai_ladder::{classify_ai_ladder, AlScreen}, stud::{classify_stud, classify_training_stud, StudScreen}, weekly::{classify_weekly, WkScreen}};
     use MenuIdentity::*;
     if !usable(obs) || obs.words.is_empty() { return None; }
     if page == PageKind::MainMenu && crate::match_brain::has_main_menu_top_bar(obs) { return Some(Main); }
@@ -454,7 +454,15 @@ fn menu_identity(mode: &str, page: PageKind, obs: &Observation) -> Option<MenuId
             al @ (AlScreen::CategorySelect | AlScreen::DivisionHome) => Some(Ladder(al)),
             _ => None,
         },
-        "intlstudbuy" | "intlstudtrain" => match classify_stud(obs) {
+        "intlstudtrain" => match classify_training_stud(obs) {
+            st @ (StudScreen::ContractHome | StudScreen::ContractPlayerList
+                | StudScreen::MyTeamHome | StudScreen::SquadList | StudScreen::ActionMenu
+                | StudScreen::Filter | StudScreen::PositionFilter | StudScreen::TrainingFilter
+                | StudScreen::RatingFilter | StudScreen::TrainingPlayerDetail
+                | StudScreen::PlayerActions | StudScreen::SkillTraining) => Some(Stud(st)),
+            _ => None,
+        },
+        "intlstudbuy" => match classify_stud(obs) {
             st @ (StudScreen::ContractHome | StudScreen::ContractPlayerList | StudScreen::MyTeamHome
                 | StudScreen::SquadList | StudScreen::Filter | StudScreen::PositionFilter | StudScreen::TrainingFilter
                 | StudScreen::RatingFilter | StudScreen::TrainingPlayerDetail | StudScreen::SkillTraining) => Some(Stud(st)),
@@ -530,6 +538,11 @@ impl MenuSettleReview {
             (MenuKey::Confirm, Ladder(A::CategorySelect), Ladder(A::DivisionHome)) => true,
             (MenuKey::Confirm, Stud(S::ContractHome), Stud(S::ContractPlayerList)) => true,
             (MenuKey::Confirm, Stud(S::MyTeamHome), Stud(S::SquadList)) => true,
+            (MenuKey::X, Stud(S::SquadList), Stud(S::ActionMenu))
+            | (MenuKey::Confirm, Stud(S::ActionMenu), Stud(S::Filter))
+            | (MenuKey::Confirm, Stud(S::Filter), Stud(S::SquadList))
+            | (MenuKey::Confirm, Stud(S::SquadList), Stud(S::TrainingPlayerDetail))
+            | (MenuKey::X, Stud(S::TrainingPlayerDetail), Stud(S::PlayerActions)) => self.mode == "intlstudtrain",
             (MenuKey::Confirm, LeagueHome, LeaguePoints) | (MenuKey::Confirm, LeaguePoints, LeagueItems) => true,
             (MenuKey::Back, Hub, Main) => true,
             (MenuKey::Back, LeagueItems, LeaguePoints) | (MenuKey::Back, LeaguePoints | LeagueInfo | LeagueSquad, LeagueHome) => true,
@@ -597,6 +610,11 @@ fn release_replay_adaptive_menu_wait_targets_all_modes_and_never_guesses() {
         ("intlladder", Ladder(A::CategorySelect), MenuKey::Confirm, Ladder(A::DivisionHome)),
         ("intlstudbuy", Stud(S::ContractHome), MenuKey::Confirm, Stud(S::ContractPlayerList)),
         ("intlstudtrain", Stud(S::MyTeamHome), MenuKey::Confirm, Stud(S::SquadList)),
+        ("intlstudtrain", Stud(S::SquadList), MenuKey::X, Stud(S::ActionMenu)),
+        ("intlstudtrain", Stud(S::ActionMenu), MenuKey::Confirm, Stud(S::Filter)),
+        ("intlstudtrain", Stud(S::Filter), MenuKey::Confirm, Stud(S::SquadList)),
+        ("intlstudtrain", Stud(S::SquadList), MenuKey::Confirm, Stud(S::TrainingPlayerDetail)),
+        ("intlstudtrain", Stud(S::TrainingPlayerDetail), MenuKey::X, Stud(S::PlayerActions)),
         ("intl", LeagueHome, MenuKey::Y, Swap(crate::max_level::SwapScreen::Lineup)),
     ] {
         let r = MenuSettleReview { mode, from: Some(from), key, label: None, until: now + Duration::from_secs(3) };
