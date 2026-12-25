@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 import unittest
 from datetime import datetime, timezone
-from reuse_v2_ci import REQUIRED_STEPS, main, verified_run
+from reuse_v2_ci import REQUIRED_STEPS, main, verified_run, wait_for_verified_run
 
 REPO = "owner/repo"
 SHA = "a" * 40
@@ -91,6 +91,47 @@ class ReuseTest(unittest.TestCase):
         self.jobs.pop()
         self.job["steps"].append(copy.deepcopy(self.job["steps"][0]))
         self.assertIsNone(self.verify())
+
+    def test_wait_reuses_in_progress_run_that_succeeds(self):
+        polls = [
+            dict(self.run, status="in_progress", conclusion=None),
+            dict(self.run, status="completed", conclusion="success"),
+        ]
+        slept = []
+        calls = {"n": 0}
+        def api(path):
+            if "workflows/v2-ci.yml/runs?" in path:
+                idx = min(calls["n"], len(polls) - 1)
+                calls["n"] += 1
+                return {"workflow_runs": [polls[idx]]}
+            return {"jobs": self.jobs}
+        run_id = wait_for_verified_run(
+            REPO, SHA, api, lambda: NOW, slept.append, max_wait_secs=60, poll_secs=15
+        )
+        self.assertEqual(run_id, 123)
+        self.assertEqual(slept, [15])
+
+    def test_wait_returns_none_on_failure_timeout_or_missing(self):
+        slept = []
+        failed = dict(self.run, status="completed", conclusion="failure")
+        polls = [dict(self.run, status="in_progress", conclusion=None), failed]
+        calls = {"n": 0}
+        def api_fail(path):
+            idx = min(calls["n"], len(polls) - 1)
+            calls["n"] += 1
+            return {"workflow_runs": [polls[idx]]}
+        self.assertIsNone(wait_for_verified_run(REPO, SHA, api_fail, lambda: NOW, slept.append, max_wait_secs=60, poll_secs=10))
+        self.assertEqual(slept, [10])
+
+        slept.clear()
+        def api_stuck(path):
+            return {"workflow_runs": [dict(self.run, status="in_progress", conclusion=None)]}
+        self.assertIsNone(wait_for_verified_run(REPO, SHA, api_stuck, lambda: NOW, slept.append, max_wait_secs=25, poll_secs=10))
+        self.assertEqual(slept, [10, 10, 5])
+
+        slept.clear()
+        self.assertIsNone(wait_for_verified_run(REPO, SHA, lambda _: {"workflow_runs": []}, lambda: NOW, slept.append, max_wait_secs=60, poll_secs=10))
+        self.assertEqual(slept, [])
 
 
 if __name__ == "__main__":

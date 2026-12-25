@@ -80,7 +80,11 @@ try {
     }
     @{ build = @{ beforeBuildCommand = $null }; bundle = @{ resources = $cfg.bundle.resources }; version = $Version } | ConvertTo-Json -Depth 8 | Set-Content -Path $overridePath -Encoding utf8
     # Bundle the already-compiled thin executable, without a second cargo build.
-    & ./ui/node_modules/.bin/tauri.cmd bundle --bundles nsis --config $overridePath --ci
+    if ($env:EFOOTBALL_USE_CARGO_TAURI -eq '1') {
+        & cargo tauri bundle --bundles nsis --config $overridePath --ci
+    } else {
+        & ./ui/node_modules/.bin/tauri.cmd bundle --bundles nsis --config $overridePath --ci
+    }
     if ($LASTEXITCODE -ne 0) { throw 'NSIS bundle failed' }
     $installers = @(Get-ChildItem -Path 'target/release/bundle/nsis' -Filter '*-setup.exe' -File)
     if ($installers.Count -ne 1 -or $installers[0].Length -lt 31457280) { throw 'NSIS installer was not produced' }

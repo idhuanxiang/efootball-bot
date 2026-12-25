@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,6 +23,7 @@ REQUIRED_STEPS = (
     "Additional CI-only regressions previously excluded from release",
 )
 MAX_AGE = timedelta(days=7)
+ACTIVE_STATUSES = frozenset({"queued", "in_progress", "waiting", "pending", "requested"})
 
 
 def verified_run(repo: str, sha: str, api: Callable, now: datetime) -> int | None:
@@ -66,6 +68,47 @@ def verified_run(repo: str, sha: str, api: Callable, now: datetime) -> int | Non
     return run_id
 
 
+def wait_for_verified_run(
+    repo: str,
+    sha: str,
+    api: Callable,
+    now_fn: Callable[[], datetime],
+    sleep_fn: Callable[[float], None],
+    *,
+    max_wait_secs: int = 900,
+    poll_secs: int = 15,
+) -> int | None:
+    if not re.fullmatch(r"[a-f0-9]{40}", sha) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        return None
+    base = f"repos/{repo}/actions"
+    waited = 0
+    while True:
+        runs = api(f"{base}/workflows/v2-ci.yml/runs?branch=main&event=push&head_sha={sha}&per_page=1")["workflow_runs"]
+        if not runs:
+            return None
+        run = runs[0]
+        if (
+            run["head_sha"] != sha
+            or run["head_branch"] != "main"
+            or run["event"] != "push"
+            or run["path"] != WORKFLOW
+            or run["head_repository"]["full_name"].casefold() != repo.casefold()
+            or run["repository"]["full_name"].casefold() != repo.casefold()
+            or run["run_attempt"] != 1
+        ):
+            return None
+        status = run["status"]
+        if status == "completed":
+            return verified_run(repo, sha, api, now_fn())
+        if status in ACTIVE_STATUSES and waited < max_wait_secs:
+            step = min(poll_secs, max_wait_secs - waited)
+            print(f"Main CI run {run.get('id')} is {status}; waiting {step}s ({waited}/{max_wait_secs}s)...", flush=True)
+            sleep_fn(step)
+            waited += step
+            continue
+        return None
+
+
 def gh_api(path: str) -> dict:
     return json.loads(subprocess.check_output(["gh", "api", path], text=True, timeout=20))
 
@@ -73,7 +116,13 @@ def gh_api(path: str) -> dict:
 def main() -> None:
     run_id = None
     try:
-        run_id = verified_run(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"], gh_api, datetime.now(timezone.utc))
+        run_id = wait_for_verified_run(
+            os.environ["GITHUB_REPOSITORY"],
+            os.environ["GITHUB_SHA"],
+            gh_api,
+            lambda: datetime.now(timezone.utc),
+            time.sleep,
+        )
     except Exception as exc:
         # Do not include potentially sensitive API response data or credentials.
         print(f"No reusable CI evidence ({type(exc).__name__}); running full regression gate.")

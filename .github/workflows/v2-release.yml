@@ -172,19 +172,33 @@ jobs:
             throw 'Expected a valid v2+ release tag (major >= 2)'
           }
 
-      - name: Setup Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: '26.15.1'
-          cache: npm
-          cache-dependency-path: v2/ui/package-lock.json
-
-      - name: Pin npm 12
-        run: npm install --global npm@12.2.3 --no-fund --no-audit
-
-      - name: Install frontend deps
-        run: npm ci
-        working-directory: v2/ui
+      - name: Stage verified Tauri CLI 2.13.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'tauri-cli'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = Join-Path $dir 'cargo-tauri-x86_64-pc-windows-msvc.zip'
+          $url = 'https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.1/cargo-tauri-x86_64-pc-windows-msvc.zip'
+          $expected = 'b4ecddd30c3150e0c9ca829a2b65d8c56e03adfb94bb9bb2437cafb2c0b32f3c'
+          $ok = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            curl.exe -fsSL --max-time 60 -o $zip $url
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $zip)) {
+              $ok = $true
+              break
+            }
+            if ($attempt -lt 3) { Start-Sleep -Seconds ($attempt * 2) }
+          }
+          if (-not $ok) { throw 'Failed to download tauri-cli v2.13.1' }
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "tauri-cli SHA256 mismatch: $actual != $expected" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+          $exe = Get-ChildItem -LiteralPath $dir -Filter 'cargo-tauri.exe' -Recurse | Select-Object -First 1
+          if (-not $exe) { throw 'cargo-tauri.exe not found in archive' }
+          Add-Content -Path $env:GITHUB_PATH -Value $exe.DirectoryName
+          Add-Content -Path $env:GITHUB_ENV -Value 'EFOOTBALL_USE_CARGO_TAURI=1'
+          Write-Host "Staged verified cargo-tauri.exe ($actual) at $($exe.FullName)"
 
       - name: Restore tested frontend
         uses: actions/download-artifact@v8
@@ -247,7 +261,7 @@ jobs:
         shell: pwsh
         env:
           ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\dml-release\onnxruntime.dll
-        run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-vision --test offline_samples
+        run: cargo test --locked --manifest-path v2/Cargo.toml --release -p v2-vision --test offline_samples
 
       - uses: actions/setup-python@v7
         with:
