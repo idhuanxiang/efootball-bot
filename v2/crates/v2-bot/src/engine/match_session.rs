@@ -270,8 +270,12 @@ impl BotEngine {
             });
         }
         self.note_match_done(was_key);
-        if self.finish_current_requested && clean_menu {
-            self.stop_at_match_boundary("本场已结算，已按请求停止挂机");
+        if self.finish_current_requested {
+            if clean_menu {
+                self.stop_at_match_boundary("本场已结算，已按请求停止挂机");
+            } else {
+                self.finish_current_settling_at.get_or_insert(now);
+            }
         }
         if let Some(i) = self.active {
             let cfg = self.cfg.clone();

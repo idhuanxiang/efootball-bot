@@ -3,6 +3,13 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
+## v4.2.2
+
+- **修复种马培训打完一个技能后卡住**：`train_pick_player` 在 `player_index == 0`（已停在左上角首张球员卡）时不再盲发 9 次无效 `DpadUp` 导致误触发 3 秒静止停滞保护；同时 `decision.rs` 对 `stud_training_menu` 豁免 `progress.hold_input()`，防止训练流程在等待切页时被永久冻结。
+- **修复「踢完这场停止」按钮失效**：`match_session.rs` 在比赛进行中收到请求并于 `FullTime` 结束时，若尚未处于干净菜单，立即启用 `finish_current_settling_at` 结算观察计时，确保赛后弹窗结束回到主页后可靠停机且不再开新赛；`bot_finish_current_match` 改为 `lock(&host.state)` 消除 `try_lock` 瞬时失败。
+- **种马导航打通三大模块并新增「买完自动培训」串联模式**：新增 `intlstud` 场景（`StudScenario::buy_and_train()`），买完 0 GP 种马后无缝切入培训阶段并返回主菜单执行筛选与技巧训练；`buy_go_contract` / `train_go_my_team` 支持从我的联赛、周活动、AI 排位主页自动按 B 退出回主菜单；`queue_return.rs` 支持种马子菜单直接返回主菜单，三大种马入口（`intlstudbuy` / `intlstudtrain` / `intlstud`）均开启 `handoff_eligible: true`。
+- **种马页面 UI 重构**：将原双页签升级为三卡片模式选择器（`仅购买` / `仅培训` / `买完自动培训`）；重构购买数量卡（双列紧凑布局 + 购买总数徽章），串联模式下分步骤展示「步骤 1 · 购买种马」与「步骤 2 · 技巧培训」。
+
 ## v4.2.1
 
 - **R2 更新清单自动携带更新说明**：`tools/publish_v2_release.py` 生成 `latest.json` / `latest-pre.json` 时自动写入 `CHANGELOG.md` 对应版本正文（`notes` 字段，UTF-8 直出、上限 4000 字符），国内直连未开启 GitHub 加速时点「检查更新」也能直接看到新版更新内容。

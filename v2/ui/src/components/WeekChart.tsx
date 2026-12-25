@@ -151,7 +151,8 @@ export type ModeId =
   | "intlweekly"
   | "intlladder"
   | "intlstudbuy"
-  | "intlstudtrain";
+  | "intlstudtrain"
+  | "intlstud";
 
 export const MODE_OPTIONS: { id: ModeId; label: string }[] = [
   { id: "all", label: "全部模式" },
@@ -160,6 +161,7 @@ export const MODE_OPTIONS: { id: ModeId; label: string }[] = [
   { id: "intlladder", label: "AI排位" },
   { id: "intlstudbuy", label: "种马购买" },
   { id: "intlstudtrain", label: "种马培训" },
+  { id: "intlstud", label: "种马买+训" },
 ];
 
 export const WeekChart = memo(function WeekChart({

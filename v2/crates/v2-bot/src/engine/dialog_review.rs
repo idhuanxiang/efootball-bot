@@ -532,6 +532,10 @@ fn submenu_normal_anchor(id: &str, obs: &Observation, page: PageKind) -> Option<
         ("intlstudbuy",StudScreen::ContractPlayerList) if label("普通球员") && label("排序") => Some("普通球员列表"),
         ("intlstudtrain",StudScreen::MyTeamHome) if label("我的球队") && label("球员") => Some("我的球队首页"),
         ("intlstudtrain",StudScreen::SquadList) if label("全部球员") && label("筛选") => Some("全部球员列表"),
+        ("intlstud",StudScreen::ContractHome) if label("合约") && label("普通球员") => Some("合约首页"),
+        ("intlstud",StudScreen::ContractPlayerList) if label("普通球员") && label("排序") => Some("普通球员列表"),
+        ("intlstud",StudScreen::MyTeamHome) if label("我的球队") && label("球员") => Some("我的球队首页"),
+        ("intlstud",StudScreen::SquadList) if label("全部球员") && label("筛选") => Some("全部球员列表"),
         _ => None,
     }
 }
@@ -568,7 +572,7 @@ impl BotEngine {
         let league_free = id == "intl" && self.scenarios[self.active?].permits_unrelated_submenu_exit();
         if self.collection_guard || self.match_active || !obs.probes.has_pixels || obs.mostly_black
             || DialogReview::has_next_footer(obs)
-            || !matches!(id, "intl" | "intlweekly" | "intlladder" | "intlstudbuy" | "intlstudtrain")
+            || !matches!(id, "intl" | "intlweekly" | "intlladder" | "intlstudbuy" | "intlstudtrain" | "intlstud")
             || matches!(page, PageKind::InMatch | PageKind::MatchPause | PageKind::PurchaseDialog | PageKind::PaymentConfirmDialog)
         { return None; }
         let ladder_free = id == "intlladder"
@@ -608,10 +612,10 @@ impl BotEngine {
             x < 0.27 && (if top { y < 0.19 } else { y > 0.86 }) && w.text.trim() == label
         });
         let menu = if has("我的球队", true) && obs.contains_any(&["比赛计划", "自定义球场", "球衣"]) {
-            if id == "intlstudtrain" { return None; }
+            if matches!(id, "intlstudtrain" | "intlstud") { return None; }
             "我的球队"
         } else if has("合约", true) && obs.contains_any(&["特殊球员名单", "组合包", "可自定义物品"]) {
-            if id == "intlstudbuy" { return None; }
+            if matches!(id, "intlstudbuy" | "intlstud") { return None; }
             "合约"
         } else if has("任务", true) && obs.contains_joined("查看") && obs.contains_any(&["活动中心", "登录奖励", "目标"]) {
             "任务"
@@ -687,7 +691,7 @@ impl BotEngine {
     pub(super) fn review_unknown_menu(&mut self, obs: &Observation, fresh: bool, now: Instant) -> Option<BotAction> {
         let next = DialogReview::has_next_footer(obs);
         if self.collection_guard || self.match_active || (!next && self.match_brain.in_match_recently())
-            || !obs.probes.has_pixels || !matches!(self.active_scenario_id()?, "intl" | "intlweekly" | "intlladder" | "intlstudbuy" | "intlstudtrain")
+            || !obs.probes.has_pixels || !matches!(self.active_scenario_id()?, "intl" | "intlweekly" | "intlladder" | "intlstudbuy" | "intlstudtrain" | "intlstud")
             || crate::match_brain::has_live_match_hud(obs) || (!next && crate::match_brain::is_settlement_evidence(obs))
             || obs.probes.pitch_like || obs.mostly_black
         { return None; }
@@ -1042,7 +1046,7 @@ impl BotEngine {
         }
         if fresh { self.dialog_review.inbox_pending = None; }
         let shared_receipt = activity_receipt || (matches!(active, "intl" | "intlweekly" | "intlladder") && panel_receipt);
-        let stud_mode = matches!(active, "intlstudbuy" | "intlstudtrain");
+        let stud_mode = matches!(active, "intlstudbuy" | "intlstudtrain" | "intlstud");
         let stud_points = stud_mode
             && crate::scenarios::weekly::is_verified_activity_points_award(obs)
             && !protected(obs) && !obs.contains_joined("取消")

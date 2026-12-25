@@ -296,7 +296,7 @@ impl BotEngine {
         // The training inventory notice is stop-only. Resolve its explicit
         // evidence before the geometry-only reconnect watcher can wait or
         // confirm the wrong modal. This cannot send input or touch other tasks.
-        if self.active_scenario_id() == Some("intlstudtrain")
+        if matches!(self.active_scenario_id(), Some("intlstudtrain" | "intlstud"))
             && !self.collection_guard
             && crate::scenarios::stud::training_inventory_exhausted(obs)
         {
@@ -306,7 +306,7 @@ impl BotEngine {
                 return action;
             }
         }
-        let stud_training_menu = self.active_scenario_id() == Some("intlstudtrain")
+        let stud_training_menu = matches!(self.active_scenario_id(), Some("intlstudtrain" | "intlstud"))
             && !self.collection_guard
             && matches!(page, PageKind::LeaguePage | PageKind::HasConfirm | PageKind::Unknown | PageKind::ItemList)
             && crate::scenarios::stud::owns_training_menu(obs);
@@ -317,7 +317,7 @@ impl BotEngine {
             );
             return BotAction::Wait(150);
         }
-        let replacement = !matches!(self.active_scenario_id(), Some("intlstudbuy" | "intlstudtrain"))
+        let replacement = !matches!(self.active_scenario_id(), Some("intlstudbuy" | "intlstudtrain" | "intlstud"))
             && PopupBrain::is_replace_dialog(obs);
         if replacement {
             if !fresh_ocr || obs.evidence_stale || obs.mostly_black {
@@ -473,7 +473,7 @@ impl BotEngine {
             self.diag_logs.push("[进度恢复] 已复核比赛入口和焦点，返回上级重新定位一次".into());
             return BotAction::Back.with_wait(1200);
         }
-        if !self.cfg.dry_run && self.progress.hold_input() {
+        if !self.cfg.dry_run && !stud_training_menu && self.progress.hold_input() {
             self.diagnostic_reason("progress_holding_input", "进度保护暂缓按键，等待观测。");
             return BotAction::Nothing;
         }
@@ -653,7 +653,7 @@ impl BotEngine {
         // Stud tasks retain their original control handling and navigation.
         // They do not participate in shared receipt recovery or weekly routing.
         let dialog = match self.active_scenario_id() {
-            Some("intlstudbuy" | "intlstudtrain") =>
+            Some("intlstudbuy" | "intlstudtrain" | "intlstud") =>
                 self.review_dialog_controls(frame_page, page, fresh_ocr, now),
             _ => self.review_dialog(frame_page, page, fresh_ocr, now),
         };

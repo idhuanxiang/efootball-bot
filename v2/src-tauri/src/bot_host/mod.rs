@@ -1690,8 +1690,9 @@ pub async fn bot_start(app: AppHandle, scenario_id: String, resume_checkpoint: O
 pub async fn bot_finish_current_match(app: AppHandle) -> Result<BotStatus, String> {
     run_blocking(app, |host| {
         {
+            // Match lifecycle.rs lock order (state -> engine) to prevent AB-BA deadlocks.
+            let mut st = lock(&host.state);
             let mut engine = lock(&host.engine);
-            let mut st = host.state.try_lock().map_err(|_| "挂机状态正在更新，请再点一次")?;
             if !st.running || st.starting || st.stopping || st.stop.load(Ordering::Acquire)
                 || st.paused || st.pending_pause == Some(true) || st.pending_scenario.is_some()
             {

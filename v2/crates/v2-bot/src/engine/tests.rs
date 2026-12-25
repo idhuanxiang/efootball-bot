@@ -2288,6 +2288,28 @@ fn finish_current_will_not_start_another_match_if_settlement_is_uncertain() {
 }
 
 #[test]
+fn finish_current_arms_settlement_on_fulltime_and_stops_on_clean_menu() {
+    let mut e = BotEngine::new(AppConfig::default());
+    e.register(Box::new(crate::scenarios::weekly::WeeklyScenario::new()));
+    assert!(e.set_active("intlweekly"));
+    e.force_match_started_secs_ago(120);
+    assert!(e.request_finish_current_match());
+    // End of match on FullTime (not a clean menu yet): must arm settling timer.
+    e.observe_match_session(PageKind::FullTime, &words_obs(&["全场比赛结束"]));
+    assert!(!e.is_stopped());
+    // Popup over menu must not stop yet.
+    let mut modal = words_obs(&["比赛", "合约", "我的球队"]);
+    modal.probes.unlabelled_popup_button = true;
+    e.observe_match_session(PageKind::MainMenu, &modal);
+    assert!(!e.is_stopped());
+    // Clean menu afterwards MUST stop with finish_current_match_stopped == true.
+    modal.probes.unlabelled_popup_button = false;
+    e.observe_match_session(PageKind::MainMenu, &modal);
+    assert!(e.is_stopped() && e.finish_current_match_stopped());
+    assert!(!e.task_completed());
+}
+
+#[test]
 fn ai_ladder_stop_after_match_waits_for_post_match_menu_exit() {
     let mut cfg = AppConfig::default();
     cfg.ai_ladder.stop_after_matches = 1;

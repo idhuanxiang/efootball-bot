@@ -530,7 +530,10 @@ enum TrainingEnd { QuotaMet, ListExhausted, UnverifiedEnd, InsufficientSkillCard
 
 /// 种马场景（购买 `training=false` / 培训 `training=true` 共用一个状态机）。
 pub struct StudScenario {
+    /// 当前是否为培训模式（含 `intlstud` 买完切入培训阶段）。
     training: bool,
+    /// `intlstud`：买完 0GP 种马后自动切到培训阶段。
+    chain_to_train: bool,
     /// 赛后活动任务页状态机（G06：step 开头优先拦截）。
     pm: PostMatchActivityController,
     /// 启动引导（G07：停在别的模块页时 B 收敛回主菜单）。
@@ -585,18 +588,25 @@ impl StudScenario {
     /// 种马购买场景（`intlstudbuy`）。
     #[must_use]
     pub fn buy() -> Self {
-        Self::new(false)
+        Self::new_with_mode(false, false)
     }
 
     /// 种马培训场景（`intlstudtrain`）。
     #[must_use]
     pub fn train() -> Self {
-        Self::new(true)
+        Self::new_with_mode(true, false)
     }
 
-    fn new(training: bool) -> Self {
+    /// 种马买完自动培训场景（`intlstud`）。
+    #[must_use]
+    pub fn buy_and_train() -> Self {
+        Self::new_with_mode(false, true)
+    }
+
+    fn new_with_mode(training: bool, chain_to_train: bool) -> Self {
         Self {
             training,
+            chain_to_train,
             pm: PostMatchActivityController::new(),
             guide: ReturnToHomeGuide::new(),
             seq: Seq::new(),
@@ -758,11 +768,41 @@ impl StudScenario {
         false
     }
 
-    /// 购买全部完成（C# `BuyFinishAsync`）。
+    /// 购买全部完成（C# `BuyFinishAsync`）；`intlstud` 模式下无缝切入培训流程。
     fn buy_finish(&mut self) -> BotAction {
+        if self.chain_to_train {
+            self.training = true;
+            self.phase = Phase::TrainGoMyTeam;
+            self.player_index = 0;
+            self.training_entry_retries = 0;
+            self.stop_requested = false;
+            self.submenu_homing = None;
+            self.seq.clear();
+            self.seq_screen = None;
+            return BotAction::Wait(400);
+        }
         self.phase = Phase::BuyDone;
         self.stop_requested = true;
         BotAction::Nothing
+    }
+
+    fn is_other_module_menu(obs: &Observation) -> bool {
+        let has_back = obs.words.iter().any(|w| {
+            w.text.trim() == "返回" && cx(w) < 0.25 && cy(w) > 0.84
+        });
+        has_back
+            && !obs.probes.unlabelled_popup_button
+            && !obs.contains_any(&["购买", "付款", "消耗", "删除", "解约", "取消", "确认"])
+            && obs.contains_any(&[
+                "前往比赛",
+                "我的联赛",
+                "每周活动",
+                "巡回活动",
+                "挑战活动",
+                "联赛·对阵AI",
+                "eFootball 联赛",
+                "比赛计划",
+            ])
     }
 
     /// 培训结束（C# `FinishTrainingAsync`）。
@@ -794,6 +834,9 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::MainMenu => self.seq.enter_main_menu_tile(obs, "合约", 2, 1800),
+            StudScreen::Unknown if Self::is_other_module_menu(obs) => {
+                BotAction::Back.with_wait(1200)
+            }
             _ => self.wait(),
         }
     }
@@ -1093,6 +1136,9 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::MainMenu => self.seq.enter_main_menu_tile(obs, "我的球队", 1, 1800),
+            StudScreen::Unknown if Self::is_other_module_menu(obs) => {
+                BotAction::Back.with_wait(1200)
+            }
             _ => self.wait(),
         }
     }
@@ -1472,15 +1518,18 @@ impl StudScenario {
                 self.skill_slot_empty = false;
                 self.skill_completed = false;
                 self.slot_probe_tries = 0;
-                let up = (9).max(self.player_index + 3) as usize;
-                self.seq.push_n(BotAction::DpadUp, up);
                 if self.player_index > 0 {
+                    let up = (self.player_index + 1).min(9) as usize;
+                    self.seq.push_n(BotAction::DpadUp, up);
                     self.seq
                         .push_n(BotAction::DpadDown, self.player_index as usize);
+                    self.seq.push(if obs.probes.has_pixels { BotAction::Confirm.with_wait(1000) } else { BotAction::Confirm });
+                    self.phase = Phase::TrainPlayerDetail;
+                    self.seq.next().unwrap_or(BotAction::Nothing)
+                } else {
+                    self.phase = Phase::TrainPlayerDetail;
+                    if obs.probes.has_pixels { BotAction::Confirm.with_wait(1000) } else { BotAction::Confirm }
                 }
-                self.seq.push(if obs.probes.has_pixels { BotAction::Confirm.with_wait(1000) } else { BotAction::Confirm });
-                self.phase = Phase::TrainPlayerDetail;
-                self.seq.next().unwrap_or(BotAction::Nothing)
             }
             _ => self.wait(),
         }
@@ -1724,7 +1773,9 @@ impl Scenario for StudScenario {
     }
 
     fn id(&self) -> &'static str {
-        if self.training {
+        if self.chain_to_train {
+            "intlstud"
+        } else if self.training {
             "intlstudtrain"
         } else {
             "intlstudbuy"
@@ -1737,8 +1788,9 @@ impl Scenario for StudScenario {
     }
 
     fn reset(&mut self) {
-        let training = self.training;
-        *self = Self::new(training);
+        let chain = self.chain_to_train;
+        let training = if chain { false } else { self.training };
+        *self = Self::new_with_mode(training, chain);
     }
 
     // M2 遗留边信道：委托给固有方法（`Self::…` 调固有方法，避免递归）。
@@ -2625,8 +2677,43 @@ mod is_at_menu_tests {
     #[test]
     fn is_at_menu_on_league_home_words() {
         // P1-4：种马打的是我的联赛比赛，菜单即我的联赛主页（C# `isHome` 同款词路）。
-        let s = StudScenario::new(true);
+        let s = StudScenario::train();
         assert!(s.is_at_menu(&obs(&["前往比赛"])));
         assert!(!s.is_at_menu(&obs(&["球员列表", "培训"])));
+    }
+
+    #[test]
+    fn train_pick_player_zero_confirms_without_blind_dpad_up() {
+        let mut s = StudScenario::train();
+        s.phase = super::Phase::TrainPickPlayer;
+        s.player_index = 0;
+        let mut list = obs(&["储备球员", "数量"]);
+        list.probes.has_pixels = true;
+        let action = s.train_pick_player(super::StudScreen::SquadList, &list);
+        assert!(action.is_confirm(), "expected direct Confirm at index 0, got {action:?}");
+        assert!(s.seq.is_empty(), "should not queue blind DpadUp presses at index 0");
+    }
+
+    #[test]
+    fn buy_and_train_chains_from_buy_to_train_and_backs_out_of_other_modules() {
+        let mut s = StudScenario::buy_and_train();
+        assert_eq!(s.id(), "intlstud");
+        s.gk_left = 0;
+        s.outfield_left = 0;
+        s.phase = super::Phase::BuyAfterList;
+        let action = s.buy_after_list(super::StudScreen::ContractPlayerList);
+        assert!(matches!(action, crate::BotAction::Wait(_)));
+        assert!(s.training);
+        assert_eq!(s.phase, super::Phase::TrainGoMyTeam);
+        assert!(!s.stop_requested);
+        // From ContractPlayerList it backs out toward MainMenu.
+        assert_eq!(s.train_go_my_team(super::StudScreen::ContractPlayerList, &obs(&[])), crate::BotAction::Back);
+
+        // Started from another match module (e.g. LeaguePage with bottom-left 返回): backs out!
+        let mut other = obs(&["前往比赛", "我的联赛", "返回"]);
+        other.words[2].x = 0.05;
+        other.words[2].y = 0.90;
+        let back = s.train_go_my_team(super::StudScreen::Unknown, &other);
+        assert!(back.is_back(), "expected Back from LeaguePage, got {back:?}");
     }
 }

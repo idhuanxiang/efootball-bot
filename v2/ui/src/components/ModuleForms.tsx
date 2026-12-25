@@ -552,42 +552,76 @@ export function StudBuySettings({
   patch: Patch;
 }) {
   const s = draft.StudTraining ?? {};
+  const gk = s.BuyGoalkeeperCount ?? 0;
+  const outfield = s.BuyOutfieldCount ?? 1;
+  const total = gk + outfield;
   return (
-    <div>
-      <SettingRow title="门将数量" desc="本次买入门将种马数量，0 = 不买。">
-        <NumberField
-          value={s.BuyGoalkeeperCount ?? 0}
-          ariaLabel="买入门将种马数量"
-          min={0}
-          max={99}
-          suffix="个"
-          onChange={(v) =>
-            patch((c) => {
-              c.StudTraining = {
-                ...(c.StudTraining ?? {}),
-                BuyGoalkeeperCount: v,
-              };
-            })
-          }
-        />
-      </SettingRow>
-      <SettingRow title="非门将数量（默认）" desc="本次买入非门将种马数量，0 = 不买。">
-        <NumberField
-          value={s.BuyOutfieldCount ?? 1}
-          ariaLabel="买入非门将种马数量"
-          min={0}
-          max={99}
-          suffix="个"
-          onChange={(v) =>
-            patch((c) => {
-              c.StudTraining = {
-                ...(c.StudTraining ?? {}),
-                BuyOutfieldCount: v,
-              };
-            })
-          }
-        />
-      </SettingRow>
+    <div className="surface-stat space-y-2.5 rounded-xl p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+          0 GP 种马购买数量
+        </span>
+        <span
+          className="rounded-full px-2 py-0.5 text-xs font-medium tabular-nums"
+          style={{
+            color: total > 0 ? "var(--success)" : "var(--text-muted)",
+            border: `1px solid ${total > 0 ? "var(--success)" : "var(--border)"}`,
+            background: "var(--surface-subtle)",
+          }}
+        >
+          {total > 0 ? `本次共购 ${total} 名` : "暂不购买"}
+        </span>
+      </div>
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <div
+          className="flex items-center justify-between gap-2 rounded-lg px-3 py-2"
+          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+        >
+          <div className="min-w-0">
+            <div className="text-xs font-semibold">门将种马</div>
+            <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>0 = 不买</div>
+          </div>
+          <NumberField
+            value={gk}
+            ariaLabel="买入门将种马数量"
+            min={0}
+            max={99}
+            suffix="个"
+            onChange={(v) =>
+              patch((c) => {
+                c.StudTraining = {
+                  ...(c.StudTraining ?? {}),
+                  BuyGoalkeeperCount: v,
+                };
+              })
+            }
+          />
+        </div>
+        <div
+          className="flex items-center justify-between gap-2 rounded-lg px-3 py-2"
+          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+        >
+          <div className="min-w-0">
+            <div className="text-xs font-semibold">非门将种马</div>
+            <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>默认推荐</div>
+          </div>
+          <NumberField
+            value={outfield}
+            ariaLabel="买入非门将种马数量"
+            min={0}
+            max={99}
+            suffix="个"
+            onChange={(v) =>
+              patch((c) => {
+                c.StudTraining = {
+                  ...(c.StudTraining ?? {}),
+                  BuyOutfieldCount: v,
+                };
+              })
+            }
+          />
+        </div>
+      </div>
     </div>
   );
 }

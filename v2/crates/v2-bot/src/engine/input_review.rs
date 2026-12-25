@@ -454,7 +454,7 @@ fn menu_identity(mode: &str, page: PageKind, obs: &Observation) -> Option<MenuId
             al @ (AlScreen::CategorySelect | AlScreen::DivisionHome) => Some(Ladder(al)),
             _ => None,
         },
-        "intlstudtrain" => match classify_training_stud(obs) {
+        "intlstudtrain" | "intlstud" => match classify_training_stud(obs) {
             st @ (StudScreen::ContractHome | StudScreen::ContractPlayerList
                 | StudScreen::MyTeamHome | StudScreen::SquadList | StudScreen::ActionMenu
                 | StudScreen::Filter | StudScreen::PositionFilter | StudScreen::TrainingFilter
@@ -530,8 +530,8 @@ impl MenuSettleReview {
         if from == to { return false; }
         match (self.key, from, to) {
             (MenuKey::Confirm, Main, Hub) => matches!(self.mode,"intl"|"intlweekly"|"intlladder"),
-            (MenuKey::Confirm, Main, Stud(S::ContractHome)) => self.mode == "intlstudbuy",
-            (MenuKey::Confirm, Main, Stud(S::MyTeamHome)) => self.mode == "intlstudtrain",
+            (MenuKey::Confirm, Main, Stud(S::ContractHome)) => matches!(self.mode, "intlstudbuy" | "intlstud"),
+            (MenuKey::Confirm, Main, Stud(S::MyTeamHome)) => matches!(self.mode, "intlstudtrain" | "intlstud"),
             (MenuKey::Confirm, Hub, LeagueHome) => self.mode == "intl",
             (MenuKey::Confirm, Hub, Weekly(W::EventsList)) => self.mode == "intlweekly",
             (MenuKey::Confirm, Hub, Ladder(A::CategorySelect | A::DivisionHome)) => self.mode == "intlladder",
@@ -542,7 +542,7 @@ impl MenuSettleReview {
             | (MenuKey::Confirm, Stud(S::ActionMenu), Stud(S::Filter))
             | (MenuKey::Confirm, Stud(S::Filter), Stud(S::SquadList))
             | (MenuKey::Confirm, Stud(S::SquadList), Stud(S::TrainingPlayerDetail))
-            | (MenuKey::X, Stud(S::TrainingPlayerDetail), Stud(S::PlayerActions)) => self.mode == "intlstudtrain",
+            | (MenuKey::X, Stud(S::TrainingPlayerDetail), Stud(S::PlayerActions)) => matches!(self.mode, "intlstudtrain" | "intlstud"),
             (MenuKey::Confirm, LeagueHome, LeaguePoints) | (MenuKey::Confirm, LeaguePoints, LeagueItems) => true,
             (MenuKey::Back, Hub, Main) => true,
             (MenuKey::Back, LeagueItems, LeaguePoints) | (MenuKey::Back, LeaguePoints | LeagueInfo | LeagueSquad, LeagueHome) => true,

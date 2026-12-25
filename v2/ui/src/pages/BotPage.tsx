@@ -84,7 +84,13 @@ const FALLBACK_MODULES: BotModule[] = [
     id: "intlstudtrain",
     display_name: "种马培训",
     summary: "种马培训：筛选 + 技巧训练",
-    handoff_eligible: false,
+    handoff_eligible: true,
+  },
+  {
+    id: "intlstud",
+    display_name: "种马买+训",
+    summary: "种马买+训：先购买 0GP 种马，再自动筛选并技巧培训",
+    handoff_eligible: true,
   },
 ];
 
@@ -129,6 +135,10 @@ const MODULE_META: Record<
     title: "种马球员培训（培训）",
     desc: "筛选符合条件的球员。开始后会消耗随机技巧训练道具。",
   },
+  intlstud: {
+    title: "种马球员培训（购买并培训）",
+    desc: "先按设定数量买入 0 GP 种马，完成后自动返回主菜单执行筛选与技巧培训。",
+  },
 };
 
 async function saveModuleConfig(draft: AppConfig, baseline: string | null) {
@@ -153,8 +163,8 @@ export default function BotPage({
   const [, setModulesFromBackend] = useState(false);
   const [, setModulesLoading] = useState(true);
   const [selected, setSelected] = useState<LeftId>("intl");
-  // 种马页内购买/培训两页签（原版同一模块内的两个子页）。
-  const [studTab, setStudTab] = useState<"buy" | "train">("buy");
+  // 种马页内三种模式：仅购买 / 仅培训 / 买完自动培训。
+  const [studTab, setStudTab] = useState<"buy" | "train" | "both">("both");
   // 概览展示预览、场次和最近异常。
   const [railTab, setRailTab] = useState<"overview" | "preview" | "stats" | "log">("overview");
   const [issueExpanded, setIssueExpanded] = useState(false);
@@ -300,6 +310,9 @@ export default function BotPage({
     } else if (initialModule === "intlstudtrain") {
       setStudTab("train");
       pickModule("stud");
+    } else if (initialModule === "intlstud") {
+      setStudTab("both");
+      pickModule("stud");
     } else if (
       initialModule === "intl" ||
       initialModule === "intlweekly" ||
@@ -340,6 +353,9 @@ export default function BotPage({
         setSelected("stud");
       } else if (status.active_scenario === "intlstudtrain") {
         setStudTab("train");
+        setSelected("stud");
+      } else if (status.active_scenario === "intlstud") {
+        setStudTab("both");
         setSelected("stud");
       } else if (
         status.active_scenario === "intl" ||
@@ -450,7 +466,9 @@ export default function BotPage({
       : selected === "stud"
         ? studTab === "buy"
           ? "intlstudbuy"
-          : "intlstudtrain"
+          : studTab === "train"
+            ? "intlstudtrain"
+            : "intlstud"
         : selected;
   const selectedModule =
     modules.find((m) => m.id === effectiveModuleId) ??
@@ -472,8 +490,8 @@ export default function BotPage({
   const missingGoals = autoTasks && config ? missingTaskGoals(config, plannedTasks) : [];
   const queued = Boolean(autoTasks || config?.SteamRotationEnabled);
   const openTask = (id: string) => {
-    if (id === "intlstudbuy" || id === "intlstudtrain") {
-      setStudTab(id === "intlstudbuy" ? "buy" : "train");
+    if (id === "intlstudbuy" || id === "intlstudtrain" || id === "intlstud") {
+      setStudTab(id === "intlstudbuy" ? "buy" : id === "intlstudtrain" ? "train" : "both");
       pickModule("stud");
     } else if (id === "intl" || id === "intlweekly" || id === "intlladder") {
       pickModule(id);
@@ -1075,31 +1093,50 @@ export default function BotPage({
 
               {selected === "stud" ? (
                 <div
-                  className="inline-flex w-fit gap-1 rounded-2xl p-1"
-                  style={{ background: "var(--side-left)", border: "1px solid var(--border)" }}
+                  className="grid grid-cols-1 gap-2 sm:grid-cols-3"
                   role="tablist"
-                  aria-label="种马页签"
+                  aria-label="种马运行模式"
                 >
-                  {(["buy", "train"] as const).map((t) => {
-                    const active = studTab === t;
+                  {([
+                    { id: "buy", title: "仅购买", desc: "按数量买入 0 GP 种马" },
+                    { id: "train", title: "仅培训", desc: "筛选并执行技巧训练" },
+                    { id: "both", title: "买完自动培训", desc: "购买完成后自动切入培训" },
+                  ] as const).map((mode) => {
+                    const active = studTab === mode.id;
                     return (
                       <button
-                        key={t}
+                        key={mode.id}
                         type="button"
                         role="tab"
                         aria-selected={active}
                         onClick={() => {
                           lastUserPickRef.current = Date.now();
-                          setStudTab(t);
+                          setStudTab(mode.id);
                         }}
-                        className="rounded-xl px-4 py-2 text-sm font-semibold"
+                        className="flex flex-col items-start gap-0.5 rounded-xl px-3.5 py-2.5 text-left transition-colors"
                         style={{
-                          background: active ? "var(--surface-elevated)" : "transparent",
+                          background: active ? "var(--surface-elevated)" : "var(--surface-subtle)",
                           color: active ? "var(--text)" : "var(--text-secondary)",
-                          boxShadow: active ? "inset 0 0 0 1px var(--border)" : undefined,
+                          border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
                         }}
                       >
-                        {t === "buy" ? "购买" : "培训"}
+                        <span className="flex w-full items-center justify-between gap-2 text-sm font-semibold">
+                          <span>{mode.title}</span>
+                          {mode.id === "both" ? (
+                            <span
+                              className="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                              style={{
+                                color: active ? "var(--accent)" : "var(--text-muted)",
+                                border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                              }}
+                            >
+                              串联
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                          {mode.desc}
+                        </span>
                       </button>
                     );
                   })}
@@ -1112,7 +1149,9 @@ export default function BotPage({
                   {selected === "stud"
                     ? studTab === "buy"
                       ? "买入设置"
-                      : "培训设置"
+                      : studTab === "train"
+                        ? "培训设置"
+                        : "购买并培训设置"
                     : "任务设置"}
                 </SectionTitle>
                 <GhostButton small onClick={() => void saveConfig()} disabled={configSaving || !config}>

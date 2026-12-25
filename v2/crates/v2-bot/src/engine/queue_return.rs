@@ -74,6 +74,17 @@ impl BotEngine {
                 && !DialogReview::has_next_footer(obs) && obs.words.iter().any(|w|
                     w.text.trim() == "返回" && w.score >= 0.85 && crate::scenarios::cx(w) < 0.25
                     && crate::scenarios::cy(w) > 0.84) => BotAction::Back,
+            [] if matches!(
+                crate::scenarios::stud::classify_training_stud(obs),
+                crate::scenarios::stud::StudScreen::ContractHome
+                    | crate::scenarios::stud::StudScreen::ContractPlayerList
+                    | crate::scenarios::stud::StudScreen::MyTeamHome
+                    | crate::scenarios::stud::StudScreen::SquadList
+                    | crate::scenarios::stud::StudScreen::TrainingPlayerDetail
+                    | crate::scenarios::stud::StudScreen::PlayerActions
+            ) && obs.words.iter().any(|w|
+                w.text.trim() == "返回" && w.score >= 0.85 && crate::scenarios::cx(w) < 0.25
+                && crate::scenarios::cy(w) > 0.84) => BotAction::Back,
             _ => return wait,
         };
         state.presses += 1;

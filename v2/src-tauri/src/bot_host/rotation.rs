@@ -394,10 +394,19 @@ mod runner {
             {
                 return Ok(())
             }
+            "intlstud"
+                if (cfg.stud_training.buy_outfield_count > 0
+                    || cfg.stud_training.buy_goalkeeper_count > 0)
+                    && (cfg.stud_training.skill_card_all
+                        || cfg.stud_training.skill_card_count > 0) =>
+            {
+                return Ok(())
+            }
             "intl" => "请在「我的联赛」设置要完成的场次或关键场次",
             "intlladder" => "请在「AI 天梯联赛」设置场次、目标组别或实力评分",
             "intlstudbuy" => "请在「种马培训」设置要购买的数量",
             "intlstudtrain" => "请在「种马培训」设置训练卡数量或选择全部",
+            "intlstud" => "请在「种马培训」同时设置购买数量和训练卡数量（或选择全部）",
             _ => "队列包含未知任务",
         };
         Err(error.into())

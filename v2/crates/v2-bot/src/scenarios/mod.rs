@@ -117,7 +117,7 @@ pub const MODULES: &[ModuleInfo] = &[
         match_goal: MatchGoal::None,
         display_name: "种马购买",
         summary: "种马购买：合同页筛选/购买/到手确认",
-        handoff_eligible: false,
+        handoff_eligible: true,
     },
     ModuleInfo {
         id: "intlstudtrain",
@@ -125,7 +125,15 @@ pub const MODULES: &[ModuleInfo] = &[
         match_goal: MatchGoal::None,
         display_name: "种马培训",
         summary: "种马培训：筛选 + 技巧训练",
-        handoff_eligible: false,
+        handoff_eligible: true,
+    },
+    ModuleInfo {
+        id: "intlstud",
+        queue_slot: Some("stud"),
+        match_goal: MatchGoal::None,
+        display_name: "种马买+训",
+        summary: "种马买+训：先购买 0GP 种马，再自动筛选并技巧培训",
+        handoff_eligible: true,
     },
     ModuleInfo {
         id: "intlswaptest",
@@ -158,6 +166,7 @@ pub fn all_scenarios() -> Vec<Box<dyn Scenario>> {
         Box::new(AiLadderScenario::new()),
         Box::new(StudScenario::buy()),
         Box::new(StudScenario::train()),
+        Box::new(StudScenario::buy_and_train()),
         Box::new(MyLeagueScenario::swap_test()),
     ]
 }
