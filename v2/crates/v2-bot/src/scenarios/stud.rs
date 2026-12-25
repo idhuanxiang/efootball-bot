@@ -1709,7 +1709,7 @@ impl StudScenario {
         }
     }
 
-    fn train_skill_back_list(&mut self, screen: StudScreen) -> BotAction {
+    fn train_skill_back_list(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::TrainingPlayerDetail => {
                 self.phase = Phase::TrainSkillBackDetail;
@@ -1720,14 +1720,25 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::SquadList => {
-                self.player_index += 1;
+                let visible = read_visible_player_count(obs);
+                if let Some(v) = visible {
+                    self.list_player_count = v.max(0);
+                    self.list_count_exact = true;
+                }
                 if self.skill_completed {
                     self.trained_runs += 1;
                     self.consecutive_skips = 0;
                     if self.train_remaining > 0 {
                         self.train_remaining -= 1;
                     }
+                    // Trained player leaves the filtered "未完成培育" list, so the
+                    // next card shifts into the same slot (normally index 0).
+                    if visible.is_none() && self.list_player_count > 0 {
+                        self.list_player_count -= 1;
+                    }
                 } else {
+                    // Skipped player stays in the list; advance past it.
+                    self.player_index += 1;
                     self.consecutive_skips += 1;
                 }
                 self.skill_completed = false;
@@ -1736,6 +1747,9 @@ impl StudScenario {
                         else if self.list_count_exact { TrainingEnd::ListExhausted }
                         else { TrainingEnd::UnverifiedEnd };
                     return self.finish_training(outcome);
+                }
+                if self.list_count_exact && self.list_player_count == 0 {
+                    return self.finish_training(TrainingEnd::ListExhausted);
                 }
                 if self.list_player_count > 0 && self.player_index >= self.list_player_count {
                     return self.finish_training(if self.list_count_exact { TrainingEnd::ListExhausted } else { TrainingEnd::UnverifiedEnd });
@@ -2001,7 +2015,7 @@ impl Scenario for StudScenario {
             Phase::TrainSkillResult => self.train_skill_result(screen, obs),
             Phase::TrainSkillBackPage => self.train_skill_back_page(screen),
             Phase::TrainSkillBackDetail => self.train_skill_back_detail(screen),
-            Phase::TrainSkillBackList => self.train_skill_back_list(screen),
+            Phase::TrainSkillBackList => self.train_skill_back_list(screen, obs),
             Phase::TrainStopped => BotAction::Nothing,
         }
     }
@@ -2669,7 +2683,7 @@ mod is_at_menu_tests {
         s.train_remaining = 2;
         s.list_player_count = 1;
         s.list_count_exact = true;
-        assert_eq!(s.train_skill_back_list(super::StudScreen::SquadList), crate::BotAction::Nothing);
+        assert_eq!(s.train_skill_back_list(super::StudScreen::SquadList, &obs(&[])), crate::BotAction::Nothing);
         assert!(!s.goal_completed());
         assert!(s.stop_reason().unwrap().contains("完成 0 次"));
     }
@@ -2715,5 +2729,35 @@ mod is_at_menu_tests {
         other.words[2].y = 0.90;
         let back = s.train_go_my_team(super::StudScreen::Unknown, &other);
         assert!(back.is_back(), "expected Back from LeaguePage, got {back:?}");
+    }
+
+    #[test]
+    fn completed_skill_keeps_first_card_while_skip_advances() {
+        let mut s = StudScenario::train();
+        s.train_remaining = 3;
+        s.list_player_count = 4;
+        s.list_count_exact = true;
+        s.player_index = 0;
+        s.skill_completed = true;
+        let mut list = obs(&["储备球员", "数量:3/900"]);
+        list.probes.has_pixels = true;
+        assert!(matches!(
+            s.train_skill_back_list(super::StudScreen::SquadList, &list),
+            crate::BotAction::Wait(_)
+        ));
+        assert_eq!(s.player_index, 0, "trained card left the list; stay on card #1");
+        assert_eq!(s.train_remaining, 2);
+        assert_eq!(s.list_player_count, 3);
+        let next = s.train_pick_player(super::StudScreen::SquadList, &list);
+        assert!(next.is_confirm(), "next pick should confirm card #1 directly");
+        assert!(s.seq.is_empty());
+
+        // A skipped player stays in the list, so player_index advances.
+        s.skill_completed = false;
+        assert!(matches!(
+            s.train_skill_back_list(super::StudScreen::SquadList, &list),
+            crate::BotAction::Wait(_)
+        ));
+        assert_eq!(s.player_index, 1);
     }
 }

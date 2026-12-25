@@ -634,73 +634,106 @@ export function StudTrainSettings({
   patch: Patch;
 }) {
   const s = draft.StudTraining ?? {};
+  const isAll = Boolean(s.SkillCardAll);
+  const count = s.SkillCardCount ?? 0;
+  const setCount = (v: number) =>
+    patch((c) => {
+      c.StudTraining = {
+        ...(c.StudTraining ?? {}),
+        SkillCardAll: false,
+        SkillCardCount: Math.max(0, Math.min(999, Math.floor(v))),
+      };
+    });
+
   return (
-    <div>
-      <SettingRow
-        title="技能卡消耗"
-        desc="每名球员执行一次随机技巧训练（消耗 1 张随机技巧卡）；0 = 只筛选不训练，「全部」= 训练筛选后的所有球员。"
-      >
-        <span className="flex items-center gap-2">
-          <StringSelect
-            value={
-              s.SkillCardAll
-                ? "all"
-                : ["0", "1", "5", "10"].includes(String(s.SkillCardCount ?? 0))
-                  ? String(s.SkillCardCount ?? 0)
-                  : "custom"
-            }
-            ariaLabel="技能卡消耗"
-            options={[
-              { value: "0", label: "0 张" },
-              { value: "1", label: "1 张" },
-              { value: "5", label: "5 张" },
-              { value: "10", label: "10 张" },
-              { value: "custom", label: "自定义" },
-              { value: "all", label: "全部" },
-            ]}
-            onChange={(v) => {
-              if (v === "custom") {
-                // 自定义：张数由旁边的数字框定，先落到 1 张。
-                patch((c) => {
-                  c.StudTraining = {
-                    ...(c.StudTraining ?? {}),
-                    SkillCardAll: false,
-                    SkillCardCount: 1,
-                  };
-                });
-                return;
-              }
-              patch((c) => {
-                const all = v === "all";
-                c.StudTraining = {
-                  ...(c.StudTraining ?? {}),
-                  SkillCardAll: all,
-                  SkillCardCount: all ? 0 : Number(v),
-                };
-              });
-            }}
-          />
-          {!s.SkillCardAll &&
-          !["0", "1", "5", "10"].includes(String(s.SkillCardCount ?? 0)) ? (
-            <NumberField
-              value={s.SkillCardCount ?? 1}
-              ariaLabel="技能卡自定义张数"
-              min={0}
-              max={99}
-              suffix="张"
-              onChange={(v) =>
-                patch((c) => {
-                  c.StudTraining = {
-                    ...(c.StudTraining ?? {}),
-                    SkillCardAll: false,
-                    SkillCardCount: v,
-                  };
-                })
-              }
-            />
-          ) : null}
-        </span>
-      </SettingRow>
+    <div className="space-y-3">
+      <div className="surface-stat space-y-3 rounded-xl p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-xs font-semibold">技能卡消耗</div>
+            <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              每名球员执行 1 次随机技巧训练；0 = 只筛选不训练
+            </div>
+          </div>
+          <div
+            className="inline-flex gap-1 rounded-lg p-0.5"
+            style={{ background: "var(--side-left)", border: "1px solid var(--border)" }}
+            role="group"
+            aria-label="训练数量模式"
+          >
+            {([
+              { all: false, label: "指定张数" },
+              { all: true, label: "训练全部" },
+            ] as const).map((opt) => {
+              const active = isAll === opt.all;
+              return (
+                <button
+                  key={opt.label}
+                  type="button"
+                  onClick={() =>
+                    patch((c) => {
+                      c.StudTraining = {
+                        ...(c.StudTraining ?? {}),
+                        SkillCardAll: opt.all,
+                        SkillCardCount: opt.all ? 0 : Math.max(1, count || 1),
+                      };
+                    })
+                  }
+                  className="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+                  style={{
+                    background: active ? "var(--surface-elevated)" : "transparent",
+                    color: active ? "var(--text)" : "var(--text-secondary)",
+                    border: active ? "1px solid var(--border)" : "1px solid transparent",
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {!isAll ? (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg px-3 py-2" style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[0, 1, 5, 10].map((preset) => {
+                const active = count === preset;
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setCount(preset)}
+                    className="rounded-md px-2.5 py-1 text-xs font-medium tabular-nums transition-colors"
+                    style={{
+                      background: active ? "var(--surface-elevated)" : "transparent",
+                      color: active ? "var(--accent)" : "var(--text-secondary)",
+                      border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                    }}
+                  >
+                    {preset} 张
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-xs" style={{ color: "var(--text-muted)" }}>自定义</span>
+              <NumberField
+                value={count}
+                ariaLabel="技能卡消耗张数"
+                min={0}
+                max={999}
+                suffix="张"
+                onChange={setCount}
+              />
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-lg px-3 py-2 text-xs" style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)", color: "var(--text-secondary)" }}>
+            将依次训练筛选列表中的全部球员，直到列表清空或技能卡不足自动停止。
+          </div>
+        )}
+      </div>
+
       <AdvancedSettings>
         <SettingRow
           title="培训门将种马"
