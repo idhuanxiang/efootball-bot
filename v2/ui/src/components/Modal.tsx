@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
-import { AccentButton, GhostButton, SectionTitle, cardStyle } from "./ui";
+import { motion } from "framer-motion";
+import { useMotion } from "../motion";
+import { AccentButton, GhostButton, Kbd, SectionTitle, cardStyle } from "./ui";
 
 /**
  * F8：通用应用内 Modal（替代 window.confirm/alert，全应用唯一确认弹窗
@@ -25,6 +27,7 @@ export function Modal({
   onConfirm: () => void;
   onClose: () => void;
 }) {
+  const { reduced } = useMotion();
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -33,6 +36,40 @@ export function Modal({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  const panelProps = {
+    role: "dialog" as const,
+    "aria-modal": true as const,
+    "aria-label": title,
+    className: "w-full max-w-sm p-5",
+    style: {
+      ...cardStyle(),
+      background: "var(--surface-elevated)",
+      backdropFilter: "blur(18px)",
+      WebkitBackdropFilter: "blur(18px)",
+    },
+    onClick: (e: React.MouseEvent) => e.stopPropagation(),
+  };
+  const body = (
+    <>
+      <SectionTitle>{title}</SectionTitle>
+      <div
+        className="mt-3 text-sm"
+        style={{ color: "var(--text-secondary)" }}
+      >
+        {children}
+      </div>
+      <div className="mt-4 flex justify-end gap-2">
+        <GhostButton onClick={onClose}>
+          {cancelLabel}
+          <Kbd>Esc</Kbd>
+        </GhostButton>
+        <AccentButton onClick={onConfirm} disabled={confirmDisabled}>
+          {confirmLabel}
+        </AccentButton>
+      </div>
+    </>
+  );
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
@@ -40,33 +77,18 @@ export function Modal({
       onClick={onClose}
       role="presentation"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        className="w-full max-w-sm p-5"
-        style={{
-          ...cardStyle(),
-          background: "var(--surface-elevated)",
-          backdropFilter: "blur(18px)",
-          WebkitBackdropFilter: "blur(18px)",
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <SectionTitle>{title}</SectionTitle>
-        <div
-          className="mt-3 text-sm"
-          style={{ color: "var(--text-secondary)" }}
+      {reduced ? (
+        <div {...panelProps}>{body}</div>
+      ) : (
+        <motion.div
+          {...panelProps}
+          initial={{ opacity: 0, scale: 0.96, y: 6 }}
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
         >
-          {children}
-        </div>
-        <div className="mt-4 flex justify-end gap-2">
-          <GhostButton onClick={onClose}>{cancelLabel}</GhostButton>
-          <AccentButton onClick={onConfirm} disabled={confirmDisabled}>
-            {confirmLabel}
-          </AccentButton>
-        </div>
-      </div>
+          {body}
+        </motion.div>
+      )}
     </div>
   );
 }
@@ -97,6 +119,7 @@ export function TextInputModal({
   onClose: () => void;
 }) {
   const [value, setValue] = useState(initialValue);
+  const { reduced } = useMotion();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -106,6 +129,57 @@ export function TextInputModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  const panelProps = {
+    role: "dialog" as const,
+    "aria-modal": true as const,
+    "aria-label": title,
+    className: "w-full max-w-sm p-5",
+    style: {
+      ...cardStyle(),
+      background: "var(--surface-elevated)",
+      backdropFilter: "blur(18px)",
+      WebkitBackdropFilter: "blur(18px)",
+    },
+    onClick: (e: React.MouseEvent) => e.stopPropagation(),
+  };
+  const body = (
+    <>
+      <SectionTitle>{title}</SectionTitle>
+      {intro ? (
+        <div
+          className="mt-3 text-sm"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          {intro}
+        </div>
+      ) : null}
+      <textarea
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+        placeholder={placeholder}
+        rows={3}
+        autoFocus
+        aria-label={title}
+        className="mt-3 w-full rounded-lg px-3 py-2 text-sm outline-none"
+        style={{
+          background: "var(--side-left)",
+          color: "var(--text-primary)",
+          border: "1px solid var(--border)",
+        }}
+      />
+      {extra}
+      <div className="mt-4 flex justify-end gap-2">
+        <GhostButton onClick={onClose}>
+          {cancelLabel}
+          <Kbd>Esc</Kbd>
+        </GhostButton>
+        <AccentButton onClick={() => onConfirm(value)}>
+          {confirmLabel}
+        </AccentButton>
+      </div>
+    </>
+  );
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
@@ -113,50 +187,18 @@ export function TextInputModal({
       onClick={onClose}
       role="presentation"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        className="w-full max-w-sm p-5"
-        style={{
-          ...cardStyle(),
-          background: "var(--surface-elevated)",
-          backdropFilter: "blur(18px)",
-          WebkitBackdropFilter: "blur(18px)",
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <SectionTitle>{title}</SectionTitle>
-        {intro ? (
-          <div
-            className="mt-3 text-sm"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            {intro}
-          </div>
-        ) : null}
-        <textarea
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          placeholder={placeholder}
-          rows={3}
-          autoFocus
-          aria-label={title}
-          className="mt-3 w-full rounded-lg px-3 py-2 text-sm outline-none"
-          style={{
-            background: "var(--side-left)",
-            color: "var(--text-primary)",
-            border: "1px solid var(--border)",
-          }}
-        />
-        {extra}
-        <div className="mt-4 flex justify-end gap-2">
-          <GhostButton onClick={onClose}>{cancelLabel}</GhostButton>
-          <AccentButton onClick={() => onConfirm(value)}>
-            {confirmLabel}
-          </AccentButton>
-        </div>
-      </div>
+      {reduced ? (
+        <div {...panelProps}>{body}</div>
+      ) : (
+        <motion.div
+          {...panelProps}
+          initial={{ opacity: 0, scale: 0.96, y: 6 }}
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+        >
+          {body}
+        </motion.div>
+      )}
     </div>
   );
 }

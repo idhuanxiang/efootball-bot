@@ -1,6 +1,8 @@
 import { Dropdown } from "../components/Dropdown";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { motion } from "framer-motion";
+import { useMotion } from "../motion";
 import { listen } from "@tauri-apps/api/event";
 import {
   applyUpdate,
@@ -18,6 +20,7 @@ import {
   Card,
   GhostButton,
   InlineNotice,
+  Kbd,
   Muted,
   PageContainer,
   SectionTitle,
@@ -183,6 +186,7 @@ export default function UpdatePage({
 }: {
   view?: "auto" | "log" | "all";
 }) {
+  const { reduced } = useMotion();
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [appVersion, setAppVersion] = useState<string | null>(null);
   const currentVersion = appVersion ?? info?.current_version ?? null;
@@ -313,7 +317,6 @@ export default function UpdatePage({
       if (!mountedRef.current || seq !== logSeqRef.current) return;
       setChangelog(c);
       if (v) setVersion(v);
-      else if (c.versions.length > 0) setVersion(c.versions[0]);
     } catch (err) {
       if (!mountedRef.current || seq !== logSeqRef.current) return;
       setChangelogError(friendlyInvokeError(err));
@@ -572,11 +575,11 @@ export default function UpdatePage({
                     : ""}
               </span>
             </div>
-            {applyProgress.total !== null && applyProgress.total > 0 ? (
-              <div
-                className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full"
-                style={{ background: "var(--surface-subtle)" }}
-              >
+            <div
+              className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full"
+              style={{ background: "var(--surface-subtle)" }}
+            >
+              {applyProgress.downloaded > 0 && applyProgress.total !== null && applyProgress.total > 0 ? (
                 <div
                   className="h-full rounded-full transition-all duration-150"
                   style={{
@@ -584,8 +587,10 @@ export default function UpdatePage({
                     background: "var(--accent)",
                   }}
                 />
-              </div>
-            ) : null}
+              ) : (
+                <div className="progress-indeterminate" />
+              )}
+            </div>
           </div>
         ) : null}
 
@@ -613,89 +618,114 @@ export default function UpdatePage({
           onClick={() => setNotesOpen(false)}
           role="presentation"
         >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={autoNotesTitle}
-            className="w-full max-w-xl p-5"
-            style={{
+          {(() => {
+            const modalBody = (
+              <>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <SectionTitle>{autoNotesTitle}</SectionTitle>
+                    {info?.source ? (
+                      <p className="mt-1 text-xs" style={{ color: "var(--text-muted)" }}>
+                        来源：{info.source}
+                      </p>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="关闭"
+                    onClick={() => setNotesOpen(false)}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs leading-none transition-colors hover:bg-white/10"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <Kbd>Esc</Kbd>
+                    <span className="text-sm">×</span>
+                  </button>
+                </div>
+                <div className="mt-3">
+                  {autoNotesBody ? (
+                    <ReleaseNotesView text={autoNotesBody} maxHeightClass="max-h-[56vh]" />
+                  ) : !infoError && (checking || loadingLog) ? (
+                    <div
+                      className="flex flex-col gap-2 rounded-xl px-4 py-3"
+                      style={{ background: "var(--side-left)", border: "1px solid var(--border)" }}
+                    >
+                      <SkeletonLine width="42%" height={14} />
+                      <SkeletonLine width="78%" height={12} />
+                      <SkeletonLine width="64%" height={12} />
+                    </div>
+                  ) : changelogError ? (
+                    <div
+                      className="rounded-xl px-4 py-3 text-xs"
+                      style={{
+                        background: "var(--side-left)",
+                        border: "1px solid var(--border)",
+                        color: "var(--danger)",
+                      }}
+                    >
+                      读取更新日志失败：{changelogError}
+                    </div>
+                  ) : (
+                    <div
+                      className="rounded-xl px-4 py-3 text-xs"
+                      style={{
+                        background: "var(--side-left)",
+                        border: "1px solid var(--border)",
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      {info?.notes || "暂无更新说明，可切换到「更新日志」查看历史版本。"}
+                    </div>
+                  )}
+                </div>
+                <div className="mt-4 flex justify-end gap-2">
+                  <GhostButton onClick={() => setNotesOpen(false)}>关闭</GhostButton>
+                  {info?.available && info.can_install ? (
+                    <AccentButton
+                      onClick={() => {
+                        setNotesOpen(false);
+                        void onApply();
+                      }}
+                      disabled={applying || checking}
+                    >
+                      立即更新
+                    </AccentButton>
+                  ) : null}
+                </div>
+              </>
+            );
+            const panelStyle = {
               ...cardStyle(),
               background: "var(--surface-elevated)",
               backdropFilter: "blur(18px)",
               WebkitBackdropFilter: "blur(18px)",
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <SectionTitle>{autoNotesTitle}</SectionTitle>
-                {info?.source ? (
-                  <p className="mt-1 text-xs" style={{ color: "var(--text-muted)" }}>
-                    来源：{info.source}
-                  </p>
-                ) : null}
-              </div>
-              <button
-                type="button"
-                aria-label="关闭"
-                onClick={() => setNotesOpen(false)}
-                className="shrink-0 rounded-lg px-2 py-1 text-sm leading-none transition-colors hover:bg-white/10"
-                style={{ color: "var(--text-secondary)" }}
+            };
+            return reduced ? (
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label={autoNotesTitle}
+                className="w-full max-w-xl p-5"
+                style={panelStyle}
+                onClick={(e) => e.stopPropagation()}
               >
-                ×
-              </button>
-            </div>
-            <div className="mt-3">
-              {autoNotesBody ? (
-                <ReleaseNotesView text={autoNotesBody} maxHeightClass="max-h-[56vh]" />
-              ) : !infoError && (checking || loadingLog) ? (
-                <div
-                  className="flex flex-col gap-2 rounded-xl px-4 py-3"
-                  style={{ background: "var(--side-left)", border: "1px solid var(--border)" }}
-                >
-                  <SkeletonLine width="42%" height={14} />
-                  <SkeletonLine width="78%" height={12} />
-                  <SkeletonLine width="64%" height={12} />
-                </div>
-              ) : changelogError ? (
-                <div
-                  className="rounded-xl px-4 py-3 text-xs"
-                  style={{
-                    background: "var(--side-left)",
-                    border: "1px solid var(--border)",
-                    color: "var(--danger)",
-                  }}
-                >
-                  读取更新日志失败：{changelogError}
-                </div>
-              ) : (
-                <div
-                  className="rounded-xl px-4 py-3 text-xs"
-                  style={{
-                    background: "var(--side-left)",
-                    border: "1px solid var(--border)",
-                    color: "var(--text-muted)",
-                  }}
-                >
-                  {info?.notes || "暂无更新说明，可切换到「更新日志」查看历史版本。"}
-                </div>
-              )}
-            </div>
-            <div className="mt-4 flex justify-end gap-2">
-              <GhostButton onClick={() => setNotesOpen(false)}>关闭</GhostButton>
-              {info?.available && info.can_install ? (
-                <AccentButton
-                  onClick={() => {
-                    setNotesOpen(false);
-                    void onApply();
-                  }}
-                  disabled={applying || checking}
-                >
-                  立即更新
-                </AccentButton>
-              ) : null}
-            </div>
-          </div>
+                {modalBody}
+              </div>
+            ) : (
+              <motion.div
+                role="dialog"
+                aria-modal="true"
+                aria-label={autoNotesTitle}
+                className="w-full max-w-xl p-5"
+                style={panelStyle}
+                initial={{ opacity: 0, scale: 0.96, y: 6 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                {modalBody}
+              </motion.div>
+            );
+          })()}
         </div>
       ) : null}
 

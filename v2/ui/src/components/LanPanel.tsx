@@ -123,7 +123,7 @@ export function LanPanel({
       : { label: "未启用", color: "var(--text-muted)" };
 
   return (
-    <div className="surface-stat w-full min-w-0 max-w-[56rem] space-y-3 rounded-xl p-4">
+    <div className="surface-stat w-full min-w-0 space-y-3 rounded-xl p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Toggle

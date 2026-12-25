@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { friendlyInvokeError } from "../../api";
 import { recognitionRows } from "./recognition";
-import { GhostButton, NumberField, Toggle } from "../../components/ui";
+import { GhostButton, NumberField, SegmentedControl, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
 import { DecimalField, TextInput } from "./fields";
 
@@ -114,43 +114,18 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     desc: "菜单容易跳过选项时，选「稳定」。每次松开菜单按键后多等 100 毫秒，比赛中按键速度不变。",
     keywords: "丝滑 稳定 低帧率 按键 间隔 菜单",
     paths: ["Timing.MenuInputPace"],
-    render: (d, p) => {
-      const current = d.Timing?.MenuInputPace ?? "Smooth";
-      const options: { value: "Smooth" | "Stable"; label: string }[] = [
-        { value: "Smooth", label: "丝滑（默认）" },
-        { value: "Stable", label: "稳定" },
-      ];
-      return (
-        <div
-          className="inline-flex rounded-lg p-0.5"
-          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
-          role="radiogroup"
-          aria-label="按键模式"
-        >
-          {options.map((opt) => {
-            const active = current === opt.value;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                onClick={() => p((c) => { c.Timing = { ...(c.Timing ?? {}), MenuInputPace: opt.value }; })}
-                className="rounded-md px-3 py-1 text-xs font-medium transition-colors"
-                style={{
-                  background: active
-                    ? "color-mix(in srgb, var(--accent) 20%, var(--card))"
-                    : "transparent",
-                  color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                }}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
-      );
-    },
+    render: (d, p) => (
+      <SegmentedControl<"Smooth" | "Stable">
+        layoutId="gen-menu-pace-seg"
+        ariaLabel="按键模式"
+        value={d.Timing?.MenuInputPace === "Stable" ? "Stable" : "Smooth"}
+        options={[
+          { value: "Smooth", label: "丝滑（默认）" },
+          { value: "Stable", label: "稳定" },
+        ]}
+        onChange={(value) => p((c) => { c.Timing = { ...(c.Timing ?? {}), MenuInputPace: value }; })}
+      />
+    ),
   },
   {
     id: "compat-mode",
@@ -549,44 +524,19 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     desc: "达到目标后倒计时 60 秒，再让电脑睡眠或关机。请提前保存其他工作。",
     keywords: "关机 睡眠 电源 通宵 完成 结束 shutdown sleep",
     paths: ["PowerActionWhenDone"],
-    render: (d, p) => {
-      const current = d.PowerActionWhenDone ?? "";
-      const options = [
-        { value: "", label: "不执行" },
-        { value: "sleep", label: "60秒睡眠" },
-        { value: "shutdown", label: "60秒关机" },
-      ];
-      return (
-        <div
-          className="inline-flex rounded-lg p-0.5"
-          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
-          role="radiogroup"
-          aria-label="完成后电源动作"
-        >
-          {options.map((opt) => {
-            const active = current === opt.value;
-            return (
-              <button
-                key={opt.value || "none"}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                onClick={() => p((c) => { c.PowerActionWhenDone = opt.value; })}
-                className="rounded-md px-3 py-1 text-xs font-medium transition-colors"
-                style={{
-                  background: active
-                    ? "color-mix(in srgb, var(--accent) 20%, var(--card))"
-                    : "transparent",
-                  color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                }}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
-      );
-    },
+    render: (d, p) => (
+      <SegmentedControl<string>
+        layoutId="gen-power-action-seg"
+        ariaLabel="完成后电源动作"
+        value={d.PowerActionWhenDone ?? ""}
+        options={[
+          { value: "", label: "不执行" },
+          { value: "sleep", label: "60秒睡眠" },
+          { value: "shutdown", label: "60秒关机" },
+        ]}
+        onChange={(value) => p((c) => { c.PowerActionWhenDone = value; })}
+      />
+    ),
   },
   {
     id: "sleep-on-outage",

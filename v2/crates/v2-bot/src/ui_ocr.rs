@@ -236,10 +236,8 @@ pub(crate) fn recover_with_vision(
             vision.recognize_number(crop).ok().flatten()
                 .filter(|word| word.score.is_finite() && word.score >= 0.85)
                 .map(|word| vec![word])
-        } else if matches!(request, UiOcrRequest::LeagueGo | UiOcrRequest::LeaguePanel) {
-            vision.recognize_field(crop).ok()
         } else {
-            vision.recognize(crop).ok()
+            vision.recognize_field(crop).ok()
         }
     })
 }

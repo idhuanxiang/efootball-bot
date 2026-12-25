@@ -130,6 +130,10 @@ export async function openSamplingDir(): Promise<OkMessage> {
   return call<OkMessage>("open_sampling_dir");
 }
 
+export async function clearTrainingSamples(): Promise<OkMessage> {
+  return callTimed<OkMessage>("clear_training_samples", 60000);
+}
+
 export async function openUrl(url: string): Promise<OkMessage> {
   return call<OkMessage>("open_url", { url });
 }

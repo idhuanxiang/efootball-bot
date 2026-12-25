@@ -3,6 +3,8 @@ import "./tools.css";
 
 import { Suspense, lazy, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { motion } from "framer-motion";
+import { useMotion } from "../motion";
 import { botStepOnce, fastgithubApply, fastgithubRestore, fastgithubStatus, fastgithubVerify, friendlyInvokeError, openUrl } from "../api";
 import type { BotStatus } from "../api";
 import { useBotStatus } from "../botStatus";
@@ -57,6 +59,7 @@ function SubTabs({
   onChange: (id: string) => void;
   label: string;
 }) {
+  const { reduced } = useMotion();
   return (
     <div
       className="flex flex-wrap items-center gap-1.5 border-b px-5 py-2"
@@ -73,21 +76,38 @@ function SubTabs({
             role="tab"
             aria-selected={isActive}
             onClick={() => onChange(t.id)}
-            className={`min-h-[32px] rounded-[7px] px-[13px] py-1.5 text-[13px] outline-none transition-colors ${
+            className={`relative min-h-[32px] rounded-[7px] px-[13px] py-1.5 text-[13px] outline-none transition-colors ${
               isActive ? "" : "hover:bg-white/8 hover:text-[var(--text-primary)]"
             }`}
             style={{
-              background: isActive
-                ? "color-mix(in srgb, var(--card) 140%, rgba(255,255,255,0.12))"
-                : "transparent",
-              border: isActive
-                ? "1px solid rgba(255,255,255,0.28)"
-                : "1px solid transparent",
               color: isActive ? "var(--text-primary)" : "var(--text-secondary)",
               fontWeight: isActive ? 600 : 500,
             }}
           >
-            {t.name}
+            {isActive ? (
+              reduced ? (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 rounded-[7px]"
+                  style={{
+                    background: "color-mix(in srgb, var(--card) 140%, rgba(255,255,255,0.12))",
+                    border: "1px solid rgba(255,255,255,0.28)",
+                  }}
+                />
+              ) : (
+                <motion.span
+                  layoutId={`tools-subtab-${label}`}
+                  aria-hidden="true"
+                  transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                  className="pointer-events-none absolute inset-0 rounded-[7px]"
+                  style={{
+                    background: "color-mix(in srgb, var(--card) 140%, rgba(255,255,255,0.12))",
+                    border: "1px solid rgba(255,255,255,0.28)",
+                  }}
+                />
+              )
+            ) : null}
+            <span className="relative z-10">{t.name}</span>
           </button>
         );
       })}

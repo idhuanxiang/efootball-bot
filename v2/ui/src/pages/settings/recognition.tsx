@@ -11,7 +11,7 @@ import {
   syncLexiconOverrides,
 } from "../../api";
 import { useBotStatus } from "../../botStatus";
-import { AccentButton, Dropdown, GhostButton, InlineNotice, NumberField, Toggle } from "../../components/ui";
+import { AccentButton, Dropdown, GhostButton, InlineNotice, NumberField, SegmentedControl, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
 
 const SETTING_LABELS: Record<string, string> = {
@@ -57,65 +57,6 @@ function StatusPill({
       ) : null}
       {label}
     </span>
-  );
-}
-
-function ChoiceCard({
-  active,
-  title,
-  badge,
-  desc,
-  onSelect,
-}: {
-  active: boolean;
-  title: string;
-  badge?: string;
-  desc: string;
-  onSelect: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="radio"
-      aria-checked={active}
-      onClick={onSelect}
-      className="flex min-w-0 flex-col items-start gap-1 rounded-xl p-3 text-left transition-colors outline-none"
-      style={{
-        background: active
-          ? "color-mix(in srgb, var(--accent) 14%, var(--surface-subtle))"
-          : "var(--surface-subtle)",
-        border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
-      }}
-    >
-      <div className="flex w-full items-center justify-between gap-2">
-        <span className="flex items-center gap-2 text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
-          <span
-            className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border"
-            style={{ borderColor: active ? "var(--accent)" : "var(--text-muted)" }}
-            aria-hidden="true"
-          >
-            {active ? (
-              <span className="h-2 w-2 rounded-full" style={{ background: "var(--accent)" }} />
-            ) : null}
-          </span>
-          {title}
-        </span>
-        {badge ? (
-          <span
-            className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
-            style={{
-              color: active ? "var(--accent)" : "var(--text-muted)",
-              border: "1px solid var(--border)",
-            }}
-          >
-            {badge}
-          </span>
-        ) : null}
-      </div>
-      <span className="pl-5 text-xs leading-5" style={{ color: "var(--text-secondary)" }}>
-        {desc}
-      </span>
-    </button>
   );
 }
 
@@ -203,8 +144,8 @@ function LexiconOverridesControl({
   };
 
   return (
-    <div className="surface-stat w-full min-w-0 max-w-[56rem] space-y-3 rounded-xl p-3.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className="apple-group w-full min-w-0">
+      <div className="apple-row">
         <div className="flex flex-wrap items-center gap-2">
           {lexStatus !== null ? (
             <StatusPill
@@ -213,75 +154,73 @@ function LexiconOverridesControl({
               label={`已生效 ${lexStatus.count} 条${lexStatus.version > 0 ? ` · v${lexStatus.version}` : ""}`}
             />
           ) : (
-            <StatusPill label="正在读取词典状态…" color="var(--text-muted)" />
+            <StatusPill label="正在读取…" color="var(--text-muted)" />
           )}
         </div>
-        <label className="flex items-center gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
-          <span>启动时自动同步词典</span>
-          <Toggle label="启动时自动同步词典" checked={autoSync} onChange={onToggleAutoSync} />
-        </label>
-      </div>
-
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <AccentButton disabled={busy} onClick={() => void runAction(syncLexiconOverrides, true)}>
-            在线同步词典
+        <div className="flex flex-wrap items-center gap-1.5">
+          <AccentButton size="sm" disabled={busy} onClick={() => void runAction(syncLexiconOverrides, true)}>
+            在线同步
           </AccentButton>
           <GhostButton small disabled={busy} onClick={() => void runAction(openLexiconOverrides)}>
-            打开词典文件
+            打开
           </GhostButton>
           <GhostButton small disabled={busy} onClick={() => void runAction(reloadLexiconOverrides, true)}>
-            立即重载
+            重载
+          </GhostButton>
+          <GhostButton small danger disabled={busy} onClick={() => void runAction(resetLexiconOverrides, true)}>
+            恢复默认
           </GhostButton>
         </div>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void runAction(resetLexiconOverrides, true)}
-          className="min-h-[30px] rounded-lg px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45"
-          style={{
-            color: busy ? "var(--text-muted)" : "var(--danger)",
-            background: "var(--surface-subtle)",
-            border: "1px solid var(--border)",
-          }}
-        >
-          恢复默认
-        </button>
+      </div>
+
+      <div className="apple-divider" />
+
+      <div className="apple-row">
+        <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+          启动时自动同步词典
+        </span>
+        <Toggle label="启动时自动同步词典" checked={autoSync} onChange={onToggleAutoSync} />
       </div>
 
       {msg ? (
-        <p role="status" className="text-xs break-words" style={{ color: "var(--text-secondary)" }}>
-          {msg}
-        </p>
+        <>
+          <div className="apple-divider" />
+          <p role="status" className="px-4 py-2 text-xs break-words" style={{ color: "var(--text-secondary)" }}>
+            {msg}
+          </p>
+        </>
       ) : null}
 
       {lexStatus?.preview && lexStatus.preview.length > 0 ? (
-        <div className="border-t pt-2" style={{ borderColor: "var(--border)" }}>
-          <button
-            type="button"
-            onClick={() => setPreviewOpen((prev) => !prev)}
-            aria-expanded={previewOpen}
-            className="flex w-full items-center justify-between text-left text-xs font-medium"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            <span>查看生效词条（前 {lexStatus.preview.length} 条）</span>
-            <span aria-hidden="true" className="text-[11px]">{previewOpen ? "▾" : "▸"}</span>
-          </button>
-          {previewOpen ? (
-            <ul
-              className="mt-2 space-y-1 rounded-lg px-3 py-2 text-xs leading-5"
-              style={{
-                background: "var(--surface-subtle)",
-                color: "var(--text-secondary)",
-                border: "1px solid var(--border)",
-              }}
+        <>
+          <div className="apple-divider" />
+          <div className="px-4 py-2.5">
+            <button
+              type="button"
+              onClick={() => setPreviewOpen((prev) => !prev)}
+              aria-expanded={previewOpen}
+              className="flex w-full cursor-pointer items-center justify-between text-left text-xs font-medium"
+              style={{ color: "var(--text-secondary)" }}
             >
-              {lexStatus.preview.map((item, idx) => (
-                <li key={idx} className="break-words">{item}</li>
-              ))}
-            </ul>
-          ) : null}
-        </div>
+              <span>查看生效词条（前 {lexStatus.preview.length} 条）</span>
+              <span aria-hidden="true" className="text-[11px]">{previewOpen ? "▾" : "▸"}</span>
+            </button>
+            {previewOpen ? (
+              <ul
+                className="mt-2 space-y-1 rounded-xl px-3 py-2 text-xs leading-5"
+                style={{
+                  background: "var(--side-left)",
+                  color: "var(--text-secondary)",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                {lexStatus.preview.map((item, idx) => (
+                  <li key={idx} className="break-words">{item}</li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        </>
       ) : null}
     </div>
   );
@@ -316,7 +255,7 @@ function InferenceChoice({
   if (!options.find((o) => o.value === value)) {
     options.push({ value, label: value === "cuda" ? "CUDA" : value + "（当前未检测到）" });
   }
-  return <Dropdown width={290} value={value} onChange={onChange} ariaLabel={label} options={options} />;
+  return <Dropdown width={290} value={value} onChange={onChange} ariaLabel={label} className="h-9 rounded-xl px-3.5 text-sm" options={options} />;
 }
 
 export const recognitionRows: RowDef[] = [
@@ -326,36 +265,22 @@ export const recognitionRows: RowDef[] = [
     section: "画面捕获",
     badge: "下次启动挂机",
     title: "画面捕获方式",
-    stack: true,
-    desc: "建议游戏使用无边框窗口，保存后下次开始挂机生效。",
+    desc: "WGC 直接抓游戏窗口，被遮挡时通常仍可稳定取帧。",
     descText: "WGC 窗口捕获 DXGI 屏幕捕获 建议游戏使用无边框窗口，保存后下次开始挂机生效。",
     keywords: "捕获 后端 dxgi wgc 画面 截图 窗口捕获 屏幕捕获 capture desktop duplication",
     paths: ["CaptureMode"],
-    render: (d, p) => {
-      const current = d.CaptureMode ?? 1;
-      return (
-        <div
-          className="grid w-full max-w-[56rem] grid-cols-1 gap-2.5 sm:grid-cols-2"
-          role="radiogroup"
-          aria-label="画面捕获方式"
-        >
-          <ChoiceCard
-            active={current === 1}
-            title="WGC 窗口捕获"
-            badge="推荐"
-            desc="直接抓游戏窗口，其他窗口遮挡时通常仍可捕获。"
-            onSelect={() => p((c) => { c.CaptureMode = 1; })}
-          />
-          <ChoiceCard
-            active={current === 0}
-            title="DXGI 屏幕捕获"
-            badge="兼容"
-            desc="从屏幕抓取可见区域，被遮挡时会抓到遮挡内容。"
-            onSelect={() => p((c) => { c.CaptureMode = 0; })}
-          />
-        </div>
-      );
-    },
+    render: (d, p) => (
+      <SegmentedControl<0 | 1>
+        layoutId="rec-capture-seg"
+        ariaLabel="画面捕获方式"
+        value={(d.CaptureMode ?? 1) === 0 ? 0 : 1}
+        options={[
+          { value: 1, label: "WGC 窗口" },
+          { value: 0, label: "DXGI 屏幕" },
+        ]}
+        onChange={(next) => p((c) => { c.CaptureMode = next; })}
+      />
+    ),
   },
   // ---- 2. 识别模型与设备 ----
   {
@@ -363,41 +288,27 @@ export const recognitionRows: RowDef[] = [
     section: "识别模型与设备",
     badge: "下次启动挂机",
     title: "文字识别模型（OCR）",
-    stack: true,
-    desc: "选择文字识别精度档位，下次开始挂机生效。",
+    desc: "日常选 Tiny 更快更省；小字或长文本漏读时切 Small。",
     descText: "PP-OCRv6 Tiny 更快 默认 PP-OCRv6 Small 精度优先 日常选 Tiny 小字长文漏读切换 Small",
     keywords: "ocr gorustocr 瞬读 flashread rust 识别 引擎 模型 离线 tiny small",
     paths: ["OcrTier", "OcrTierMigrated"],
-    render: (d, patch) => {
-      const current = d.OcrTier ?? 0;
-      const setTier = (tier: 0 | 1) =>
-        patch((c) => {
-          c.OcrTier = tier;
-          c.OcrTierMigrated = true;
-        });
-      return (
-        <div
-          className="grid w-full max-w-[56rem] grid-cols-1 gap-2.5 sm:grid-cols-2"
-          role="radiogroup"
-          aria-label="文字识别模型（OCR）"
-        >
-          <ChoiceCard
-            active={current === 0}
-            title="PP-OCRv6 Tiny"
-            badge="默认"
-            desc="速度快、占用低，适合日常挂机。"
-            onSelect={() => setTier(0)}
-          />
-          <ChoiceCard
-            active={current === 1}
-            title="PP-OCRv6 Small"
-            badge="精度优先"
-            desc="小字或长文本经常漏读时切换。"
-            onSelect={() => setTier(1)}
-          />
-        </div>
-      );
-    },
+    render: (d, patch) => (
+      <SegmentedControl<0 | 1>
+        layoutId="rec-ocr-tier-seg"
+        ariaLabel="文字识别模型（OCR）"
+        value={(d.OcrTier ?? 0) === 1 ? 1 : 0}
+        options={[
+          { value: 0, label: "Tiny · 速度" },
+          { value: 1, label: "Small · 精度" },
+        ]}
+        onChange={(tier) =>
+          patch((c) => {
+            c.OcrTier = tier;
+            c.OcrTierMigrated = true;
+          })
+        }
+      />
+    ),
   },
   ...(["Ep", "OcrEp"] as const).map((key): RowDef => ({
     id: "inference-" + key,
@@ -427,35 +338,19 @@ export const recognitionRows: RowDef[] = [
     paths: ["Timing.OcrIntervalMs"],
     render: (d, p) => {
       const current = d.Timing?.OcrIntervalMs ?? 900;
-      const presets = [
-        { value: 600, label: "600ms 灵敏" },
-        { value: 900, label: "900ms 默认" },
-        { value: 1500, label: "1500ms 省电" },
-      ];
       return (
         <div className="flex flex-wrap items-center justify-end gap-2">
-          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="识别间隔预设">
-            {presets.map((preset) => {
-              const active = current === preset.value;
-              return (
-                <button
-                  key={preset.value}
-                  type="button"
-                  onClick={() => p((c) => { c.Timing = { ...(c.Timing ?? {}), OcrIntervalMs: preset.value }; })}
-                  className="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
-                  style={{
-                    background: active
-                      ? "color-mix(in srgb, var(--accent) 18%, var(--surface-subtle))"
-                      : "var(--surface-subtle)",
-                    color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                    border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
-                  }}
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
-          </div>
+          <SegmentedControl<number>
+            layoutId="rec-ocr-interval-seg"
+            ariaLabel="识别间隔预设"
+            value={current}
+            options={[
+              { value: 600, label: "600ms" },
+              { value: 900, label: "900ms" },
+              { value: 1500, label: "1500ms" },
+            ]}
+            onChange={(value) => p((c) => { c.Timing = { ...(c.Timing ?? {}), OcrIntervalMs: value }; })}
+          />
           <NumberField
             value={current}
             ariaLabel="屏幕识别间隔（毫秒）"
@@ -480,44 +375,18 @@ export const recognitionRows: RowDef[] = [
     desc: "默认检测长边 Tiny 800 / Small 832；选 640 可降低计算量，小字可能漏读。下次挂机生效。",
     keywords: "ocr 性能 提速 640 检测",
     paths: ["OcrPerf.DetLimitSideLength"],
-    render: (d, p) => {
-      const current = d.OcrPerf?.DetLimitSideLength ?? 0;
-      const options = [
-        { value: 0, label: "默认（随模型）" },
-        { value: 640, label: "提速（长边 640）" },
-      ];
-      return (
-        <div
-          className="inline-flex rounded-lg p-0.5"
-          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
-          role="radiogroup"
-          aria-label="OCR 性能档"
-        >
-          {options.map((opt) => {
-            const active = current === opt.value;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                onClick={() => p((c) => { c.OcrPerf = { ...(c.OcrPerf ?? {}), DetLimitSideLength: opt.value }; })}
-                className="rounded-md px-3 py-1 text-xs font-medium transition-colors"
-                style={{
-                  background: active
-                    ? "color-mix(in srgb, var(--accent) 20%, var(--card))"
-                    : "transparent",
-                  color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                  border: `1px solid ${active ? "var(--accent)" : "transparent"}`,
-                }}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
-      );
-    },
+    render: (d, p) => (
+      <SegmentedControl<number>
+        layoutId="rec-ocr-perf-seg"
+        ariaLabel="OCR 性能档"
+        value={(d.OcrPerf?.DetLimitSideLength ?? 0) === 640 ? 640 : 0}
+        options={[
+          { value: 0, label: "默认" },
+          { value: 640, label: "提速 640" },
+        ]}
+        onChange={(value) => p((c) => { c.OcrPerf = { ...(c.OcrPerf ?? {}), DetLimitSideLength: value }; })}
+      />
+    ),
   },
   {
     id: "desktop-smooth-mode",

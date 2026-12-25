@@ -770,6 +770,170 @@ pub fn open_sampling_dir(host: State<'_, BotHost>) -> Result<OkMessage, String> 
     open_path(target.to_string_lossy().into_owned(), false)
 }
 
+fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || meta.file_type().is_symlink()
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn remove_reparse_entry(path: &Path) -> std::io::Result<()> {
+    fs::remove_file(path).or_else(|_| fs::remove_dir(path))
+}
+
+fn remove_tree_contents(
+    dir: &Path,
+    removed_files: &mut usize,
+    freed_bytes: &mut u64,
+    errors: &mut Vec<String>,
+) {
+    let entries = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) => {
+            errors.push(format!("{}：{e}", dir.display()));
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(format!("{}：{e}", dir.display()));
+                continue;
+            }
+        };
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push(format!("{}：{e}", path.display()));
+                continue;
+            }
+        };
+        if is_reparse_or_symlink(&meta) {
+            match remove_reparse_entry(&path) {
+                Ok(()) => *removed_files += 1,
+                Err(e) => errors.push(format!("{}：{e}", path.display())),
+            }
+        } else if meta.is_dir() {
+            remove_tree_contents(&path, removed_files, freed_bytes, errors);
+            if let Err(e) = fs::remove_dir(&path) {
+                errors.push(format!("{}：{e}", path.display()));
+            }
+        } else {
+            let len = meta.len();
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    *removed_files += 1;
+                    *freed_bytes = freed_bytes.saturating_add(len);
+                }
+                Err(e) => errors.push(format!("{}：{e}", path.display())),
+            }
+        }
+    }
+}
+
+pub(crate) fn clear_training_samples_in(data_dir: &Path) -> Result<(usize, u64), String> {
+    let diagnostics_dir = data_dir.join("diagnostics");
+    let include_unpaired = match fs::symlink_metadata(&diagnostics_dir) {
+        Ok(meta) => !is_reparse_or_symlink(&meta) && meta.is_dir(),
+        Err(_) => false,
+    };
+    let mut targets = vec![
+        data_dir.join("captures"),
+        data_dir.join("suspicious"),
+        data_dir.join("flow-captures"),
+    ];
+    if include_unpaired {
+        targets.push(diagnostics_dir.join("unpaired-sampling"));
+    }
+    let mut removed_files = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut errors = Vec::new();
+    for dir in targets {
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) {
+                    if let Err(e) = remove_reparse_entry(&dir) {
+                        errors.push(format!("{}：{e}", dir.display()));
+                    } else {
+                        removed_files += 1;
+                    }
+                } else if meta.is_dir() {
+                    remove_tree_contents(&dir, &mut removed_files, &mut freed_bytes, &mut errors);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => errors.push(format!("{}：{e}", dir.display())),
+        }
+    }
+    if errors.is_empty() {
+        Ok((removed_files, freed_bytes))
+    } else {
+        let preview = errors.iter().take(3).cloned().collect::<Vec<_>>().join("；");
+        Err(format!(
+            "部分样本清理失败（已清理 {removed_files} 个文件，{} 项失败）：{preview}",
+            errors.len()
+        ))
+    }
+}
+
+/// 一键清理原始训练样本（`data/captures`、`data/suspicious`、`data/flow-captures`、`data/diagnostics/unpaired-sampling`）。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn clear_training_samples(app: AppHandle) -> Result<OkMessage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<BotHost>();
+        let sample_status = host.manual_sample_status();
+        if sample_status.active {
+            return Err("请先停止手动采样，再清理训练样本".to_string());
+        }
+        if sample_status.pending > 0 {
+            return Err("手动采样正在落盘，请稍候完成后再清理".to_string());
+        }
+        if crate::bot_host::collection::is_collection_running(&host) {
+            return Err("请先停止全流程采集，再清理训练样本".to_string());
+        }
+        if host.status().running {
+            return Err("挂机运行中，请先停止挂机后再清理训练样本".to_string());
+        }
+        let (files, bytes) = clear_training_samples_in(host.data_dir())?;
+        let message = if files == 0 {
+            "训练样本目录已为空，无需清理".to_string()
+        } else {
+            format!(
+                "已清理 {files} 个训练样本文件（释放 {}）",
+                format_bytes_human(bytes)
+            )
+        };
+        crate::file_log::write("info", &message);
+        Ok(OkMessage { ok: true, message })
+    })
+    .await
+    .map_err(|e| format!("清理训练样本任务异常终止：{e}"))?
+}
+
 /// 采样文件列表（`list_samples`，B6）：扫描 `data/captures/<日期>/` 与
 /// `data/suspicious/`，按来源/kind/日期过滤，返回元数据（最新在前，
 /// 默认 100 条、上限 1000）。只读目录与 `.meta.json`，不读图片字节；

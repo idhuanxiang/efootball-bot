@@ -34,9 +34,15 @@ pub(super) fn unique_title(obs: &Observation, slot: usize) -> Option<String> {
 
 // Hand control back to page classification. This never approves a button.
 fn fresh_dialog(page: PageKind, obs: &Observation, fresh: bool) -> bool {
-    fresh && page == PageKind::HasConfirm && obs.probes.has_pixels
-        && !obs.evidence_stale && !obs.mostly_black && !obs.probes.pitch_like
-        && !obs.popup_buttons.is_empty()
+    if !fresh || !obs.probes.has_pixels || obs.evidence_stale || obs.mostly_black {
+        return false;
+    }
+    if page == PageKind::HasConfirm && !obs.probes.pitch_like && !obs.popup_buttons.is_empty() {
+        return true;
+    }
+    super::outage_watch::OutageWatch::classify(page, obs).is_some()
+        || crate::popup_brain::PopupBrain::is_reconnect_dialog(obs)
+        || obs.contains_any(&["重新登录", "技能训练道具不足"])
 }
 
 impl FocusReview {

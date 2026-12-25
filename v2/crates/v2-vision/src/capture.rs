@@ -250,6 +250,7 @@ pub struct GdiCapturer {
     data_dir: Option<PathBuf>,
     pref_saved: bool,
     recycle_buf: Vec<u8>,
+    full_buf: Vec<u8>,
 }
 
 // GDI 句柄只在拥有它的线程上使用（`Capturer` 不是 `Send` 的既有约定外之物；
@@ -299,6 +300,7 @@ impl GdiCapturer {
             data_dir,
             pref_saved: false,
             recycle_buf: Vec::new(),
+            full_buf: Vec::new(),
         };
         // 首帧试抓：失败即建不出（调用方走下一个后端）。
         cap.capture_once()
@@ -344,17 +346,27 @@ fn capture_once(&mut self) -> Result<Frame, String> {
         if unsafe { PrintWindow(self.hwnd, self.hdc_mem, PW_RENDERFULLCONTENT) } == 0 {
             return Err("PrintWindow 无法读取游戏窗口，未回退到桌面".to_string());
         }
-        let mut full = self.take_buf(len);
+        let mut full = self.take_full_buf(len);
         unsafe {
             std::ptr::copy_nonoverlapping(self.bits as *const u8, full.as_mut_ptr(), full.len());
         }
         if is_mostly_black(&full, w, h) {
-            self.recycle(full);
+            self.full_buf = full;
             return Err("PrintWindow 返回黑帧，等待游戏窗口出图（不读取桌面）".to_string());
         }
         let copied_at = Instant::now();
         self.update_frame_signature(&full);
-        let (data, ow, oh) = downscale_if_needed(full, w, h);
+        let (dw, dh) = cap_size(w, h);
+        let (data, ow, oh) = if dw == w && dh == h {
+            let mut out = self.take_buf(len);
+            out.copy_from_slice(&full);
+            self.full_buf = full;
+            (out, w, h)
+        } else {
+            let moved = std::mem::take(&mut full);
+            let (scaled, sw, sh) = downscale_if_needed(moved, w, h);
+            (scaled, sw, sh)
+        };
         self.last_capture_stamp = Some(FrameCaptureStamp {
             at: copied_at,
             source: FrameCaptureSource::GdiCopyComplete,
@@ -447,6 +459,14 @@ fn capture_once(&mut self) -> Result<Frame, String> {
     fn take_buf(&mut self, len: usize) -> Vec<u8> {
         if self.recycle_buf.len() == len {
             std::mem::take(&mut self.recycle_buf)
+        } else {
+            vec![0u8; len]
+        }
+    }
+
+    fn take_full_buf(&mut self, len: usize) -> Vec<u8> {
+        if self.full_buf.len() == len {
+            std::mem::take(&mut self.full_buf)
         } else {
             vec![0u8; len]
         }

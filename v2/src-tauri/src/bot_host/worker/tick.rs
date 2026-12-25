@@ -37,6 +37,7 @@ pub(super) fn worker_loop_windows_tick(
     let mut last_tick_wall = std::time::SystemTime::now();
     let sampling_origin = last_heartbeat;
     let mut next_memory_sample = 0;
+    let mut auto_dump_armed = false;
     let reason = loop {
         let wall_now = std::time::SystemTime::now();
         if let Ok(gap) = wall_now.duration_since(last_tick_wall) {
@@ -221,14 +222,21 @@ pub(super) fn worker_loop_windows_tick(
                 lock(&tick.ring).configure_history(e.config().learning.diagnostic_replay);
                 // G-教学：每拍同步游戏窗口是否前台（录制门）。
                 e.set_teaching_foreground(is_game_foreground(tick.hwnd));
-                if tick.collection.is_none() && e.config().frame_dump.enabled {
-                    let already_active = tick.sampling.lock().unwrap_or_else(|e| e.into_inner()).active;
-                    if !already_active {
-                        let _ = sampling::start_manual(
-                            &tick.sampling,
-                            &tick.data_dir,
-                            e.config().frame_dump.interval_ms as i64,
-                        );
+                if tick.collection.is_none() {
+                    if e.config().frame_dump.enabled {
+                        if !auto_dump_armed {
+                            auto_dump_armed = true;
+                            let already_active = tick.sampling.lock().unwrap_or_else(|e| e.into_inner()).active;
+                            if !already_active {
+                                let _ = sampling::start_manual(
+                                    &tick.sampling,
+                                    &tick.data_dir,
+                                    e.config().frame_dump.interval_ms as i64,
+                                );
+                            }
+                        }
+                    } else {
+                        auto_dump_armed = false;
                     }
                 }
                 let manual_ticket = tick.collection.is_none().then(|| {

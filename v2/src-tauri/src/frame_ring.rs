@@ -318,11 +318,13 @@ fn downsample_rgb(
         return Some((rgb, w, h));
     }
     let stride = stride as usize;
+    let src_xs: Vec<usize> = (0..out_w)
+        .map(|x| ((f64::from(x) / scale) as usize).min((w - 1) as usize))
+        .collect();
     for y in 0..out_h {
         let src_y = ((f64::from(y) / scale) as usize).min((h - 1) as usize);
         let row = src_y * stride;
-        for x in 0..out_w {
-            let src_x = ((f64::from(x) / scale) as usize).min((w - 1) as usize);
+        for &src_x in &src_xs {
             let i = row + src_x * 4;
             if i + 2 >= bgra.len() {
                 return None;
@@ -341,6 +343,8 @@ fn encode_rgb_png(rgb: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
         let mut enc = png::Encoder::new(&mut out, width, height);
         enc.set_color(png::ColorType::Rgb);
         enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        enc.set_filter(png::FilterType::NoFilter);
         let mut writer = enc.write_header().ok()?;
         writer.write_image_data(rgb).ok()?;
     }

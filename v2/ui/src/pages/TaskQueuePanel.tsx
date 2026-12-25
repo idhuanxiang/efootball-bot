@@ -3,8 +3,8 @@ import { friendlyInvokeError, getSteamQueueConfig, steamQueueSave, steamQueueSta
 import { useBotStatus } from "../botStatus";
 import { taskPresentation } from "../eta";
 import { ModuleIcon } from "../components/ModuleIcon";
-import { AccentButton, Card, GhostButton, Muted, SectionTitle, Toggle } from "../components/ui";
-import { CORE_TASKS, coreKey, moveCard, queueDropTarget, restoreTaskDisplayOrder, taskSummary, type CoreTask, type QueueTask, type StudTask } from "../steamQueuePlan";
+import { AccentButton, Card, Dropdown, GhostButton, Muted, SectionTitle, Toggle } from "../components/ui";
+import { CORE_TASKS, coreKey, inferStudTask, moveCard, queueDropTarget, restoreTaskDisplayOrder, studFlowLabel, taskSummary, type CoreTask, type QueueTask, type StudTask } from "../steamQueuePlan";
 
 const initialOrder = CORE_TASKS.map(({ key }) => key);
 const panelBorder = "1px solid var(--border)";
@@ -34,8 +34,12 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
   const [dragOver, setDragOver] = useState<CoreTask | null>(null);
   const active = ["preparing", "switching", "running"].includes(view?.phase ?? "");
   const locked = active || running || botBusy || busy || !cfg;
+  const goals = draft ?? cfg;
+  const inferredStud = inferStudTask(goals);
+  const effectiveStud: StudTask = inferredStud ?? stud;
+  const savedStudTask: StudTask = inferStudTask(cfg) ?? stud;
   const orderedTasks = order.filter((key) => selected.includes(key));
-  const queueTasks: QueueTask[] = orderedTasks.map((key) => key === "stud" ? stud : key);
+  const queueTasks: QueueTask[] = orderedTasks.map((key) => key === "stud" ? savedStudTask : key);
 
   useEffect(() => {
     let gone = false;
@@ -189,7 +193,6 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
   const live = active && view?.phase === "running" && status?.running
     && status.active_scenario === view.task_id && !view.task_id?.startsWith("intlstud") && status.task_status
     ? taskPresentation(status.task_status, status.paused) : null;
-  const goals = draft ?? cfg;
   return (
         <Card>
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -214,7 +217,7 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
             {order.map((key, idx) => {
               const meta = CORE_TASKS.find((task) => task.key === key)!;
               const position = orderedTasks.indexOf(key);
-              const id = key === "stud" ? stud : key;
+              const id = key === "stud" ? effectiveStud : key;
               const showResult = active || (view?.phase === "complete" && !!view.account_id);
               const complete = showResult && view?.completed_tasks.includes(id);
               const skipped = showResult && view?.skipped_tasks?.includes(id);
@@ -249,18 +252,23 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
                         ) : null}
                       </span>
                       <span className="block break-words text-sm leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                        {active && skipped ? "已跳过" : active && complete ? "已完成" : current ? "正在处理" : goals ? taskSummary(goals, key, stud) || "需到功能页设定目标" : "读取设定中"}
+                        {active && skipped ? "已跳过" : active && complete ? "已完成" : current ? "正在处理" : goals ? taskSummary(goals, key, effectiveStud) || "需到功能页设定目标" : "读取设定中"}
                       </span>
                     </span>
                   </label>
                   {seconds != null && <span className="text-sm tabular-nums">{!active && (skipped ? "上次跳过 · " : "上次 · ")}{Math.floor(seconds / 60)} 分 {seconds % 60} 秒</span>}
-                  {key === "stud" && <select aria-label="技巧工坊任务方式" disabled={locked} value={stud}
-                    onChange={(e) => setStud(e.currentTarget.value as StudTask)} draggable={false}
-                    className="rounded-md p-1.5 text-xs" style={{ border: panelBorder, background: "var(--surface-elevated)", color: "var(--text-primary)" }}>
-                    <option value="intlstudtrain">仅培训</option>
-                    <option value="intlstudbuy">仅购买</option>
-                    <option value="intlstud">买完自动培训</option>
-                  </select>}
+                  {key === "stud" && (
+                    <span
+                      className="rounded-full px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap"
+                      style={{
+                        color: inferredStud ? "var(--accent)" : "var(--text-muted)",
+                        border: "1px solid var(--border)",
+                        background: "var(--surface-elevated)",
+                      }}
+                    >
+                      {studFlowLabel(inferredStud)}
+                    </span>
+                  )}
                   <GhostButton small onClick={() => onOpenTask(id)}>{current ? "查看运行" : "设置"}</GhostButton>
                   <span aria-hidden="true" data-testid="task-drag-grip" title={locked ? undefined : "按住拖动排序"}
                     onPointerDown={(e) => startDrag(key, e)} onPointerMove={moveDrag}
@@ -286,13 +294,18 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
           </div>
           <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t pt-3" style={{ borderColor: "var(--border)" }}>
             <label htmlFor="queue-policy" className="text-sm font-medium">导航卡住时</label>
-            <select id="queue-policy" className="rounded-lg p-2 text-sm" disabled={locked || retryPlan}
-              style={{ border: panelBorder, background: "var(--surface-elevated)", color: "var(--text)" }}
-              value={policy} onChange={e => void changePolicy(e.currentTarget.value as typeof policy)}>
-              <option value="stop">停止队列（默认）</option>
-              <option value="retry">重启游戏重试，最多 3 次</option>
-              <option value="skip">跳过当前任务</option>
-            </select>
+            <Dropdown
+              ariaLabel="导航卡住时"
+              disabled={locked || retryPlan}
+              value={policy}
+              className="h-9 rounded-xl px-3 text-sm"
+              options={[
+                { value: "stop", label: "停止队列（默认）" },
+                { value: "retry", label: "重启游戏重试，最多 3 次" },
+                { value: "skip", label: "跳过当前任务" },
+              ]}
+              onChange={(next) => void changePolicy(next as typeof policy)}
+            />
           </div>
           <Muted>仅用于已确认的普通弹窗或菜单卡住。账号异常、购买和培训操作不会自动重试或跳过。</Muted>
           <div className="mt-3 flex flex-wrap items-center gap-2">

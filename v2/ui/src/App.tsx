@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -502,6 +502,84 @@ function StartupUpdateWatcher({ onGoUpdate }: { onGoUpdate: () => void }) {
   return null;
 }
 
+function PowerActionBanner({ isHome }: { isHome: boolean }) {
+  const { status, updateStatus } = useBotStatus();
+  const [cancellingPower, setCancellingPower] = useState(false);
+  const [powerPeak, setPowerPeak] = useState<{ action: string; peak: number } | null>(null);
+  const powerAction = status?.pending_power_action ?? null;
+  const powerRem = status?.pending_power_remaining_secs ?? 0;
+  useEffect(() => {
+    if (!powerAction) {
+      setPowerPeak(null);
+      return;
+    }
+    setPowerPeak((prev) => {
+      if (prev && prev.action === powerAction) {
+        return powerRem <= prev.peak ? prev : { action: powerAction, peak: powerRem };
+      }
+      return { action: powerAction, peak: Math.max(1, powerRem) };
+    });
+  }, [powerAction, powerRem]);
+  if (!powerAction) return null;
+  const powerDenominator =
+    powerPeak && powerPeak.action === powerAction ? powerPeak.peak : Math.max(1, powerRem);
+  const powerPct = Math.min(100, Math.max(0, (powerRem / powerDenominator) * 100));
+  return (
+    <div
+      className={`mb-3 overflow-hidden rounded-lg text-xs ${isHome ? "" : "mx-4 mt-3"}`}
+      style={{
+        background: "color-mix(in srgb, var(--warn) 12%, var(--surface-subtle))",
+        border: "1px solid color-mix(in srgb, var(--warn) 38%, transparent)",
+        color: "var(--text-primary)",
+      }}
+    >
+      <div className="flex items-center justify-between gap-3 px-3.5 py-2">
+        <span className="flex min-w-0 items-center gap-2">
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{ background: "var(--warn)" }}
+            aria-hidden="true"
+          />
+          <span>
+            挂机已达标，将在{" "}
+            <b className="tabular-nums">{powerRem}</b>{" "}
+            {powerAction === "shutdown" ? "秒后自动关机（非强制）" : "秒后进入睡眠"}
+          </span>
+        </span>
+        <button
+          type="button"
+          disabled={cancellingPower}
+          onClick={() => {
+            setCancellingPower(true);
+            void botCancelPowerAction()
+              .then((next) => updateStatus(next))
+              .catch((err) => console.warn("cancel power action failed:", err))
+              .finally(() => setCancellingPower(false));
+          }}
+          className="shrink-0 rounded-md px-2.5 py-1 font-medium transition-opacity hover:opacity-90 disabled:opacity-50"
+          style={{
+            background: "color-mix(in srgb, var(--warn) 22%, transparent)",
+            border: "1px solid color-mix(in srgb, var(--warn) 48%, transparent)",
+            color: "var(--text-primary)",
+          }}
+        >
+          {powerAction === "shutdown" ? "取消关机" : "取消睡眠"}
+        </button>
+      </div>
+      <div
+        className="h-[3px] w-full"
+        style={{ background: "color-mix(in srgb, var(--warn) 16%, transparent)" }}
+        aria-hidden="true"
+      >
+        <div
+          className="h-full transition-[width] duration-700 ease-linear"
+          style={{ width: `${powerPct}%`, background: "var(--warn)" }}
+        />
+      </div>
+    </div>
+  );
+}
+
 function Shell() {
   const [page, setPage] = useState<PageId>("home");
   const [botModule, setBotModule] = useState<string | null>(null);
@@ -521,28 +599,6 @@ function Shell() {
   }, []);
   const proxyCheckedRef = useRef(false);
   const { reduced } = useMotion();
-  const { status, updateStatus } = useBotStatus();
-  const [cancellingPower, setCancellingPower] = useState(false);
-  const [powerPeak, setPowerPeak] = useState<{ action: string; peak: number } | null>(null);
-  const powerAction = status?.pending_power_action ?? null;
-  const powerRem = status?.pending_power_remaining_secs ?? 0;
-  useEffect(() => {
-    if (!powerAction) {
-      setPowerPeak(null);
-      return;
-    }
-    setPowerPeak((prev) => {
-      if (prev && prev.action === powerAction) {
-        return powerRem <= prev.peak ? prev : { action: powerAction, peak: powerRem };
-      }
-      return { action: powerAction, peak: Math.max(1, powerRem) };
-    });
-  }, [powerAction, powerRem]);
-  const powerDenominator =
-    powerPeak && powerPeak.action === powerAction ? powerPeak.peak : Math.max(1, powerRem);
-  const powerPct = powerAction
-    ? Math.min(100, Math.max(0, (powerRem / powerDenominator) * 100))
-    : 0;
 
   useEffect(() => {
     if (proxyCheckedRef.current) return;
@@ -560,11 +616,11 @@ function Shell() {
       .catch(() => {});
   }, []);
 
-  const goBot = (moduleId?: string) => {
+  const goBot = useCallback((moduleId?: string) => {
     if (moduleId) setBotModule(moduleId);
     setPage("bot");
-  };
-  const goTools = (
+  }, []);
+  const goTools = useCallback((
     item: ToolItem,
     opts?: {
       settingsTab?: SettingsTab;
@@ -577,13 +633,22 @@ function Shell() {
     if (opts?.networkTab) setNetworkTab(opts.networkTab);
     if (opts?.updateTab) setUpdateTab(opts.updateTab);
     setPage("tools");
-  };
+  }, []);
 
-  const goUpdate = () => goTools("update", { updateTab: "auto" });
+  const goUpdate = useCallback(() => goTools("update", { updateTab: "auto" }), [goTools]);
+  const goLogs = useCallback(() => goTools("diagnostics"), [goTools]);
+  const goSettings = useCallback(() => goTools("settings"), [goTools]);
+  const goSwapTutorial = useCallback(() => {
+    setFocusSwapTutorial(true);
+    setAboutTab("tutorial");
+    setPage("about");
+  }, []);
+  const goHome = useCallback(() => setPage("home"), []);
+  const openTheme = useCallback(() => setThemeOpen(true), []);
 
   return (
     <ToastProvider>
-      <EventToastBridge onGoLogs={() => goTools("diagnostics")} />
+      <EventToastBridge onGoLogs={goLogs} />
       <StartupUpdateWatcher onGoUpdate={goUpdate} />
       <div className="app-shell flex h-full flex-col">
       {/*
@@ -594,7 +659,7 @@ function Shell() {
       <TitleBar
         page={page}
         onGoPage={setPage}
-        onOpenTheme={() => setThemeOpen(true)}
+        onOpenTheme={openTheme}
       />
       {/* A4：全局 RunBar 已按原版并入顶栏（见 TitleBar 右侧胶囊），此处不再占一整行 */}
       {/* 内容区：原版没有全局左轨道 —— 左栏属于各页面自己（挂机=游戏模块、
@@ -613,60 +678,7 @@ function Shell() {
           className={page === "home" ? "" : "flex h-full min-h-0 flex-1 flex-col"}
           style={page === "home" ? { padding: "18px 20px" } : undefined}
         >
-          {status?.pending_power_action ? (
-            <div
-              className={`mb-3 overflow-hidden rounded-lg text-xs ${page === "home" ? "" : "mx-4 mt-3"}`}
-              style={{
-                background: "color-mix(in srgb, var(--warn) 12%, var(--surface-subtle))",
-                border: "1px solid color-mix(in srgb, var(--warn) 38%, transparent)",
-                color: "var(--text-primary)",
-              }}
-            >
-              <div className="flex items-center justify-between gap-3 px-3.5 py-2">
-                <span className="flex items-center gap-2">
-                  <span
-                    className="h-2 w-2 shrink-0 rounded-full"
-                    style={{ background: "var(--warn)" }}
-                    aria-hidden="true"
-                  />
-                  <span>
-                    挂机已达标，将在{" "}
-                    <b className="tabular-nums">{powerRem}</b>{" "}
-                    {status.pending_power_action === "shutdown" ? "秒后自动关机（非强制）" : "秒后进入睡眠"}
-                  </span>
-                </span>
-                <button
-                  type="button"
-                  disabled={cancellingPower}
-                  onClick={() => {
-                    setCancellingPower(true);
-                    void botCancelPowerAction()
-                      .then((next) => updateStatus(next))
-                      .catch((err) => console.warn("cancel power action failed:", err))
-                      .finally(() => setCancellingPower(false));
-                  }}
-                  className="shrink-0 rounded-md px-2.5 py-1 font-medium transition-opacity hover:opacity-90 disabled:opacity-50"
-                  style={{
-                    background: "color-mix(in srgb, var(--warn) 22%, transparent)",
-                    border: "1px solid color-mix(in srgb, var(--warn) 48%, transparent)",
-                    color: "var(--text-primary)",
-                  }}
-                >
-                  {status.pending_power_action === "shutdown" ? "取消关机" : "取消睡眠"}
-                </button>
-              </div>
-              <div
-                className="h-[3px] w-full"
-                style={{ background: "color-mix(in srgb, var(--warn) 16%, transparent)" }}
-                aria-hidden="true"
-              >
-                <div
-                  className="h-full transition-[width] duration-700 ease-linear"
-                  style={{ width: `${powerPct}%`, background: "var(--warn)" }}
-                />
-              </div>
-            </div>
-          ) : null}
+          <PowerActionBanner isHome={page === "home"} />
           <AnimatePresence mode="wait">
             <motion.div
               key={page}
@@ -681,21 +693,21 @@ function Shell() {
               }
             >
               {page === "home" && (
-                <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
+                <ErrorBoundary resetKey={page} onGoHome={goHome}>
                   <HomePage
                     onGoBot={goBot}
                     onGoUpdate={goUpdate}
-                    onGoLogs={() => goTools("diagnostics")}
-                    onGoSettings={() => goTools("settings")}
+                    onGoLogs={goLogs}
+                    onGoSettings={goSettings}
                   />
                 </ErrorBoundary>
               )}
               {page === "bot" && (
-                <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
+                <ErrorBoundary resetKey={page} onGoHome={goHome}>
                   <BotPage
                     initialModule={botModule}
                     onSelectedChange={setBotModule}
-                    onSwapTutorial={() => { setFocusSwapTutorial(true); setAboutTab("tutorial"); setPage("about"); }}
+                    onSwapTutorial={goSwapTutorial}
                   />
                 </ErrorBoundary>
               )}

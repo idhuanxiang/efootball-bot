@@ -370,9 +370,11 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
     let base_prefix = base.clone();
     let get_with_r2_retry = |url: &str, timeout: u64| -> Result<String, String> {
         let first = crate::http_client::http_get(url, timeout);
-        if first.is_err() && url.starts_with(&base_prefix) {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            return crate::http_client::http_get(url, timeout);
+        if let Err(ref err) = first {
+            if url.starts_with(&base_prefix) && !err.contains("404") {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                return crate::http_client::http_get(url, timeout.min(8));
+            }
         }
         first
     };
@@ -776,6 +778,22 @@ fn try_delta(
     emit: &impl Fn(&str, u64, Option<u64>),
 ) -> Option<PathBuf> {
     let expected_sha256 = info.expected_sha256.clone().filter(|s| !s.is_empty())?;
+    if let Some(expected_size) = info.size {
+        if expected_size >= 40 * 1024 * 1024 {
+            let cur_size = fs::metadata(current_exe).map(|m| m.len()).unwrap_or(0);
+            if cur_size > 0 && cur_size < expected_size / 2 {
+                append_update_log(
+                    data_dir,
+                    &format!(
+                        "当前为精简安装包程序（{}MB < 目标 {}MB 的一半），跳过便携版差量补丁，直接下载完整更新包",
+                        cur_size / 1024 / 1024,
+                        expected_size / 1024 / 1024
+                    ),
+                );
+                return None;
+            }
+        }
+    }
     let from = info.current_version.trim_start_matches('v').trim();
     let to = info.latest_version.trim_start_matches('v').trim();
     if from.is_empty() || to.is_empty() || from == to {
@@ -1034,7 +1052,7 @@ fn prepare_verified_update(
         .unwrap_or("update.bin");
     let file_name = raw_name.to_string();
     let tmp_file = tmp_dir.join(&file_name);
-    emit("下载完整更新包", 0, info.size);
+    emit("检查差量补丁", 0, info.size);
     // ①' 差量优先（C# `UpdateApplier.TryDeltaAsync` 同款）：从同一发布源取
     // `patch-<当前版本>-to-<新版本>.ebdp2/.bin`，打到当前 exe 上；产物必须与整包
     // SHA256 完全一致才算数，任何失败都静默回落整包下载（用户无感）。
@@ -1045,6 +1063,7 @@ fn prepare_verified_update(
             delta_exe
         }
         None => {
+            emit("切换下载完整更新包", 0, info.size);
             let download_result = crate::http_client::http_download_resumable(
                 &info.download_url,
                 &tmp_file,

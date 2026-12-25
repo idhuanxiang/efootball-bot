@@ -384,19 +384,23 @@ mod runner {
                 return Ok(())
             }
             "intlstudbuy"
-                if cfg.stud_training.buy_outfield_count > 0
-                    || cfg.stud_training.buy_goalkeeper_count > 0 =>
+                if cfg.stud_training.extra.get("BuyEnabled").and_then(|v| v.as_bool()) != Some(false)
+                    && (cfg.stud_training.buy_outfield_count > 0
+                        || cfg.stud_training.buy_goalkeeper_count > 0) =>
             {
                 return Ok(())
             }
             "intlstudtrain"
-                if cfg.stud_training.skill_card_all || cfg.stud_training.skill_card_count > 0 =>
+                if cfg.stud_training.extra.get("TrainEnabled").and_then(|v| v.as_bool()) != Some(false)
+                    && (cfg.stud_training.skill_card_all || cfg.stud_training.skill_card_count > 0) =>
             {
                 return Ok(())
             }
             "intlstud"
-                if (cfg.stud_training.buy_outfield_count > 0
-                    || cfg.stud_training.buy_goalkeeper_count > 0)
+                if cfg.stud_training.extra.get("BuyEnabled").and_then(|v| v.as_bool()) != Some(false)
+                    && cfg.stud_training.extra.get("TrainEnabled").and_then(|v| v.as_bool()) != Some(false)
+                    && (cfg.stud_training.buy_outfield_count > 0
+                        || cfg.stud_training.buy_goalkeeper_count > 0)
                     && (cfg.stud_training.skill_card_all
                         || cfg.stud_training.skill_card_count > 0) =>
             {
@@ -429,6 +433,12 @@ mod runner {
         assert!(has_goal(&stud_cfg, "intlstud").is_err());
         stud_cfg.stud_training.skill_card_count = 2;
         assert!(has_goal(&stud_cfg, "intlstud").is_ok());
+        stud_cfg.stud_training.extra.insert("BuyEnabled".into(), serde_json::json!(false));
+        assert!(has_goal(&stud_cfg, "intlstudbuy").is_err());
+        assert!(has_goal(&stud_cfg, "intlstud").is_err());
+        assert!(has_goal(&stud_cfg, "intlstudtrain").is_ok());
+        stud_cfg.stud_training.extra.insert("TrainEnabled".into(), serde_json::json!(false));
+        assert!(has_goal(&stud_cfg, "intlstudtrain").is_err());
         assert!(has_goal(&cfg, "intl").is_ok());
         assert!(has_goal(&cfg, "intlladder").is_ok());
     }

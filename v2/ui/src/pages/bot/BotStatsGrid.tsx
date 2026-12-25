@@ -1,5 +1,6 @@
 import { memo, useEffect, useState } from "react";
 import type { RailStat } from "../../botRailStats";
+import { NumberTicker } from "../../components/ui";
 import { formatElapsedMs } from "./helpers";
 
 export const BotStatsGrid = memo(function BotStatsGrid({
@@ -20,7 +21,11 @@ export const BotStatsGrid = memo(function BotStatsGrid({
             {c.label}
           </span>
           <span className="shrink-0 text-lg font-semibold tabular-nums">
-            {c.startedAt ? <SessionElapsed startedAt={c.startedAt} /> : c.value}
+            {c.startedAt
+              ? <SessionElapsed startedAt={c.startedAt} />
+              : /^\d+$/.test(c.value)
+                ? <NumberTicker value={Number(c.value)} />
+                : c.value}
           </span>
         </div>
       ))}

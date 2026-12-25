@@ -252,7 +252,7 @@ impl BotEngine {
         if obs.mostly_black {
             self.last_screen_label = None;
             self.diagnostic_reason("black_frame", "捕获画面为黑帧，等待可用画面。");
-            self.clear_liveness();
+            self.clear_black_transition_liveness();
             // An actual black transition belongs to the capture recovery
             // path; it doesn't consume any ambiguity retries.
             self.dialog_review.loading(now);
@@ -1053,8 +1053,10 @@ impl BotEngine {
                 }));
             let now = Instant::now();
             let timing = self.page_transition.menu_settle.as_ref().map(|r| r.timing_summary(now));
+            let settle_fresh = fresh_ocr
+                || (!obs.evidence_stale && obs.probes.has_pixels && !obs.words.is_empty());
             match input_review::MenuSettleReview::check(&mut self.page_transition.menu_settle,
-                mode, frame_page.get(&self.match_brain), obs, fresh_ocr, owned, now)
+                mode, frame_page.get(&self.match_brain), obs, settle_fresh, owned, now)
             {
                 input_review::Outcome::Wait => {
                     self.diagnostic_reason("menu_transition_review", "按键已松开，短间隔复核目标页面，不重复发送指令。");

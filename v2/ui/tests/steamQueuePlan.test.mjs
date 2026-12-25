@@ -5,7 +5,7 @@ import { transformWithOxc } from "vite";
 
 const source = await readFile(new URL("../src/steamQueuePlan.ts", import.meta.url), "utf8");
 const { code: outputText } = await transformWithOxc(source, "fixture.ts");
-const { checkQueueProgress, resumeLabel, CORE_TASKS, taskOrderLabel, missingTaskGoals, coreKey, moveCard, queueDropTarget, restoreTaskDisplayOrder, taskSummary, effectiveAccountOrder, moveQueuedAccount, queueProgress } = await import(
+const { checkQueueProgress, resumeLabel, CORE_TASKS, resolveStudFlags, inferStudTask, studFlowLabel, taskOrderLabel, missingTaskGoals, coreKey, moveCard, queueDropTarget, restoreTaskDisplayOrder, taskSummary, effectiveAccountOrder, moveQueuedAccount, queueProgress } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
@@ -106,4 +106,24 @@ test("unchecked cards retain local display order without overriding backend exec
     ["intlweekly","intlladder","intl","stud"]);
   assert.deepEqual(restoreTaskDisplayOrder(["intlweekly","stud"],["missing","stud","stud","intl"]),
     ["intlweekly","stud","intl","intlladder"]);
+});
+
+test("stud switches infer flow and override preserved counts when disabled", () => {
+  assert.deepEqual(resolveStudFlags({ StudTraining: { BuyOutfieldCount: 2, SkillCardCount: 3 } }), { buy: true, train: true });
+  assert.equal(inferStudTask({ StudTraining: { BuyOutfieldCount: 2, SkillCardCount: 3 } }), "intlstud");
+  assert.equal(studFlowLabel("intlstud"), "先买后训");
+
+  assert.equal(inferStudTask({ StudTraining: { BuyEnabled: true, TrainEnabled: false, BuyOutfieldCount: 2, SkillCardCount: 3 } }), "intlstudbuy");
+  assert.equal(studFlowLabel("intlstudbuy"), "采购胚子");
+
+  assert.equal(inferStudTask({ StudTraining: { BuyEnabled: false, TrainEnabled: true, BuyOutfieldCount: 2, SkillCardCount: 3 } }), "intlstudtrain");
+  assert.equal(studFlowLabel("intlstudtrain"), "技巧训练");
+
+  assert.equal(inferStudTask({ StudTraining: { BuyEnabled: false, TrainEnabled: false, BuyOutfieldCount: 2, SkillCardCount: 3 } }), null);
+  assert.equal(studFlowLabel(null), "未启用");
+
+  assert.equal(taskSummary({ StudTraining: { BuyEnabled: false, BuyOutfieldCount: 2 } }, "stud", "intlstudbuy"), "");
+  assert.equal(taskSummary({ StudTraining: { TrainEnabled: false, SkillCardCount: 5 } }, "stud", "intlstudtrain"), "");
+  assert.equal(taskSummary({ StudTraining: { BuyEnabled: false, TrainEnabled: true, BuyOutfieldCount: 2, SkillCardAll: true } }, "stud", "intlstud"), "");
+  assert.equal(taskSummary({ StudTraining: { BuyEnabled: true, TrainEnabled: true, BuyGoalkeeperCount: 1, BuyOutfieldCount: 2, SkillCardCount: 5 } }, "stud", "intlstud"), "买 1+2 → 训 5 张");
 });

@@ -880,7 +880,11 @@ impl StudScenario {
             // Exit an already acquired detail on restart without counting it.
             StudScreen::PostAcquireDetail => BotAction::Confirm,
             StudScreen::TrainingPlayerDetail | StudScreen::PlayerActions
-            | StudScreen::SquadList | StudScreen::MyTeamHome => BotAction::Back,
+            | StudScreen::SquadList | StudScreen::MyTeamHome
+            | StudScreen::SortPopup | StudScreen::ContractDetail
+            | StudScreen::ActionMenu | StudScreen::Filter
+            | StudScreen::PositionFilter | StudScreen::TrainingFilter
+            | StudScreen::RatingFilter | StudScreen::SkillTraining => BotAction::Back,
             StudScreen::ContractHome => {
                 self.phase = Phase::BuyGoNormal;
                 BotAction::Wait(300)
@@ -1101,6 +1105,10 @@ impl StudScenario {
     fn buy_acquired(&mut self, screen: StudScreen) -> BotAction {
         match screen {
             StudScreen::PaymentConfirm => BotAction::Confirm,
+            StudScreen::ContractDetail => {
+                self.phase = Phase::BuyDetail;
+                BotAction::Wait(300)
+            }
             StudScreen::PostAcquireDetail => {
                 self.phase = Phase::BuyPostAcquire;
                 BotAction::Wait(300)
@@ -1174,7 +1182,10 @@ impl StudScenario {
         match screen {
             StudScreen::PostAcquireDetail => BotAction::Confirm,
             StudScreen::TrainingPlayerDetail | StudScreen::PlayerActions
-            | StudScreen::ContractHome | StudScreen::ContractPlayerList => BotAction::Back,
+            | StudScreen::ContractHome | StudScreen::ContractPlayerList
+            | StudScreen::SortPopup | StudScreen::ContractDetail
+            | StudScreen::PositionFilter | StudScreen::TrainingFilter
+            | StudScreen::RatingFilter | StudScreen::SkillTraining => BotAction::Back,
             StudScreen::MyTeamHome => {
                 self.phase = Phase::TrainGoPlayers;
                 BotAction::Wait(300)

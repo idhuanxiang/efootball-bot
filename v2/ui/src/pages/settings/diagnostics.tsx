@@ -7,6 +7,7 @@ import { DecimalField, Select, TextInput } from "./fields";
 interface Context {
   samplingMsg: string | null;
   samplingBusy: boolean;
+  clearSamplesBusy: boolean;
   manualSampleBusy: boolean;
   snapBusy: boolean;
   manualSampleStatus: ManualSampleStatus | null;
@@ -14,6 +15,7 @@ interface Context {
   logFolderBusy: boolean;
   onOpenLogFolder: () => Promise<void>;
   onOpenSamplingDir: () => Promise<void>;
+  onRequestClearSamples: () => void;
   onRefreshManualSampleStatus: () => Promise<void>;
   setManualSampleBusy: (value: boolean) => void;
   setSnapBusy: (value: boolean) => void;
@@ -23,6 +25,7 @@ interface Context {
 export function diagnosticsRows({
   samplingMsg,
   samplingBusy,
+  clearSamplesBusy,
   manualSampleBusy,
   snapBusy,
   manualSampleStatus,
@@ -30,6 +33,7 @@ export function diagnosticsRows({
   logFolderBusy,
   onOpenLogFolder,
   onOpenSamplingDir,
+  onRequestClearSamples,
   onRefreshManualSampleStatus,
   setManualSampleBusy,
   setSnapBusy,
@@ -222,7 +226,7 @@ export function diagnosticsRows({
       keywords: "采样 素材 帧 收集 frame dump 开发者 YOLO OCR PNG 路径 黑屏",
       paths: ["FrameDump.Enabled", "FrameDump.IntervalMs", "Learning.CollectSuspicious", "Learning.ThrottleSeconds", "Learning.DiagnosticReplay"],
       render: (d, p) => (
-        <span className="flex w-full min-w-0 max-w-[56rem] flex-col items-start gap-2">
+        <span className="flex w-full min-w-0 flex-col items-start gap-2">
           <span className="flex w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
             <label className="flex cursor-pointer items-center gap-1.5 text-sm">
               <Checkbox
@@ -288,13 +292,13 @@ export function diagnosticsRows({
           </span>
           <span className="flex w-full min-w-0 flex-wrap items-center gap-2">
             <GhostButton
-              disabled={samplingBusy}
+              disabled={samplingBusy || clearSamplesBusy}
               onClick={() => void onOpenSamplingDir()}
             >
               {samplingBusy ? "打开中…" : "打开采样目录"}
             </GhostButton>
             <GhostButton
-              disabled={manualSampleBusy || snapBusy}
+              disabled={manualSampleBusy || snapBusy || clearSamplesBusy}
               onClick={() => {
                 setSnapBusy(true);
                 void manualSampleSnap()
@@ -309,7 +313,7 @@ export function diagnosticsRows({
               {snapBusy ? "抓拍中…" : "抓拍当前 1 帧（原图）"}
             </GhostButton>
             <GhostButton
-              disabled={manualSampleBusy || snapBusy || Boolean(manualSampleStatus?.active)}
+              disabled={manualSampleBusy || snapBusy || clearSamplesBusy || Boolean(manualSampleStatus?.active)}
               onClick={() => {
                 setManualSampleBusy(true);
                 void manualSampleStart()
@@ -324,7 +328,7 @@ export function diagnosticsRows({
               {manualSampleBusy ? "开始中…" : manualSampleStatus?.active ? "手动采样中…" : "开始手动采样"}
             </GhostButton>
             <GhostButton
-              disabled={manualSampleBusy || manualSampleStatus?.active === false}
+              disabled={manualSampleBusy || !manualSampleStatus?.active}
               onClick={() => {
                 setManualSampleBusy(true);
                 void manualSampleStop()
@@ -338,13 +342,20 @@ export function diagnosticsRows({
             >
               停止手动采样
             </GhostButton>
+            <GhostButton
+              danger
+              disabled={clearSamplesBusy || samplingBusy || manualSampleBusy || snapBusy || Boolean(manualSampleStatus?.active) || (manualSampleStatus?.pending ?? 0) > 0}
+              onClick={onRequestClearSamples}
+            >
+              {clearSamplesBusy ? "清理中…" : "一键清理训练样本"}
+            </GhostButton>
             {manualSampleStatus && (manualSampleStatus.active || manualSampleStatus.saved_today > 0 || manualSampleStatus.dropped_today > 0) ? (
               <span
                 className="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium"
                 style={{
                   border: "1px solid var(--border)",
-                  color: manualSampleStatus.active ? "var(--good)" : "var(--text-secondary)",
-                  background: manualSampleStatus.active ? "color-mix(in srgb, var(--good) 12%, transparent)" : "transparent",
+                  color: manualSampleStatus.active ? "var(--success)" : "var(--text-secondary)",
+                  background: manualSampleStatus.active ? "color-mix(in srgb, var(--success) 12%, transparent)" : "transparent",
                 }}
               >
                 {manualSampleStatus.active ? "采样中" : "未采样"} · 今日已存 {manualSampleStatus.saved_today} 帧
@@ -382,7 +393,7 @@ export function diagnosticsRows({
         "Learning.TeachingMaxMisses",
       ],
       render: (d, p) => (
-        <span className="flex w-full min-w-0 max-w-[56rem] flex-wrap items-center gap-x-3 gap-y-2">
+        <span className="flex w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
           <Toggle
             label="自学习"
             checked={d.Learning?.TeachingEnabled ?? false}

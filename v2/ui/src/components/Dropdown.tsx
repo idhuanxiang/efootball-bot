@@ -194,7 +194,8 @@ export function Dropdown<T extends string>({
       </button>
       {expanded && createPortal(
         <div ref={list} id={id} role="listbox" aria-label={ariaLabel}
-          className="app-dropdown__menu" style={placement ?? { visibility: "hidden" }}>
+          className="app-dropdown__menu" style={placement ?? { visibility: "hidden" }}
+          onMouseDown={(event) => event.preventDefault()}>
           {options.map((option, index) => (
             <div key={option.value} id={`${id}-${index}`} role="option" aria-selected={index === selected}
               data-active={index === activeIndex} title={option.hint ?? option.label}

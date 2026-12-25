@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { startVisibilityInterval } from "../visibilityInterval";
 import type { ReactNode } from "react";
 import {
+  clearTrainingSamples,
   friendlyInvokeError,
   getConfig,
   exportConfigFile,
@@ -31,6 +32,7 @@ import {
 import { SettingsApplyStatus } from "./settings/recognition";
 import { useToast } from "../components/toast";
 import { Card, GhostButton, Muted, PageContainer, SectionTitle, SettingRow, Toggle } from "../components/ui";
+import { Modal } from "../components/Modal";
 import { MotionGate } from "../components/ThemeControls";
 import {
   MOTION_ID_TO_MODE,
@@ -123,6 +125,9 @@ export default function SettingsPage({
   // F17 打开采样目录
   const [samplingMsg, setSamplingMsg] = useState<string | null>(null);
   const [samplingBusy, setSamplingBusy] = useState(false);
+  const [clearSamplesBusy, setClearSamplesBusy] = useState(false);
+  const clearSamplesBusyRef = useRef(false);
+  const [confirmClearSamples, setConfirmClearSamples] = useState(false);
   const [manualSampleBusy, setManualSampleBusy] = useState(false);
   const [snapBusy, setSnapBusy] = useState(false);
   const [manualSampleState, setManualSampleState] = useState<ManualSampleStatus | null>(null);
@@ -593,6 +598,25 @@ export default function SettingsPage({
     }
   };
 
+  const onClearTrainingSamples = async () => {
+    if (clearSamplesBusyRef.current) return;
+    clearSamplesBusyRef.current = true;
+    setClearSamplesBusy(true);
+    setSamplingMsg(null);
+    try {
+      const r = await clearTrainingSamples();
+      setSamplingMsg(r.message || "已清理训练样本");
+      setConfirmClearSamples(false);
+      await refreshManualSampleStatus();
+    } catch (err) {
+      setSamplingMsg(friendlyInvokeError(err));
+      setConfirmClearSamples(false);
+    } finally {
+      clearSamplesBusyRef.current = false;
+      setClearSamplesBusy(false);
+    }
+  };
+
   const onOpenLogFolder = async () => {
     setLogFolderBusy(true);
     setLogFolderMsg(null);
@@ -647,6 +671,7 @@ export default function SettingsPage({
       ...diagnosticsRows({
         samplingMsg,
         samplingBusy,
+        clearSamplesBusy,
         manualSampleBusy,
         snapBusy,
         manualSampleStatus: manualSampleState,
@@ -654,6 +679,7 @@ export default function SettingsPage({
         logFolderBusy,
         onOpenLogFolder,
         onOpenSamplingDir,
+        onRequestClearSamples: () => setConfirmClearSamples(true),
         onRefreshManualSampleStatus: refreshManualSampleStatus,
         setManualSampleBusy,
         setSnapBusy,
@@ -665,7 +691,7 @@ export default function SettingsPage({
     [
       transfer, hotkeyText, hotkeyInvalid, capturing, captureMsg,
       padStatus, padMsg, padBusy, gameDir, loadPadStatus,
-      notifyMsg, notifyBusy, samplingMsg, samplingBusy, manualSampleBusy, snapBusy, manualSampleState,
+      notifyMsg, notifyBusy, samplingMsg, samplingBusy, clearSamplesBusy, manualSampleBusy, snapBusy, manualSampleState,
       logFolderMsg, logFolderBusy,
     ],
   );
@@ -702,6 +728,12 @@ export default function SettingsPage({
   );
 
   const searching = tokens.length > 0;
+  const rowScopeKey = onlyRowIds?.join(",") ?? "";
+  useEffect(() => {
+    if (focusRowId) return;
+    setQuery("");
+    setSectionOnly(null);
+  }, [rowScopeKey, focusRowId]);
 
   const scopedRows = useMemo(() => {
     let list = allRows;
@@ -901,7 +933,7 @@ export default function SettingsPage({
                     {meta.intro}
                   </div>
                 ) : null}
-                <div className={sec.name === "影子模式" ? "max-w-[56rem]" : undefined}>
+                <div>
                   {sec.rows.map((r) => {
                     const isHighlighted = highlightedRowId === r.id;
                     const highlightStyle = isHighlighted
@@ -951,6 +983,30 @@ export default function SettingsPage({
           </div>
         ))}
 
+    {confirmClearSamples ? (
+      <Modal
+        title="清理训练样本"
+        confirmLabel={clearSamplesBusy ? "清理中…" : "确认清理"}
+        confirmDisabled={clearSamplesBusy}
+        onClose={() => {
+          if (!clearSamplesBusy) setConfirmClearSamples(false);
+        }}
+        onConfirm={() => void onClearTrainingSamples()}
+      >
+        <p className="text-sm leading-6" style={{ color: "var(--text-secondary)" }}>
+          将永久删除以下原始样本目录中的文件，删除后无法恢复：
+        </p>
+        <ul className="mt-2 list-disc space-y-1 pl-5 font-mono text-xs" style={{ color: "var(--text-secondary)" }}>
+          <li>data/captures</li>
+          <li>data/suspicious</li>
+          <li>data/flow-captures</li>
+          <li>data/diagnostics/unpaired-sampling</li>
+        </ul>
+        <p className="mt-2 text-xs leading-5" style={{ color: "var(--text-muted)" }}>
+          不会影响配置文件、运行日志或 yolo16 中已归档的标注数据。
+        </p>
+      </Modal>
+    ) : null}
     </PageContainer>
   );
 }

@@ -617,6 +617,7 @@ fn main() {
             tools::manual_sample_snap,
             tools::manual_sample_status,
             tools::open_sampling_dir,
+            tools::clear_training_samples,
             tools::list_samples,
             yolo_lab::yolo_review,
             yolo_lab::yolo_assist,

@@ -1653,8 +1653,7 @@ impl BotEngine {
         let recovery_review = !self.session.paused && !self.collection_guard && !mostly_black
             && (self.stale_watch.overdue(500) || std::mem::take(&mut self.wait_watch.force_read) || self.progress.needs_confirmation() || self.progress.review_due(Instant::now()));
         let focus_review = (self.page_transition.focus_review.is_some()
-            || self.page_transition.difficulty_review.is_some()
-            || self.page_transition.menu_settle.is_some()) && !mostly_black;
+            || self.page_transition.difficulty_review.is_some()) && !mostly_black;
         let force_ocr = (!self.session.paused && !mostly_black && self.dialog_review.needs_read())
             || scenario_force_ocr || foreground_notice_force_ocr || recovery_review || focus_review
             || (self.step_faults.count > 0 && !mostly_black);

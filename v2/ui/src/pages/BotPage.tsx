@@ -2,11 +2,13 @@ import { useQueueProgress } from "../useQueueProgress";
 import { resumeLabel } from "../steamQueuePlan";
 import "./botWorkspace.css";
 import TaskQueuePanel from "./TaskQueuePanel";
-import { missingTaskGoals, taskOrderLabel, taskSummary } from "../steamQueuePlan";
+import { inferStudTask, missingTaskGoals, studFlowLabel, taskOrderLabel, taskSummary } from "../steamQueuePlan";
 import { botRailStats } from "../botRailStats";
 import { recoveryText, taskPresentation } from "../eta";
 import { resolveRecentIssue } from "../recentIssue";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { motion } from "framer-motion";
+import { useMotion } from "../motion";
 import {
   botPause,
   botResume,
@@ -26,6 +28,7 @@ import {
   changedConfigFields,
   patchConfig,
   setRightPanelWidth,
+  steamQueueSave,
 } from "../api";
 import type { AppConfig, BotModule, BotStatus } from "../api";
 import { ProxyUpdateDialog, type ProxyUpdatePrompt } from "../components/ProxyUpdateDialog";
@@ -34,6 +37,7 @@ import {
   AccentButton,
   Card,
   GhostButton,
+  Kbd,
   Muted,
   SectionTitle,
   SettingRow,
@@ -128,16 +132,16 @@ const MODULE_META: Record<
     desc: "对阵 AI，达到场次、组别或评分目标后停止。",
   },
   intlstudbuy: {
-    title: "技巧工坊（仅购买）",
-    desc: "按价格从低到高选择前两张 0 GP 胚子球员卡，第一张用于门将。",
+    title: "技巧工坊",
+    desc: "单独开启执行对应环节，同时开启自动先买后训。",
   },
   intlstudtrain: {
-    title: "技巧工坊（仅培训）",
-    desc: "筛选符合条件的球员。开始后会消耗随机技巧训练道具。",
+    title: "技巧工坊",
+    desc: "单独开启执行对应环节，同时开启自动先买后训。",
   },
   intlstud: {
-    title: "技巧工坊（买完自动培训）",
-    desc: "先按设定数量买入 0 GP 胚子球员，完成后自动返回主菜单执行筛选与技巧培训。",
+    title: "技巧工坊",
+    desc: "单独开启执行对应环节，同时开启自动先买后训。",
   },
 };
 
@@ -158,13 +162,12 @@ export default function BotPage({
   onSelectedChange?: (id: string) => void;
   onSwapTutorial: () => void;
 }) {
+  const { reduced } = useMotion();
   const [modules, setModules] = useState<BotModule[]>([]);
   // 模块清单来源/加载态只用于内部判定，左栏按原版不再显示加载提示。
   const [, setModulesFromBackend] = useState(false);
   const [, setModulesLoading] = useState(true);
   const [selected, setSelected] = useState<LeftId>("intl");
-  // 种马页内三种模式：仅购买 / 仅培训 / 买完自动培训。
-  const [studTab, setStudTab] = useState<"buy" | "train" | "both">("both");
   // 概览展示预览、场次和最近异常。
   const [railTab, setRailTab] = useState<"overview" | "preview" | "stats" | "log">("overview");
   const [issueExpanded, setIssueExpanded] = useState(false);
@@ -195,6 +198,7 @@ export default function BotPage({
   // 会话在跑时 preview_start 只回提示、不另开线程（后端已处理）。
   const previewOnRef = useRef(previewOn);
   const previewPreference = useRef<boolean | null>(null);
+  const startedPreviewHereRef = useRef(false);
   previewOnRef.current = previewOn;
 
   useEffect(() => {
@@ -206,7 +210,8 @@ export default function BotPage({
       .catch(() => {});
     return () => {
       cancelled = true;
-      if (previewOnRef.current) {
+      if (previewOnRef.current && startedPreviewHereRef.current) {
+        startedPreviewHereRef.current = false;
         void previewStop().catch(() => {});
       }
     };
@@ -218,13 +223,16 @@ export default function BotPage({
     setPreviewOn(next);
     if (next) {
       try {
+        startedPreviewHereRef.current = true;
         setPreviewMsg(await previewStart());
       } catch (err) {
+        startedPreviewHereRef.current = false;
         setPreviewMsg(friendlyInvokeError(err));
         setPreviewOn(false);
       }
     } else {
       try {
+        startedPreviewHereRef.current = false;
         await previewStop();
         setPreviewMsg(null);
       } catch (err) {
@@ -242,6 +250,7 @@ export default function BotPage({
     prevRunningForPreviewRef.current = status?.running;
     if (status?.running === true && was !== true && previewPreference.current === null) {
       setPreviewOn(true);
+      startedPreviewHereRef.current = true;
       void previewStart().catch(() => {});
     }
     if (was === true && status?.running === false && previewPreference.current === null) {
@@ -249,6 +258,7 @@ export default function BotPage({
     } else if (was === true && status?.running === false && previewOn) {
       void (async () => {
         try {
+          startedPreviewHereRef.current = true;
           setPreviewMsg(await previewStart());
         } catch (err) {
           setPreviewMsg(friendlyInvokeError(err));
@@ -304,14 +314,7 @@ export default function BotPage({
   useEffect(() => {
     if (!initialModule) return;
     if (initialModule === "prematch" || initialModule === "task-queue" || initialModule === "stud") pickModule(initialModule);
-    else if (initialModule === "intlstudbuy") {
-      setStudTab("buy");
-      pickModule("stud");
-    } else if (initialModule === "intlstudtrain") {
-      setStudTab("train");
-      pickModule("stud");
-    } else if (initialModule === "intlstud") {
-      setStudTab("both");
+    else if (initialModule === "intlstudbuy" || initialModule === "intlstudtrain" || initialModule === "intlstud") {
       pickModule("stud");
     } else if (
       initialModule === "intl" ||
@@ -348,14 +351,11 @@ export default function BotPage({
       !pickedRecently &&
       (scenarioChanged || runningChanged)
     ) {
-      if (status.active_scenario === "intlstudbuy") {
-        setStudTab("buy");
-        setSelected("stud");
-      } else if (status.active_scenario === "intlstudtrain") {
-        setStudTab("train");
-        setSelected("stud");
-      } else if (status.active_scenario === "intlstud") {
-        setStudTab("both");
+      if (
+        status.active_scenario === "intlstudbuy" ||
+        status.active_scenario === "intlstudtrain" ||
+        status.active_scenario === "intlstud"
+      ) {
         setSelected("stud");
       } else if (
         status.active_scenario === "intl" ||
@@ -392,6 +392,32 @@ export default function BotPage({
     });
   }, []);
 
+  // Queue writes use their own save gate. Keep them out of the module draft.
+  const [plan, setPlan] = useState<{ enabled: boolean; tasks: string[] }>();
+  const onPlan = useCallback((enabled: boolean, tasks: string[]) => setPlan({ enabled, tasks }), []);
+  const planRef = useRef<{ enabled: boolean; tasks: string[] } | undefined>(undefined);
+  planRef.current = plan;
+
+  const syncSavedStudQueue = useCallback((savedCfg: AppConfig) => {
+    const inferred = inferStudTask(savedCfg);
+    if (!inferred) return;
+    const enabled = planRef.current?.enabled ?? savedCfg.TaskQueueEnabled ?? false;
+    const tasks = planRef.current?.tasks ?? savedCfg.SteamRotationTasks ?? [];
+    if (!Array.isArray(tasks)) return;
+    let changed = false;
+    const nextTasks = tasks.map((t) => {
+      if (t === "intlstud" || t === "intlstudbuy" || t === "intlstudtrain") {
+        if (t !== inferred) changed = true;
+        return inferred;
+      }
+      return t;
+    });
+    if (!changed) return;
+    void steamQueueSave(undefined, undefined, nextTasks)
+      .then(() => onPlan(enabled, nextTasks))
+      .catch(() => {});
+  }, [onPlan]);
+
   const [configSaveTick, setConfigSaveTick] = useState(0);
   const saveConfig = useCallback(async () => {
     if (!config) return;
@@ -400,6 +426,7 @@ export default function BotPage({
     try {
       const receipt = await saveModuleConfig(config, savedRef.current);
       savedRef.current = JSON.stringify(config);
+      syncSavedStudQueue(config);
       setConfigSaveTick((t) => t + 1);
       setConfigMsg(receipt?.pending ? receipt.message : "模块设置已保存");
     } catch (err) {
@@ -407,7 +434,7 @@ export default function BotPage({
     } finally {
       setConfigSaving(false);
     }
-  }, [config]);
+  }, [config, syncSavedStudQueue]);
 
   /**
    * N3：拨动即保存的开关（如“挂机时静音游戏”）用的立即落盘——原版
@@ -422,6 +449,7 @@ export default function BotPage({
       try {
         const receipt = await saveModuleConfig(next, savedRef.current);
         savedRef.current = JSON.stringify(next);
+        syncSavedStudQueue(next);
         setConfigSaveTick((t) => t + 1);
         setConfigMsg(receipt?.pending ? receipt.message : "模块设置已保存");
         return true;
@@ -433,7 +461,7 @@ export default function BotPage({
         setConfigSaving(false);
       }
     },
-    [loadConfig],
+    [loadConfig, syncSavedStudQueue],
   );
 
   const [queueIssue, setQueueIssue] = useState<QueueGoalIssue | null>(null);
@@ -459,39 +487,34 @@ export default function BotPage({
     }
   };
 
-  /** 左栏选中项对应的实际启动场景 id（种马按页签分购买/培训两个入口）。 */
+  /** 左栏选中项对应的实际启动场景 id（技巧工坊由购买/培训双开关自动推断）。 */
+  const inferredStud = inferStudTask(config);
   const effectiveModuleId =
     selected === "prematch" || selected === "task-queue"
       ? null
       : selected === "stud"
-        ? studTab === "buy"
-          ? "intlstudbuy"
-          : studTab === "train"
-            ? "intlstudtrain"
-            : "intlstud"
+        ? (inferredStud ?? "intlstud")
         : selected;
   const selectedModule =
     modules.find((m) => m.id === effectiveModuleId) ??
     FALLBACK_MODULES.find((m) => m.id === effectiveModuleId) ??
     null;
   const meta = effectiveModuleId ? MODULE_META[effectiveModuleId] : null;
+  const studGoalText = config && inferredStud ? taskSummary(config, "stud", inferredStud) : "";
 
   // D9：首次启动先弹确认（5 秒倒计时），确认后记“首次已读”，之后直接启动。
   // T1：开始前草稿 dirty（草稿 ≠ 最近一次落盘快照），先自动 set_config
   // 再 bot_start——否则后台读的是落盘旧配置，刚拨的开关（如“只打关键比赛”）
   // 会被静默丢掉；保存失败则不启动（saveConfigNow 已显示错误并重读磁盘）。
   const resumeQueue = useRef(false);
-  // Queue writes use their own save gate. Keep them out of the module draft.
-  const [plan, setPlan] = useState<{ enabled: boolean; tasks: string[] }>();
-  const onPlan = useCallback((enabled: boolean, tasks: string[]) => setPlan({ enabled, tasks }), []);
   const autoTasks = plan?.enabled ?? config?.TaskQueueEnabled ?? false;
   const plannedTasks = plan?.tasks ?? config?.SteamRotationTasks ?? [];
   const orderLabel = taskOrderLabel(plannedTasks);
   const missingGoals = autoTasks && config ? missingTaskGoals(config, plannedTasks) : [];
   const queued = Boolean(autoTasks || config?.SteamRotationEnabled);
+  const studBlocked = selected === "stud" && !autoTasks && (!inferredStud || !studGoalText);
   const openTask = (id: string) => {
     if (id === "intlstudbuy" || id === "intlstudtrain" || id === "intlstud") {
-      setStudTab(id === "intlstudbuy" ? "buy" : id === "intlstudtrain" ? "train" : "both");
       pickModule("stud");
     } else if (id === "intl" || id === "intlweekly" || id === "intlladder") {
       pickModule(id);
@@ -912,7 +935,7 @@ export default function BotPage({
               draft={config} onPlan={onPlan} onOpenTask={openTask} />
           ) : meta && selectedModule ? (
             <>
-              <Card className="run-console">
+              <Card className={`run-console ${running && !paused && !statusError && !recovery ? "run-console-live" : ""}`}>
                 {(() => {
                   const isIdle = !running && !status?.steam_rotation_active;
                   const showRunStep = Boolean(
@@ -923,6 +946,7 @@ export default function BotPage({
                       <Toggle
                         label="挂机时静音游戏"
                         checked={config?.Audio?.MuteGame ?? true}
+                        disabled={configSaving}
                         onChange={(v) => {
                           if (!config) return;
                           const next = structuredClone(config);
@@ -938,7 +962,8 @@ export default function BotPage({
                   );
                   const primaryAction = isIdle ? (
                     <AccentButton
-                      disabled={busy !== null || !selectedModule || status?.stop_pending || resumePending || !config}
+                      disabled={busy !== null || !selectedModule || status?.stop_pending || resumePending || !config || studBlocked}
+                      title={studBlocked ? (!inferredStud ? "请至少开启「购买胚子」或「技巧培训」" : "请先设置有效的购买或训练数量") : undefined}
                       onClick={() => requestStart()}
                     >
                       {status?.stop_pending ? "停止中…" : busy === "start" ? "启动中…" : queued && (resumeCount > 0 || resumeError) ? "重新开始队列" : config?.SteamRotationEnabled ? "开始自动换号" : queued ? "开始任务队列" : "开始挂机"}
@@ -990,7 +1015,7 @@ export default function BotPage({
                         />
                       ) : null}
                       {running && !paused && !statusError && status?.last_fault_hint && (
-                        <p className="mt-1.5 text-xs" style={{ color: "var(--warning, #d99b26)" }}>
+                        <p className="mt-1.5 text-xs" style={{ color: "var(--warn)" }}>
                           当前卡点提示：{status.last_fault_hint}
                         </p>
                       )}
@@ -1044,14 +1069,14 @@ export default function BotPage({
                               disabled={busy !== null || pausePending}
                               onClick={() => void run("resume", botResume, "继续")}
                             >
-                              {busy === "resume" || pausePending ? "恢复中…" : resumeKey ? `继续（${resumeKey}）` : "继续"}
+                              {busy === "resume" || pausePending ? "恢复中…" : <>继续 {resumeKey ? <Kbd>{resumeKey}</Kbd> : null}</>}
                             </GhostButton>
                           ) : (
                             <GhostButton
                               disabled={busy !== null || !running || pausePending}
                               onClick={() => void run("pause", botPause, "暂停")}
                             >
-                              {busy === "pause" || pausePending ? "暂停中…" : pauseKey ? `暂停（${pauseKey}）` : "暂停"}
+                              {busy === "pause" || pausePending ? "暂停中…" : <>暂停 {pauseKey ? <Kbd>{pauseKey}</Kbd> : null}</>}
                             </GhostButton>
                           ))}
                           {running && (status?.match_id || status?.finish_current_pending) && (
@@ -1113,77 +1138,45 @@ export default function BotPage({
               </Card>
 
               <Card className="run-form">
-                {selected === "stud" ? (
-                  <div
-                    className="mb-3 flex flex-wrap gap-1 rounded-xl p-1"
-                    style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
-                    role="tablist"
-                    aria-label="技巧工坊运行模式"
-                  >
-                    {([
-                      { id: "buy", title: "仅购买", desc: "0 GP" },
-                      { id: "train", title: "仅培训", desc: "技巧卡" },
-                      { id: "both", title: "买完自动培训", desc: "串联" },
-                    ] as const).map((mode) => {
-                      const active = studTab === mode.id;
-                      return (
-                        <button
-                          key={mode.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={active}
-                          onClick={() => {
-                            lastUserPickRef.current = Date.now();
-                            setStudTab(mode.id);
-                          }}
-                          className="flex min-w-[6.5rem] flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors"
-                          style={{
-                            background: active ? "var(--surface-elevated)" : "transparent",
-                            color: active ? "var(--text)" : "var(--text-secondary)",
-                            border: `1px solid ${active ? "var(--accent)" : "transparent"}`,
-                          }}
-                        >
-                          <span>{mode.title}</span>
-                          <span
-                            className="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
-                            style={{
-                              color: active ? "var(--accent)" : "var(--text-muted)",
-                              background: active ? "color-mix(in srgb, var(--accent) 12%, transparent)" : "transparent",
-                            }}
-                          >
-                            {mode.desc}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : null}
                 <div className="run-form-head flex flex-wrap items-center justify-between gap-2">
-                <SectionTitle>
-                  {selected === "stud"
-                    ? studTab === "buy"
-                      ? "买入设置"
-                      : studTab === "train"
-                        ? "培训设置"
-                        : "购买并培训设置"
-                    : "任务设置"}
-                </SectionTitle>
-                <GhostButton small onClick={() => void saveConfig()} disabled={configSaving || !config}>
-                  {configSaving ? "保存中…" : "保存设置"}
-                </GhostButton>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SectionTitle>任务设置</SectionTitle>
+                    {selected === "stud" ? (
+                      <span
+                        className="rounded-full px-2.5 py-0.5 text-xs font-medium"
+                        style={{
+                          color: inferredStud ? "var(--accent)" : "var(--warn)",
+                          background: inferredStud
+                            ? "color-mix(in srgb, var(--accent) 12%, transparent)"
+                            : "color-mix(in srgb, var(--warn) 12%, transparent)",
+                          border: `1px solid ${inferredStud ? "color-mix(in srgb, var(--accent) 30%, transparent)" : "color-mix(in srgb, var(--warn) 35%, transparent)"}`,
+                        }}
+                      >
+                        {inferredStud ? `本次流程：${studFlowLabel(inferredStud)}` : "未启用 · 请开启至少一项"}
+                      </span>
+                    ) : null}
+                  </div>
+                  {config && savedRef.current !== null && JSON.stringify(config) !== savedRef.current ? (
+                    <AccentButton size="sm" onClick={() => void saveConfig()} disabled={configSaving}>
+                      {configSaving ? "保存中…" : "保存设置"}
+                    </AccentButton>
+                  ) : (
+                    <GhostButton small onClick={() => void saveConfig()} disabled={configSaving || !config}>
+                      {configSaving ? "保存中…" : "保存设置"}
+                    </GhostButton>
+                  )}
                 </div>
-                {configMsg && <p role="status" className="mt-2 text-sm text-sec">{configMsg}</p>}
+                {configMsg && <p role="status" className="mt-2 text-xs text-sec">{configMsg}</p>}
                 {configError ? (
                   <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
                     配置读取失败：{configError}
                   </p>
                 ) : config ? (
-                  <div className="mt-1">
+                  <div className={selected === "stud" ? "mt-2.5" : "mt-1"}>
                     <ModuleSettings
                       selected={selected}
                       draft={config}
                       patch={patch}
-                      studTab={studTab}
                       onSwapTutorial={onSwapTutorial}
                     />
                   </div>
@@ -1244,16 +1237,32 @@ export default function BotPage({
                     role="tab"
                     aria-selected={active}
                     onClick={() => setRailTab(t.id)}
-                    className="bot-tab px-3 py-1 text-[13px]"
+                    className="bot-tab relative px-3 py-1 text-[13px]"
                     style={{
-                      background: active ? "var(--selection)" : "transparent",
                       color: active
                         ? "var(--text-primary)"
                         : "var(--text-secondary)",
                       fontWeight: active ? 600 : 500,
                     }}
                   >
-                    {t.name}
+                    {active ? (
+                      reduced ? (
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none absolute inset-0 rounded-[inherit]"
+                          style={{ background: "var(--selection)" }}
+                        />
+                      ) : (
+                        <motion.span
+                          layoutId="bot-rail-pill"
+                          aria-hidden="true"
+                          transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                          className="pointer-events-none absolute inset-0 rounded-[inherit]"
+                          style={{ background: "var(--selection)" }}
+                        />
+                      )
+                    ) : null}
+                    <span className="relative z-10">{t.name}</span>
                   </button>
                 );
               })}
@@ -1338,9 +1347,10 @@ export default function BotPage({
                     <section className="bot-issue" aria-label="本次执行摘要">
                       <h3 className="text-sm font-semibold">本次执行摘要</h3>
                       {(() => {
-                        const studMode = studTab === "buy" ? "intlstudbuy" : studTab === "train" ? "intlstudtrain" : "intlstud";
                         const coreKey = selected === "stud" ? "stud" : selected;
-                        const summaryText = taskSummary(config, coreKey, studMode);
+                        const summaryText = selected === "stud"
+                          ? studGoalText
+                          : taskSummary(config, coreKey, inferredStud ?? "intlstudtrain");
                         const gk = config.StudTraining?.BuyGoalkeeperCount ?? 0;
                         const outfield = config.StudTraining?.BuyOutfieldCount ?? 1;
                         return (
@@ -1348,16 +1358,18 @@ export default function BotPage({
                             <div className="flex items-center justify-between gap-2">
                               <span style={{ color: "var(--text-muted)" }}>当前任务</span>
                               <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                                {meta?.title ?? selected}
+                                {selected === "stud"
+                                  ? (inferredStud ? `技巧工坊 · ${studFlowLabel(inferredStud)}` : "技巧工坊（未启用）")
+                                  : (meta?.title ?? selected)}
                               </span>
                             </div>
                             <div className="flex items-center justify-between gap-2">
                               <span style={{ color: "var(--text-muted)" }}>结束目标</span>
                               <span className="text-right font-medium tabular-nums" style={{ color: summaryText ? "var(--text-primary)" : "var(--warn)" }}>
-                                {summaryText || "未设置目标"}
+                                {selected === "stud" && !inferredStud ? "请先开启至少一项" : summaryText || "未设置目标"}
                               </span>
                             </div>
-                            {selected === "stud" && (studTab === "buy" || studTab === "both") ? (
+                            {selected === "stud" && (inferredStud === "intlstudbuy" || inferredStud === "intlstud") ? (
                               <div className="flex items-center justify-between gap-2">
                                 <span style={{ color: "var(--text-muted)" }}>买入明细</span>
                                 <span className="tabular-nums">门将 {gk} · 非门将 {outfield}</span>
@@ -1402,11 +1414,7 @@ export default function BotPage({
       {queueIssue && <QueueGoalDialog issue={queueIssue} onClose={() => setQueueIssue(null)}
         onGo={(target) => {
           setQueueIssue(null);
-          if (target === "intlstud") {
-            setStudTab("both");
-            pickModule("stud");
-          } else if (target === "intlstudbuy" || target === "intlstudtrain") {
-            setStudTab(target === "intlstudbuy" ? "buy" : "train");
+          if (target === "intlstud" || target === "intlstudbuy" || target === "intlstudtrain") {
             pickModule("stud");
           } else {
             pickModule(target);

@@ -21,7 +21,7 @@
 }
 .tools-groups > .card {
   grid-column: 1 / -1;
-  padding: 1rem 1.125rem .5rem;
+  padding: 1.125rem 1.25rem .75rem;
 }
 .tools-groups [data-setting-row] {
   padding-block: .125rem;
@@ -32,13 +32,13 @@
 }
 .tools-groups [data-setting-row] .break-words.text-xs,
 .tools-content .card p.text-xs {
-  font-size: .8125rem;
-  line-height: 1.65;
+  font-size: .75rem;
+  line-height: 1.55;
 }
 .tools-groups [data-setting-row] .text-sm.font-medium {
-  font-size: .9375rem;
-  line-height: 1.5rem;
-  font-weight: 600;
+  font-size: .875rem;
+  line-height: 1.375rem;
+  font-weight: 500;
 }
 .tools-details {
   background: var(--side-left);

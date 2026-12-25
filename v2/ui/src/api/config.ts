@@ -81,6 +81,8 @@ export interface AiLadderConfig {
 }
 
 export interface StudTrainingConfig {
+  BuyEnabled?: boolean;
+  TrainEnabled?: boolean;
   BuyGoalkeeperCount?: number;
   BuyOutfieldCount?: number;
   TrainGoalkeepers?: boolean;

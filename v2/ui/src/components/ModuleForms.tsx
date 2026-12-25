@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 import { friendlyInvokeError, testSwap } from "../api";
 import type { AppConfig } from "../api";
-import { GhostButton, NumberField, SettingRow, Toggle } from "./ui";
+import { GhostButton, InsetGroup, NumberField, SegmentedControl, SettingRow, Toggle } from "./ui";
 import { Modal } from "./Modal";
 
 /** C# HotkeyConfig.SpecDisplay（与 SettingsPage 同款，修饰键顺序 Win/Ctrl/Shift/Alt）。 */
@@ -562,17 +562,25 @@ function QtyStepper({
     return Math.max(min, Math.min(max, safe));
   };
   const current = clamp(value);
+  const [raw, setRaw] = useState(String(current));
+  useEffect(() => {
+    setRaw(String(current));
+  }, [current]);
   return (
     <div
-      className="inline-flex items-center overflow-hidden rounded-lg"
-      style={{ border: "1px solid var(--border)", background: "var(--surface-subtle)" }}
+      className="inline-flex h-8 items-center rounded-full px-0.5"
+      style={{
+        border: "1px solid var(--border)",
+        background: "var(--side-left)",
+        boxShadow: "inset 0 1px 2px rgba(0, 0, 0, 0.2)",
+      }}
     >
       <button
         type="button"
         aria-label={`减少${ariaLabel}`}
         disabled={current <= min}
         onClick={() => onChange(clamp(current - 1))}
-        className="flex h-8 w-8 items-center justify-center text-sm font-medium transition-colors hover:bg-white/10 disabled:opacity-35"
+        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-sm font-medium transition-all duration-150 hover:bg-white/10 active:scale-90 disabled:cursor-default disabled:opacity-35"
       >
         −
       </button>
@@ -581,17 +589,30 @@ function QtyStepper({
         inputMode="numeric"
         min={min}
         max={max}
-        value={current}
+        value={raw}
         aria-label={ariaLabel}
-        onChange={(e) => onChange(clamp(e.currentTarget.value === "" ? min : Number(e.currentTarget.value)))}
-        className="h-8 w-12 bg-transparent text-center text-sm font-semibold tabular-nums outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+        onChange={(e) => {
+          const text = e.currentTarget.value;
+          setRaw(text);
+          if (text.trim() === "") return;
+          const num = Number(text);
+          if (Number.isFinite(num) && num >= min && num <= max) {
+            onChange(Math.floor(num));
+          }
+        }}
+        onBlur={() => {
+          const next = raw.trim() === "" ? current : clamp(Number(raw));
+          setRaw(String(next));
+          if (next !== current) onChange(next);
+        }}
+        className="h-7 w-11 bg-transparent text-center text-xs font-semibold tabular-nums outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
       />
       <button
         type="button"
         aria-label={`增加${ariaLabel}`}
         disabled={current >= max}
         onClick={() => onChange(clamp(current + 1))}
-        className="flex h-8 w-8 items-center justify-center text-sm font-medium transition-colors hover:bg-white/10 disabled:opacity-35"
+        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-sm font-medium transition-all duration-150 hover:bg-white/10 active:scale-90 disabled:cursor-default disabled:opacity-35"
       >
         +
       </button>
@@ -610,27 +631,56 @@ export function StudBuySettings({
   const gk = s.BuyGoalkeeperCount ?? 0;
   const outfield = s.BuyOutfieldCount ?? 1;
   const total = gk + outfield;
+  const buyOn = s.BuyEnabled ?? total > 0;
+  const setOutfield = (v: number) =>
+    patch((c) => {
+      c.StudTraining = {
+        ...(c.StudTraining ?? {}),
+        BuyOutfieldCount: v,
+      };
+    });
+
   return (
-    <div className="divide-y" style={{ borderColor: "var(--border)" }}>
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
-        <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-          0 GP 胚子购买数量
+    <InsetGroup
+      title="购买胚子"
+      disabled={!buyOn}
+      meta={
+        <span className="inline-flex items-center gap-2.5">
+          <span
+            style={{
+              color: !buyOn
+                ? "var(--text-muted)"
+                : total > 0
+                  ? "var(--success)"
+                  : "var(--warn)",
+            }}
+          >
+            {!buyOn ? "已关闭" : total > 0 ? `共 ${total} 名` : "请至少买 1 名"}
+          </span>
+          <Toggle
+            label="启用购买胚子"
+            checked={buyOn}
+            onChange={(on) =>
+              patch((c) => {
+                const cur = c.StudTraining ?? {};
+                const curGk = cur.BuyGoalkeeperCount ?? 0;
+                const curOut = cur.BuyOutfieldCount ?? 1;
+                c.StudTraining = {
+                  ...cur,
+                  BuyEnabled: on,
+                  ...(on && curGk + curOut <= 0 ? { BuyOutfieldCount: 1 } : {}),
+                };
+              })
+            }
+          />
         </span>
-        <span
-          className="rounded-full px-2 py-0.5 text-xs font-medium tabular-nums"
-          style={{
-            color: total > 0 ? "var(--success)" : "var(--text-muted)",
-            border: `1px solid ${total > 0 ? "var(--success)" : "var(--border)"}`,
-            background: "var(--surface-subtle)",
-          }}
-        >
-          {total > 0 ? `本次共购 ${total} 名` : "暂不购买"}
-        </span>
-      </div>
-      <div className="flex items-center justify-between gap-3 py-2.5" style={{ borderColor: "var(--border)" }}>
+      }
+      footer="按价格升序购入 0 GP 球员卡，优先购买门将。"
+    >
+      <div className="apple-row">
         <div className="min-w-0">
-          <div className="text-sm font-medium">门将胚子</div>
-          <div className="text-xs" style={{ color: "var(--text-muted)" }}>0 = 不买</div>
+          <div className="text-[13.5px] font-medium">门将胚子</div>
+          <div className="text-xs" style={{ color: "var(--text-muted)" }}>GK · 0 表示不买</div>
         </div>
         <QtyStepper
           value={gk}
@@ -645,25 +695,41 @@ export function StudBuySettings({
           }
         />
       </div>
-      <div className="flex items-center justify-between gap-3 py-2.5" style={{ borderColor: "var(--border)" }}>
+      <div className="apple-divider" />
+      <div className="apple-row">
         <div className="min-w-0">
-          <div className="text-sm font-medium">非门将胚子</div>
-          <div className="text-xs" style={{ color: "var(--text-muted)" }}>默认推荐</div>
+          <div className="text-[13.5px] font-medium">非门将胚子</div>
+          <div className="text-xs" style={{ color: "var(--text-muted)" }}>常用位置</div>
         </div>
-        <QtyStepper
-          value={outfield}
-          ariaLabel="买入非门将胚子数量"
-          onChange={(v) =>
-            patch((c) => {
-              c.StudTraining = {
-                ...(c.StudTraining ?? {}),
-                BuyOutfieldCount: v,
-              };
-            })
-          }
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="hidden items-center gap-1 sm:inline-flex" role="group" aria-label="非门将快捷数量">
+            {[1, 5, 10].map((preset) => {
+              const active = outfield === preset;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setOutfield(preset)}
+                  className="h-7 cursor-pointer rounded-full px-2.5 text-xs font-medium tabular-nums transition-all duration-150 active:scale-95"
+                  style={{
+                    background: active ? "var(--surface-elevated)" : "transparent",
+                    color: active ? "var(--accent)" : "var(--text-secondary)",
+                    border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                  }}
+                >
+                  {preset}
+                </button>
+              );
+            })}
+          </div>
+          <QtyStepper
+            value={outfield}
+            ariaLabel="买入非门将胚子数量"
+            onChange={setOutfield}
+          />
+        </div>
       </div>
-    </div>
+    </InsetGroup>
   );
 }
 
@@ -677,128 +743,136 @@ export function StudTrainSettings({
   const s = draft.StudTraining ?? {};
   const isAll = Boolean(s.SkillCardAll);
   const count = s.SkillCardCount ?? 0;
+  const trainGk = Boolean(s.TrainGoalkeepers);
+  const trainOn = s.TrainEnabled ?? (isAll || count > 0);
   const setCount = (v: number) =>
     patch((c) => {
-      const safe = Number.isFinite(v) ? Math.floor(v) : 0;
+      const safe = Number.isFinite(v) ? Math.floor(v) : 1;
       c.StudTraining = {
         ...(c.StudTraining ?? {}),
         SkillCardAll: false,
-        SkillCardCount: Math.max(0, Math.min(999, safe)),
+        SkillCardCount: Math.max(1, Math.min(999, safe)),
       };
     });
 
   return (
-    <div className="divide-y" style={{ borderColor: "var(--border)" }}>
-      <div className="space-y-2.5 pb-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <div className="text-sm font-medium">技能卡消耗</div>
-            <div className="text-xs" style={{ color: "var(--text-muted)" }}>
-              每名球员执行 1 次随机技巧训练；0 = 只筛选不训练
-            </div>
-          </div>
-          <div
-            className="inline-flex gap-1 rounded-lg p-0.5"
-            style={{ background: "var(--side-left)", border: "1px solid var(--border)" }}
-            role="group"
-            aria-label="训练数量模式"
+    <InsetGroup
+      title="技巧培训"
+      disabled={!trainOn}
+      meta={
+        <span className="inline-flex items-center gap-2.5">
+          <span
+            style={{
+              color: !trainOn
+                ? "var(--text-muted)"
+                : isAll || count > 0
+                  ? "var(--accent)"
+                  : "var(--warn)",
+            }}
           >
-            {([
-              { all: false, label: "指定张数" },
-              { all: true, label: "训练全部" },
-            ] as const).map((opt) => {
-              const active = isAll === opt.all;
-              return (
-                <button
-                  key={opt.label}
-                  type="button"
-                  onClick={() =>
-                    patch((c) => {
-                      c.StudTraining = {
-                        ...(c.StudTraining ?? {}),
-                        SkillCardAll: opt.all,
-                        SkillCardCount: opt.all ? 0 : Math.max(1, count || 1),
-                      };
-                    })
-                  }
-                  className="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
-                  style={{
-                    background: active ? "var(--surface-elevated)" : "transparent",
-                    color: active ? "var(--text)" : "var(--text-secondary)",
-                    border: active ? "1px solid var(--accent)" : "1px solid transparent",
-                  }}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {!isAll ? (
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {[0, 1, 5, 10].map((preset) => {
-                const active = count === preset;
-                return (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => setCount(preset)}
-                    className="rounded-md px-2.5 py-1 text-xs font-medium tabular-nums transition-colors"
-                    style={{
-                      background: active ? "var(--surface-elevated)" : "var(--surface-subtle)",
-                      color: active ? "var(--accent)" : "var(--text-secondary)",
-                      border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
-                    }}
-                  >
-                    {preset} 张
-                  </button>
-                );
-              })}
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="text-xs" style={{ color: "var(--text-muted)" }}>自定义</span>
-              <NumberField
+            {!trainOn ? "已关闭" : isAll ? "训练全部" : count > 0 ? `${count} 张` : "请设张数"}
+          </span>
+          <Toggle
+            label="启用技巧培训"
+            checked={trainOn}
+            onChange={(on) =>
+              patch((c) => {
+                const cur = c.StudTraining ?? {};
+                const curAll = Boolean(cur.SkillCardAll);
+                const curCount = cur.SkillCardCount ?? 0;
+                c.StudTraining = {
+                  ...cur,
+                  TrainEnabled: on,
+                  ...(on && !curAll && curCount <= 0 ? { SkillCardCount: 1 } : {}),
+                };
+              })
+            }
+          />
+        </span>
+      }
+      footer={
+        trainGk && trainOn
+          ? "注意：开启后筛选将保留全部位置（含 GK），无法单独限定只训练几名门将。"
+          : "每名球员执行 1 次随机技巧训练，默认排除 GK；技能卡不足自动停止。"
+      }
+      footerTone={trainGk && trainOn ? "warn" : "muted"}
+    >
+      <div className="apple-row">
+        <div className="text-[13.5px] font-medium">训练方式</div>
+        <SegmentedControl<"count" | "all">
+          layoutId="stud-train-mode-seg"
+          ariaLabel="训练数量模式"
+          value={isAll ? "all" : "count"}
+          options={[
+            { value: "count", label: "指定张数" },
+            { value: "all", label: "训练全部" },
+          ]}
+          onChange={(mode) =>
+            patch((c) => {
+              const nextAll = mode === "all";
+              c.StudTraining = {
+                ...(c.StudTraining ?? {}),
+                SkillCardAll: nextAll,
+                SkillCardCount: nextAll ? 0 : Math.max(1, count || 1),
+              };
+            })
+          }
+        />
+      </div>
+      {!isAll ? (
+        <>
+          <div className="apple-divider" />
+          <div className="apple-row">
+            <div className="text-[13.5px] font-medium">消耗技能卡</div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-1" role="group" aria-label="技能卡快捷张数">
+                {[1, 5, 10, 20].map((preset) => {
+                  const active = count === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setCount(preset)}
+                      className="h-7 cursor-pointer rounded-full px-2.5 text-xs font-medium tabular-nums transition-all duration-150 active:scale-95"
+                      style={{
+                        background: active ? "var(--surface-elevated)" : "transparent",
+                        color: active ? "var(--accent)" : "var(--text-secondary)",
+                        border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                      }}
+                    >
+                      {preset}
+                    </button>
+                  );
+                })}
+              </div>
+              <QtyStepper
                 value={count}
                 ariaLabel="技能卡消耗张数"
-                min={0}
+                min={1}
                 max={999}
-                suffix="张"
                 onChange={setCount}
               />
             </div>
           </div>
-        ) : (
-          <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-            将依次训练筛选列表中的全部球员，直到列表清空或技能卡不足自动停止。
-          </div>
-        )}
+        </>
+      ) : null}
+      <div className="apple-divider" />
+      <div className="apple-row">
+        <div className="text-[13.5px] font-medium">包含门将胚子</div>
+        <Toggle
+          label="培训门将胚子"
+          checked={trainGk}
+          onChange={(v) =>
+            patch((c) => {
+              c.StudTraining = {
+                ...(c.StudTraining ?? {}),
+                TrainGoalkeepers: v,
+              };
+            })
+          }
+        />
       </div>
-
-      <div className="pt-1" style={{ borderColor: "var(--border)" }}>
-        <AdvancedSettings>
-          <SettingRow
-            title="培训门将胚子"
-            desc="培训时是否也培训门将胚子。"
-            warn="注意：开启「培训门将胚子」后，筛选会保留全部位置（不再排除 GK）；游戏内无法单独设定只培训几个门将胚子，请谨慎开启。"
-          >
-            <Toggle
-              label="培训门将胚子"
-              checked={s.TrainGoalkeepers ?? false}
-              onChange={(v) =>
-                patch((c) => {
-                  c.StudTraining = {
-                    ...(c.StudTraining ?? {}),
-                    TrainGoalkeepers: v,
-                  };
-                })
-              }
-            />
-          </SettingRow>
-        </AdvancedSettings>
-      </div>
-    </div>
+    </InsetGroup>
   );
 }
 

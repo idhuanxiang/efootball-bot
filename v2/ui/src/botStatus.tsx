@@ -33,6 +33,9 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.pause_pending === b.pause_pending &&
     a.scenario_pending === b.scenario_pending &&
     a.stop_pending === b.stop_pending &&
+    a.finish_current_pending === b.finish_current_pending &&
+    a.steam_rotation_active === b.steam_rotation_active &&
+    a.last_fault_hint === b.last_fault_hint &&
     a.session_phase === b.session_phase &&
     a.session_generation === b.session_generation &&
     a.hotkey_active === b.hotkey_active &&
@@ -40,7 +43,16 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.config_pending === b.config_pending &&
     a.capture_active === b.capture_active &&
     a.ocr_tier_active === b.ocr_tier_active &&
+    a.yolo_inference_ms === b.yolo_inference_ms &&
+    a.ocr_inference_ms === b.ocr_inference_ms &&
+    a.inference_backend_active === b.inference_backend_active &&
+    a.inference_device_summary === b.inference_device_summary &&
+    a.inference_threads_active === b.inference_threads_active &&
+    a.inference_fallback_cpu === b.inference_fallback_cpu &&
     a.config_applied?.revision === b.config_applied?.revision &&
+    a.config_applied?.error === b.config_applied?.error &&
+    (a.config_applied?.needs_restart ?? []).length === (b.config_applied?.needs_restart ?? []).length &&
+    (a.config_applied?.needs_restart ?? []).every((v, i) => v === (b.config_applied?.needs_restart ?? [])[i]) &&
     a.stopped === b.stopped &&
     a.active_scenario === b.active_scenario &&
     a.resume_offer?.scenario === b.resume_offer?.scenario &&
@@ -54,9 +66,14 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.task_status?.key_target === b.task_status?.key_target &&
     a.task_status?.initial_completed === b.task_status?.initial_completed &&
     a.task_status?.started_ms === b.task_status?.started_ms &&
+    a.task_status?.last_completed_ms === b.task_status?.last_completed_ms &&
+    a.task_status?.paused_ms === b.task_status?.paused_ms &&
+    a.task_status?.pre_match === b.task_status?.pre_match &&
     a.task_status?.capture_attempts === b.task_status?.capture_attempts &&
     a.task_status?.recovery?.[0] === b.task_status?.recovery?.[0] &&
     a.task_status?.recovery?.[1] === b.task_status?.recovery?.[1] &&
+    (a.task_status?.inference_peak_ms ?? []).length === (b.task_status?.inference_peak_ms ?? []).length &&
+    (a.task_status?.inference_peak_ms ?? []).every((v, i) => v === (b.task_status?.inference_peak_ms ?? [])[i]) &&
     a.matches_done === b.matches_done &&
     a.key_matches === b.key_matches &&
     a.skipped_matches === b.skipped_matches &&

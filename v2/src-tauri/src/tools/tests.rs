@@ -497,3 +497,49 @@
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn clear_training_samples_clears_sample_dirs_and_preserves_other_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "eb-clear-samples-test-{}-{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let cap_file = dir.join("captures").join("20261226").join("a.png");
+        let sus_file = dir.join("suspicious").join("b.png");
+        let flow_file = dir.join("flow-captures").join("run1").join("c.png");
+        let diag_file = dir
+            .join("diagnostics")
+            .join("unpaired-sampling")
+            .join("d.png");
+        let cfg_file = dir.join("config.json");
+        let log_file = dir.join("logs").join("app.log");
+        let yolo_file = dir
+            .join("yolo16")
+            .join("originals")
+            .join("20261226")
+            .join("keep.png");
+
+        for p in [
+            &cap_file, &sus_file, &flow_file, &diag_file, &cfg_file, &log_file, &yolo_file,
+        ] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"12345").unwrap();
+        }
+
+        let (removed, freed) = clear_training_samples_in(&dir).unwrap();
+        assert_eq!(removed, 4);
+        assert_eq!(freed, 20);
+        for p in [&cap_file, &sus_file, &flow_file, &diag_file] {
+            assert!(!p.exists(), "sample file should be removed: {}", p.display());
+        }
+        for p in [&cfg_file, &log_file, &yolo_file] {
+            assert!(p.exists(), "non-sample file must be kept: {}", p.display());
+        }
+
+        let (removed_again, freed_again) = clear_training_samples_in(&dir).unwrap();
+        assert_eq!(removed_again, 0);
+        assert_eq!(freed_again, 0);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+

@@ -309,7 +309,7 @@ export const WeekChart = memo(function WeekChart({
   // { passive: false } 才能 preventDefault，避免缩放时页面跟着滚动。
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || count < 2) return;
+    if (!el || count < 2 || !chrome) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const rect = el.getBoundingClientRect();

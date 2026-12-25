@@ -512,7 +512,7 @@ impl BotEngine {
             let mut attempted = false;
             let recovered = crate::match_numbers::recover(frame, &obs, page, |crop| {
                 attempted = true;
-                vision.recognize(crop).ok()
+                vision.recognize_field(crop).ok()
             });
             if attempted {
                 self.add_roi_ocr_cost(start.elapsed());
@@ -544,7 +544,7 @@ impl BotEngine {
             if let Some(word) = crate::match_transition_ocr::recover_replay_title(
                 frame, &obs, page, |crop| {
                     attempted = true;
-                    vision.recognize(crop).ok()
+                    vision.recognize_field(crop).ok()
                 },
             ) {
                 let mut augmented = obs.clone();

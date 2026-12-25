@@ -10,34 +10,21 @@ import {
 import type { LeftId } from "./helpers";
 
 export const ModuleSettings = memo(function ModuleSettings({
-  selected, draft, patch, studTab, onSwapTutorial,
+  selected, draft, patch, onSwapTutorial,
 }: {
   selected: LeftId;
   draft: AppConfig;
   patch: (update: (draft: AppConfig) => void) => void;
-  studTab: "buy" | "train" | "both";
   onSwapTutorial: () => void;
 }) {
   if (selected === "intl") return <MyLeagueRunSettings draft={draft} patch={patch} onSwapTutorial={onSwapTutorial} />;
   if (selected === "intlweekly") return <WeeklyRunSettings draft={draft} patch={patch} />;
   if (selected === "intlladder") return <LadderRunSettings draft={draft} patch={patch} />;
   if (selected === "stud") {
-    if (studTab === "buy") return <StudBuySettings draft={draft} patch={patch} />;
-    if (studTab === "train") return <StudTrainSettings draft={draft} patch={patch} />;
     return (
-      <div className="space-y-4 pt-1">
-        <div className="space-y-2 border-l-2 pl-3" style={{ borderColor: "var(--accent)" }}>
-          <div className="text-xs font-semibold" style={{ color: "var(--accent)" }}>
-            步骤 1 · 购买胚子
-          </div>
-          <StudBuySettings draft={draft} patch={patch} />
-        </div>
-        <div className="space-y-2 border-l-2 pl-3" style={{ borderColor: "var(--border)" }}>
-          <div className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
-            步骤 2 · 技巧培训
-          </div>
-          <StudTrainSettings draft={draft} patch={patch} />
-        </div>
+      <div className="stud-workshop">
+        <StudBuySettings draft={draft} patch={patch} />
+        <StudTrainSettings draft={draft} patch={patch} />
       </div>
     );
   }

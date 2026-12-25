@@ -60,7 +60,7 @@ export function notificationsRows({
             ? { label: "仅系统通知", color: "var(--text-muted)" }
             : { label: "未启用通知", color: "var(--text-muted)" };
         return (
-          <div className="surface-stat flex w-full min-w-0 max-w-[56rem] flex-col gap-3 rounded-xl p-4">
+          <div className="surface-stat flex w-full min-w-0 flex-col gap-3 rounded-xl p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-sm font-semibold">推送通道</span>

@@ -39,6 +39,28 @@ export type CoreTask = (typeof CORE_TASKS)[number]["key"];
 export type StudTask = "intlstudtrain" | "intlstudbuy" | "intlstud";
 export type QueueTask = Exclude<CoreTask, "stud"> | StudTask;
 
+export function resolveStudFlags(cfg?: AppConfig | null): { buy: boolean; train: boolean } {
+  const s = cfg?.StudTraining;
+  const buy = s?.BuyEnabled ?? ((s?.BuyGoalkeeperCount ?? 0) + (s?.BuyOutfieldCount ?? 1) > 0);
+  const train = s?.TrainEnabled ?? (Boolean(s?.SkillCardAll) || (s?.SkillCardCount ?? 0) > 0);
+  return { buy, train };
+}
+
+export function inferStudTask(cfg?: AppConfig | null): StudTask | null {
+  const { buy, train } = resolveStudFlags(cfg);
+  if (buy && train) return "intlstud";
+  if (buy) return "intlstudbuy";
+  if (train) return "intlstudtrain";
+  return null;
+}
+
+export function studFlowLabel(task: StudTask | null): string {
+  if (task === "intlstud") return "先买后训";
+  if (task === "intlstudbuy") return "采购胚子";
+  if (task === "intlstudtrain") return "技巧训练";
+  return "未启用";
+}
+
 export function taskOrderLabel(tasks: readonly string[]): string {
   return tasks.map(id => {
     if (id === "intlstud") return "技巧买+训";
@@ -126,12 +148,15 @@ export function taskSummary(cfg: AppConfig, key: CoreTask, stud: StudTask): stri
   const gk = c?.BuyGoalkeeperCount ?? 0, outfield = c?.BuyOutfieldCount ?? 1;
   const buyOk = gk + outfield > 0;
   const trainLabel = c?.SkillCardAll ? "训全部" : positive(c?.SkillCardCount) ? `训 ${c?.SkillCardCount} 张` : "";
+  const buyOn = c?.BuyEnabled !== false && buyOk;
+  const trainOn = c?.TrainEnabled !== false && Boolean(trainLabel);
   if (stud === "intlstud") {
-    return buyOk && trainLabel ? `买 ${gk}+${outfield} → ${trainLabel}` : "";
+    return buyOn && trainOn ? `买 ${gk}+${outfield} → ${trainLabel}` : "";
   }
   if (stud === "intlstudbuy") {
-    return buyOk ? `购买：门将 ${gk} 名、非门将 ${outfield} 名` : "";
+    return buyOn ? `购买：门将 ${gk} 名、非门将 ${outfield} 名` : "";
   }
+  if (!trainOn) return "";
   return c?.SkillCardAll ? "培训：使用全部可用技巧训练道具"
     : positive(c?.SkillCardCount) ? `培训：最多使用 ${c?.SkillCardCount} 张训练卡` : "";
 }

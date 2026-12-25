@@ -25,15 +25,21 @@ impl BotEngine {
 
     pub(super) fn clear_liveness(&mut self) {
         if self.session.paused { self.dialog_review.pause_reset(); }
+        self.clear_black_transition_liveness();
+        self.outage_watch.reset();
+        self.loop_watch = Default::default();
+    }
+
+    /// Transient black frames interrupt per-page input/focus reviews without
+    /// erasing long-horizon server-outage or cross-page loop detectors.
+    pub(super) fn clear_black_transition_liveness(&mut self) {
         self.page_transition.focus_review = None;
         self.page_transition.difficulty_review = None;
         self.page_transition.menu_settle = None;
         self.field_review = field_review::FieldReview::default();
         self.progress = progress::Progress::default();
-        self.outage_watch.reset();
         self.stale_watch = Default::default();
         self.wait_watch = Default::default();
-        self.loop_watch = Default::default();
     }
 
     /// 主热键（默认 Ctrl+T）按下：运行中 → 暂停；暂停中 → 彻底停止。

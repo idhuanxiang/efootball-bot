@@ -145,7 +145,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
     const el = listRef.current;
     if (!el) return;
     setScrollTop(el.scrollTop);
-    if (el.scrollTop < 40 && ordered.length > shown) {
+    if (el.scrollTop < 40 && collapsed.length > shown) {
       const before = el.scrollHeight;
       setShown((n) => n + 400);
       requestAnimationFrame(() => {

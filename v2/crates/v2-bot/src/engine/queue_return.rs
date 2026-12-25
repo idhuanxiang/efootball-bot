@@ -58,7 +58,17 @@ impl BotEngine {
             return BotAction::Nothing;
         }
         state.home_seen = false;
-        if state.presses >= 5 || protected(obs) || obs.contains_any(&["取消", "扣除", "支付", "花费", "签约", "抽取"]) {
+        let league_home_safe_back = page == PageKind::LeaguePage
+            && obs.popup_buttons.is_empty()
+            && !DialogReview::has_next_footer(obs)
+            && !obs.contains_any(&[
+                "付款", "支付", "购买", "使用金币", "覆盖", "消耗", "消耗GP", "使用物品", "使用的物品", "删除",
+                "退出比赛", "换人", "合约", "重新开始", "使用GP", "重试",
+                "执行训练课", "选择要使用的物品", "解约", "出售", "重置", "离开比赛", "放弃",
+            ])
+            && !obs.words.iter().any(|w| w.text.contains("兑换") && !w.text.contains("兑换积分"))
+            && !obs.probes.pitch_like;
+        if state.presses >= 5 || (!league_home_safe_back && protected(obs)) || obs.contains_any(&["取消", "扣除", "支付", "花费", "签约", "抽取"]) {
             return wait;
         }
         let action = match obs.popup_buttons.as_slice() {
@@ -84,6 +94,21 @@ impl BotEngine {
                     | crate::scenarios::stud::StudScreen::SquadList
                     | crate::scenarios::stud::StudScreen::TrainingPlayerDetail
                     | crate::scenarios::stud::StudScreen::PlayerActions
+            ) && obs.words.iter().any(|w|
+                w.text.trim() == "返回" && w.score >= 0.85 && crate::scenarios::cx(w) < 0.25
+                && crate::scenarios::cy(w) > 0.84) => BotAction::Back,
+            [] if page != PageKind::MainMenu && !DialogReview::has_next_footer(obs) && (
+                matches!(
+                    crate::scenarios::weekly::classify_weekly(obs),
+                    crate::scenarios::weekly::WkScreen::EventsList
+                        | crate::scenarios::weekly::WkScreen::EventHome
+                        | crate::scenarios::weekly::WkScreen::ChallengeList
+                        | crate::scenarios::weekly::WkScreen::TeamEffortHome
+                ) || matches!(
+                    crate::scenarios::ai_ladder::classify_ai_ladder(obs),
+                    crate::scenarios::ai_ladder::AlScreen::DivisionHome
+                        | crate::scenarios::ai_ladder::AlScreen::CategorySelect
+                )
             ) && obs.words.iter().any(|w|
                 w.text.trim() == "返回" && w.score >= 0.85 && crate::scenarios::cx(w) < 0.25
                 && crate::scenarios::cy(w) > 0.84) => BotAction::Back,

@@ -506,6 +506,13 @@ fn collection_status_inner(host: &BotHost) -> CollectionStatus {
         .map_or_else(CollectionStatus::idle, |run| lock(&run.view).clone())
 }
 
+pub(crate) fn is_collection_running(host: &BotHost) -> bool {
+    lock(&host.state)
+        .collection
+        .as_ref()
+        .is_some_and(|run| run.is_running())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn collection_status(app: AppHandle) -> Result<CollectionStatus, String> {
     run_blocking(app, collection_status_inner).await

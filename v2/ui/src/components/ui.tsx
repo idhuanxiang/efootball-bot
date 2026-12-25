@@ -25,15 +25,13 @@ import { useMotion } from "../motion";
  * - 顶栏 / RunBar / 底栏：px-4 py-2；标题栏高 h-14（56px，含 logo + 胶囊页签）
  */
 
-/** 共享卡片样式：背景用 --card-glass（半透明，Mica 可透出），见 index.css。 */
+/** 共享卡片样式：按 Apple iOS 26 HIG，内容层保持沉稳实底，不在内容卡上叠加 backdrop-filter（避免玻璃叠玻璃）。 */
 export function cardStyle(): CSSProperties {
   return {
     background: "var(--card-glass)",
     border: "1px solid var(--border)",
     borderRadius: "var(--card-radius)",
-    boxShadow: "var(--card-shadow)",
-    backdropFilter: "blur(10px) saturate(1.15)",
-    WebkitBackdropFilter: "blur(10px) saturate(1.15)",
+    boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.06), var(--card-shadow)",
   };
 }
 
@@ -117,17 +115,16 @@ export function Card({
   );
 }
 
-/** 卡片标题：原版每张卡标题前都有 3×12 Accent 竖条（`Surfaces.xaml:57`
- * `CardTitleBar`），全站统一恢复。 */
+/** 卡片标题：Apple HIG 简洁排版（默认不加多余装饰竖条，传入 bar={true} 仍兼容）。 */
 export function SectionTitle({
   children,
-  bar = true,
+  bar = false,
 }: {
   children: ReactNode;
   bar?: boolean;
 }) {
   return (
-    <h2 className="flex items-center gap-2 text-base font-semibold">
+    <h2 className="flex items-center gap-2 text-[15px] font-semibold tracking-tight">
       {bar ? (
         <span
           aria-hidden="true"
@@ -148,16 +145,169 @@ export function Muted({ children }: { children: ReactNode }) {
   );
 }
 
+export function Kbd({ children }: { children: ReactNode }) {
+  return <kbd className="kbd-chip">{children}</kbd>;
+}
+
+/** 平滑数字滚动（360ms easeOutCubic），尊重减弱动态设置。 */
+export function NumberTicker({ value }: { value: number }) {
+  const { reduced } = useMotion();
+  const [display, setDisplay] = useState(value);
+  useEffect(() => {
+    if (reduced || !Number.isFinite(value)) {
+      setDisplay(value);
+      return;
+    }
+    const from = display;
+    if (from === value) return;
+    let raf = 0;
+    const duration = 360;
+    const start = performance.now();
+    const step = (now: number) => {
+      const t = Math.min(1, (now - start) / duration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      setDisplay(Math.round(from + (value - from) * eased));
+      if (t < 1) raf = window.requestAnimationFrame(step);
+    };
+    raf = window.requestAnimationFrame(step);
+    return () => window.cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value, reduced]);
+  return <>{display}</>;
+}
+
+/** Apple iOS 26 风格分段控件（带共享 layoutId 弹簧滑动胶囊，自动尊重减弱动态）。 */
+export function SegmentedControl<T extends string | number>({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+  layoutId,
+  fullWidth = false,
+  size = "sm",
+}: {
+  value: T;
+  options: readonly { value: T; label: string; badge?: string }[];
+  onChange: (next: T) => void;
+  ariaLabel: string;
+  layoutId: string;
+  fullWidth?: boolean;
+  size?: "sm" | "md";
+}) {
+  const { reduced } = useMotion();
+  const hClass = size === "md" ? "h-8 px-3.5 text-[13px]" : "h-7 px-3 text-xs";
+  return (
+    <div
+      className={`apple-seg-track gap-0.5 ${fullWidth ? "flex w-full" : ""}`}
+      role="radiogroup"
+      aria-label={ariaLabel}
+    >
+      {options.map((opt) => {
+        const active = value === opt.value;
+        return (
+          <button
+            key={String(opt.value)}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            onClick={() => onChange(opt.value)}
+            className={`relative inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-full font-medium whitespace-nowrap transition-transform duration-150 outline-none active:scale-[0.96] ${hClass} ${
+              fullWidth ? "flex-1" : ""
+            }`}
+            style={{
+              color: active ? "var(--text-primary)" : "var(--text-secondary)",
+            }}
+          >
+            {active ? (
+              reduced ? (
+                <span aria-hidden="true" className="apple-seg-thumb" />
+              ) : (
+                <motion.span
+                  layoutId={layoutId}
+                  aria-hidden="true"
+                  transition={{ type: "spring", stiffness: 440, damping: 34 }}
+                  className="apple-seg-thumb"
+                />
+              )
+            ) : null}
+            <span className="relative z-10">{opt.label}</span>
+            {opt.badge ? (
+              <span
+                className="relative z-10 rounded-full px-1.5 py-0.5 text-[10px] leading-none font-medium"
+                style={{
+                  color: active ? "var(--accent)" : "var(--text-muted)",
+                  background: active
+                    ? "color-mix(in srgb, var(--accent) 14%, transparent)"
+                    : "transparent",
+                }}
+              >
+                {opt.badge}
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Apple Inset Grouped List 容器：外部静默标题/摘要 + 圆角内嵌分组 + 外部底部脚注。 */
+export function InsetGroup({
+  title,
+  meta,
+  footer,
+  footerTone = "muted",
+  disabled = false,
+  children,
+}: {
+  title?: string;
+  meta?: ReactNode;
+  footer?: ReactNode;
+  footerTone?: "muted" | "warn";
+  disabled?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div className="min-w-0">
+      {title || meta ? (
+        <div className="apple-group-header">
+          <span>{title ?? ""}</span>
+          {meta ? <span className="tabular-nums">{meta}</span> : null}
+        </div>
+      ) : null}
+      <div
+        className={`apple-group transition-opacity duration-200 ${disabled ? "pointer-events-none select-none opacity-45" : ""}`}
+        aria-disabled={disabled || undefined}
+        inert={disabled || undefined}
+      >
+        {children}
+      </div>
+      {footer ? (
+        <div
+          className={`apple-group-footer transition-opacity duration-200 ${disabled ? "opacity-55" : ""}`}
+          style={footerTone === "warn" ? { color: "var(--warn)" } : undefined}
+        >
+          {footer}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function AccentButton({
   children,
   onClick,
   disabled,
   title,
+  size = "md",
+  className = "",
 }: {
   children: ReactNode;
   onClick: () => void;
   disabled?: boolean;
   title?: string;
+  size?: "sm" | "md";
+  className?: string;
 }) {
   return (
     <button
@@ -165,7 +315,9 @@ export function AccentButton({
       onClick={onClick}
       disabled={disabled}
       title={title}
-      className="btn-accent cursor-pointer rounded-lg px-4 py-2 text-sm font-medium transition-all duration-150 active:scale-[0.98] disabled:cursor-default disabled:opacity-50"
+      className={`btn-accent inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl font-medium transition-all duration-150 active:scale-[0.96] disabled:cursor-default disabled:opacity-50 ${
+        size === "sm" ? "h-8 px-3 text-xs" : "h-9 px-4 text-sm"
+      } ${className}`}
       style={{ background: "var(--accent)", color: "var(--on-accent)" }}
     >
       {children}
@@ -179,26 +331,31 @@ export function GhostButton({
   disabled,
   title,
   small,
+  size,
   danger,
+  className = "",
 }: {
   children: ReactNode;
   onClick: () => void;
   disabled?: boolean;
   title?: string;
-  /** M2：标题行右侧小按钮（高 26px）。 */
+  /** M2：标题行右侧小按钮（高 32px，对齐工具栏）。 */
   small?: boolean;
+  size?: "sm" | "md";
   /** M2：红色危险描边（如“删除选中”）。 */
   danger?: boolean;
+  className?: string;
 }) {
+  const effectiveSize = size ?? (small ? "sm" : "md");
   return (
     <button
       type="button"
       onClick={onClick}
       disabled={disabled}
       title={title}
-      className={`btn-ghost cursor-pointer rounded-lg font-medium transition-all duration-150 active:scale-[0.98] disabled:cursor-default disabled:opacity-50 ${
-        small ? "px-3 py-1 text-xs" : "px-4 py-2 text-sm"
-      }`}
+      className={`btn-ghost inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl font-medium transition-all duration-150 active:scale-[0.96] disabled:cursor-default disabled:opacity-50 ${
+        effectiveSize === "sm" ? "h-8 px-3 text-xs" : "h-9 px-4 text-sm"
+      } ${className}`}
       style={{
         background: "var(--side-left)",
         color: danger ? "var(--danger)" : "var(--text-primary)",
