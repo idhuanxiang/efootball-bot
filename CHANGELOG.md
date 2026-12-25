@@ -3,6 +3,12 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
+## v4.2.1
+
+- **R2 更新清单自动携带更新说明**：`tools/publish_v2_release.py` 生成 `latest.json` / `latest-pre.json` 时自动写入 `CHANGELOG.md` 对应版本正文（`notes` 字段，UTF-8 直出、上限 4000 字符），国内直连未开启 GitHub 加速时点「检查更新」也能直接看到新版更新内容。
+- **维护/断网停机后可选自动睡眠**：新增 `SleepOnOutage` 设置（位于「通用 → 结束行为」，默认关闭）；仅当独立会话由 `OutageWatch` 判定为服务器持续维护或断网（`FaultCause::ServerOutage`）停机时，才预约 60 秒可取消睡眠；采集模式自动强制关闭。
+- **常用设置与反馈页视觉统一**：按「更新页 / 手柄代理面板」统一重构 `LanPanel`（局域网监控）、Webhook 推送设置面板与 `FeedbackPage`（生成反馈包 / 提交问题），补齐语义状态徽章、双列信息卡、场景化 `InlineNotice` 与主次按钮层级。
+
 ## v4.2.0
 
 - **服务器维护 / 断网守卫与进度保护联动**：`FaultCause` 新增 `ServerOutage`（`server_outage`），`OutageWatch` 激活观察期间暂停 45 秒静态菜单 `INPUT_DEAD` 误报停机并保持故障归因准确，确保夜间挂机遇到维护或断网时由环境守卫按 5/10 分钟宽限窗口处理。

@@ -440,6 +440,21 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     ),
   },
   {
+    id: "sleep-on-outage",
+    section: "结束行为",
+    title: "维护停机后自动睡眠",
+    desc: "夜间挂机遇到服务器持续维护或断网被环境守卫自动停机时，倒计时 60 秒后进入睡眠（可随时取消，默认关闭）。",
+    keywords: "维护 断网 睡眠 电源 夜间 通宵 outage sleep",
+    paths: ["SleepOnOutage"],
+    render: (d, p) => (
+      <Toggle
+        label="维护停机后自动睡眠"
+        checked={d.SleepOnOutage ?? false}
+        onChange={(v) => p((c) => { c.SleepOnOutage = v; })}
+      />
+    ),
+  },
+  {
     id: "config-backup",
     section: "配置管理",
     title: "配置导出与导入",

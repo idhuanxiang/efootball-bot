@@ -172,6 +172,10 @@ class Publisher:
             "sha256": self.artifacts[self.exe.name][1],
             "size": self.artifacts[self.exe.name][0],
         }
+        if self.notes and self.notes.is_file():
+            notes_text = self.notes.read_text(encoding="utf-8-sig").strip()
+            if notes_text:
+                self.manifest["notes"] = notes_text[:4000]
 
     def gh(self, *args, allow_missing=False):
         return invoke("gh", *args, allow_missing=allow_missing)
@@ -376,14 +380,14 @@ class Publisher:
             raise RuntimeError("GitHub public release ID does not match the staged release")
         self.verify_github_assets(public, False, True)
         data = self.scratch / "new-manifest.json"
-        data.write_text(json.dumps(self.manifest, separators=(",", ":")), encoding="utf-8")
+        data.write_text(json.dumps(self.manifest, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         # Each compare-and-swap prevents overwriting an externally advanced feed.
         # If a transient pointer write fails, GitHub and immutable files remain
         # usable; an identical rerun safely finishes the missing pointer(s).
         for key, params in pointers.items():
             if params is not POINTER_ALREADY_CURRENT:
                 self.aws("put-object", key, "--body", str(data), *params,
-                         "--content-type", "application/json", "--cache-control", "no-cache")
+                         "--content-type", "application/json; charset=utf-8", "--cache-control", "no-cache")
             # A retry after a partial publish still verifies the public copy of
             # every matching channel, without rewriting any pointer.
             public_pointer = self.scratch / "public-manifest.json"

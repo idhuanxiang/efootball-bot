@@ -883,6 +883,22 @@ fn worker_loop_windows(deps: LoopDeps) {
                 }
             }
         }
+    } else {
+        #[cfg(target_os = "windows")]
+        {
+            let outage_sleep = completion::engine_stopped_on_outage(
+                lock(&engine).as_ref(),
+                engine_stopped,
+            );
+            if outage_sleep {
+                let _ = completion::schedule_sleep_with_reason(
+                    &state,
+                    &stop,
+                    false,
+                    "服务器维护/连接异常停机，已按「维护停机后自动睡眠」预约 60 秒后睡眠（可随时取消）",
+                );
+            }
+        }
     }
 }
 

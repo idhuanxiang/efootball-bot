@@ -213,6 +213,7 @@ export interface AppConfig {
   AutoCloseWhenDone?: boolean;
   CloseGameWhenDone?: boolean;
   PowerActionWhenDone?: string;
+  SleepOnOutage?: boolean;
   PreventSleep?: boolean;
   AutoWindowMode?: boolean;
   BotWindowResolution?: string;

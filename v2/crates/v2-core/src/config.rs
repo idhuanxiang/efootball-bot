@@ -277,6 +277,9 @@ pub struct AppConfig {
     pub close_game_when_done: bool,
     /// 设置面板：结束行为——达标停机后电源动作（"" | "sleep" | "shutdown"）。
     pub power_action_when_done: String,
+    /// 设置面板：结束行为——维护或持续断网被环境守卫停机后倒计时 60 秒进入睡眠（默认关）。
+    #[serde(default)]
+    pub sleep_on_outage: bool,
     /// 设置面板：挂机期间阻止系统自动休眠（允许正常息屏；停机或触发达标睡眠时自动释放）。
     pub prevent_sleep: bool,
     /// 赛前快捷设置：挂机时自动切换窗口模式与目标分辨率（仅调整运行中窗口，不改 settings.dat；默认开）。
@@ -404,6 +407,7 @@ impl Default for AppConfig {
             auto_close_when_done: false,
             close_game_when_done: false,
             power_action_when_done: String::new(),
+            sleep_on_outage: false,
             prevent_sleep: false,
             auto_window_mode: true,
             bot_window_resolution: "1280x720".into(),

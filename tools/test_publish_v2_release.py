@@ -383,6 +383,32 @@ class ArchiveTests(unittest.TestCase):
                     "GITHUB_REPOSITORY": "idhuanxiang/efootball-bot",
                 })
 
+    def test_manifest_includes_trimmed_notes_when_present_and_caps_length(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "EfootballBot-2.0.3.exe").write_bytes(b"portable")
+            (assets / "eFootball-Bot-2.0.3-setup.exe").write_bytes(b"setup")
+            base_env = {
+                "GITHUB_REPOSITORY": "demo/project",
+                "GITHUB_SHA": "a" * 40,
+                "GITHUB_REF_NAME": "v2.0.3",
+                "R2_ENDPOINT": "https://r2.invalid",
+                "R2_BUCKET": "bucket",
+                "R2_PUBLIC_BASE": "https://example.org",
+                "AWS_ACCESS_KEY_ID": "key",
+                "AWS_SECRET_ACCESS_KEY": "secret",
+            }
+            no_notes = Publisher(base_env, SimpleNamespace(assets=assets, notes=None), root / "s0")
+            self.assertNotIn("notes", no_notes.manifest)
+            notes = root / "notes.md"
+            notes.write_text("  ## v2.0.3\n- 修复问题\n" + ("x" * 4500), encoding="utf-8")
+            p = Publisher(base_env, SimpleNamespace(assets=assets, notes=notes), root / "scratch")
+            self.assertIn("notes", p.manifest)
+            self.assertTrue(p.manifest["notes"].startswith("## v2.0.3\n- 修复问题"))
+            self.assertEqual(len(p.manifest["notes"]), 4000)
+
 
 if __name__ == "__main__":
     unittest.main()

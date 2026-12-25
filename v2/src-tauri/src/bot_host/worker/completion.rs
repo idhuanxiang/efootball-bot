@@ -70,6 +70,16 @@ fn owns_completion(st: &HostState, stop: &Arc<AtomicBool>) -> bool {
         && !st.collection.as_ref().is_some_and(|run| run.is_running())
 }
 
+/// Only allow unattended sleep on outage when `OutageWatch` actually stopped
+/// a real standalone run and the user explicitly opted in.
+pub(super) fn engine_stopped_on_outage(engine: Option<&BotEngine>, stopped: bool) -> bool {
+    let Some(e) = engine else { return false };
+    stopped
+        && !e.config().dry_run
+        && e.config().sleep_on_outage
+        && e.last_fault_cause() == Some(v2_bot::engine::fault_diag::FaultCause::ServerOutage)
+}
+
 fn clear_pending_power(st: &mut HostState) {
     st.pending_power_action = None;
     st.pending_power_remaining_secs = None;
@@ -154,6 +164,20 @@ fn run_nonforced_shutdown() -> bool {
 }
 
 pub(super) fn schedule_sleep(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, auto_close: bool) -> bool {
+    schedule_sleep_with_reason(
+        state,
+        stop,
+        auto_close,
+        "达标完成，60 秒后请求睡眠。启动新任务会取消本次睡眠",
+    )
+}
+
+pub(super) fn schedule_sleep_with_reason(
+    state: &Arc<Mutex<HostState>>,
+    stop: &Arc<AtomicBool>,
+    auto_close: bool,
+    reason_log: &str,
+) -> bool {
     let token = {
         let mut st = lock(state);
         if !owns_completion(&st, stop) {
@@ -188,7 +212,7 @@ pub(super) fn schedule_sleep(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBoo
     });
     match result {
         Ok(_) => {
-            lock(state).push_log("info", "达标完成，60 秒后请求睡眠。启动新任务会取消本次睡眠");
+            lock(state).push_log("info", reason_log);
             true
         }
         Err(e) => {

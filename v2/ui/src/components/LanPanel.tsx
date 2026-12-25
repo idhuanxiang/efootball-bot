@@ -8,7 +8,7 @@ import {
   openUrl,
 } from "../api";
 import type { LanStatus, MonitorConfig } from "../api";
-import { GhostButton, Muted, NumberField, Toggle } from "./ui";
+import { AccentButton, GhostButton, InlineNotice, NumberField, Toggle } from "./ui";
 
 /**
  * F14 局域网监控 UI（G29 的前端）：开关 + 端口 + Token（走 set_config 草稿，
@@ -116,62 +116,101 @@ export function LanPanel({
   const port = monitor?.Port ?? 18321;
   const token = monitor?.Token ?? "";
 
+  const badge = status?.running
+    ? { label: `运行中 · 端口 ${status.port}`, color: "var(--success)" }
+    : enabled
+      ? { label: "已启用 · 未运行", color: "var(--warn)" }
+      : { label: "未启用", color: "var(--text-muted)" };
+
   return (
-    <div className="flex w-full min-w-0 max-w-[680px] flex-col items-start gap-2">
-      <span className="flex flex-wrap items-end gap-2 text-sm">
-        <Toggle
-          label="局域网监控"
-          checked={enabled}
-          onChange={(v) => onPatch((m) => ({ ...m, Enabled: v }))}
-        />
-        <span style={{ color: "var(--text-secondary)" }}>
-          端口
-        </span>
-        <NumberField
-          value={port}
-          ariaLabel="局域网监控端口"
-          min={1}
-          max={65535}
-          onChange={(v) => onPatch((m) => ({ ...m, Port: v }))}
-        />
-      </span>
-      <label
-        className="flex flex-col items-start gap-1 text-xs"
-        style={{ color: "var(--text-muted)" }}
-      >
-        Token
-        <input
-          value={token}
-          aria-label="局域网监控 Token"
-          placeholder="选填"
-          onChange={(e) =>
-            onPatch((m) => ({ ...m, Token: e.target.value }))
-          }
-          className="w-72 max-w-full rounded-lg px-3 py-2 text-sm outline-none"
-          style={{
-            background: "var(--side-left)",
-            color: "var(--text-primary)",
-            border: "1px solid var(--border)",
-          }}
-        />
-        <span>留空只能查看；设置后可用 Token 暂停、继续或单步。</span>
-      </label>
-      <span className="flex flex-wrap items-center gap-2">
-        {status?.running ? (
-          <GhostButton onClick={() => void onStop()} disabled={busy}>
-            {busy ? "处理中…" : "停止服务"}
-          </GhostButton>
-        ) : (
-          <GhostButton onClick={() => void onStart()} disabled={busy}>
-            {busy ? "启动中…" : "启动服务"}
-          </GhostButton>
-        )}
-        {status?.running && status.url ? (
-          <>
-            <GhostButton onClick={() => void onCopy()}>
+    <div className="surface-stat w-full min-w-0 max-w-[56rem] space-y-3 rounded-xl p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Toggle
+            label="局域网监控"
+            checked={enabled}
+            onChange={(v) => onPatch((m) => ({ ...m, Enabled: v }))}
+          />
+          <span
+            className="rounded-full px-2 py-0.5 text-xs font-medium"
+            style={{
+              color: badge.color,
+              border: `1px solid ${badge.color}`,
+              background: "var(--surface-subtle)",
+            }}
+          >
+            {badge.label}
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {status?.running ? (
+            <GhostButton small onClick={() => void onStop()} disabled={busy}>
+              {busy ? "处理中…" : "停止服务"}
+            </GhostButton>
+          ) : enabled ? (
+            <AccentButton onClick={() => void onStart()} disabled={busy}>
+              {busy ? "启动中…" : "启动服务"}
+            </AccentButton>
+          ) : (
+            <GhostButton small onClick={() => void onStart()} disabled={busy}>
+              {busy ? "启动中…" : "启动服务"}
+            </GhostButton>
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        <div
+          className="min-w-0 rounded-lg px-3 py-2"
+          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+        >
+          <div className="mb-1 text-[11px]" style={{ color: "var(--text-muted)" }}>监听端口</div>
+          <NumberField
+            value={port}
+            ariaLabel="局域网监控端口"
+            min={1}
+            max={65535}
+            onChange={(v) => onPatch((m) => ({ ...m, Port: v }))}
+          />
+        </div>
+        <div
+          className="min-w-0 rounded-lg px-3 py-2"
+          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+        >
+          <label className="block text-[11px]" style={{ color: "var(--text-muted)" }}>
+            监控令牌（选填）
+          </label>
+          <input
+            value={token}
+            aria-label="局域网监控 Token"
+            placeholder="留空只读；设置后支持远程控制"
+            onChange={(e) =>
+              onPatch((m) => ({ ...m, Token: e.target.value }))
+            }
+            className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-sm outline-none"
+            style={{
+              background: "var(--side-left)",
+              color: "var(--text-primary)",
+              border: "1px solid var(--border)",
+            }}
+          />
+        </div>
+      </div>
+
+      {status?.running && status.url ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2"
+          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+        >
+          <span className="min-w-0 break-all font-mono text-xs" style={{ color: "var(--text-primary)" }}>
+            {status.url.split("?")[0]}
+          </span>
+          <div className="flex shrink-0 flex-wrap gap-2">
+            <GhostButton small onClick={() => void onCopy()}>
               {copied ? "已复制" : "复制地址"}
             </GhostButton>
             <GhostButton
+              small
               onClick={() =>
                 void openUrl(status.url).catch((err: unknown) =>
                   setMsg(friendlyInvokeError(err)),
@@ -180,30 +219,24 @@ export function LanPanel({
             >
               浏览器打开
             </GhostButton>
-          </>
-        ) : null}
-      </span>
-      <span className="text-left text-sm" style={{ color: "var(--text-secondary)" }}>
-        {statusError ??
-          (status?.running
-            ? `运行中：${status.url.split("?")[0]}（端口 ${status.port}）`
-            : "未运行")}
-      </span>
-      {msg ? (
-        <span className="text-left text-xs" style={{ color: "var(--text-secondary)" }}>
-          {msg}
-        </span>
+          </div>
+        </div>
       ) : null}
-      <details className="w-full rounded-lg border border-[var(--border)] px-3 py-2 text-xs leading-5"
-        style={{ color: "var(--text-secondary)" }}>
-        <summary className="cursor-pointer font-medium">手机怎么打开？</summary>
-        <p className="mt-2">启动后点「复制地址」，用同一网络下手机的浏览器打开。若已设置令牌，打开后手动输入，地址不含令牌。只在可信局域网使用，不会上传日志或对局数据。</p>
+
+      {statusError ? (
+        <InlineNotice level="error">{statusError}</InlineNotice>
+      ) : msg ? (
+        <InlineNotice level={msg.includes("失败") ? "warn" : "info"}>{msg}</InlineNotice>
+      ) : !enabled ? (
+        <InlineNotice level="info">
+          先打开上方开关并保存设置，再点「启动服务」（挂机启动时也会自动尝试启动）。
+        </InlineNotice>
+      ) : null}
+
+      <details className="border-t pt-2.5 text-sec text-xs leading-5" style={{ borderColor: "var(--border)" }}>
+        <summary className="cursor-pointer select-none font-medium">手机怎么打开？</summary>
+        <p className="mt-1.5">启动后点「复制地址」，用同一网络下手机的浏览器打开。若已设置令牌，打开后手动输入，地址不含令牌。只在可信局域网使用，不会上传日志或对局数据。</p>
       </details>
-      {!enabled ? (
-        <Muted>
-          服务未启用：先打开上方开关并保存设置，再点“启动服务”（挂机启动时也会自动尝试启动）。
-        </Muted>
-      ) : null}
     </div>
   );
 }

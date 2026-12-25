@@ -9,6 +9,7 @@ import {
   AccentButton,
   Card,
   GhostButton,
+  InlineNotice,
   Muted,
   PageContainer,
   SectionTitle,
@@ -58,9 +59,21 @@ export default function FeedbackPage({
       {report && !busy && <Card><FeedbackResult key={report.zip_path} report={report} /></Card>}
       {view !== "issues" ? (
       <Card>
-        <SectionTitle>生成反馈包</SectionTitle>
+        <div className="flex flex-wrap items-center gap-2">
+          <SectionTitle>生成反馈包</SectionTitle>
+          <span
+            className="rounded-full px-2 py-0.5 text-xs font-medium"
+            style={{
+              color: "var(--success)",
+              border: "1px solid var(--success)",
+              background: "var(--surface-subtle)",
+            }}
+          >
+            仅保存本机 · 不会自动上传
+          </span>
+        </div>
         <Muted>
-          挂机时也能生成。日志、脱敏配置、系统信息和操作记录只保存在本机，不会自动上传。
+          挂机时也能生成。日志、脱敏配置、系统信息和操作记录只保存在本机。
         </Muted>
         <label htmlFor="feedback-note"
           className="mt-3 block text-sm"
@@ -98,12 +111,11 @@ export default function FeedbackPage({
           </GhostButton>
         </div>
         {msg ? (
-          <p
-            className="mt-3 break-words text-sm"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            {msg}
-          </p>
+          <div className="mt-3">
+            <InlineNotice level="warn">
+              <span className="break-words">{msg}</span>
+            </InlineNotice>
+          </div>
         ) : null}
       </Card>
       ) : null}
@@ -114,26 +126,54 @@ export default function FeedbackPage({
         <Muted>
           请说明发生时间、复现步骤、实际表现和预期结果。公开提交前请检查摘要和附件中的个人信息。
         </Muted>
-        <div className="mt-3 flex flex-wrap items-center gap-3 [&>button]:h-10 [&>button]:w-28 [&>button]:shrink-0">
-          {!report && <AccentButton onClick={() => void openFeedbackLink(NEW_ISSUE, "已在浏览器中打开 Issues 页")}>
-            新建 Issue
-          </AccentButton>}
-          <span className="break-all text-sm" style={{ color: "var(--text-secondary)" }}>
-            在 GitHub 上描述问题并附上检查过的反馈包。
-          </span>
-        </div>
-        <div className="mt-3 flex flex-wrap items-center gap-3 [&>button]:h-10 [&>button]:w-28 [&>button]:shrink-0">
-          <GhostButton onClick={() => void openFeedbackLink(FEEDBACK_GROUP_URL, "已在浏览器中打开反馈Q群")}>
-            反馈Q群
-          </GhostButton>
-          <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
-            也可在 QQ 中搜索群号 {FEEDBACK_GROUP_NUMBER} 加入反馈群。
-          </span>
+        <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          {!report ? (
+            <div
+              className="flex flex-col justify-between gap-3 rounded-xl p-3.5"
+              style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+            >
+              <div>
+                <div className="text-sm font-semibold">GitHub Issue</div>
+                <p className="mt-1 text-xs leading-5" style={{ color: "var(--text-muted)" }}>
+                  描述问题并附上检查过的反馈包，方便长期追踪。
+                </p>
+              </div>
+              <div>
+                <AccentButton onClick={() => void openFeedbackLink(NEW_ISSUE, "已在浏览器中打开 Issues 页")}>
+                  新建 Issue
+                </AccentButton>
+              </div>
+            </div>
+          ) : null}
+          <div
+            className="flex flex-col justify-between gap-3 rounded-xl p-3.5"
+            style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+          >
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold">反馈 Q 群</span>
+                <span
+                  className="rounded-md px-1.5 py-0.5 font-mono text-xs tabular-nums"
+                  style={{ background: "var(--side-left)", border: "1px solid var(--border)", color: "var(--text-secondary)" }}
+                >
+                  {FEEDBACK_GROUP_NUMBER}
+                </span>
+              </div>
+              <p className="mt-1 text-xs leading-5" style={{ color: "var(--text-muted)" }}>
+                可直接点击跳转加群，或在 QQ 中搜索群号反馈问题。
+              </p>
+            </div>
+            <div>
+              <GhostButton onClick={() => void openFeedbackLink(FEEDBACK_GROUP_URL, "已在浏览器中打开反馈Q群")}>
+                打开反馈Q群
+              </GhostButton>
+            </div>
+          </div>
         </div>
         {urlMsg ? (
-          <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-            {urlMsg}
-          </p>
+          <div className="mt-3">
+            <InlineNotice level={urlMsg.includes("已在浏览器") ? "info" : "warn"}>{urlMsg}</InlineNotice>
+          </div>
         ) : null}
       </Card>
       ) : null}

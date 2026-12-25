@@ -207,6 +207,7 @@ pub(super) fn session_config(mut cfg: AppConfig) -> AppConfig {
     cfg.auto_close_when_done = false;
     cfg.close_game_when_done = false;
     cfg.power_action_when_done.clear();
+    cfg.sleep_on_outage = false;
     cfg.minimize_to_tray_on_done = false;
     cfg.background_parking.enabled = false;
     cfg.virtual_display_park.enabled = false;
@@ -621,6 +622,7 @@ mod tests {
         cfg.weekly.after_complete_module = "intl".into();
         cfg.close_game_when_done = true;
         cfg.power_action_when_done = "shutdown".into();
+        cfg.sleep_on_outage = true;
         let run = session_config(cfg.clone());
         assert!(cfg.my_league.buy_exp_boost && cfg.stud_training.skill_card_all);
         assert!(!run.my_league.buy_exp_boost && !run.stud_training.skill_card_all);
@@ -628,6 +630,8 @@ mod tests {
         assert!(run.weekly.after_complete_module.is_empty());
         assert_eq!(run.ai_ladder.stop_after_matches, 1);
         assert!(!run.close_game_when_done && run.power_action_when_done.is_empty());
+        assert!(!run.sleep_on_outage);
         assert!(cfg.close_game_when_done && cfg.power_action_when_done == "shutdown");
+        assert!(cfg.sleep_on_outage);
     }
 }
