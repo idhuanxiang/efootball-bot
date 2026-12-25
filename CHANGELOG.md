@@ -3,6 +3,15 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
+## v4.2.0
+
+- **服务器维护 / 断网守卫与进度保护联动**：`FaultCause` 新增 `ServerOutage`（`server_outage`），`OutageWatch` 激活观察期间暂停 45 秒静态菜单 `INPUT_DEAD` 误报停机并保持故障归因准确，确保夜间挂机遇到维护或断网时由环境守卫按 5/10 分钟宽限窗口处理。
+- **`ConfirmGate` 正式接入弹窗复核**：`DialogReview` 的赛后活动奖励/进度页（`review_campaign`）接入统一有界 `ConfirmGate` 状态机（3 次上限、2 秒冷却、新鲜帧校验、切页自动重置），保留 8 秒超时与可恢复停止语义，移除暂存死代码标记。
+- **更新页重构与真实更新内容展示**：`UpdatePage` 重构为清晰的状态卡片 + 版本号对比 + 体积标签 + 安全版 Markdown 渲染（标题/列表/行内代码/粗体，不使用 `dangerouslySetInnerHTML`）；`updates.rs` 支持解析 R2 清单可选 `notes` 字段，并在有新版本且 R2 无正文时按需拉取 GitHub Release `body`（失败自动回退），同时在「自动更新」页自动回退展示本地 `CHANGELOG.md` 对应版本正文，确保随时都能直观看到更新了什么。
+- **手柄代理设置面板重构**：`settings/controller.tsx` 中的 XInput 进程内代理卡片新增语义状态徽章（已就绪/需重启游戏/需要更新代理/未投放）、双列信息卡、去除重复 DLL 完整路径、按场景展示 `InlineNotice` 提醒，未投放/过期时突出主按钮 `AccentButton`，并整理排查项排版。
+- **局域网手机端遥控页升级**：`lan_server.rs` 内置页面新增卡点提示独立卡片、关机/休眠倒计时徽章、可切换频率的自动预览刷新（后台页面自动暂停），并优化触控按钮尺寸与语义边框配色。
+- **离线诊断与开发工具修复**：`diag_replay` 新增 `--stateful` 参数支持多帧连续有状态回放；修复 `brainprobe.rs` 对已归一化 `[0,1]` 检测框重复除以宽高的问题并复用 `valid_live_detect` 过滤器；将 `adaptive.rs` 中仅单测使用的 `finish` 标记 `#[cfg(test)]` 消除编译警告。正式 YOLO 模型与历史挂机业务规则保持不变。
+
 ## v4.1.6
 
 - **界面语义色与对比度全面统一**：新增独立语义变量 `--success`（替代原本跟随主题变粉/变灰的 `--toggle`），全站所有运行中、已就绪、脉冲环、日志成功项统一呈现清晰绿色，`--toggle` 仅保留给开关控件本身；优化 `--text-secondary`、`--text-muted`、`--danger` 及 `--on-danger` 悬停对比度，6 套主题 Fluent 卡片实算全部达到 WCAG AA（≥4.73:1）。

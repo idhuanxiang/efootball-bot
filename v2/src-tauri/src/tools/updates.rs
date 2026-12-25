@@ -81,8 +81,10 @@ pub(super) fn update_repo(cfg: &AppConfig) -> String {
     }
 }
 
-/// R2 清单解析（`latest.json` / `latest-pre.json`：`version` / `file` / `size` / `sha256`）。
-pub(super) fn parse_r2_manifest(body: &str) -> Option<(String, String, Option<u64>, Option<String>)> {
+/// R2 清单解析（`latest.json` / `latest-pre.json`：`version` / `file` / `size` / `sha256` / 可选 `notes`）。
+pub(super) fn parse_r2_manifest(
+    body: &str,
+) -> Option<(String, String, Option<u64>, Option<String>, Option<String>)> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let (version, _) = published_v2_version(v["version"].as_str()?)?;
     let file = v["file"].as_str().unwrap_or("").to_string();
@@ -91,7 +93,11 @@ pub(super) fn parse_r2_manifest(body: &str) -> Option<(String, String, Option<u6
         .as_str()
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
-    Some((version.to_string(), file, size, sha256))
+    let notes = v["notes"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some((version.to_string(), file, size, sha256, notes))
 }
 
 /// 与安装器支持的包格式及 SHA256 要求保持一致。
@@ -319,6 +325,40 @@ fn fastgithub_accelerated() -> (bool, usize) {
     (!st.is_empty(), st.len())
 }
 
+fn enrich_r2_release_notes(
+    info: &mut UpdateInfo,
+    repo: &str,
+    mut get: impl FnMut(&str, u64) -> Result<String, String>,
+) {
+    if !info.available || !info.source.starts_with("R2") {
+        return;
+    }
+    let fallback_prefix = format!("v2 线最新版本 {}", info.latest_version);
+    if !info.notes.trim().starts_with(&fallback_prefix) {
+        return;
+    }
+    let tag_url = format!(
+        "https://api.github.com/repos/{repo}/releases/tags/v{}",
+        info.latest_version
+    );
+    if let Some(body) = get(&tag_url, 3)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v["body"]
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+    {
+        info.notes = update_notes(
+            &info.current_version,
+            &info.latest_version,
+            body.chars().take(4000).collect(),
+        );
+    }
+}
+
 fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
     let cfg = host.load_config();
     let current = current_version();
@@ -327,14 +367,16 @@ fn check_update_inner(host: &BotHost) -> Result<UpdateInfo, String> {
     // B7：加速状态以 `fastgithub_status`（hosts 标记段）为准，检查开始时
     // 取一次快照，随本次检查结果一起返回（三个返回点共用）。
     let (accelerated, accelerated_domains) = fastgithub_accelerated();
-    check_update_sources(
+    let mut info = check_update_sources(
         current,
         &base,
         &repo,
         cfg.update.include_prerelease,
         (accelerated, accelerated_domains),
         crate::http_client::http_get,
-    )
+    )?;
+    enrich_r2_release_notes(&mut info, &repo, crate::http_client::http_get);
+    Ok(info)
 }
 
 fn update_notes(current: &str, latest: &str, notes: String) -> String {
@@ -359,7 +401,7 @@ fn check_update_sources(
         let url = format!("{base}/v2/{manifest_name}");
         match get(&url, timeout) {
             Ok(body) => parse_r2_manifest(&body)
-                .and_then(|(latest, file, size, sha256)| {
+                .and_then(|(latest, file, size, sha256, notes)| {
                     let (_, is_pre) = published_v2_version(&latest)?;
                     // A preview pointer may mirror a stable package, never the reverse.
                     let stem = format!("v2/EfootballBot-{latest}");
@@ -373,7 +415,7 @@ fn check_update_sources(
                     {
                         return None;
                     }
-                    Some((latest, file, size, sha256, is_pre))
+                    Some((latest, file, size, sha256, is_pre, notes))
                 })
                 .ok_or_else(|| (false, format!("R2 {manifest_name} 无效或不符合所选通道"))),
             Err(error) => {
@@ -412,13 +454,15 @@ fn check_update_sources(
         read_manifest("latest.json", false, HTTP_TIMEOUT_SECS)
     };
     let (r2_missing, r2_error) = match manifest {
-        Ok((latest, file, size, sha256, is_prerelease)) => {
+        Ok((latest, file, size, sha256, is_prerelease, r2_notes)) => {
             let available = compare_versions(&latest, &current) > 0;
+            let raw_notes =
+                r2_notes.unwrap_or_else(|| format!("v2 线最新版本 {latest}（{file}）"));
             return Ok(UpdateInfo {
                 available,
                 can_install: available,
-                release_url: None,
-                notes: update_notes(&current, &latest, format!("v2 线最新版本 {latest}（{file}）")),
+                release_url: Some(format!("https://github.com/{repo}/releases/tag/v{latest}")),
+                notes: update_notes(&current, &latest, raw_notes),
                 current_version: current,
                 latest_version: latest.clone(),
                 is_prerelease,
@@ -1893,5 +1937,54 @@ mod installability_tests {
         let pre = pick_v2_release(&releases, true).expect("pick pre v4");
         assert_eq!(pre.0, "4.0.1-beta.1");
         assert!(pre.3);
+    }
+
+    #[test]
+    fn r2_manifest_uses_inline_notes_or_fetches_github_tag_body() {
+        let with_notes = format!(
+            "{{\"version\":\"4.2.0\",\"file\":\"v2/EfootballBot-4.2.0.exe\",\"size\":1234,\"sha256\":\"{}\",\"notes\":\"## 更新内容\\n- 改进更新页\"}}",
+            "a".repeat(64)
+        );
+        let info = check_update_sources(
+            "4.1.6".into(),
+            "https://test.invalid",
+            "owner/repo",
+            false,
+            (false, 0),
+            |url, _| match url {
+                "https://test.invalid/v2/latest.json" => Ok(with_notes.clone()),
+                other => Err(format!("unexpected url: {other}")),
+            },
+        )
+        .unwrap();
+        assert!(info.notes.contains("改进更新页"));
+        assert_eq!(
+            info.release_url.as_deref(),
+            Some("https://github.com/owner/repo/releases/tag/v4.2.0")
+        );
+
+        let without_notes = format!(
+            r#"{{"version":"4.2.0","file":"v2/EfootballBot-4.2.0.exe","size":1234,"sha256":"{}"}}"#,
+            "b".repeat(64)
+        );
+        let mut enriched = check_update_sources(
+            "4.1.6".into(),
+            "https://test.invalid",
+            "owner/repo",
+            false,
+            (false, 0),
+            |url, _| match url {
+                "https://test.invalid/v2/latest.json" => Ok(without_notes.clone()),
+                other => Err(format!("unexpected url: {other}")),
+            },
+        )
+        .unwrap();
+        enrich_r2_release_notes(&mut enriched, "owner/repo", |url, _| match url {
+            "https://api.github.com/repos/owner/repo/releases/tags/v4.2.0" => {
+                Ok("{\"body\":\"### 修复\\n- 维护守卫联动\"}".into())
+            }
+            other => Err(format!("unexpected url: {other}")),
+        });
+        assert!(enriched.notes.contains("维护守卫联动"));
     }
 }

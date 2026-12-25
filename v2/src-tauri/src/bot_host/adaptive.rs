@@ -289,6 +289,7 @@ impl Adaptive {
     }
 
     // The old sessions stay active until the candidate has actually loaded.
+    #[cfg(test)]
     pub fn finish(&mut self, now: Instant, target: [bool; 2], loaded: bool) {
         self.finish_with_reason(now, target, loaded, "");
     }

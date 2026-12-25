@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Reusable bounded confirm/retry gate keyed by dialog or page fingerprint.
 //!
 //! Prevents stale anti-repeat locks across sequential popups while strictly
@@ -44,6 +43,11 @@ impl ConfirmGate {
     #[must_use]
     pub(super) fn attempts(&self) -> u8 {
         self.attempts
+    }
+
+    #[must_use]
+    pub(super) fn last_press(&self) -> Option<Instant> {
+        self.last_press
     }
 
     /// Evaluate whether the current observation may confirm under `fingerprint`.

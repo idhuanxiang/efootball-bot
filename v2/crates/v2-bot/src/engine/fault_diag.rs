@@ -17,6 +17,8 @@ pub enum FaultCause {
     PageUnchangedAfterInput,
     /// 6. 游戏处于加载或动画阶段（黑帧、帧过期、动画未静止）。
     LoadingOrAnimation,
+    /// 7. 官方服务器维护或持续连接/网络异常。
+    ServerOutage,
 }
 
 impl FaultCause {
@@ -29,6 +31,7 @@ impl FaultCause {
             Self::GameDidNotReadInput => "game_did_not_read_input",
             Self::PageUnchangedAfterInput => "page_unchanged_after_input",
             Self::LoadingOrAnimation => "loading_or_animation",
+            Self::ServerOutage => "server_outage",
         }
     }
 
@@ -41,6 +44,7 @@ impl FaultCause {
             Self::GameDidNotReadInput => "游戏未读取输入",
             Self::PageUnchangedAfterInput => "输入后页面未变化",
             Self::LoadingOrAnimation => "游戏处于加载或动画阶段",
+            Self::ServerOutage => "服务器维护或连接异常",
         }
     }
 }
@@ -155,5 +159,11 @@ mod tests {
             }),
             FaultCause::PageUnchangedAfterInput
         );
+    }
+
+    #[test]
+    fn server_outage_has_distinct_code_and_label() {
+        assert_eq!(FaultCause::ServerOutage.code(), "server_outage");
+        assert!(FaultCause::ServerOutage.label().contains("维护"));
     }
 }

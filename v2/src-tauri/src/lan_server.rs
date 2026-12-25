@@ -568,8 +568,14 @@ body{margin:0;padding:16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe U
 .hint{margin:6px 0 10px;font-size:.85rem;color:var(--muted)}
 .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 input[type=password]{flex:1;min-width:160px;padding:7px 10px;border-radius:6px;border:1px solid var(--border);background:var(--code);color:var(--text);font-size:.9rem}
-button{padding:7px 13px;border-radius:6px;border:1px solid var(--border);background:var(--btn);color:var(--text);font-size:.88rem;cursor:pointer}
+button{min-height:40px;padding:7px 14px;border-radius:8px;border:1px solid var(--border);background:var(--btn);color:var(--text);font-size:.88rem;font-weight:500;cursor:pointer}
 button:hover{background:var(--btn-hover)}
+button.btn-ok{border-color:var(--ok);color:var(--ok)}
+button.btn-warn{border-color:var(--warn);color:var(--warn)}
+button.btn-err{border-color:var(--err);color:var(--err)}
+button.btn-accent{border-color:var(--accent);color:var(--accent)}
+select{min-height:36px;padding:4px 8px;border-radius:6px;border:1px solid var(--border);background:var(--code);color:var(--text);font-size:.84rem}
+.cmd-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(108px,1fr));gap:8px}
 .banner{display:none;padding:10px 14px;border-radius:8px;border:1px solid var(--err);background:rgba(239,68,68,.12);color:var(--err);font-size:.9rem}
 .banner.show{display:block}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
@@ -598,6 +604,7 @@ pre{margin:8px 0 0;padding:10px;border-radius:6px;background:var(--code);overflo
     <h1 class="title">eFootball Bot v2 · LAN 监控</h1>
     <div class="badges">
       <span id="state-badge" class="badge">连接中</span>
+      <span id="power-badge" class="badge warn" style="display:none"></span>
       <span id="rotation-badge" class="badge info" style="display:none">换号队列中</span>
       <span id="fallback-badge" class="badge warn" style="display:none">DirectML 回退 CPU</span>
     </div>
@@ -607,12 +614,12 @@ pre{margin:8px 0 0;padding:10px;border-radius:6px;background:var(--code);overflo
     <input id="token" type="password" autocomplete="off" aria-label="监控令牌" placeholder="输入监控令牌（本机查看可留空）">
     <button id="connect" type="button">连接</button>
   </div>
-  <div class="row">
-    <button type="button" onclick="cmd('pause')">暂停</button>
-    <button type="button" onclick="cmd('resume')">继续</button>
-    <button type="button" onclick="cmd('stop')">停止</button>
+  <div class="cmd-grid">
+    <button type="button" class="btn-warn" onclick="cmd('pause')">暂停</button>
+    <button type="button" class="btn-ok" onclick="cmd('resume')">继续</button>
+    <button type="button" class="btn-err" onclick="cmd('stop')">停止</button>
     <button type="button" onclick="cmd('step')">单步</button>
-    <button type="button" onclick="diag()">生成诊断包</button>
+    <button type="button" class="btn-accent" onclick="diag()">生成诊断包</button>
   </div>
 </div>
 
@@ -629,6 +636,10 @@ pre{margin:8px 0 0;padding:10px;border-radius:6px;background:var(--code);overflo
     <div class="kv"><div class="k">当前步骤</div><div id="v-action" class="v">-</div></div>
     <div class="kv"><div class="k">本轮运行时长</div><div id="v-uptime" class="v">-</div></div>
   </div>
+  <div id="fault-hint-wrap" class="issue-box" style="margin-top:10px;display:none">
+    <div style="font-size:.78rem;color:var(--muted);margin-bottom:2px">卡点提示</div>
+    <div id="v-fault-hint" style="font-size:.9rem;font-weight:500;word-break:break-word"></div>
+  </div>
   <div id="stop-reason-wrap" class="kv" style="margin-top:10px;display:none">
     <div class="k">停机原因</div>
     <div id="v-stop-reason" class="v"></div>
@@ -637,10 +648,17 @@ pre{margin:8px 0 0;padding:10px;border-radius:6px;background:var(--code);overflo
 
 <section class="card" aria-label="实时画面">
   <div class="head" style="margin-bottom:8px">
-    <h2 class="section-title" style="margin:0">实时画面（按需刷新）</h2>
-    <button id="btn-preview" type="button" onclick="refreshPreview()">刷新画面</button>
+    <h2 class="section-title" style="margin:0">实时画面</h2>
+    <div class="row">
+      <select id="preview-auto" aria-label="自动刷新频率" onchange="updatePreviewAuto()">
+        <option value="0">手动刷新</option>
+        <option value="5000">每 5 秒</option>
+        <option value="10000">每 10 秒</option>
+      </select>
+      <button id="btn-preview" type="button" onclick="refreshPreview()">刷新画面</button>
+    </div>
   </div>
-  <div id="preview-meta" class="hint" style="margin:0 0 8px">点击「刷新画面」获取最新预览帧（不自动轮询）</div>
+  <div id="preview-meta" class="hint" style="margin:0 0 8px">点击「刷新画面」或选择自动刷新频率（后台页面自动暂停）</div>
   <img id="preview-img" alt="实时画面预览" decoding="async" style="display:none;max-width:100%;border-radius:6px;border:1px solid var(--border)">
 </section>
 
@@ -740,6 +758,17 @@ function renderStatus(s) {
     badge.className = 'badge' + (cls ? ' ' + cls : '');
     const rot = document.getElementById('rotation-badge');
     rot.style.display = s.steam_rotation_active ? 'inline-flex' : 'none';
+    const pwr = document.getElementById('power-badge');
+    if (pwr) {
+        if (s.pending_power_action) {
+            const act = s.pending_power_action === 'shutdown' ? '关机' : '休眠';
+            const rem = typeof s.pending_power_remaining_secs === 'number' ? (' ' + s.pending_power_remaining_secs + 's') : '';
+            pwr.textContent = '即将' + act + rem;
+            pwr.style.display = 'inline-flex';
+        } else {
+            pwr.style.display = 'none';
+        }
+    }
     const fb = document.getElementById('fallback-badge');
     if (fb) fb.style.display = s.inference_fallback_cpu ? 'inline-flex' : 'none';
     setText('v-scenario', s.active_scenario || '-');
@@ -761,6 +790,16 @@ function renderStatus(s) {
         setText('v-uptime', h + ':' + m + ':' + r);
     } else {
         setText('v-uptime', '-');
+    }
+    const hintWrap = document.getElementById('fault-hint-wrap');
+    if (hintWrap) {
+        if (s.last_fault_hint) {
+            hintWrap.style.display = 'block';
+            setText('v-fault-hint', s.last_fault_hint);
+        } else {
+            hintWrap.style.display = 'none';
+            setText('v-fault-hint', '');
+        }
     }
     const stopWrap = document.getElementById('stop-reason-wrap');
     if (s.stop_reason) {
@@ -881,6 +920,18 @@ async function refresh() {
         setText('state-badge', '未连接');
         document.getElementById('state-badge').className = 'badge err';
         showError(e && e.message ? e.message : '连接失败');
+    }
+}
+let previewTimer = null;
+function updatePreviewAuto() {
+    if (previewTimer) { clearInterval(previewTimer); previewTimer = null; }
+    const sel = document.getElementById('preview-auto');
+    const ms = sel ? Number(sel.value) : 0;
+    if (ms > 0) {
+        refreshPreview();
+        previewTimer = setInterval(() => {
+            if (!document.hidden) refreshPreview();
+        }, ms);
     }
 }
 document.getElementById('connect').onclick = () => {
@@ -1054,6 +1105,8 @@ mod tests {
         assert!(html.contains("状态与当前步骤"));
         assert!(html.contains("最近异常"));
         assert!(html.contains("最近日志"));
+        assert!(html.contains("fault-hint-wrap"));
+        assert!(html.contains("preview-auto"));
         assert!(!html.contains("SecretToken99"));
 
         let (log_code, log_body) = get(srv.port(), "/api/log?limit=10", None);

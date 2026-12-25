@@ -418,38 +418,47 @@ impl BotEngine {
                     self.diag_logs.push(msg);
                 }
                 outage_watch::OutageStatus::Stop(reason) => {
+                    self.diag.last_fault_cause = Some(fault_diag::FaultCause::ServerOutage);
                     self.diagnostic_reason("outage_guard_stopped", "持续检测到服务器维护或连接异常，环境守卫已自动停止挂机。");
                     self.stop_for_fault(reason);
                     return BotAction::Nothing;
                 }
             }
-            let status = self.progress.observe_frame(page, obs, Instant::now(), fresh_ocr);
-            if !matches!(&status, progress::Status::Running) {
-                let cause = self.diagnose_current_fault(obs);
-                self.diag.last_fault_cause = Some(cause);
-                self.diag_logs.push(format!("[进度诊断] 初步判断：{} ({})", cause.label(), cause.code()));
-            }
-            match status {
-                progress::Status::Running => {
-                    if !self.progress.stalled_active() {
-                        self.diag.last_fault_cause = None;
+            if self.outage_watch.is_active() {
+                // Prevent the 45s static-screen INPUT_DEAD guard from preempting
+                // OutageWatch's 5m/10m observation window or mislabeling an outage
+                // as dead gamepad input.
+                self.progress = progress::Progress::default();
+                self.diag.last_fault_cause = Some(fault_diag::FaultCause::ServerOutage);
+            } else {
+                let status = self.progress.observe_frame(page, obs, Instant::now(), fresh_ocr);
+                if !matches!(&status, progress::Status::Running) {
+                    let cause = self.diagnose_current_fault(obs);
+                    self.diag.last_fault_cause = Some(cause);
+                    self.diag_logs.push(format!("[进度诊断] 初步判断：{} ({})", cause.label(), cause.code()));
+                }
+                match status {
+                    progress::Status::Running => {
+                        if !self.progress.stalled_active() {
+                            self.diag.last_fault_cause = None;
+                        }
                     }
-                }
-                progress::Status::Reopen(evidence) => {
-                    self.diagnostic_reason("progress_review_reopen", "未观察到菜单推进，已请求复核捕获。");
-                    self.diag_logs.push(format!("[进度告警] {evidence} 请求重建当前捕获会话，原因未确认"));
-                    return BotAction::Nothing;
-                }
-                progress::Status::Warn(evidence) => {
-                    let scenario = self.active.map(|i| self.scenarios[i].id()).unwrap_or("-");
-                    self.diag_logs.push(format!("[进度告警] {evidence} 原因未确认（模块={scenario}）"));
-                }
-                progress::Status::Stop(evidence) => {
-                    self.diagnostic_reason("progress_guard_stopped", "未核验到有效推进，进度保护停止；未确认游戏是否收到输入。");
-                    self.input_not_responding = true;
-                    self.mark_recoverable_navigation_stop(obs);
-                    self.stop_for_fault(format!("{INPUT_DEAD_NOTE} 观测：{evidence}"));
-                    return BotAction::Nothing;
+                    progress::Status::Reopen(evidence) => {
+                        self.diagnostic_reason("progress_review_reopen", "未观察到菜单推进，已请求复核捕获。");
+                        self.diag_logs.push(format!("[进度告警] {evidence} 请求重建当前捕获会话，原因未确认"));
+                        return BotAction::Nothing;
+                    }
+                    progress::Status::Warn(evidence) => {
+                        let scenario = self.active.map(|i| self.scenarios[i].id()).unwrap_or("-");
+                        self.diag_logs.push(format!("[进度告警] {evidence} 原因未确认（模块={scenario}）"));
+                    }
+                    progress::Status::Stop(evidence) => {
+                        self.diagnostic_reason("progress_guard_stopped", "未核验到有效推进，进度保护停止；未确认游戏是否收到输入。");
+                        self.input_not_responding = true;
+                        self.mark_recoverable_navigation_stop(obs);
+                        self.stop_for_fault(format!("{INPUT_DEAD_NOTE} 观测：{evidence}"));
+                        return BotAction::Nothing;
+                    }
                 }
             }
         }

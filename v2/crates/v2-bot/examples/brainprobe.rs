@@ -49,25 +49,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let words = vision.recognize(&bgra)?;
         let ocr_ms = t1.elapsed().as_millis();
 
-        let fw = frame.w as f32;
-        let fh = frame.h as f32;
         // 合入修正：G01 像素探针 / 磁贴焦点格 / 弹窗按钮探针是 `Observation` 的
         // 必填字段——探针的意义就是在真帧上核对大脑决策，必须算真实值
         //（与引擎 `observe` 同口径），不能填 Default 蒙混。
+        // `vision.detect` 已返回归一化 [0, 1] 坐标，不再重复除以宽高。
         let probes = v2_bot::probes::compute_screen_probes(&frame, &words);
         let focused_hub_slot = v2_bot::probes::find_focused_slot(&frame);
         let mut obs = Observation {
             words,
             detects: dets
-                .iter()
-                .map(|d| v2_vision::Detect {
-                    c: d.c,
-                    s: d.s,
-                    x: d.x / fw,
-                    y: d.y / fh,
-                    w: d.w / fw,
-                    h: d.h / fh,
-                })
+                .into_iter()
+                .filter(v2_bot::perception::valid_live_detect)
                 .collect(),
             mostly_black: false,
             width: frame.w,

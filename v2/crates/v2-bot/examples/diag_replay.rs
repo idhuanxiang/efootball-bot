@@ -3,7 +3,7 @@
 //! `MatchBrain` classify/decide — zero controller input.
 //!
 //! Usage:
-//!   diag_replay <dir_or_png> [--models <dir>] [--tier tiny|small|both]
+//!   diag_replay <dir_or_png> [--models <dir>] [--tier tiny|small|both] [--stateful]
 
 use std::collections::BTreeMap;
 use std::env;
@@ -93,19 +93,22 @@ fn run_tier(
     models: &Path,
     files: &[PathBuf],
     evidence: &BTreeMap<String, Recorded>,
+    stateful: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let opts = VisionOptions {
         tier,
         ..VisionOptions::default()
     };
     let mut vision = Vision::from_models_dir(models, Ep::Cpu, opts)?;
-    println!("\n=== Tier: {tier_name} ({}) ===", vision.ep_diagnostic());
+    let mode_label = if stateful { "stateful" } else { "stateless" };
+    println!("\n=== Tier: {tier_name} ({mode_label}, {}) ===", vision.ep_diagnostic());
     println!(
         "{:<20} {:<16} {:<18} {:<16} {:<18} {:<10} {:<6} OCR词预览",
         "文件", "旧页面", "新页面", "旧动作", "新动作", "帧/焦点", "变化"
     );
     println!("{}", "-".repeat(128));
 
+    let mut shared_brain = MatchBrain::new();
     for path in files {
         let name = path
             .file_name()
@@ -140,9 +143,18 @@ fn run_tier(
             ..Default::default()
         };
         obs.popup_buttons = v2_bot::popup_brain::PopupBrain::find_buttons_with_frame(&obs, &frame);
-        let mut brain = MatchBrain::new();
-        let new_page = format!("{:?}", brain.classify(&obs));
-        let new_action = format!("{:?}", brain.decide(&obs));
+        let (new_page, new_action) = if stateful {
+            (
+                format!("{:?}", shared_brain.classify(&obs)),
+                format!("{:?}", shared_brain.decide(&obs)),
+            )
+        } else {
+            let mut brain = MatchBrain::new();
+            (
+                format!("{:?}", brain.classify(&obs)),
+                format!("{:?}", brain.decide(&obs)),
+            )
+        };
 
         let (old_page, old_action, meta, changed) = if let Some(rec) = evidence.get(&name) {
             let diff = rec.page != new_page || rec.action != new_action;
@@ -173,11 +185,12 @@ fn run_tier(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let Some(target) = args.next() else {
-        eprintln!("用法：diag_replay <extracted_dir_or_png> [--models <dir>] [--tier tiny|small|both]");
+        eprintln!("用法：diag_replay <extracted_dir_or_png> [--models <dir>] [--tier tiny|small|both] [--stateful]");
         std::process::exit(2);
     };
     let mut models = default_models_dir();
     let mut tier = "both".to_owned();
+    let mut stateful = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--models" => {
@@ -185,6 +198,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--tier" => {
                 tier = args.next().ok_or("--tier 缺少参数")?.to_ascii_lowercase();
+            }
+            "--stateful" => {
+                stateful = true;
             }
             other => return Err(format!("未知参数：{other}").into()),
         }
@@ -200,10 +216,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         BTreeMap::new()
     };
     if matches!(tier.as_str(), "tiny" | "both") {
-        run_tier(OcrModelTier::Tiny, "Tiny", &models, &files, &evidence)?;
+        run_tier(OcrModelTier::Tiny, "Tiny", &models, &files, &evidence, stateful)?;
     }
     if matches!(tier.as_str(), "small" | "both") {
-        run_tier(OcrModelTier::Small, "Small", &models, &files, &evidence)?;
+        run_tier(OcrModelTier::Small, "Small", &models, &files, &evidence, stateful)?;
     }
     if !matches!(tier.as_str(), "tiny" | "small" | "both") {
         return Err(format!("无效 --tier：{tier}（可选 tiny | small | both）").into());

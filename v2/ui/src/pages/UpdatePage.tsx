@@ -1,5 +1,6 @@
 import { Dropdown } from "../components/Dropdown";
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   applyUpdate,
@@ -38,6 +39,142 @@ import {
 function formatBytes(n: number): string {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function isFallbackNote(notes: string): boolean {
+  const trimmed = notes.trim();
+  return /^v2 线最新版本\s+\S+（.+）$/.test(trimmed);
+}
+
+/** 安全地渲染简版 Markdown 更新说明（不走 dangerouslySetInnerHTML）。 */
+function renderInline(text: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  const pattern = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  let k = 0;
+  while ((m = pattern.exec(text)) !== null) {
+    if (m.index > last) {
+      nodes.push(text.slice(last, m.index));
+    }
+    const token = m[0];
+    if (token.startsWith("**") && token.endsWith("**")) {
+      nodes.push(
+        <strong key={k++} className="font-semibold" style={{ color: "var(--text-primary)" }}>
+          {token.slice(2, -2)}
+        </strong>,
+      );
+    } else if (token.startsWith("`") && token.endsWith("`")) {
+      nodes.push(
+        <code
+          key={k++}
+          className="rounded px-1 py-0.5 font-mono text-[12px]"
+          style={{
+            background: "var(--surface-subtle)",
+            border: "1px solid var(--border)",
+            color: "var(--text-primary)",
+          }}
+        >
+          {token.slice(1, -1)}
+        </code>,
+      );
+    }
+    last = m.index + token.length;
+  }
+  if (last < text.length) nodes.push(text.slice(last));
+  return nodes;
+}
+
+function ReleaseNotesView({
+  text,
+  maxHeightClass = "max-h-[44vh]",
+}: {
+  text: string;
+  maxHeightClass?: string;
+}) {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const blocks: ReactNode[] = [];
+  let listItems: string[] = [];
+  let k = 0;
+
+  const flushList = () => {
+    if (listItems.length === 0) return;
+    blocks.push(
+      <ul key={`ul-${k++}`} className="my-1.5 space-y-1.5 pl-1">
+        {listItems.map((item, idx) => (
+          <li key={idx} className="flex items-start gap-2 text-[13px] leading-5" style={{ color: "var(--text-secondary)" }}>
+            <span
+              className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full"
+              style={{ background: "var(--accent)" }}
+            />
+            <span className="min-w-0 break-words">{renderInline(item)}</span>
+          </li>
+        ))}
+      </ul>,
+    );
+    listItems = [];
+  };
+
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) {
+      flushList();
+      continue;
+    }
+    if (line.startsWith("### ")) {
+      flushList();
+      blocks.push(
+        <h4
+          key={`h3-${k++}`}
+          className="mt-3 mb-1 text-[13px] font-semibold"
+          style={{ color: "var(--text-primary)" }}
+        >
+          {renderInline(line.slice(4))}
+        </h4>,
+      );
+      continue;
+    }
+    if (line.startsWith("## ") || line.startsWith("# ")) {
+      flushList();
+      const title = line.startsWith("## ") ? line.slice(3) : line.slice(2);
+      blocks.push(
+        <h3
+          key={`h2-${k++}`}
+          className="mt-3 mb-1.5 border-b pb-1 text-sm font-semibold"
+          style={{ color: "var(--text-primary)", borderColor: "var(--border)" }}
+        >
+          {renderInline(title)}
+        </h3>,
+      );
+      continue;
+    }
+    const bullet = line.match(/^[-*•]\s+(.*)$/);
+    if (bullet) {
+      listItems.push(bullet[1]);
+      continue;
+    }
+    flushList();
+    blocks.push(
+      <p key={`p-${k++}`} className="my-1.5 text-[13px] leading-6 break-words" style={{ color: "var(--text-secondary)" }}>
+        {renderInline(line)}
+      </p>,
+    );
+  }
+  flushList();
+
+  return (
+    <div
+      className={`${maxHeightClass} overflow-y-auto rounded-xl px-4 py-3`}
+      style={{
+        background: "var(--side-left)",
+        border: "1px solid var(--border)",
+      }}
+    >
+      {blocks.length > 0 ? blocks : (
+        <p className="text-xs" style={{ color: "var(--text-muted)" }}>（暂无更新说明）</p>
+      )}
+    </div>
+  );
 }
 export default function UpdatePage({
   view = "all",
@@ -194,9 +331,7 @@ export default function UpdatePage({
     if (view !== "log") {
       void doCheck();
     }
-    if (view !== "auto") {
-      void loadChangelog();
-    }
+    void loadChangelog();
     void getConfig()
       .then((cfg) => {
         if (cfg.Update?.Repository) setRepo(cfg.Update.Repository);
@@ -216,40 +351,194 @@ export default function UpdatePage({
     void loadChangelog(v);
   };
 
+  const hasRealRemoteNotes = Boolean(info?.available && info.notes && !isFallbackNote(info.notes));
+  const autoNotesTitle = hasRealRemoteNotes
+    ? `v${info?.latest_version} 更新内容`
+    : changelog?.body
+      ? `当前版本 v${version || currentVersion || changelog.versions[0] || ""} 更新内容`
+      : "本次更新内容";
+  const autoNotesBody = hasRealRemoteNotes
+    ? (info?.notes ?? "")
+    : (changelog?.body ?? "");
+
+  const statusTone = infoError
+    ? "var(--danger)"
+    : info?.available
+      ? "var(--accent)"
+      : info
+        ? "var(--success)"
+        : "var(--border-strong)";
+  const statusLabel = checking
+    ? "检查中…"
+    : infoError
+      ? "检查失败"
+      : info?.available
+        ? (info.is_prerelease ? "发现测试版" : "发现新版本")
+        : info?.latest_version
+          ? "已是最新版本"
+          : "等待检查";
+
   return (
     <PageContainer>
       {view !== "log" ? (
       <Card>
-        <SectionTitle>自动更新</SectionTitle>
-        <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-          <div
-            className="rounded-xl px-3.5 py-2.5"
-            style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
-          >
-            <div className="text-xs" style={{ color: "var(--text-muted)" }}>当前版本</div>
-            <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
-              {currentVersion ?? "未读取"}
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <SectionTitle>自动更新</SectionTitle>
+              <span
+                className="rounded-full px-2.5 py-0.5 text-xs font-medium"
+                style={{
+                  color: statusTone,
+                  border: `1px solid ${statusTone}`,
+                  background: "var(--surface-subtle)",
+                }}
+              >
+                {statusLabel}
+              </span>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
+              <span className="font-mono font-semibold tabular-nums">
+                {currentVersion ? `v${currentVersion}` : "未读取"}
+              </span>
+              {info?.available && info.latest_version ? (
+                <>
+                  <span style={{ color: "var(--text-muted)" }}>→</span>
+                  <span className="font-mono font-semibold tabular-nums" style={{ color: "var(--accent)" }}>
+                    v{info.latest_version}
+                  </span>
+                </>
+              ) : null}
+              {info?.size ? (
+                <span
+                  className="rounded-md px-1.5 py-0.5 font-mono text-xs tabular-nums"
+                  style={{ background: "var(--surface-subtle)", color: "var(--text-muted)", border: "1px solid var(--border)" }}
+                >
+                  {formatBytes(info.size)}
+                </span>
+              ) : null}
+              <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                · {repo}
+              </span>
             </div>
           </div>
-          <div
-            className="rounded-xl px-3.5 py-2.5"
-            style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
-          >
-            <div className="text-xs" style={{ color: "var(--text-muted)" }}>GitHub 仓库</div>
-            <div className="mt-0.5 truncate font-mono text-sm font-medium">{repo}</div>
-          </div>
-          <div
-            className="rounded-xl px-3.5 py-2.5 sm:col-span-2"
-            style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
-          >
-            <div className="text-xs" style={{ color: "var(--text-muted)" }}>下载通道</div>
-            <div className="mt-0.5 text-xs leading-5" style={{ color: "var(--text-secondary)" }}>
-              首选下载源不可用时会尝试 GitHub。安装前会校验更新包是否完整。
-            </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <GhostButton onClick={() => void doCheck()} disabled={checking || applying}>
+              {checking ? "检查中…" : "检查更新"}
+            </GhostButton>
+            <AccentButton
+              onClick={() => void onApply()}
+              disabled={!info?.can_install || applying || checking}
+            >
+              {applying ? "更新中…" : "立即更新"}
+            </AccentButton>
+            {info?.release_url ? (
+              <GhostButton
+                disabled={checking}
+                onClick={() => {
+                  const url = info.release_url;
+                  if (url) void openUrl(url).catch((err) =>
+                    setApplyMsg(`打开链接失败：${friendlyInvokeError(err)}`),
+                  );
+                }}
+              >
+                打开发布页
+              </GhostButton>
+            ) : null}
           </div>
         </div>
-        {upd ? (
+
+        {infoError ? (
+          <div
+            className="mt-3 rounded-xl px-3.5 py-2.5 text-sm"
+            style={{
+              background: "var(--surface-subtle)",
+              border: "1px solid var(--border)",
+              borderLeft: "3px solid var(--danger)",
+              color: "var(--danger)",
+            }}
+          >
+            检查更新失败：{infoError}
+          </div>
+        ) : info?.available && !info.can_install ? (
+          <div
+            className="mt-3 rounded-xl px-3.5 py-2 text-xs"
+            style={{
+              background: "var(--surface-subtle)",
+              border: "1px solid var(--border)",
+              borderLeft: "3px solid var(--accent)",
+              color: "var(--text-secondary)",
+            }}
+          >
+            {info.release_url
+              ? "此更新源只提供发布页，请点击「打开发布页」手动下载安装。"
+              : "当前来源没有可安装的更新包，请稍后重试。"}
+          </div>
+        ) : null}
+
+        {applyProgress ? (
           <div className="mt-3">
+            <div className="flex items-center justify-between text-xs" style={{ color: "var(--text-secondary)" }}>
+              <span>{applyProgress.phase}</span>
+              <span className="tabular-nums">
+                {applyProgress.total
+                  ? `${formatBytes(applyProgress.downloaded)} / ${formatBytes(applyProgress.total)}`
+                  : applyProgress.downloaded > 0
+                    ? formatBytes(applyProgress.downloaded)
+                    : ""}
+              </span>
+            </div>
+            {applyProgress.total !== null && applyProgress.total > 0 ? (
+              <div
+                className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full"
+                style={{ background: "var(--surface-subtle)" }}
+              >
+                <div
+                  className="h-full rounded-full transition-all duration-150"
+                  style={{
+                    width: `${Math.min(100, Math.round((applyProgress.downloaded / applyProgress.total) * 100))}%`,
+                    background: "var(--accent)",
+                  }}
+                />
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {applyMsg ? (
+          <p className="mt-3 text-sm" style={{ color: "var(--warn)" }}>
+            {applyMsg}
+          </p>
+        ) : null}
+
+        <div className="mt-4">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
+              {autoNotesTitle}
+            </span>
+            {info?.source ? (
+              <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                来源：{info.source}
+              </span>
+            ) : null}
+          </div>
+          {autoNotesBody ? (
+            <ReleaseNotesView text={autoNotesBody} maxHeightClass="max-h-[38vh]" />
+          ) : !infoError && (checking || loadingLog) ? (
+            <div className="flex flex-col gap-2 rounded-xl px-4 py-3" style={{ background: "var(--side-left)", border: "1px solid var(--border)" }}>
+              <SkeletonLine width="42%" height={14} />
+              <SkeletonLine width="78%" height={12} />
+              <SkeletonLine width="64%" height={12} />
+            </div>
+          ) : (
+            <div className="rounded-xl px-4 py-3 text-xs" style={{ background: "var(--side-left)", border: "1px solid var(--border)", color: "var(--text-muted)" }}>
+              {info?.notes || "暂无更新说明，可切换到「更新日志」查看历史版本。"}
+            </div>
+          )}
+        </div>
+
+        {upd ? (
+          <div className="mt-4 border-t pt-2" style={{ borderColor: "var(--border)" }}>
             <SettingRow
               title="启动时自动检查更新"
               desc="应用启动时立即检查新版本。"
@@ -287,119 +576,20 @@ export default function UpdatePage({
             ) : null}
           </div>
         ) : null}
-        <div className="mt-4 flex flex-wrap items-center gap-2">
-          <GhostButton onClick={() => void doCheck()} disabled={checking || applying}>
-            {checking ? "检查中…" : "检查更新"}
-          </GhostButton>
-          <AccentButton
-            onClick={() => void onApply()}
-            disabled={!info?.can_install || applying || checking}
-          >
-            {applying ? "更新中…" : "立即更新"}
-          </AccentButton>
-          {info?.available && info.release_url ? (
-            <GhostButton
-              disabled={checking}
-              onClick={() => {
-                const url = info.release_url;
-                if (url) void openUrl(url).catch((err) =>
-                  setApplyMsg(`打开链接失败：${friendlyInvokeError(err)}`),
-                );
-              }}
-            >
-              打开发布页
-            </GhostButton>
-          ) : null}
-        </div>
-        {applyProgress ? (
-          <div className="mt-3">
-            <div className="flex items-center justify-between text-xs" style={{ color: "var(--text-secondary)" }}>
-              <span>{applyProgress.phase}</span>
-              <span className="tabular-nums">
-                {applyProgress.total
-                  ? `${formatBytes(applyProgress.downloaded)} / ${formatBytes(applyProgress.total)}`
-                  : applyProgress.downloaded > 0
-                    ? formatBytes(applyProgress.downloaded)
-                    : ""}
-              </span>
-            </div>
-            {applyProgress.total !== null && applyProgress.total > 0 ? (
-              <div
-                className="mt-1.5 h-1 w-full overflow-hidden rounded-full"
-                style={{ background: "var(--surface-subtle)" }}
-              >
-                <div
-                  className="h-full rounded-full transition-all duration-150"
-                  style={{
-                    width: `${Math.min(100, Math.round((applyProgress.downloaded / applyProgress.total) * 100))}%`,
-                    background: "var(--accent)",
-                  }}
-                />
-              </div>
-            ) : null}
-          </div>
-        ) : null}
+
         <div
-          className="mt-3 rounded-xl px-3.5 py-2.5 text-sm"
-          style={{
-            background: "var(--surface-subtle)",
-            border: "1px solid var(--border)",
-            borderLeft: `3px solid ${
-              infoError
-                ? "var(--danger)"
-                : info?.available
-                  ? "var(--accent)"
-                  : info
-                    ? "var(--success)"
-                    : "var(--border-strong)"
-            }`,
-          }}
+          className="mt-3 rounded-xl px-3.5 py-2 text-xs leading-5"
+          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)", color: "var(--text-muted)" }}
         >
-          {infoError ? (
-            <div className="mb-1" style={{ color: "var(--danger)" }}>
-              检查更新失败：{infoError}
-            </div>
-          ) : null}
+          首选下载源不可用时会尝试 GitHub，安装前会校验更新包完整性。
           {info ? (
-            <div style={{ color: "var(--text-secondary)" }}>
-              <div>
-                {info.available
-                  ? `发现新版本 ${info.latest_version}${info.is_prerelease ? "（预发布）" : ""}，当前 ${info.current_version}。`
-                  : !info.latest_version
-                    ? "未找到所选通道的发布版本。"
-                    : `所选通道暂无更高版本（当前 ${info.current_version}）。`}
-              </div>
-              {info.available && !info.can_install ? (
-                <div className="mt-1 text-xs">
-                  {info.release_url
-                    ? "此来源只提供发布页，请手动下载更新。"
-                    : "当前来源没有可安装的更新包，请稍后重试。"}
-                </div>
-              ) : null}
-              {info.notes ? (
-                <span className="mt-2 block whitespace-pre-wrap text-xs leading-5">
-                  {info.notes}
-                </span>
-              ) : null}
-              {/* B7：加速状态以 fastgithub_status（hosts 标记段）为准，不假装加速。 */}
-              <span className="mt-2 block text-xs leading-5" style={{ color: "var(--text-muted)" }}>
-                {info.accelerated
-                  ? `GitHub 加速：已加速（${info.accelerated_domains} 个域名，hosts 已写加速 IP；GitHub 请求走加速通道）`
-                  : "GitHub 加速：未加速（直连；去「工具 > 访问加速」应用后，GitHub 请求走加速 IP）"}
-              </span>
-            </div>
-          ) : !infoError ? (
-            <div className="flex flex-col gap-2 py-0.5">
-              <SkeletonLine width="46%" height={14} />
-              <SkeletonLine width="72%" height={12} />
-            </div>
+            <span className="block mt-0.5">
+              {info.accelerated
+                ? `GitHub 加速：已加速（${info.accelerated_domains} 个域名，hosts 已写加速 IP）`
+                : "GitHub 加速：未加速（直连；可在「工具 > 访问加速」启用）"}
+            </span>
           ) : null}
         </div>
-        {applyMsg ? (
-          <p className="mt-3 text-sm" style={{ color: "var(--warn)" }}>
-            {applyMsg}
-          </p>
-        ) : null}
       </Card>
       ) : null}
 
@@ -441,15 +631,12 @@ export default function UpdatePage({
             </div>
           </>
         ) : changelog ? (
-          <pre
-            className="mt-3 max-h-[52vh] overflow-y-auto whitespace-pre-wrap break-words rounded-xl p-3 text-[13px] leading-6"
-            style={{
-              background: "var(--side-left)",
-              border: "1px solid var(--border)",
-            }}
-          >
-            {changelog.body || "（该版本暂无日志正文）"}
-          </pre>
+          <div className="mt-3">
+            <ReleaseNotesView
+              text={changelog.body || "（该版本暂无日志正文）"}
+              maxHeightClass="max-h-[54vh]"
+            />
+          </div>
         ) : (
           <Muted>读取中…</Muted>
         )}

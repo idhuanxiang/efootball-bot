@@ -268,6 +268,7 @@ fn fault_hint_zh(code: &str) -> &'static str {
         "game_did_not_read_input" => "已发按键但游戏未读取，请检查代理是否生效及 Steam 输入设置",
         "page_unchanged_after_input" => "已按按键但画面未推进，正在重试或等待响应",
         "loading_or_animation" => "游戏处于加载或动画过场中，正在等待画面稳定",
+        "server_outage" => "检测到服务器维护或连接异常，环境守卫正在等待恢复（超时将自动停机）",
         _ => "检测到停滞异常，正在尝试恢复",
     }
 }

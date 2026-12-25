@@ -1,6 +1,6 @@
 import { friendlyInvokeError, openUrl, pickDir } from "../../api";
 import type { PadBackendStatus } from "../../api";
-import { GhostButton, InlineNotice, Toggle } from "../../components/ui";
+import { AccentButton, GhostButton, InlineNotice, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
 import { Select, TextInput } from "./fields";
 import { viiperPresentation, visiblePadStatus } from "./padPresentation";
@@ -89,41 +89,109 @@ function Panel({
     );
   }
 
+  const needsInstall = !status || !status.proxy_installed || Boolean(status.proxy_outdated_reason);
+  const badge = !status
+    ? { label: "检测中…", color: "var(--text-muted)" }
+    : status.proxy_outdated_reason
+      ? { label: "需要更新代理", color: "var(--warn)" }
+      : status.proxy_installed && status.proxy_loaded === true
+        ? { label: "已就绪 · 游戏已加载", color: "var(--success)" }
+        : status.proxy_installed && status.game_running
+          ? { label: "已投放 · 需重启游戏", color: "var(--warn)" }
+          : status.proxy_installed
+            ? { label: "已投放", color: "var(--success)" }
+            : { label: "未投放", color: "var(--text-muted)" };
+
   return (
-    <div className="surface-stat min-w-0 space-y-3 rounded-lg p-3" aria-label="XInput 进程内代理">
+    <div className="surface-stat min-w-0 space-y-3 rounded-xl p-4" aria-label="XInput 进程内代理">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold">XInput 进程内代理 <span className="text-mut text-xs font-normal">推荐</span></h3>
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-sm font-semibold">
+            XInput 进程内代理 <span className="text-mut text-xs font-normal">推荐</span>
+          </h3>
+          <span
+            className="rounded-full px-2 py-0.5 text-xs font-medium"
+            style={{
+              color: badge.color,
+              border: `1px solid ${badge.color}`,
+              background: "var(--surface-subtle)",
+            }}
+          >
+            {badge.label}
+          </span>
+        </div>
         {refreshButton}
       </div>
-      <p className="text-sec text-sm">只向 eFootball 发送按键，不新建系统虚拟手柄。</p>
-      <div className="text-sec text-xs leading-5 [overflow-wrap:anywhere]" role="status">
-        {status ? (
-          <>
-            <div>代理文件：{status.program_proxy}</div>
-            <div>游戏目录：{status.game_dir ?? "未自动定位"}</div>
-            <div>{status.proxy_installed ? "已投放代理" : "未投放代理"}
-              {status.proxy_loaded === true ? " · 已被游戏加载" : status.proxy_loaded === false ? " · 尚未被游戏加载" : ""}
+      <p className="text-sec text-xs leading-5">只向 eFootball 发送按键，不新建系统虚拟手柄。</p>
+
+      {status ? (
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" role="status">
+          <div
+            className="min-w-0 rounded-lg px-3 py-2"
+            style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+          >
+            <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>代理文件</div>
+            <div className="mt-0.5 text-xs font-medium [overflow-wrap:anywhere]">
+              {status.program_proxy}
             </div>
-            {status.message ? <div>{status.message}</div> : null}
-            {status.proxy_outdated_reason ? <div>{status.proxy_outdated_reason}</div> : null}
-            {status.game_running ? <div>投放或替换后需重启游戏才会加载新代理。</div> : null}
-          </>
-        ) : !c.padMsg ? "正在读取代理状态…" : null}
+          </div>
+          <div
+            className="min-w-0 rounded-lg px-3 py-2"
+            style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
+          >
+            <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>游戏目录</div>
+            <div className="mt-0.5 font-mono text-xs [overflow-wrap:anywhere]">
+              {status.game_dir ?? "未自动定位"}
+            </div>
+          </div>
+        </div>
+      ) : !c.padMsg ? (
+        <p className="text-sec text-xs" role="status">正在读取代理状态…</p>
+      ) : null}
+
+      {status?.proxy_outdated_reason ? (
+        <InlineNotice level="warn">{status.proxy_outdated_reason}</InlineNotice>
+      ) : status?.game_running && status.proxy_installed && status.proxy_loaded !== true ? (
+        <InlineNotice level="warn">投放或替换后需重启游戏才会加载新代理。</InlineNotice>
+      ) : status && !status.proxy_installed && status.message ? (
+        <InlineNotice level="warn">{status.message}</InlineNotice>
+      ) : null}
+
+      <div className="space-y-1.5">
+        <label className="block text-xs" style={{ color: "var(--text-muted)" }}>
+          自定义游戏目录（留空自动定位）
+        </label>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <TextInput value={c.gameDir} onChange={c.setGameDir} ariaLabel="游戏目录（手动输入）"
+            placeholder="留空自动定位 Steam 游戏目录" widthClass="min-w-0 grow basis-44" />
+          <GhostButton small disabled={busy} onClick={browse}>{c.padBusy === "browse" ? "选择中…" : "浏览…"}</GhostButton>
+        </div>
       </div>
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <TextInput value={c.gameDir} onChange={c.setGameDir} ariaLabel="游戏目录（手动输入）"
-          placeholder="游戏目录（留空自动定位）" widthClass="min-w-0 grow basis-44" />
-        <GhostButton small disabled={busy} onClick={browse}>{c.padBusy === "browse" ? "选择中…" : "浏览…"}</GhostButton>
-      </div>
-      <div className="flex flex-wrap gap-2">
-        <GhostButton disabled={busy} onClick={() => void c.onProxyInstall()}>{c.padBusy === "install" ? "投放中…" : "投放代理"}</GhostButton>
-        <GhostButton disabled={busy} onClick={() => void c.onProxyRemove()}>{c.padBusy === "remove" ? "撤回中…" : "撤回代理"}</GhostButton>
+
+      <div className="flex flex-wrap items-center gap-2">
+        {needsInstall ? (
+          <AccentButton disabled={busy} onClick={() => void c.onProxyInstall()}>
+            {c.padBusy === "install" ? "投放中…" : status?.proxy_outdated_reason ? "更新代理" : "投放代理"}
+          </AccentButton>
+        ) : (
+          <GhostButton disabled={busy} onClick={() => void c.onProxyInstall()}>
+            {c.padBusy === "install" ? "投放中…" : "重新投放"}
+          </GhostButton>
+        )}
+        <GhostButton
+          disabled={busy || !status?.proxy_installed}
+          onClick={() => void c.onProxyRemove()}
+        >
+          {c.padBusy === "remove" ? "撤回中…" : "撤回代理"}
+        </GhostButton>
       </div>
       {c.padMsg ? <p role="status" className="text-sec text-xs [overflow-wrap:anywhere]">{c.padMsg}</p> : null}
-      <details className="text-sec text-xs leading-5">
-        <summary className="cursor-pointer">代理排查</summary>
-        <p>找不到目录或无法写入：检查游戏路径和文件夹权限。</p>
-        <p>已投放但无反应：Steam 库 → eFootball「属性」→「控制器」→「禁用 Steam 输入」，然后重启游戏。</p>
+      <details className="border-t pt-2.5 text-sec text-xs leading-5" style={{ borderColor: "var(--border)" }}>
+        <summary className="cursor-pointer select-none font-medium">代理排查</summary>
+        <ul className="mt-1.5 list-disc space-y-1 pl-4">
+          <li>找不到目录或无法写入：检查游戏路径和文件夹权限。</li>
+          <li>已投放但无反应：Steam 库 → eFootball「属性」→「控制器」→「禁用 Steam 输入」，然后重启游戏。</li>
+        </ul>
       </details>
     </div>
   );

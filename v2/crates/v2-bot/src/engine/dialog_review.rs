@@ -3,16 +3,32 @@
 use super::*;
 use crate::popup_brain::PopupButton;
 
-#[derive(Default)]
 pub(super) struct DialogReview {
     recoverable_stop: bool,
     current: Option<Notice>,
     submenu: SubmenuRecovery,
     unknown: Option<UnknownPage>,
     track: Option<(Instant, u8)>,
-    campaign: Option<(CampaignPage, Instant, u8)>,
+    campaign_kind: Option<CampaignPage>,
+    campaign_gate: super::confirm_gate::ConfirmGate,
     inbox_pending: Option<Instant>,
     league_debit: Option<LeagueDebitReview>,
+}
+
+impl Default for DialogReview {
+    fn default() -> Self {
+        Self {
+            recoverable_stop: false,
+            current: None,
+            submenu: SubmenuRecovery::default(),
+            unknown: None,
+            track: None,
+            campaign_kind: None,
+            campaign_gate: super::confirm_gate::ConfirmGate::new(3, Duration::from_secs(2), true),
+            inbox_pending: None,
+            league_debit: None,
+        }
+    }
 }
 
 /// Dedicated EXP debit confirmation. Never queue A after a direction.
@@ -307,9 +323,14 @@ impl DialogReview {
         })
     }
 
+    pub(super) fn clear_campaign(&mut self) {
+        self.campaign_kind = None;
+        self.campaign_gate.clear();
+    }
+
     pub(super) fn needs_read(&self) -> bool {
         self.league_debit.is_some() || self.inbox_pending.is_some() || self.submenu.needs_read() || self.current.is_some() || self.track.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
-            || self.campaign.is_some_and(|(_, at, _)| at.elapsed() < Duration::from_secs(3))
+            || (self.campaign_kind.is_some() && self.campaign_gate.last_press().is_some_and(|at| at.elapsed() < Duration::from_secs(3)))
     }
 
     pub(super) fn loading(&mut self, now: Instant) {
@@ -852,14 +873,14 @@ impl BotEngine {
         &mut self, obs: &Observation, page: PageKind, fresh: bool, now: Instant,
     ) -> Option<BotAction> {
         if self.collection_guard || !matches!(self.active_scenario_id(), Some("intl" | "intlladder")) {
-            self.dialog_review.campaign = None;
+            self.dialog_review.clear_campaign();
             return None;
         }
         if matches!(page, PageKind::DifficultyPage | PageKind::PurchaseDialog
             | PageKind::PaymentConfirmDialog | PageKind::MatchPause)
         {
             if fresh && !obs.evidence_stale && !obs.mostly_black {
-                self.dialog_review.campaign = None;
+                self.dialog_review.clear_campaign();
             }
             return None;
         }
@@ -872,13 +893,13 @@ impl BotEngine {
             None
         };
         if !fresh || obs.evidence_stale || obs.mostly_black {
-            return (kind.is_some() || self.dialog_review.campaign.is_some()).then_some(wait);
+            return (kind.is_some() || self.dialog_review.campaign_kind.is_some()).then_some(wait);
         }
         let Some(kind) = kind else {
             // Don't mistake dimmed background text for the next page if the
             // activity reward heading or reward footer is still visible.
-            let previous = self.dialog_review.campaign;
-            let still_campaign = previous.is_some_and(|(previous, _, _)| match previous {
+            let previous = self.dialog_review.campaign_kind;
+            let still_campaign = previous.is_some_and(|previous| match previous {
                 CampaignPage::Reward => obs.contains_joined("活动中心奖励"),
                 CampaignPage::Track => obs.contains_joined("奖励")
                     && crate::perception::find_local_label(&obs.words, "下一步", |w| {
@@ -889,38 +910,38 @@ impl BotEngine {
             if still_campaign && obs.popup_buttons.iter().any(ordinary)
                 && !obs.contains_joined("活动中心奖励")
             {
-                self.dialog_review.campaign = None;
+                self.dialog_review.clear_campaign();
                 return None;
             }
             if still_campaign {
-                let (kind, last, _) = previous.expect("pending campaign page");
-                if now.saturating_duration_since(last) >= Duration::from_secs(8) {
+                let kind = previous.expect("pending campaign page");
+                if self.dialog_review.campaign_gate.last_press()
+                    .is_some_and(|last| now.saturating_duration_since(last) >= Duration::from_secs(8))
+                {
                     return Some(self.stop_dialog(&format!("{}未能重新核验，已停止继续按键", kind.label())));
                 }
                 return Some(wait);
             }
             if !matches!(page, PageKind::Unknown | PageKind::HasConfirm | PageKind::Black | PageKind::Watermark) {
-                self.dialog_review.campaign = None;
+                self.dialog_review.clear_campaign();
             }
             return None;
         };
         if !self.scenarios[self.active?].prepare_activity_reward() { return None; }
-        let count = match self.dialog_review.campaign {
-            Some((previous, at, n)) if previous == kind => {
-                if now.saturating_duration_since(at) < Duration::from_secs(2) { return Some(wait); }
-                if n >= 3 {
-                    self.dialog_review.recoverable_stop = !obs.contains_any(&["购买", "消耗", "付款", "取消", "删除"]);
-                    return Some(self.stop_dialog(&format!("{}三次确认后仍未离开，已停止按键", kind.label())));
-                }
-                n
+        match self.dialog_review.campaign_gate.evaluate(kind as u64, fresh, now) {
+            super::confirm_gate::GateDecision::Wait(_) => return Some(wait),
+            super::confirm_gate::GateDecision::Exhausted => {
+                self.dialog_review.recoverable_stop = !obs.contains_any(&["购买", "消耗", "付款", "取消", "删除"]);
+                return Some(self.stop_dialog(&format!("{}三次确认后仍未离开，已停止按键", kind.label())));
             }
-            _ => 0,
-        };
+            super::confirm_gate::GateDecision::Confirm => {}
+        }
+        let attempt = self.dialog_review.campaign_gate.attempts();
         self.dialog_review.current = None;
-        self.dialog_review.campaign = Some((kind, now, count + 1));
+        self.dialog_review.campaign_kind = Some(kind);
         self.match_brain.clear_sequence();
         self.popup.clear_regular_dialog();
-        self.diag_logs.push(format!("[赛后活动] {}已核验，按 A（第 {} 次）", kind.label(), count + 1));
+        self.diag_logs.push(format!("[赛后活动] {}已核验，按 A（第 {} 次）", kind.label(), attempt));
         Some(BotAction::Confirm.with_wait(VERIFIED_POPUP_RECHECK_MS))
     }
 
@@ -1941,9 +1962,9 @@ mod tests {
             assert!(!run(&mut e, &ambiguous, PageKind::HasConfirm, true, 2000).unwrap().is_confirm());
             assert!(run(&mut e, &reward, PageKind::HasConfirm, true, 2100).unwrap().is_confirm());
             assert!(!run(&mut e, &track, PageKind::CampaignGridPage, false, 2300).unwrap().is_confirm());
-            assert_eq!(e.dialog_review.campaign.unwrap().2, 2);
+            assert_eq!(e.dialog_review.campaign_gate.attempts(), 2);
             assert!(run(&mut e, &track, PageKind::CampaignGridPage, true, 2400).unwrap().is_confirm());
-            assert_eq!(e.dialog_review.campaign.unwrap().2, 1);
+            assert_eq!(e.dialog_review.campaign_gate.attempts(), 1);
             assert!(run(&mut e, &track, PageKind::HasConfirm, true, 4400).unwrap().is_confirm());
             assert!(run(&mut e, &track, PageKind::Unknown, true, 6400).unwrap().is_confirm());
             assert_eq!(run(&mut e, &track, PageKind::HasConfirm, true, 8400), Some(BotAction::Nothing));
@@ -1967,7 +1988,7 @@ mod tests {
             results.replace_words(track.words.iter().filter(|w| w.text == "下一步").cloned().collect());
             assert!(e.review_campaign(&results, PageKind::HasConfirm, true, Instant::now()).is_none());
             assert!(e.review_campaign(&track, PageKind::DifficultyPage, true, Instant::now()).is_none());
-            assert!(e.dialog_review.campaign.is_none());
+            assert!(e.dialog_review.campaign_kind.is_none());
         }
     }
 

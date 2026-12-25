@@ -103,7 +103,7 @@
     #[test]
     fn r2_manifest_and_v2_release_filter() {
         // R2 清单解析（含 size / sha256；缺失时为 None）。
-        let (v, f, size, sha256) = parse_r2_manifest(
+        let (v, f, size, sha256, _) = parse_r2_manifest(
             r#"{"file":"EfootballBot-2.0.1.exe","version":"2.0.1","size":123,"sha256":"abc"}"#,
         )
         .unwrap();
@@ -111,7 +111,7 @@
         assert_eq!(f, "EfootballBot-2.0.1.exe");
         assert_eq!(size, Some(123));
         assert_eq!(sha256.as_deref(), Some("abc"));
-        let (_, _, size2, sha2) =
+        let (_, _, size2, sha2, _) =
             parse_r2_manifest(r#"{"file":"x.exe","version":"2.0.2"}"#).unwrap();
         assert_eq!(size2, None);
         assert_eq!(sha2, None);

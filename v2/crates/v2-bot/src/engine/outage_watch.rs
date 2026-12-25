@@ -76,6 +76,11 @@ impl OutageWatch {
     }
 
     #[must_use]
+    pub(super) fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    #[must_use]
     pub(super) fn classify(page: PageKind, obs: &Observation) -> Option<OutageKind> {
         if obs.evidence_stale
             || obs.mostly_black
@@ -293,6 +298,21 @@ mod tests {
             watch.observe(PageKind::Unknown, &obs_with("连接中"), true, t0 + Duration::from_secs(72)),
             OutageStatus::Clear
         );
+    }
+
+    #[test]
+    fn is_active_tracks_outage_lifecycle() {
+        let mut watch = OutageWatch::default();
+        assert!(!watch.is_active());
+        let t0 = Instant::now();
+        let obs = obs_with("服务器正在维护中");
+        assert!(matches!(
+            watch.observe(PageKind::HasConfirm, &obs, true, t0),
+            OutageStatus::Warn(_)
+        ));
+        assert!(watch.is_active());
+        watch.reset();
+        assert!(!watch.is_active());
     }
 
     #[test]
