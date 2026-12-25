@@ -749,7 +749,8 @@ fn swap_exe_at(new_exe: &Path, current: &Path) -> Result<PathBuf, String> {
 /// 差量更新（C# `UpdateApplier.TryDeltaAsync` 同款，最小可用版：只支持
 /// 「上一版 → 新版」一跳）。
 ///
-/// 从同一发布源取 `patch-<当前版本>-to-<新版本>.bin`（两种发布约定都试：
+/// 从同一发布源优先取 `patch-<当前版本>-to-<新版本>.ebdp2`（EBDP2），
+/// 不可用时回退旧式 `patch-<当前版本>-to-<新版本>.bin`（EBDP1；两种发布约定都试：
 /// ① R2 桶目录 `<dir>/patches/patch-xxx.bin`；
 /// ② 与 exe 同目录的旧式资产 `<dir>/patch-xxx.bin`），对当前 exe 应用补丁，
 /// 产出的文件必须与整包 SHA256 完全一致才返回。
@@ -776,23 +777,30 @@ fn try_delta(
     }
     let slash = info.download_url.rfind('/')?;
     let dir = &info.download_url[..=slash];
-    let patch_name = format!("patch-{from}-to-{to}.bin");
-    let urls = [
-        format!("{dir}patches/{patch_name}"),
-        format!("{dir}{patch_name}"),
+    let patch_v2 = format!("patch-{from}-to-{to}.ebdp2");
+    let patch_v1 = format!("patch-{from}-to-{to}.bin");
+    let candidates = [
+        (format!("{dir}patches/{patch_v2}"), patch_v2.as_str()),
+        (format!("{dir}patches/{patch_v1}"), patch_v1.as_str()),
+        (format!("{dir}{patch_v1}"), patch_v1.as_str()),
     ];
-    let patch_path = tmp_dir.join(&patch_name);
+    let mut patch_path = tmp_dir.join(&patch_v2);
+    let mut selected_name = patch_v2.as_str();
     let mut downloaded = false;
-    for url in &urls {
+    for (url, name) in &candidates {
+        let dest = tmp_dir.join(name);
         emit("差量下载中", 0, info.size);
-        match crate::http_client::http_download(url, &patch_path, 60, |d, total| {
+        match crate::http_client::http_download(url, &dest, 60, |d, total| {
             emit("差量下载中", d, total.or(info.size));
         }) {
             Ok(()) => {
+                patch_path = dest;
+                selected_name = name;
                 downloaded = true;
                 break;
             }
             Err(e) => {
+                let _ = fs::remove_file(&dest);
                 append_update_log(data_dir, &format!("差量候选 {url} 取不到：{e}"));
             }
         }
@@ -800,11 +808,12 @@ fn try_delta(
     if !downloaded {
         append_update_log(
             data_dir,
-            &format!("未取到差量补丁（{patch_name}），改走整包下载"),
+            &format!("未取到差量补丁（{patch_v2} / {patch_v1}），改走整包下载"),
         );
         let _ = fs::remove_file(&patch_path);
         return None;
     }
+    append_update_log(data_dir, &format!("已下载差量补丁：{selected_name}"));
     let patch_size = fs::metadata(&patch_path).map(|m| m.len()).unwrap_or(0);
     if patch_size == 0 {
         append_update_log(data_dir, "差量补丁为空，改走整包下载");
@@ -1593,6 +1602,11 @@ mod tests {
         let hash = sha256_file(&input).unwrap();
         let (base, server) = serve(vec![
             (
+                "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.ebdp2",
+                "404 Not Found",
+                vec![],
+            ),
+            (
                 "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.bin",
                 "200 OK",
                 b"bad patch".to_vec(),
@@ -1633,11 +1647,18 @@ mod tests {
         patch.extend_from_slice(&(payload.len() as i32).to_le_bytes());
         patch.extend_from_slice(payload);
         patch.extend_from_slice(&digest);
-        let (base, server) = serve(vec![(
-            "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.bin",
-            "200 OK",
-            patch,
-        )]);
+        let (base, server) = serve(vec![
+            (
+                "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.ebdp2",
+                "404 Not Found",
+                vec![],
+            ),
+            (
+                "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.bin",
+                "200 OK",
+                patch,
+            ),
+        ]);
         let info = local_exe_update(&base, payload.len() as u64, hash.clone());
         let staged =
             prepare_verified_update(&info, &current, &dir, &stage, &hash, &|_, _, _| {}).unwrap();
@@ -1649,6 +1670,42 @@ mod tests {
     }
 
     #[test]
+    fn valid_ebdp2_delta_is_preferred_over_legacy_bin() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tmpdir("ebdp2-delta");
+        let current = dir.join("old.exe");
+        let stage = dir.join("staging");
+        fs::create_dir_all(&stage).unwrap();
+        let old = b"old binary bytes for ebdp2";
+        fs::write(&current, old).unwrap();
+        let payload = b"new binary bytes for ebdp2";
+        let digest = Sha256::digest(payload);
+        let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let mut bsdiff_buf = Vec::new();
+        qbsdiff::Bsdiff::new(old, payload)
+            .compression_level(9)
+            .compare(std::io::Cursor::new(&mut bsdiff_buf))
+            .unwrap();
+        let mut patch = b"EBDP2\0".to_vec();
+        patch.extend_from_slice(&(payload.len() as i64).to_le_bytes());
+        patch.extend_from_slice(&bsdiff_buf);
+        patch.extend_from_slice(&digest);
+        let (base, server) = serve(vec![(
+            "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.ebdp2",
+            "200 OK",
+            patch,
+        )]);
+        let info = local_exe_update(&base, payload.len() as u64, hash.clone());
+        let staged =
+            prepare_verified_update(&info, &current, &dir, &stage, &hash, &|_, _, _| {}).unwrap();
+        server.join().unwrap();
+        assert_eq!(staged, stage.join("delta_new.exe"));
+        assert_eq!(fs::read(staged).unwrap(), payload);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn mismatched_whole_payload_does_not_touch_current_executable() {
         let dir = tmpdir("bad-package");
         let current = dir.join("old.exe");
@@ -1656,6 +1713,11 @@ mod tests {
         fs::create_dir_all(&stage).unwrap();
         fs::write(&current, b"old").unwrap();
         let (base, server) = serve(vec![
+            (
+                "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.ebdp2",
+                "404 Not Found",
+                vec![],
+            ),
             (
                 "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.bin",
                 "404 Not Found",

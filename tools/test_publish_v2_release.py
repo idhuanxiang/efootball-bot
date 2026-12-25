@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from publish_v2_release import Publisher, is_preview, previous_release_tag, release_identity, seal_archive, verify_archive, version_key
+from publish_v2_release import Publisher, archive_metadata, is_preview, previous_release_tag, previous_release_tags, release_identity, seal_archive, verify_archive, version_key
 
 
 class ReleaseTests(unittest.TestCase):
@@ -408,6 +408,36 @@ class ArchiveTests(unittest.TestCase):
             self.assertIn("notes", p.manifest)
             self.assertTrue(p.manifest["notes"].startswith("## v2.0.3\n- 修复问题"))
             self.assertEqual(len(p.manifest["notes"]), 4000)
+
+    def test_previous_release_tags_and_ebdp2_asset_validation(self):
+        releases = [
+            {"tagName": "v4.1.0", "isDraft": False, "isPrerelease": False},
+            {"tagName": "v4.2.1", "isDraft": False, "isPrerelease": False},
+            {"tagName": "v4.2.0", "isDraft": False, "isPrerelease": False},
+            {"tagName": "v4.1.9-beta.1", "isDraft": False, "isPrerelease": True},
+            {"tagName": "v4.1.8", "isDraft": True, "isPrerelease": False},
+            {"tagName": "v4.1.6", "isDraft": False, "isPrerelease": False},
+        ]
+        self.assertEqual(
+            previous_release_tags("4.2.2", releases, limit=3),
+            ["v4.2.1", "v4.2.0", "v4.1.6"],
+        )
+        self.assertEqual(previous_release_tag("4.2.2", releases), "v4.2.1")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "EfootballBot-4.2.2.exe").write_bytes(b"portable")
+            (assets / "EfootballBot-4.2.2-x64-setup.exe").write_bytes(b"setup")
+            (assets / "patch-4.2.1-to-4.2.2.ebdp2").write_bytes(b"ebdp2")
+            (assets / "patch-4.2.1-to-4.2.2.bin").write_bytes(b"ebdp1")
+            meta = archive_metadata(root, {
+                "GITHUB_REF_NAME": "v4.2.2",
+                "GITHUB_SHA": "a" * 40,
+                "GITHUB_REPOSITORY": "idhuanxiang/efootball-bot",
+            }, "999", newly_sealed=True)
+            self.assertIn("patch-4.2.1-to-4.2.2.ebdp2", meta["assets"])
+            self.assertIn("patch-4.2.1-to-4.2.2.bin", meta["assets"])
 
 
 if __name__ == "__main__":

@@ -14,10 +14,20 @@ fn main() {
         std::process::exit(2);
     }
     let [old, new, patch] = std::array::from_fn(|i| PathBuf::from(&args[i]));
+    let use_v2 = patch
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ebdp2"));
     let start = std::time::Instant::now();
-    match writer::create_verified(&old, &new, &patch) {
+    let result = if use_v2 {
+        writer::create_verified_v2(&old, &new, &patch)
+    } else {
+        writer::create_verified(&old, &new, &patch)
+    };
+    match result {
         Ok((patch_bytes, new_bytes)) => println!(
-            "PATCH OK: {} — {}，elapsed {}ms",
+            "PATCH OK ({}): {} — {}，elapsed {}ms",
+            if use_v2 { "EBDP2" } else { "EBDP1" },
             patch.display(),
             delta_patch::describe(patch_bytes, new_bytes),
             start.elapsed().as_millis()

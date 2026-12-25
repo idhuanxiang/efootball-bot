@@ -41,7 +41,7 @@ def digest(path):
         return result.hexdigest()
 
 
-def previous_release_tag(current, releases):
+def previous_release_tags(current, releases, limit=3):
     candidates = []
     for release in releases:
         tag = release["tagName"]
@@ -52,7 +52,13 @@ def previous_release_tag(current, releases):
             continue
         if version_key(version) < version_key(current):
             candidates.append(tag)
-    return max(candidates, key=lambda tag: version_key(tag[1:]), default="")
+    candidates.sort(key=lambda tag: version_key(tag[1:]), reverse=True)
+    return candidates[: max(0, int(limit))]
+
+
+def previous_release_tag(current, releases):
+    tags = previous_release_tags(current, releases, limit=1)
+    return tags[0] if tags else ""
 
 
 
@@ -99,7 +105,7 @@ def archive_metadata(root, env, source_run_id, *, newly_sealed=False):
             raise RuntimeError(f"Release asset name must not contain spaces: {name}")
         if (not re.fullmatch(r"[0-9A-Za-z ._-]+", name) or info["size"] <= 0
                 or (name not in {portable, *installers, "yolo.zip"} and not re.fullmatch(
-                    rf"patch-[0-9A-Za-z.-]+-to-{re.escape(version)}\.bin", name))):
+                    rf"patch-[0-9A-Za-z.-]+-to-{re.escape(version)}\.(?:bin|ebdp2)", name))):
             raise RuntimeError(f"Unexpected release asset: {name}")
     return {
         "schema": 1, **identity, "source_run_id": source_run_id,
@@ -366,7 +372,7 @@ class Publisher:
             if model.name == "yolo.zip":
                 self.stage_object(model, f"models/{self.tag}/yolo.zip")
         for asset in self.assets:
-            if re.fullmatch(r"patch-[0-9A-Za-z.-]+\.bin", asset.name):
+            if re.fullmatch(r"patch-[0-9A-Za-z.-]+\.(?:bin|ebdp2)", asset.name):
                 self.stage_object(asset, f"v2/patches/{asset.name}")
         self.verify_tag()
         if release["draft"]:
