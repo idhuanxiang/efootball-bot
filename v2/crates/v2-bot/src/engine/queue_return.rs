@@ -30,7 +30,8 @@ impl BotEngine {
         if now.duration_since(state.start) >= Duration::from_secs(12) {
             self.session.stopped = true;
             self.session.failure_dump_requested = true;
-            self.diag_logs.push(format!("[任务接力] 未核实主菜单，改用重启定位 · 最后页面={page:?} 已按键={} 新识别={fresh} 过期={} 黑屏={} 按钮数={}",
+            let labels: Vec<&str> = obs.popup_buttons.iter().map(|b| b.label.as_str()).collect();
+            self.diag_logs.push(format!("[任务接力] 未核实主菜单，改用重启定位 · 最后页面={page:?} 已按键={} 新识别={fresh} 过期={} 黑屏={} 按钮数={} 按钮={labels:?}",
                 state.presses, obs.evidence_stale, obs.mostly_black, obs.popup_buttons.len()));
             return BotAction::Nothing;
         }
@@ -58,17 +59,54 @@ impl BotEngine {
             return BotAction::Nothing;
         }
         state.home_seen = false;
-        let league_home_safe_back = page == PageKind::LeaguePage
-            && obs.popup_buttons.is_empty()
+        let has_back = obs.words.iter().any(|w|
+            w.text.trim() == "返回" && w.score >= 0.85 && crate::scenarios::cx(w) < 0.25
+                && crate::scenarios::cy(w) > 0.84);
+        let non_modal_buttons = obs.popup_buttons.iter()
+            .all(|b| matches!(b.label.as_str(), "继续" | "前往比赛" | "进入" | "比赛计划"));
+        let stud_screen = crate::scenarios::stud::classify_training_stud(obs);
+        let is_stud_back = matches!(
+            stud_screen,
+            crate::scenarios::stud::StudScreen::ContractHome
+                | crate::scenarios::stud::StudScreen::ContractPlayerList
+                | crate::scenarios::stud::StudScreen::MyTeamHome
+                | crate::scenarios::stud::StudScreen::SquadList
+                | crate::scenarios::stud::StudScreen::TrainingPlayerDetail
+                | crate::scenarios::stud::StudScreen::PlayerActions
+        );
+        let is_stud_contract = matches!(
+            stud_screen,
+            crate::scenarios::stud::StudScreen::ContractHome
+                | crate::scenarios::stud::StudScreen::ContractPlayerList
+        );
+        let is_weekly_back = matches!(
+            crate::scenarios::weekly::classify_weekly(obs),
+            crate::scenarios::weekly::WkScreen::EventsList
+                | crate::scenarios::weekly::WkScreen::EventHome
+                | crate::scenarios::weekly::WkScreen::ChallengeList
+                | crate::scenarios::weekly::WkScreen::TeamEffortHome
+        );
+        let is_ladder_back = matches!(
+            crate::scenarios::ai_ladder::classify_ai_ladder(obs),
+            crate::scenarios::ai_ladder::AlScreen::DivisionHome
+                | crate::scenarios::ai_ladder::AlScreen::CategorySelect
+        );
+        let is_hub_or_league = matches!(page, PageKind::MatchHub | PageKind::LeaguePage);
+        let safe_module_back = page != PageKind::MainMenu
+            && has_back
+            && non_modal_buttons
             && !DialogReview::has_next_footer(obs)
+            && (is_hub_or_league || is_stud_back || is_weekly_back || is_ladder_back)
+            && !obs.probes.pitch_like
             && !obs.contains_any(&[
                 "付款", "支付", "购买", "使用金币", "覆盖", "消耗", "消耗GP", "使用物品", "使用的物品", "删除",
-                "退出比赛", "换人", "合约", "重新开始", "使用GP", "重试",
+                "退出比赛", "换人", "重新开始", "使用GP", "重试",
                 "执行训练课", "选择要使用的物品", "解约", "出售", "重置", "离开比赛", "放弃",
+                "取消", "扣除", "花费", "签约", "抽取",
             ])
-            && !obs.words.iter().any(|w| w.text.contains("兑换") && !w.text.contains("兑换积分"))
-            && !obs.probes.pitch_like;
-        if state.presses >= 5 || (!league_home_safe_back && protected(obs)) || obs.contains_any(&["取消", "扣除", "支付", "花费", "签约", "抽取"]) {
+            && (is_stud_contract || !obs.contains_any(&["合约"]))
+            && !obs.words.iter().any(|w| w.text.contains("兑换") && !w.text.contains("兑换积分"));
+        if state.presses >= 5 || (!safe_module_back && protected(obs)) || obs.contains_any(&["取消", "扣除", "支付", "花费", "签约", "抽取"]) {
             return wait;
         }
         let action = match obs.popup_buttons.as_slice() {
@@ -82,36 +120,7 @@ impl BotEngine {
                 => BotAction::Confirm,
             [] if matches!(page, PageKind::FullTime | PageKind::PointsPage | PageKind::HasConfirm)
                 && DialogReview::has_next_footer(obs) => BotAction::Confirm,
-            [] if matches!(page, PageKind::MatchHub | PageKind::LeaguePage)
-                && !DialogReview::has_next_footer(obs) && obs.words.iter().any(|w|
-                    w.text.trim() == "返回" && w.score >= 0.85 && crate::scenarios::cx(w) < 0.25
-                    && crate::scenarios::cy(w) > 0.84) => BotAction::Back,
-            [] if matches!(
-                crate::scenarios::stud::classify_training_stud(obs),
-                crate::scenarios::stud::StudScreen::ContractHome
-                    | crate::scenarios::stud::StudScreen::ContractPlayerList
-                    | crate::scenarios::stud::StudScreen::MyTeamHome
-                    | crate::scenarios::stud::StudScreen::SquadList
-                    | crate::scenarios::stud::StudScreen::TrainingPlayerDetail
-                    | crate::scenarios::stud::StudScreen::PlayerActions
-            ) && obs.words.iter().any(|w|
-                w.text.trim() == "返回" && w.score >= 0.85 && crate::scenarios::cx(w) < 0.25
-                && crate::scenarios::cy(w) > 0.84) => BotAction::Back,
-            [] if page != PageKind::MainMenu && !DialogReview::has_next_footer(obs) && (
-                matches!(
-                    crate::scenarios::weekly::classify_weekly(obs),
-                    crate::scenarios::weekly::WkScreen::EventsList
-                        | crate::scenarios::weekly::WkScreen::EventHome
-                        | crate::scenarios::weekly::WkScreen::ChallengeList
-                        | crate::scenarios::weekly::WkScreen::TeamEffortHome
-                ) || matches!(
-                    crate::scenarios::ai_ladder::classify_ai_ladder(obs),
-                    crate::scenarios::ai_ladder::AlScreen::DivisionHome
-                        | crate::scenarios::ai_ladder::AlScreen::CategorySelect
-                )
-            ) && obs.words.iter().any(|w|
-                w.text.trim() == "返回" && w.score >= 0.85 && crate::scenarios::cx(w) < 0.25
-                && crate::scenarios::cy(w) > 0.84) => BotAction::Back,
+            _ if safe_module_back => BotAction::Back,
             _ => return wait,
         };
         state.presses += 1;

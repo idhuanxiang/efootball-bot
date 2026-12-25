@@ -1887,6 +1887,89 @@ mod tests {
     }
 
     #[test]
+    fn release_replay_queue_return_backs_out_of_weekly_events_list_with_continue_button() {
+        let word = |text: &str, x, y| crate::Word {
+            text: text.into(), x, y, w: 0.1, h: 0.04, score: 0.99,
+        };
+        let mut e = BotEngine::new(AppConfig::default());
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intlweekly"));
+        e.queue_return = Some(queue_return::QueueReturn::default());
+        let at = Instant::now();
+
+        // 1. Weekly EventsList with focused card's "继续" CTA (HasConfirm + popup_buttons len 1)
+        let mut weekly = Observation::default();
+        weekly.probes.has_pixels = true;
+        weekly.replace_words(vec![
+            word("对阵AI", 0.35, 0.06),
+            word("巡回活动", 0.15, 0.24),
+            word("继续", 0.14, 0.80),
+            word("返回", 0.08, 0.90),
+        ]);
+        weekly.popup_buttons.push(crate::popup_brain::PopupButton {
+            label: "继续".into(),
+            is_confirm: true,
+            center_x: 0.19,
+            center_y: 0.82,
+            w: 0.1,
+            h: 0.04,
+            luma: 245,
+            accent: 0.0,
+        });
+        assert_eq!(e.review_queue_return(&weekly, PageKind::HasConfirm, true, at), BotAction::Back);
+
+        // 2. MyLeague LeaguePage with permanent "兑换积分" tile
+        let mut league = Observation::default();
+        league.probes.has_pixels = true;
+        league.replace_words(vec![
+            word("前往比赛", 0.12, 0.24),
+            word("兑换积分", 0.40, 0.36),
+            word("返回", 0.08, 0.90),
+        ]);
+        assert_eq!(
+            e.review_queue_return(&league, PageKind::LeaguePage, true, at + Duration::from_millis(1100)),
+            BotAction::Back
+        );
+
+        // 3. Stud ContractHome with "合约" header
+        let mut contract = Observation::default();
+        contract.probes.has_pixels = true;
+        contract.replace_words(vec![
+            word("合约", 0.06, 0.05),
+            word("特殊球员名单", 0.15, 0.45),
+            word("普通球员", 0.65, 0.45),
+            word("返回", 0.08, 0.90),
+        ]);
+        assert_eq!(
+            e.review_queue_return(&contract, PageKind::Unknown, true, at + Duration::from_millis(2200)),
+            BotAction::Back
+        );
+
+        // 4. Purchase modal with "确认购买" must NEVER press Back or Confirm
+        let mut purchase = Observation::default();
+        purchase.probes.has_pixels = true;
+        purchase.replace_words(vec![
+            word("确认购买", 0.40, 0.20),
+            word("确认", 0.45, 0.60),
+            word("返回", 0.08, 0.90),
+        ]);
+        purchase.popup_buttons.push(crate::popup_brain::PopupButton {
+            label: "确认".into(),
+            is_confirm: true,
+            center_x: 0.50,
+            center_y: 0.62,
+            w: 0.1,
+            h: 0.04,
+            luma: 245,
+            accent: 0.0,
+        });
+        assert!(matches!(
+            e.review_queue_return(&purchase, PageKind::HasConfirm, true, at + Duration::from_millis(3300)),
+            BotAction::Wait(_)
+        ));
+    }
+
+    #[test]
     fn release_replay_late_dialog_over_foreign_menu_preempts_back() {
         let word = |text: &str, x, y| crate::Word {
             text: text.into(), x, y, w: 0.1, h: 0.04, score: 0.99,
