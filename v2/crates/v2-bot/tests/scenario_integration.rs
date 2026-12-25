@@ -944,7 +944,7 @@ fn stud_train_two_skill_cards_full_run_then_stops() {
     assert_eq!(pump(&mut s, &st_filter(), &c, 21), BotAction::Confirm);
     // 第 1 名球员：选人 → 技巧训练 → 选物品 → 执行 → 结果记录 → 回列表。
     assert_eq!(s.step(&st_squad_list(), &c), BotAction::Wait(500));
-    assert_eq!(pump(&mut s, &st_squad_list(), &c, 10), BotAction::Confirm);
+    assert_eq!(s.step(&st_squad_list(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_player_detail(), &c), BotAction::PressX);
     assert_eq!(
         pump(&mut s, &st_player_actions(), &c, 12),
@@ -959,7 +959,7 @@ fn stud_train_two_skill_cards_full_run_then_stops() {
     assert_eq!(s.step(&st_player_detail(), &c), BotAction::Back);
     assert_eq!(s.step(&st_squad_list(), &c), BotAction::Wait(800));
     // 第 2 名球员：同链再训一张（筛选只做一次），训完停机。
-    assert_eq!(pump(&mut s, &st_squad_list(), &c, 11), BotAction::Confirm);
+    assert_eq!(s.step(&st_squad_list(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_player_detail(), &c), BotAction::PressX);
     assert_eq!(
         pump(&mut s, &st_player_actions(), &c, 12),
