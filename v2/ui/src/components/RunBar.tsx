@@ -74,7 +74,7 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
           ? "已暂停"
           : "运行中";
   const stateColor =
-    transition || status.paused ? "var(--warn)" : "var(--toggle)";
+    transition || status.paused ? "var(--warn)" : "var(--success)";
   const elapsedMs =
     status.running && status.started_at_ms
       ? Math.max(0, now - status.started_at_ms)
@@ -147,14 +147,21 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
         aria-hidden="true"
       />
       <span
-        className="runbar-detail max-w-[112px] min-w-0 truncate text-sm"
+        className="runbar-detail max-w-[84px] min-w-0 truncate text-sm lg:max-w-[112px]"
         style={{ color: "var(--text-secondary)" }}
         title={activeName}
       >
         {activeName}
       </span>
       <span
-        className="runbar-detail hidden shrink-0 text-sm tabular-nums xl:inline"
+        className="runbar-compact-metrics shrink-0 text-xs tabular-nums"
+        style={{ color: "var(--text-muted)" }}
+        title="完成场次与本次运行时长"
+      >
+        {status.matches_done}场{elapsedText ? ` · ${elapsedText}` : ""}
+      </span>
+      <span
+        className="runbar-detail hidden shrink-0 text-sm tabular-nums lg:inline"
         style={{ color: "var(--text-muted)" }}
       >
         {status.matches_done} 场
@@ -170,7 +177,11 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
       ) : null}
       <span className="min-w-0 flex-1" />
       {error ? (
-        <span className="runbar-detail text-xs" style={{ color: "var(--danger)" }}>
+        <span
+          className="max-w-[140px] truncate text-xs"
+          style={{ color: "var(--danger)" }}
+          title={error}
+        >
           {error}
         </span>
       ) : null}
@@ -277,6 +288,11 @@ export function RunBar({ inline = false }: { inline?: boolean }) {
             </svg>
           )}
         </button>
+        <span
+          className="mx-1 block h-3.5 w-px shrink-0"
+          style={{ background: "var(--border-strong)" }}
+          aria-hidden="true"
+        />
         <button
           type="button"
           className="runbar-circle-btn runbar-circle-btn-stop"

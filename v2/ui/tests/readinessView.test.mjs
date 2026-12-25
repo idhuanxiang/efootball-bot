@@ -5,7 +5,7 @@ import { transformWithOxc } from "vite";
 
 const source = await readFile(new URL("../src/readinessView.ts", import.meta.url), "utf8");
 const { code: outputText } = await transformWithOxc(source, "fixture.ts");
-const { buildReadinessView } = await import(
+const { buildReadinessDots, buildReadinessView } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
@@ -65,4 +65,46 @@ test("a failed recheck supersedes both successful and missing cached components"
     assert.equal(failed.envHard, false);
     assert.equal(buildReadinessView(cached, null, false).allOk, pad_ok);
   }
+});
+
+test("buildReadinessDots uses semantic --success and unified missing colors", () => {
+  const okView = buildReadinessView(
+    { pad_ok: true, capture_ok: true, ocr_ok: true, game_found: true },
+    null,
+    false,
+  );
+  assert.equal(okView.envColor, "var(--success)");
+
+  const dots = buildReadinessDots({
+    pad_ok: false,
+    pad_label: "XInput 代理",
+    pad_detail: "代理未部署",
+    capture_ok: false,
+    ocr_ok: true,
+    game_found: false,
+  });
+  assert.deepEqual(
+    dots.map((d) => [d.key, d.label, d.color, d.textColor, d.statusBarLabel, d.missingText, d.title]),
+    [
+      ["pad", "XInput 代理", "var(--warn)", "var(--warn)", "XInput 代理", "未就绪", "代理未部署"],
+      ["capture", "后台捕获", "var(--danger)", "var(--danger)", "后台捕获", "未就绪", undefined],
+      ["ocr", "OCR", "var(--success)", "var(--text-muted)", "OCR", "未就绪", undefined],
+      ["game", "游戏窗口", "var(--text-muted)", "var(--text-muted)", "游戏窗口（未找到）", "未找到", undefined],
+    ],
+  );
+  const flipped = buildReadinessDots({
+    pad_ok: true,
+    capture_ok: true,
+    ocr_ok: false,
+    game_found: true,
+  });
+  assert.deepEqual(
+    flipped.map((d) => [d.key, d.color, d.textColor, d.statusBarLabel]),
+    [
+      ["pad", "var(--success)", "var(--text-muted)", "手柄"],
+      ["capture", "var(--success)", "var(--text-muted)", "后台捕获"],
+      ["ocr", "var(--danger)", "var(--danger)", "OCR"],
+      ["game", "var(--success)", "var(--text-muted)", "游戏窗口"],
+    ],
+  );
 });

@@ -1,9 +1,73 @@
 export interface ReadinessSnapshot {
   pad_ok: boolean;
+  pad_label?: string | null;
+  pad_detail?: string | null;
   capture_ok: boolean;
   ocr_ok: boolean;
   game_found: boolean;
   note?: string | null;
+}
+
+export interface ReadinessDot {
+  key: "pad" | "capture" | "ocr" | "game";
+  label: string;
+  statusBarLabel: string;
+  color: string;
+  textColor: string;
+  ok: boolean;
+  missingText: string;
+  title?: string;
+}
+
+/**
+ * Single source of truth for the 4 environment readiness dots shared by
+ * StatusBar and HomePage:
+ * - OK -> var(--success)
+ * - Missing pad -> var(--warn)
+ * - Missing capture / OCR -> var(--danger)
+ * - Game window not found -> var(--text-muted)
+ */
+export function buildReadinessDots(ready: ReadinessSnapshot): ReadinessDot[] {
+  const padLabel = ready.pad_label || "手柄";
+  return [
+    {
+      key: "pad",
+      label: padLabel,
+      statusBarLabel: padLabel,
+      title: ready.pad_detail ?? undefined,
+      color: ready.pad_ok ? "var(--success)" : "var(--warn)",
+      textColor: ready.pad_ok ? "var(--text-muted)" : "var(--warn)",
+      ok: ready.pad_ok,
+      missingText: "未就绪",
+    },
+    {
+      key: "capture",
+      label: "后台捕获",
+      statusBarLabel: "后台捕获",
+      color: ready.capture_ok ? "var(--success)" : "var(--danger)",
+      textColor: ready.capture_ok ? "var(--text-muted)" : "var(--danger)",
+      ok: ready.capture_ok,
+      missingText: "未就绪",
+    },
+    {
+      key: "ocr",
+      label: "OCR",
+      statusBarLabel: "OCR",
+      color: ready.ocr_ok ? "var(--success)" : "var(--danger)",
+      textColor: ready.ocr_ok ? "var(--text-muted)" : "var(--danger)",
+      ok: ready.ocr_ok,
+      missingText: "未就绪",
+    },
+    {
+      key: "game",
+      label: "游戏窗口",
+      statusBarLabel: ready.game_found ? "游戏窗口" : "游戏窗口（未找到）",
+      color: ready.game_found ? "var(--success)" : "var(--text-muted)",
+      textColor: "var(--text-muted)",
+      ok: ready.game_found,
+      missingText: "未找到",
+    },
+  ];
 }
 
 export type ReadinessKind =
@@ -72,7 +136,7 @@ export function buildReadinessView(
     return {
       kind: "ready",
       envHard: false,
-      envColor: "var(--toggle)",
+      envColor: "var(--success)",
       envSub: "环境状态 · 全部就绪",
       headline: "环境就绪，可以开始挂机。",
       suggestion: null,

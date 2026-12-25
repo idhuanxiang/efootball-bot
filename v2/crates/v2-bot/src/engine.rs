@@ -227,9 +227,11 @@ mod wait_watch;
 mod loop_watch;
 mod recovery;
 mod input_review;
+mod confirm_gate;
 mod dialog_review;
 mod queue_return;
 mod field_review;
+mod outage_watch;
 mod static_menu;
 pub mod fault_diag;
 pub(crate) mod popup_safety;
@@ -768,6 +770,7 @@ pub struct BotEngine {
     /// 上次满级提示计数的时刻（60s 节流用）。
     last_maxed_at: Option<Instant>,
     progress: progress::Progress,
+    outage_watch: outage_watch::OutageWatch,
     stale_watch: wait_watch::StaleWatch,
     wait_watch: wait_watch::WaitWatch,
     loop_watch: loop_watch::LoopWatch,
@@ -940,6 +943,7 @@ impl BotEngine {
             maxed_count: 0,
             last_maxed_at: None,
             progress: progress::Progress::default(),
+            outage_watch: outage_watch::OutageWatch::default(),
             stale_watch: Default::default(),
             wait_watch: Default::default(),
             loop_watch: Default::default(),

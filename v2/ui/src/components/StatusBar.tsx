@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { getAppVersion } from "../api";
+import { useBotStatus } from "../botStatus";
 import { refreshReadiness, useReadiness } from "../readiness";
 import { READINESS_TIMEOUT_MESSAGE } from "../readinessPolling";
+import { buildReadinessDots } from "../readinessView";
 
 /**
  * 底部状态栏（按 C# 原版 StatusBarControl.xaml 布置）：
@@ -25,6 +27,8 @@ export function StatusBar({
   onFeedback: () => void;
 }) {
   const { ready, error, refreshing } = useReadiness();
+  const { status: botStatus } = useBotStatus();
+  const isRunning = Boolean(botStatus?.running);
   const [appVer, setAppVer] = useState<string | null>(null);
   const timedOut = error === READINESS_TIMEOUT_MESSAGE;
 
@@ -41,7 +45,9 @@ export function StatusBar({
       if (!document.hidden) void refreshReadiness();
     };
     load();
-    const t = window.setInterval(load, 3000);
+    // 挂机运行中将环境巡检降至 10 秒，空闲时保持 3 秒；运行态切换或切回窗口立即补刷。
+    const intervalMs = isRunning ? 10000 : 3000;
+    const t = window.setInterval(load, intervalMs);
     // 切回窗口立即发起检测；同一请求未返回时不排新的定时请求。
     const onFocus = load;
     const onVisible = load;
@@ -52,38 +58,9 @@ export function StatusBar({
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, []);
+  }, [isRunning]);
 
-  // 原版点色：手柄缺失琥珀、捕获/OCR 缺失红、游戏未找到灰。
-  const dots: { label: string; color: string; textColor?: string; ok: boolean; title?: string }[] = ready
-    ? [
-        {
-          label: ready.pad_label || "手柄",
-          title: ready.pad_detail ?? undefined,
-          color: ready.pad_ok ? "var(--toggle)" : "var(--warn)",
-          textColor: ready.pad_ok ? "var(--text-muted)" : "var(--warn)",
-          ok: ready.pad_ok,
-        },
-        {
-          label: "后台捕获",
-          color: ready.capture_ok ? "var(--toggle)" : "var(--danger)",
-          textColor: ready.capture_ok ? "var(--text-muted)" : "var(--danger)",
-          ok: ready.capture_ok,
-        },
-        {
-          label: "OCR",
-          color: ready.ocr_ok ? "var(--toggle)" : "var(--danger)",
-          textColor: ready.ocr_ok ? "var(--text-muted)" : "var(--danger)",
-          ok: ready.ocr_ok,
-        },
-        {
-          label: ready.game_found ? "游戏窗口" : "游戏窗口（未找到）",
-          color: ready.game_found ? "var(--toggle)" : "var(--text-muted)",
-          textColor: "var(--text-muted)",
-          ok: ready.game_found,
-        },
-      ]
-    : [];
+  const dots = ready ? buildReadinessDots(ready) : [];
 
   return (
     <footer
@@ -108,7 +85,7 @@ export function StatusBar({
           <>
             {dots.map((d, i) => (
               <span
-                key={d.label}
+                key={d.key}
                 title={d.title}
                 className="flex items-center gap-[5px]"
                 style={{ marginRight: i < dots.length - 1 ? 14 : 0 }}
@@ -120,7 +97,7 @@ export function StatusBar({
                     boxShadow: d.ok ? `0 0 6px ${d.color}` : undefined,
                   }}
                 />
-                <span style={{ color: d.textColor }}>{d.label}</span>
+                <span style={{ color: d.textColor }}>{d.statusBarLabel}</span>
               </span>
             ))}
             {refreshing ? <span className="ml-2">检测中…</span> : timedOut ? (

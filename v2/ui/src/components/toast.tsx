@@ -64,7 +64,7 @@ function levelStyle(level: ToastItem["level"]): {
     return { border: "var(--danger)", dot: "var(--danger)" };
   if (level === "warn") return { border: "var(--warn)", dot: "var(--warn)" };
   if (level === "success")
-    return { border: "var(--toggle)", dot: "var(--toggle)" };
+    return { border: "var(--success)", dot: "var(--success)" };
   return { border: "var(--border)", dot: "var(--accent)" };
 }
 

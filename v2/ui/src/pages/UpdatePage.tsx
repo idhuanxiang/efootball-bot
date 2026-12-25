@@ -350,7 +350,7 @@ export default function UpdatePage({
                 : info?.available
                   ? "var(--accent)"
                   : info
-                    ? "var(--toggle)"
+                    ? "var(--success)"
                     : "var(--border-strong)"
             }`,
           }}

@@ -18,7 +18,7 @@ import {
 } from "../api";
 import { useBotStatus } from "../botStatus";
 import { refreshReadiness, useReadiness } from "../readiness";
-import { buildReadinessView } from "../readinessView";
+import { buildReadinessDots, buildReadinessView } from "../readinessView";
 import type {
   DailyStats,
   UpdateInfo,
@@ -38,6 +38,7 @@ import {
   AccentButton,
   Card,
   GhostButton,
+  InlineNotice,
   Muted,
   PageContainer,
   SectionTitle,
@@ -90,7 +91,7 @@ function levelDotColor(level: string): string {
   const r = levelRank(level);
   if (r >= 4) return "var(--danger)";
   if (r === 3) return "var(--warn)";
-  return "var(--toggle)";
+  return "var(--success)";
 }
 
 /**
@@ -109,13 +110,18 @@ const pollHomeStats = createSerialPolling<DailyStats>();
 export default function HomePage({
   onGoBot,
   onGoUpdate,
+  onGoLogs,
+  onGoSettings,
 }: {
   onGoBot: (moduleId?: string) => void;
   onGoUpdate: () => void;
+  onGoLogs?: () => void;
+  onGoSettings?: () => void;
 }) {
   // B1：区间/模式与数据一起存储，切换后不拿上一组数据绘制新曲线。
   const [statsDays, setStatsDays] = useState<7 | 30>(7);
   const [statsMode, setStatsMode] = useState<ModeId>("all");
+  const [statsRetry, setStatsRetry] = useState(0);
   const queryKey = `${statsDays}:${statsMode}`;
   const [statsResult, setStatsResult] = useState<{
     key: string;
@@ -170,7 +176,7 @@ export default function HomePage({
       error: friendlyInvokeError(err),
     })),
     delay: 5000,
-  }), [queryKey, statsDays, statsMode]);
+  }), [queryKey, statsDays, statsMode, statsRetry]);
 
   useEffect(() => {
     void listSwitchableModules()
@@ -255,14 +261,7 @@ export default function HomePage({
   const today =
     stats && stats.days.length > 0 ? stats.days[stats.days.length - 1] : null;
 
-  const readyDots = ready
-    ? [
-        { label: ready.pad_label || "手柄", ok: ready.pad_ok },
-        { label: "后台捕获", ok: ready.capture_ok },
-        { label: "OCR", ok: ready.ocr_ok },
-        { label: "游戏窗口", ok: ready.game_found },
-      ]
-    : [];
+  const readyDots = ready ? buildReadinessDots(ready) : [];
   const readyOk = readyDots.filter((d) => d.ok).length;
   const readyAllOk = ready !== null && readyOk === 4;
 
@@ -342,7 +341,7 @@ export default function HomePage({
     transition || botError || recovering || bot?.paused || typeof bot?.pause_pending === "boolean"
       ? "var(--warn)"
       : bot?.running
-        ? "var(--toggle)"
+        ? "var(--success)"
         : "var(--text-primary)";
   const activeModeName =
     modules.find((m) => m.id === bot?.active_scenario)?.display_name ??
@@ -357,8 +356,11 @@ export default function HomePage({
 
   const readyView = buildReadinessView(ready, readyError, readyBusy);
   const envHard = readyView.envHard;
-  const envColor = readyView.envColor;
-  const envSub = readyView.envSub;
+
+  // 合并最近错误与停止原因，避免相同信息在首页重复堆砌成多段裸文字。
+  const stopReason = !bot?.running ? bot?.stop_reason?.trim() || null : null;
+  const lastErr = bot?.last_error?.trim() || null;
+  const showSeparateStopReason = Boolean(stopReason && stopReason !== lastErr);
 
   const moduleRows: { id: string; name: string; desc: string; icon: string }[] = [
     { id: "intl", name: "我的联赛", desc: "核对难度 → 开赛 → 满级自动换人", icon: "trophy" },
@@ -437,18 +439,17 @@ export default function HomePage({
           </div>
         </Card>
         <Card className="min-w-0 !px-4 !py-[14px]">
-          <div
-            className="truncate text-[27px] font-semibold leading-8 tracking-tight tabular-nums"
-            style={{ color: envColor }}
-          >
-            {ready ? `${readyOk}/4` : "—/4"}
+          <div className="flex h-8 items-center truncate text-[27px] font-semibold leading-8 tracking-tight tabular-nums">
+            {stats ? stats.week_total_matches : !statsError ? <SkeletonLine width={48} height={24} /> : "—"}
           </div>
           <div
             className="mt-1 truncate text-xs leading-5"
             style={{ color: "var(--text-muted)" }}
-            title={envSub}
+            title={stats ? `近 ${statsDays} 天累计 ${formatDur(stats.week_total_minutes)}` : undefined}
           >
-            {envSub}
+            {stats
+              ? `近 ${statsDays} 天场次 · ${formatDur(stats.week_total_minutes)}`
+              : `近 ${statsDays} 天场次`}
           </div>
         </Card>
         <Card className="min-w-0 !px-4 !py-[14px]">
@@ -475,25 +476,42 @@ export default function HomePage({
         </Card>
       </div>
       {statsError && !stats ? (
-        <p className="text-sm" style={{ color: "var(--danger)" }}>{statsError}</p>
+        <InlineNotice level="error">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 break-words">统计加载失败：{statsError}</span>
+            <GhostButton small onClick={() => setStatsRetry((n) => n + 1)}>重试</GhostButton>
+          </div>
+        </InlineNotice>
       ) : null}
       {botError ? (
-        <p className="text-sm" style={{ color: "var(--danger)" }}>{botError}</p>
+        <InlineNotice level="error">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 break-words">状态读取失败：{botError}</span>
+            {onGoLogs ? <GhostButton small onClick={onGoLogs}>查看日志</GhostButton> : null}
+          </div>
+        </InlineNotice>
       ) : null}
       {bot?.warnings && bot.warnings.length > 0 ? (
-        <p className="text-sm" style={{ color: "var(--warn)" }}>
-          {bot.warnings.join("；")}
-        </p>
+        <InlineNotice level="warn">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 break-words">{bot.warnings.join("；")}</span>
+            {onGoSettings ? <GhostButton small onClick={onGoSettings}>前往设置</GhostButton> : null}
+          </div>
+        </InlineNotice>
       ) : null}
-      {bot?.last_error ? (
-        <p className="text-sm" style={{ color: "var(--danger)" }}>
-          最近错误：{bot.last_error}
-        </p>
-      ) : null}
-      {!bot?.running && bot?.stop_reason ? (
-        <p className="whitespace-pre-wrap text-sm" style={{ color: "var(--text-secondary)" }}>
-          停止原因：{bot.stop_reason}
-        </p>
+      {lastErr || stopReason ? (
+        <InlineNotice level={lastErr ? "error" : "info"}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 break-words whitespace-pre-wrap">
+              {lastErr ? `最近错误：${lastErr}` : `停止原因：${stopReason}`}
+              {showSeparateStopReason && lastErr ? `\n停止原因：${stopReason}` : ""}
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {onGoLogs ? <GhostButton small onClick={onGoLogs}>查看日志</GhostButton> : null}
+              {lastErr && onGoSettings ? <GhostButton small onClick={onGoSettings}>前往设置</GhostButton> : null}
+            </div>
+          </div>
+        </InlineNotice>
       ) : null}
 
       {queueIssue && <QueueGoalDialog issue={queueIssue} onClose={() => setQueueIssue(null)}
@@ -527,7 +545,7 @@ export default function HomePage({
                 {hasQueueProgress && !botVisible && (
                   <div className="my-2 flex flex-wrap items-center gap-2">
                     {checkpoint?.resume_preview && <GhostButton disabled={actionBusy} onClick={() => void onContinue(false, true)}>继续队列</GhostButton>}
-                    <Muted>{resumeLabel(checkpoint)}。重新开始会清除断点。</Muted>
+                    <Muted>{resumeLabel(checkpoint)}{failed ? "" : "。重新开始会清除断点。"}</Muted>
                   </div>
                 )}
                 {resume && !checking && !botVisible && !rotationEnabled && !taskPlan && (
@@ -540,7 +558,7 @@ export default function HomePage({
                     <GhostButton disabled={actionBusy} onClick={() => void onContinue(true)}>
                       继续剩余场次
                     </GhostButton>
-                    <Muted>仅恢复场次计数。直接开始新任务会清除断点。</Muted>
+                    <Muted>仅恢复场次计数；直接开始新任务将清除断点。</Muted>
                   </div>
                 )}
                 <Muted>
@@ -553,14 +571,27 @@ export default function HomePage({
                     disabled={actionBusy || checking}
                     onClick={() => void onContinue()}
                   >
-                    {actionBusy
-                      ? "执行中…"
-                      : hasQueueProgress || failed ? "重新开始队列"
-                      : rotationEnabled ? "▶ 开始自动换号"
-                      : taskPlan ? "▶ 开始任务队列"
-                      : stats?.last_mode
-                        ? `▶ 开始：${lastModeName}`
-                        : "▶ 开始：我的联赛"}
+                    <span className="inline-flex items-center gap-1.5">
+                      {!actionBusy && !(hasQueueProgress || failed) ? (
+                        <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true">
+                          <path
+                            d="M2.8,1.8 L10.2,6 L2.8,10.2 Z"
+                            fill="currentColor"
+                            stroke="currentColor"
+                            strokeWidth="1"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                      ) : null}
+                      {actionBusy
+                        ? "执行中…"
+                        : hasQueueProgress || failed ? "重新开始队列"
+                        : rotationEnabled ? "开始自动换号"
+                        : taskPlan ? "开始任务队列"
+                        : stats?.last_mode
+                          ? `开始：${lastModeName}`
+                          : "开始：我的联赛"}
+                    </span>
                   </AccentButton>
                   <Dropdown
                     value={switchModule}
@@ -709,19 +740,12 @@ export default function HomePage({
             {ready ? (
               <div className="mt-3 flex flex-wrap gap-3">
                 {readyDots.map((d) => (
-                  <span key={d.label} className="flex items-center gap-1.5 text-sm">
+                  <span key={d.key} title={d.title} className="flex items-center gap-1.5 text-sm">
                     <span
                       className="block h-2 w-2 rounded-full"
-                      style={{
-                        // 原版 RefreshHomeReadiness：游戏未找到灰点，其余缺失红点。
-                        background: d.ok
-                          ? "var(--toggle)"
-                          : d.label === "游戏窗口"
-                            ? "var(--text-muted)"
-                            : "var(--danger)",
-                      }}
+                      style={{ background: d.color }}
                     />
-                    {d.label}{!d.ok && <span className="text-xs">{d.label === "游戏窗口" ? "未找到" : "未就绪"}</span>}
+                    {d.label}{!d.ok && <span className="text-xs" style={{ color: d.textColor }}>{d.missingText}</span>}
                   </span>
                 ))}
               </div>
@@ -739,10 +763,10 @@ export default function HomePage({
               className="mt-3 break-words rounded-xl px-3 py-2.5 text-sm"
               style={{
                 background: readyAllOk
-                  ? "color-mix(in srgb, var(--toggle) 14%, transparent)"
+                  ? "color-mix(in srgb, var(--success) 14%, transparent)"
                   : "var(--side-left)",
                 // 原版横幅边框：全部就绪绿、硬故障（捕获/OCR）红、其余琥珀。
-                border: `1px solid ${readyAllOk ? "var(--toggle)" : envHard ? "var(--danger)" : "var(--warn)"}`,
+                border: `1px solid ${readyAllOk ? "var(--success)" : envHard ? "var(--danger)" : "var(--warn)"}`,
                 color: "var(--text-primary)",
               }}
             >

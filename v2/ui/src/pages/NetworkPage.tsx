@@ -629,7 +629,7 @@ export default function NetworkPage({
                   style={{
                     background:
                       ch === "ok"
-                        ? "var(--toggle)"
+                        ? "var(--success)"
                         : ch === "down"
                           ? "var(--danger)"
                           : "var(--text-muted)",
@@ -654,14 +654,14 @@ export default function NetworkPage({
             className="flex items-center gap-2 rounded-full px-3 py-1.5 text-sm font-semibold"
             style={{
               background: "var(--side-left)",
-              color: connected ? "var(--toggle)" : "var(--text-muted)",
+              color: connected ? "var(--success)" : "var(--text-muted)",
               border: "1px solid var(--border)",
             }}
           >
             <span
               className="block h-2 w-2 rounded-full"
               style={{
-                background: connected ? "var(--toggle)" : "var(--text-muted)",
+                background: connected ? "var(--success)" : "var(--text-muted)",
               }}
             />
             {connected ? "已连接" : monitoring ? "等待对局" : status ? "监控未启动" : "读取中"}
@@ -808,7 +808,7 @@ export default function NetworkPage({
         <div className="mt-2 flex flex-wrap items-center gap-3 text-xs" style={{ color: "var(--text-secondary)" }}>
           {(
             [
-              ["<60", "var(--toggle)"],
+              ["<60", "var(--success)"],
               ["<150", "var(--warn)"],
               ["高", "var(--danger)"],
               ["无响应", "var(--text-muted)"],
@@ -1035,7 +1035,7 @@ export default function NetworkPage({
             <div className="flex flex-wrap items-center gap-2">
               <SectionTitle>更新服加速</SectionTitle>
               <span className="rounded-full border border-[var(--border)] px-2 py-0.5 text-xs font-medium"
-                style={{ color: fgApplied ? "var(--toggle)" : "var(--text-secondary)" }}>
+                style={{ color: fgApplied ? "var(--success)" : "var(--text-secondary)" }}>
                 {fgApplied === null ? "状态未确认" : fgApplied ? "已应用" : "未应用"}
               </span>
             </div>

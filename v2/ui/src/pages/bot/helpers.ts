@@ -45,7 +45,7 @@ export function logBodyColor(level: string, tag: string, body: string): string {
   const r = levelRank(level);
   if (r >= 4) return "var(--danger)";
   if (r === 3) return "var(--warn)";
-  if (isSuccessLevel(level)) return "var(--toggle)";
+  if (isSuccessLevel(level)) return "var(--success)";
   return isRoutineLogBody(body) || isTechnicalLogTag(tag)
     ? "var(--text-muted)"
     : "var(--text-primary)";

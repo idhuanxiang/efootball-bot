@@ -412,6 +412,17 @@ impl BotEngine {
         }
 
         if !self.session.stopped && !self.cfg.dry_run {
+            match self.outage_watch.observe(page, obs, fresh_ocr, Instant::now()) {
+                outage_watch::OutageStatus::Clear | outage_watch::OutageStatus::Watching => {}
+                outage_watch::OutageStatus::Warn(msg) => {
+                    self.diag_logs.push(msg);
+                }
+                outage_watch::OutageStatus::Stop(reason) => {
+                    self.diagnostic_reason("outage_guard_stopped", "持续检测到服务器维护或连接异常，环境守卫已自动停止挂机。");
+                    self.stop_for_fault(reason);
+                    return BotAction::Nothing;
+                }
+            }
             let status = self.progress.observe_frame(page, obs, Instant::now(), fresh_ocr);
             if !matches!(&status, progress::Status::Running) {
                 let cause = self.diagnose_current_fault(obs);

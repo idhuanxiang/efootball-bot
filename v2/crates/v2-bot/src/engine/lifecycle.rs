@@ -30,6 +30,7 @@ impl BotEngine {
         self.page_transition.menu_settle = None;
         self.field_review = field_review::FieldReview::default();
         self.progress = progress::Progress::default();
+        self.outage_watch.reset();
         self.stale_watch = Default::default();
         self.wait_watch = Default::default();
         self.loop_watch = Default::default();
@@ -169,6 +170,7 @@ impl BotEngine {
         self.idle_tap_next_interval_ms = 0;
         self.title_grace.reset();
         self.progress = progress::Progress::default();
+        self.outage_watch.reset();
         self.stale_watch = Default::default();
         self.wait_watch = Default::default();
         self.loop_watch = Default::default();

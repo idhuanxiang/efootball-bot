@@ -301,7 +301,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
                 const r = levelRank(e.level);
                 const showBar = r >= 3 || isSuccessLevel(e.level);
                 const barColor = isSuccessLevel(e.level)
-                  ? "var(--toggle)"
+                  ? "var(--success)"
                   : levelColor(e.level);
                 const copyLine = `${hms(e.ts)} ${e.tag ? `${e.tag} ` : ""}${e.body}${e.count > 1 ? ` ×${e.count}` : ""}`;
                 return (

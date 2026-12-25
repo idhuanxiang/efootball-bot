@@ -98,6 +98,12 @@ fn ocr_timings_breakdown_matches_total() {
 }
 
 #[test]
+fn dml_warmup_heights_include_windowed_titlebar_aspect_for_small() {
+    assert_eq!(RustOcr::dml_warmup_heights(800), vec![480]);
+    assert_eq!(RustOcr::dml_warmup_heights(832), vec![480, 512]);
+}
+
+#[test]
 fn ocr_cache_stats_tracks_hit_rate_and_invalidations() {
     let mut s = OcrCacheStats::default();
     assert_eq!(s.hit_rate(), None);
@@ -243,6 +249,9 @@ pub(crate) struct RustOcr {
     reviewer: Option<Option<Box<Recognition>>>,
     pub(super) review_counts: (u64, u64),
     review_threads: usize,
+    use_dml: bool,
+    det_path: std::path::PathBuf,
+    roi_detector: Option<Option<Session>>,
     detector: Session,
     recognizer: Recognition,
     batch_outputs: Vec<Vec<Word>>,
@@ -385,6 +394,9 @@ impl RustOcr {
             reviewer: None,
             review_counts: (0, 0),
             review_threads: threads.clamp(1, 2),
+            use_dml: ep == vision_core::infer::Ep::Dml,
+            det_path: det.to_path_buf(),
+            roi_detector: None,
             detector,
             recognizer,
             batch_outputs: Vec::new(),
@@ -416,17 +428,32 @@ impl RustOcr {
         Ok(ocr)
     }
 
-    /// Run a single silent 16:9 forward pass on DirectML so shader compilation
-    /// happens at session creation instead of stalling the first live frame.
+    /// Compute deduplicated DirectML warmup heights for standard 16:9 and
+    /// windowed-720p-with-titlebar (1280x759) aspect ratios.
+    fn dml_warmup_heights(iw: usize) -> Vec<usize> {
+        let h_16_9 = ((iw * 9) / 16).next_multiple_of(32).clamp(192, 960);
+        let h_win = ((iw * 759) / 1280).next_multiple_of(32).clamp(192, 960);
+        if h_win != h_16_9 {
+            vec![h_16_9, h_win]
+        } else {
+            vec![h_16_9]
+        }
+    }
+
+    /// Run silent forward passes on DirectML for common full-screen 16:9 and
+    /// windowed-720p (1280x759) shapes so shader compilation happens at session
+    /// creation instead of stalling live frames.
     fn warmup_dml_detector(&mut self) {
         let iw = self.limit.next_multiple_of(32).clamp(320, 1536);
-        let ih = ((iw * 9) / 16).next_multiple_of(32).clamp(192, 960);
-        let len = 3 * iw * ih;
-        let tensor = tensor_view(&mut self.tensor, len);
-        tensor.fill(0.0);
-        if let Ok(input) = TensorRef::from_array_view(([1, 3, ih, iw], &*tensor)) {
-            if let Err(err) = self.detector.run(ort::inputs![input]) {
-                eprintln!("[v2-vision] DirectML OCR 检测器预热失败（不影响启动）：{err}");
+        for ih in Self::dml_warmup_heights(iw) {
+            let len = 3 * iw * ih;
+            let tensor = tensor_view(&mut self.tensor, len);
+            tensor.fill(0.0);
+            if let Ok(input) = TensorRef::from_array_view(([1, 3, ih, iw], &*tensor)) {
+                if let Err(err) = self.detector.run(ort::inputs![input]) {
+                    eprintln!("[v2-vision] DirectML OCR 检测器预热失败 ({iw}x{ih}，不影响启动)：{err}");
+                    break;
+                }
             }
         }
     }
@@ -516,7 +543,30 @@ impl RustOcr {
         times.preprocess = start.elapsed();
         if !unchanged {
             let input = TensorRef::from_array_view(([1, 3, ih, iw], &*tensor))?;
-            let result = self.detector.run(ort::inputs![input])?;
+            // Dynamic cropped ROIs (Field/Card) trigger ~850ms DirectML JIT shader
+            // compilation on every new (ih, iw) shape. Lazily route them through a
+            // lightweight CPU detector session when the primary detector uses DirectML.
+            let detector = if self.use_dml && matches!(mode, ReadMode::Field | ReadMode::Card) {
+                let det_path = &self.det_path;
+                let roi_threads = self.review_threads;
+                self.roi_detector
+                    .get_or_insert_with(|| {
+                        let load = || -> Result<Session, Box<dyn Error>> {
+                            Ok(Session::builder(vision_core::infer::env()?)?
+                                .with_intra_threads(roi_threads)?
+                                .with_intra_op_spinning(false)?
+                                .commit_from_file(det_path)?)
+                        };
+                        load()
+                            .map_err(|err| eprintln!("[v2-vision] CPU ROI 检测器加载失败，回退主检测器：{err}"))
+                            .ok()
+                    })
+                    .as_mut()
+                    .unwrap_or(&mut self.detector)
+            } else {
+                &mut self.detector
+            };
+            let result = detector.run(ort::inputs![input])?;
             times.detect = start.elapsed().saturating_sub(times.preprocess);
             if result.len() == 0 {
                 return Err("Missing OCR detector output".into());

@@ -499,7 +499,7 @@ export function InlineNotice({
       : level === "warn"
         ? "var(--warn)"
         : level === "success"
-          ? "var(--toggle)"
+          ? "var(--success)"
           : "var(--accent)";
   return (
     <div
@@ -516,7 +516,7 @@ export function InlineNotice({
         style={{ background: color }}
         aria-hidden="true"
       />
-      <span className="min-w-0 flex-1">{children}</span>
+      <div className="min-w-0 flex-1">{children}</div>
     </div>
   );
 }

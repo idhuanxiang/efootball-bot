@@ -523,6 +523,26 @@ function Shell() {
   const { reduced } = useMotion();
   const { status, updateStatus } = useBotStatus();
   const [cancellingPower, setCancellingPower] = useState(false);
+  const [powerPeak, setPowerPeak] = useState<{ action: string; peak: number } | null>(null);
+  const powerAction = status?.pending_power_action ?? null;
+  const powerRem = status?.pending_power_remaining_secs ?? 0;
+  useEffect(() => {
+    if (!powerAction) {
+      setPowerPeak(null);
+      return;
+    }
+    setPowerPeak((prev) => {
+      if (prev && prev.action === powerAction) {
+        return powerRem <= prev.peak ? prev : { action: powerAction, peak: powerRem };
+      }
+      return { action: powerAction, peak: Math.max(1, powerRem) };
+    });
+  }, [powerAction, powerRem]);
+  const powerDenominator =
+    powerPeak && powerPeak.action === powerAction ? powerPeak.peak : Math.max(1, powerRem);
+  const powerPct = powerAction
+    ? Math.min(100, Math.max(0, (powerRem / powerDenominator) * 100))
+    : 0;
 
   useEffect(() => {
     if (proxyCheckedRef.current) return;
@@ -595,26 +615,56 @@ function Shell() {
         >
           {status?.pending_power_action ? (
             <div
-              className={`mb-3 flex items-center justify-between gap-3 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3.5 py-2 text-xs text-amber-100 ${page === "home" ? "" : "mx-4 mt-3"}`}
+              className={`mb-3 overflow-hidden rounded-lg text-xs ${page === "home" ? "" : "mx-4 mt-3"}`}
+              style={{
+                background: "color-mix(in srgb, var(--warn) 12%, var(--surface-subtle))",
+                border: "1px solid color-mix(in srgb, var(--warn) 38%, transparent)",
+                color: "var(--text-primary)",
+              }}
             >
-              <span>
-                挂机已达标，将在{" "}
-                <b>{status.pending_power_remaining_secs ?? 0}</b>{" "}
-                {status.pending_power_action === "shutdown" ? "秒后自动关机（非强制）" : "秒后进入睡眠"}
-              </span>
-              <button
-                type="button"
-                disabled={cancellingPower}
-                onClick={() => {
-                  setCancellingPower(true);
-                  void botCancelPowerAction()
-                    .then((next) => updateStatus(next))
-                    .finally(() => setCancellingPower(false));
-                }}
-                className="rounded border border-amber-300/50 bg-amber-500/25 px-2.5 py-1 font-medium text-amber-50 hover:bg-amber-500/40 disabled:opacity-50"
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2">
+                <span className="flex items-center gap-2">
+                  <span
+                    className="h-2 w-2 shrink-0 rounded-full"
+                    style={{ background: "var(--warn)" }}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    挂机已达标，将在{" "}
+                    <b className="tabular-nums">{powerRem}</b>{" "}
+                    {status.pending_power_action === "shutdown" ? "秒后自动关机（非强制）" : "秒后进入睡眠"}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  disabled={cancellingPower}
+                  onClick={() => {
+                    setCancellingPower(true);
+                    void botCancelPowerAction()
+                      .then((next) => updateStatus(next))
+                      .catch((err) => console.warn("cancel power action failed:", err))
+                      .finally(() => setCancellingPower(false));
+                  }}
+                  className="shrink-0 rounded-md px-2.5 py-1 font-medium transition-opacity hover:opacity-90 disabled:opacity-50"
+                  style={{
+                    background: "color-mix(in srgb, var(--warn) 22%, transparent)",
+                    border: "1px solid color-mix(in srgb, var(--warn) 48%, transparent)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {status.pending_power_action === "shutdown" ? "取消关机" : "取消睡眠"}
+                </button>
+              </div>
+              <div
+                className="h-[3px] w-full"
+                style={{ background: "color-mix(in srgb, var(--warn) 16%, transparent)" }}
+                aria-hidden="true"
               >
-                {status.pending_power_action === "shutdown" ? "取消关机" : "取消睡眠"}
-              </button>
+                <div
+                  className="h-full transition-[width] duration-700 ease-linear"
+                  style={{ width: `${powerPct}%`, background: "var(--warn)" }}
+                />
+              </div>
             </div>
           ) : null}
           <AnimatePresence mode="wait">
@@ -632,7 +682,12 @@ function Shell() {
             >
               {page === "home" && (
                 <ErrorBoundary resetKey={page} onGoHome={() => setPage("home")}>
-                  <HomePage onGoBot={goBot} onGoUpdate={goUpdate} />
+                  <HomePage
+                    onGoBot={goBot}
+                    onGoUpdate={goUpdate}
+                    onGoLogs={() => goTools("diagnostics")}
+                    onGoSettings={() => goTools("settings")}
+                  />
                 </ErrorBoundary>
               )}
               {page === "bot" && (

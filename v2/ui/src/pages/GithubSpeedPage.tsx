@@ -33,7 +33,7 @@ const SPEED_DOMAINS = [
 ];
 
 function statusDot(status: string): string {
-  if (status === "正常") return "var(--toggle)";
+  if (status === "正常") return "var(--success)";
   if (status === "无响应" || status.startsWith("复验失败")) return "var(--danger)";
   return "var(--text-muted)";
 }
