@@ -22,6 +22,39 @@ impl BotEngine {
         true
     }
 
+    /// Accept a worker-queued request only for the observed match. If it closed
+    /// during the preceding tick, settle that match instead of starting another.
+    pub fn request_finish_current_match_for(&mut self, id: &str) -> bool {
+        if self.current_match_id.as_deref() == Some(id) {
+            return self.request_finish_current_match();
+        }
+        if self.match_active || self.current_match_id.is_some() || self.cfg.dry_run
+            || self.collection_guard
+        {
+            return false;
+        }
+        let Some((closed, trusted)) = &self.last_closed_match else { return false; };
+        if closed != id || (self.session.stopped && !self.session.task_completed
+            && !self.finish_current_stopped) {
+            return false;
+        }
+        let trusted = *trusted;
+        self.finish_current_requested = true;
+        if !trusted {
+            self.stop_at_match_boundary("比赛画面长时间未确认，已停止但未计为完成");
+        } else if self.waiting_post_match_exit() && !self.finish_current_stopped {
+            // The configured match limit may already have ended the task in the
+            // same tick. Honor the user request and preserve settlement instead.
+            self.session.stopped = false;
+            self.session.task_completed = false;
+            self.session.stop_note = None;
+            self.finish_current_settling_at.get_or_insert(Instant::now());
+        } else {
+            self.stop_at_match_boundary("本场已结算，已按请求停止挂机");
+        }
+        true
+    }
+
     pub fn finish_current_match_stopped(&self) -> bool {
         self.finish_current_stopped
     }
@@ -68,6 +101,7 @@ impl BotEngine {
         self.pending_match_stop_since = None;
         self.match_last_end_at = None;
         self.current_match_id = None;
+        self.last_closed_match = None;
         self.match_started_at_wall = None;
         self.match_last_timeout_cause = None;
     }
@@ -172,6 +206,7 @@ impl BotEngine {
                 // 最近对局，关场归档）。
                 self.match_seq += 1;
                 self.current_match_id = Some(format_match_id(SystemTime::now(), self.match_seq));
+                self.last_closed_match = None;
                 self.match_started_at_wall = Some(SystemTime::now());
                 // P2-9：开赛事件——计数恰好 +1（通知侧按它认开赛），并记一行
                 // 开赛日志（C# `MatchPlay` 的 `[{module}] 比赛开始` 同款）。
@@ -213,6 +248,7 @@ impl BotEngine {
         let was_key = self.match_saw_key;
         // G-match_id：关场前先快照开赛信息（超时关场也清 id，但不产生记录）。
         let closing_id = self.current_match_id.clone();
+        self.last_closed_match = closing_id.clone().map(|id| (id, trusted));
         let closing_started_wall = self.match_started_at_wall;
         let closing_started = self.match_started_at;
         self.match_active = false;

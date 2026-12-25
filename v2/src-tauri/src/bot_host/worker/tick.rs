@@ -306,6 +306,8 @@ pub(super) fn worker_loop_windows_tick(
                     Ok(action) => (Some(format!("{action:?}")), None),
                     Err(err) => (None, Some(err.to_string())),
                 };
+                // A click during capture/inference must be seen before terminal publication.
+                apply_pending_finish_current(e, state);
                 let outcome = e.poll_side_channels();
                 let stopped = e.is_stopped();
                 let counters = (
@@ -492,6 +494,16 @@ pub(super) fn worker_loop_windows_tick(
                 apply_finished_match(engine, state, tick.archive.as_ref());
                 if let Some(value) = checkpoint_update { recorder.persist(&tick.data_dir, value); }
                 if stopped {
+                    // The request may arrive after the last step but before its
+                    // status is published. Recheck it before queue completion.
+                    let still_stopped = {
+                        let mut guard = lock(engine);
+                        if let Some(e) = guard.as_mut() {
+                            apply_pending_finish_current(e, state);
+                            e.is_stopped()
+                        } else { true }
+                    };
+                    if !still_stopped { continue; }
                     if lock(engine).as_ref().is_some_and(BotEngine::finish_current_match_stopped) {
                         let st = lock(state);
                         if let Some(owner) = st.rotation_owner.as_ref() {

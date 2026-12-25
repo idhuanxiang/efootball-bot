@@ -137,6 +137,7 @@ pub(crate) struct HostState {
     #[cfg(windows)]
     pub(super) rotation_completed: bool,
     pub(super) finish_current_pending: bool,
+    pub(super) finish_current_request: Option<String>,
     /// N17：全局热键是否已注册成功（`GlobalHotkey::register` 的结果）。
     pub(super) hotkey_available: bool,
     pub(super) hotkey_active: Option<String>,
@@ -392,6 +393,8 @@ impl HostState {
                 self.worker_activity = WorkerActivity::Waiting;
                 self.starting = true;
                 self.paused = false;
+                self.finish_current_pending = false;
+                self.finish_current_request = None;
             }
             SessionEvent::Started => {
                 self.starting = false;
@@ -419,6 +422,7 @@ impl HostState {
                 self.running = false;
                 self.paused = false;
                 self.finish_current_pending = false;
+                self.finish_current_request = None;
                 self.pending_step = false;
                 self.pending_pause = None;
             }
@@ -556,6 +560,7 @@ impl Default for HostState {
             #[cfg(windows)]
             rotation_completed: false,
             finish_current_pending: false,
+            finish_current_request: None,
             hotkey_available: false,
             hotkey_active: None,
             resume_hotkey_active: None,

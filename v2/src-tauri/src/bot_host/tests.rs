@@ -219,6 +219,76 @@ fn pause_and_hot_config_acknowledge_without_waiting_for_blocked_engine() {
 }
 
 #[test]
+fn finish_current_request_works_with_worker_owned_engine_and_is_idempotent() {
+    use v2_bot::{Observation, Word};
+    let host = BotHost::new();
+    let mut cfg = AppConfig::default();
+    cfg.dry_run = false;
+    let mut engine = BotEngine::new(cfg);
+    for scenario in all_scenarios() { engine.register(scenario); }
+    assert!(engine.set_active("intl"));
+    let obs = Observation {
+        words: vec![
+            Word { text: "上半场".into(), x: 0.10, y: 0.10, w: 0.10, h: 0.04, score: 0.9 },
+            Word { text: "00:12".into(), x: 0.20, y: 0.10, w: 0.10, h: 0.04, score: 0.9 },
+        ],
+        width: 1280, height: 720, ..Default::default()
+    };
+    let _ = engine.tick(&obs);
+    let id = engine.current_match_id().expect("match must be recognized").to_string();
+    // Exact production topology: running engine lives in the worker only,
+    // not in the host's idle slot.
+    assert!(lock(&host.engine).is_none());
+    {
+        let mut st = lock(&host.state);
+        st.transition(SessionEvent::Begin);
+        st.transition(SessionEvent::Started);
+        st.current_match_id = Some(id.clone());
+    }
+    assert!(request_finish_current_inner(&host.state).unwrap().finish_current_pending);
+    assert!(request_finish_current_inner(&host.state).unwrap().finish_current_pending);
+    assert_eq!(lock(&host.state).finish_current_request.as_deref(), Some(id.as_str()));
+    apply_pending_controls(&mut engine, &host.state);
+    assert!(host.status().finish_current_pending);
+    assert!(lock(&host.state).finish_current_request.is_none());
+    // Repeating the IPC after worker confirmation must not enqueue again.
+    assert!(request_finish_current_inner(&host.state).unwrap().finish_current_pending);
+    assert!(lock(&host.state).finish_current_request.is_none());
+    assert!(engine.request_finish_current_match_for(&id));
+    lock(&host.state).transition(SessionEvent::Finished);
+    assert!(!host.status().finish_current_pending);
+}
+
+#[test]
+fn finish_current_request_clears_stale_id_and_does_not_cross_sessions() {
+    let state = Arc::new(Mutex::new(HostState::default()));
+    let mut engine = BotEngine::new(AppConfig::default());
+    assert!(request_finish_current_inner(&state).is_err());
+    {
+        let mut st = lock(&state);
+        st.transition(SessionEvent::Begin);
+        st.transition(SessionEvent::Started);
+    }
+    assert!(request_finish_current_inner(&state).is_err());
+    lock(&state).current_match_id = Some("stale".into());
+    assert!(request_finish_current_inner(&state).unwrap().finish_current_pending);
+    apply_pending_finish_current(&mut engine, &state);
+    assert!(!status_snapshot(&state).finish_current_pending);
+    assert!(!engine.is_stopped());
+    assert!(request_finish_current_inner(&state).unwrap().finish_current_pending);
+    lock(&state).transition(SessionEvent::StopRequested);
+    apply_pending_finish_current(&mut engine, &state);
+    {
+        let mut st = lock(&state);
+        st.transition(SessionEvent::Finished);
+        st.transition(SessionEvent::Joined);
+        st.transition(SessionEvent::Begin);
+        assert!(st.finish_current_request.is_none());
+        assert!(!st.finish_current_pending);
+    }
+}
+
+#[test]
 fn notify_watcher_reports_match_starts() {
     // P2-9：开赛计数上涨时返回新增次数；其余计数不变时返回 0。
     // Feed 未 session_start 时事件方法为空操作，只验计数逻辑。

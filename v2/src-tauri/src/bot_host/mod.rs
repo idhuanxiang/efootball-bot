@@ -370,6 +370,7 @@ fn step_inner(state: &Arc<Mutex<HostState>>) -> BotStatus {
 /// Only the worker calls this, while it owns the engine between ticks. No native
 /// capture, OCR or config apply runs while the cached-status mutex is held.
 fn apply_pending_controls(engine: &mut BotEngine, state: &Arc<Mutex<HostState>>) {
+    apply_pending_finish_current(engine, state);
     let (cfg, scenario) = {
         let mut st = lock(state);
         if st.stop.load(Ordering::Acquire) {
@@ -1685,30 +1686,46 @@ pub async fn bot_start(app: AppHandle, scenario_id: String, resume_checkpoint: O
     .await?
 }
 
+/// The running engine belongs to the worker; queue one request for the match
+/// shown in the latest published status. Never lock the idle engine from IPC.
+fn request_finish_current_inner(state: &Arc<Mutex<HostState>>) -> Result<BotStatus, String> {
+    {
+        let mut st = lock(state);
+        if !st.running || st.starting || st.stopping || st.stop.load(Ordering::Acquire)
+            || st.paused || st.pending_pause == Some(true) || st.pending_scenario.is_some()
+        {
+            return Err("仅在比赛中可使用，暂停或停止时请先恢复".into());
+        }
+        if !st.finish_current_pending {
+            let Some(id) = st.current_match_id.clone() else {
+                return Err("没有可继续完成的当前比赛".into());
+            };
+            st.finish_current_pending = true;
+            st.finish_current_request = Some(id);
+            st.push_log("info", "已提交本场结束后停止请求，等待工作线程确认");
+        }
+    }
+    Ok(status_snapshot(state))
+}
+
+/// Only the worker applies this, before the next game action or before publishing
+/// a terminal result. A request for an old match must never arm a newer one.
+fn apply_pending_finish_current(engine: &mut BotEngine, state: &Arc<Mutex<HostState>>) {
+    let mut st = lock(state);
+    if st.stop.load(Ordering::Acquire) { return; }
+    let Some(id) = st.finish_current_request.take() else { return; };
+    if engine.request_finish_current_match_for(&id) {
+        st.push_log("info", "已确认：本场结束后停止挂机，不再开赛或换号");
+    } else {
+        st.finish_current_pending = false;
+        st.push_log("warn", "本场停止请求已失效：当前比赛已变化或不支持此操作");
+    }
+}
+
 /// Finish the match without turning it into task completion or advancing the queue.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn bot_finish_current_match(app: AppHandle) -> Result<BotStatus, String> {
-    run_blocking(app, |host| {
-        {
-            // Match lifecycle.rs lock order (state -> engine) to prevent AB-BA deadlocks.
-            let mut st = lock(&host.state);
-            let mut engine = lock(&host.engine);
-            if !st.running || st.starting || st.stopping || st.stop.load(Ordering::Acquire)
-                || st.paused || st.pending_pause == Some(true) || st.pending_scenario.is_some()
-            {
-                return Err("请在比赛运行中使用；如果已暂停，请先继续".into());
-            }
-            if !st.finish_current_pending {
-                let Some(e) = engine.as_mut() else { return Err("挂机尚未就绪".into()) };
-                if !e.request_finish_current_match() {
-                    return Err("没有可继续结算的当前比赛".into());
-                }
-                st.finish_current_pending = true;
-                st.push_log("info", "收到请求：本场结算后停止挂机，不再开赛或换号");
-            }
-        }
-        Ok(host.status())
-    }).await?
+    run_blocking(app, |host| request_finish_current_inner(&host.state)).await?
 }
 
 /// 停止挂机。
