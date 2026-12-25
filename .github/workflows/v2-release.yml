@@ -21,18 +21,40 @@ permissions:
 jobs:
   frontend:
     if: startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v0.') && !startsWith(github.ref, 'refs/tags/v1.')
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Verify release tag format
-        shell: pwsh
+      - name: Verify release tag, versions & changelog
+        shell: bash
         run: |
-          if ($env:GITHUB_REF_NAME -cnotmatch '^v([2-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
-            throw 'Expected a valid v2+ release tag (major >= 2)'
-          }
+          python3 - <<'PY'
+          import json, os, pathlib, re, tomllib
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not re.fullmatch(r"v([2-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", tag):
+              raise SystemExit(f"Expected a valid v2+ release tag (major >= 2), got: {tag}")
+          ver = tag[1:]
+
+          cargo = tomllib.loads(pathlib.Path("v2/src-tauri/Cargo.toml").read_text(encoding="utf-8-sig"))
+          cargo_ver = cargo["package"]["version"]
+          if cargo_ver != ver:
+              raise SystemExit(f"Cargo.toml version mismatch: expected {ver}, got {cargo_ver}")
+
+          tauri_cfg = json.loads(pathlib.Path("v2/src-tauri/tauri.conf.json").read_text(encoding="utf-8-sig"))
+          tauri_ver = tauri_cfg["version"]
+          if tauri_ver != ver:
+              raise SystemExit(f"tauri.conf.json version mismatch: expected {ver}, got {tauri_ver}")
+
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8-sig")
+          match = re.search(rf"(?ms)^## {re.escape(tag)}[ \t]*\r?\n(.*?)(?=^## |\Z)", changelog)
+          if not match or not match.group(1).strip():
+              raise SystemExit(f"CHANGELOG.md is missing a non-empty '## {tag}' section")
+
+          print(f"Preflight OK: {tag} matches Cargo.toml, tauri.conf.json, and CHANGELOG.md")
+          PY
 
       - name: Setup Node
         uses: actions/setup-node@v7
