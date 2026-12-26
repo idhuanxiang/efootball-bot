@@ -647,7 +647,10 @@ impl v2_vision::Capturer for TappingCapturer {
             })
         });
         let Some((keep_image, critical)) = keep_image else { return; };
-        if !keep_image && !recent && !hint.input_submitted && hint.observed_input.is_none() { return; }
+        // Capture outages can leave only a black or non-window frame.
+        // Preserve the decision text even when retaining pixels is forbidden.
+        if !keep_image && !recent && !hint.input_submitted && hint.observed_input.is_none()
+            && !hint.inference_fault && !hint.visible_progress { return; }
         let text = build();
         // Reuse sampled pixels from this exact capture; otherwise shrink only
         // critical frames, without any additional capture or PNG encoding.
@@ -780,8 +783,14 @@ mod tests {
         tap.annotate_preview(&|| "first".into());
         assert_eq!(first.decision.get().unwrap(), "first");
         tap.last_snapshot = Instant::now();
-        tap.next_frame(0).unwrap().unwrap();
+        let unsampled = tap.next_frame(0).unwrap().unwrap();
         tap.annotate_preview(&|| panic!("not a snapshot"));
+        tap.retain_feedback(&unsampled, v2_vision::FeedbackFrameHint {
+            inference_fault: true, ..Default::default()
+        }, &|| "unsampled fault".into());
+        let (_, images, decisions) = ring.lock().unwrap().feedback_frames();
+        assert!(images.is_empty());
+        assert!(decisions.iter().any(|d| d.contains("unsampled fault")));
         ring.lock().unwrap().begin_session(2, true);
         tap.last_snapshot = Instant::now() - ENCODE_MIN_INTERVAL;
         tap.next_frame(0).unwrap().unwrap();

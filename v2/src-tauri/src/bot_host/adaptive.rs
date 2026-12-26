@@ -206,7 +206,14 @@ impl Window {
         }
         // A heavy OCR detector can repeatedly spend 400–600 ms while a fast
         // median masks the stalls. Wait for eight real calls and three severe
-        // stalls, not a single cold-start spike. YOLO retains its prior policy.
+        // stalls, not a single cold-start spike. YOLO requires five severe stalls.
+        if !cpu && !ocr && self.len >= 8 {
+            // Detect clustered YOLO stalls without reacting to isolated warm-up spikes.
+            let stalls = (0..8).filter(|i| self.ms[(self.len - 1 - i) % self.ms.len()] >= limit * 3).count();
+            if stalls >= 5 {
+                return Some(format!("近期 YOLO 8 次中 {stalls} 次 ≥{}ms", limit * 3));
+            }
+        }
         if !cpu && ocr && self.len >= 8 {
             let recent = (0..8).map(|i| self.ms[(self.len - 1 - i) % self.ms.len()]);
             let count = recent.filter(|&ms| ms >= limit * 2).count();
@@ -395,6 +402,17 @@ mod tests {
             assert!(a.observe(now, [failed, failed], [true; 2], true).is_none());
         }
         assert_eq!(a.observe(now, [failed, failed], [true; 2], true).unwrap().0, [false, true]);
+    }
+
+    #[test]
+    fn yolo_clustered_stalls_need_a_safe_gap_and_do_not_switch_ocr() {
+        let mut a = Adaptive::default();
+        let now = Instant::now();
+        for i in 0..8 {
+            let sample = InferenceSample { elapsed: Duration::from_millis(if i < 5 { 400 } else { 4 }), failed: false };
+            assert!(a.observe(now, [Some(sample), None], [true; 2], i < 7).is_none());
+        }
+        assert_eq!(a.observe(now, [None; 2], [true; 2], true).unwrap().0, [true, false]);
     }
 
     #[test]

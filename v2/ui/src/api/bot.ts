@@ -23,6 +23,7 @@ export interface MatchRecord {
 export interface BotStatus {
   resume_offer?: { scenario: string; completed: number; key: number; limits: [number, number] } | null;
   steam_rotation_active?: boolean;
+  next_task_label?: string | null;
   running: boolean;
   paused: boolean;
   pause_pending?: boolean | null;
@@ -43,6 +44,7 @@ export interface BotStatus {
     last_completed_ms?: number | null;
     paused_ms?: number;
     capture_attempts: number;
+    capture_reason?: string | null;
     recovery: ["menu_review" | "step_retry" | "vision_reload", number] | null;
   } | null;
   hotkey_active?: string | null;

@@ -470,6 +470,7 @@ impl RustOcr {
                 // A sustained switch away from menus releases image storage.
                 // Do not count field/card rereads or drop the active ORT tensor.
                 self.menu_layout = None;
+                self.menu_words = None;
                 self.menu_pixels = Vec::new();
                 self.menu_detector_input = Vec::new();
                 self.cache = reuse::MenuCache::default();

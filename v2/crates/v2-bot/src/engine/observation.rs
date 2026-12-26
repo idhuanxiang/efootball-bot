@@ -279,7 +279,7 @@ impl BotEngine {
             // Clear pending navigation only after this read succeeds.
         }
         let mut fresh_ocr = false;
-        let words = if ocr_due {
+        let mut words = if ocr_due {
             let started = Instant::now();
             let incremental = !ocr_due_for_input && !self.collection_guard && !mostly_black
                 && !popup_or_transition && cue.is_none() && self.ocr_stale_failures == 0
@@ -381,23 +381,13 @@ impl BotEngine {
                 && !popup_or_transition
                 && !mostly_black
                 && precomputed_probes.as_ref().is_some_and(|probes| {
-                    let lite_page = if fresh_ocr {
-                        let mut lite = Observation::default();
-                        lite.probes = *probes;
-                        lite.words = words.clone();
+                    let mut lite = Observation { probes: *probes, words: std::mem::take(&mut words), ..Default::default() };
+                    let page = if fresh_ocr {
                         self.match_brain.classify_with_probes(&lite, probes)
-                    } else {
-                        self.last_page
-                    };
-                    review.can_defer_yolo(
-                        active_mode,
-                        lite_page,
-                        &words,
-                        probes,
-                        fresh_ocr,
-                        ocr_changed,
-                        Instant::now(),
-                    )
+                    } else { self.last_page };
+                    let defer = review.can_defer_yolo(active_mode, page, &lite, fresh_ocr, ocr_changed, Instant::now());
+                    words = std::mem::take(&mut lite.words);
+                    defer
                 })
         });
         let read = if self.ocr_stale_failures > 0 {
@@ -435,14 +425,13 @@ impl BotEngine {
             DetectionRead::Disabled | DetectionRead::Skipped | DetectionRead::TimedOut => Vec::new(),
         };
         let evidence_stale = skipped || self.evidence_is_stale(frame_key, detect_enabled && !yolo_timed_out);
-        let mut probes = precomputed_probes
-            .filter(|_| !evidence_stale || defer_menu_settle_yolo)
-            .unwrap_or_else(|| {
-                self.static_ocr_pixels
-                    .as_ref()
-                    .filter(|_| exact.is_some() && !evidence_stale && !mostly_black && !ocr_changed)
-                    .map_or_else(|| compute_screen_probes(frame, &words), |s| s.probes)
-            });
+        // A detector timeout cannot change these pixels or OCR words.
+        // Recompute only if the earlier probes came from an old snapshot
+        // and the current read is stale.
+        let cached_stale = evidence_stale && !defer_menu_settle_yolo
+            && exact.is_some() && !ocr_changed && self.static_ocr_pixels.is_some();
+        let mut probes = precomputed_probes.filter(|_| !cached_stale)
+            .unwrap_or_else(|| compute_screen_probes(frame, &words));
         if probes.has_pixels {
             if let Some(grid) = crate::probes::frame_luma_grid(frame) {
                 let mad = self
@@ -463,9 +452,8 @@ impl BotEngine {
             let (slot, _, retry) = inspect_hub_focus(frame);
             (slot, retry)
         });
-        let mut words = words;
         words.retain(crate::perception::is_finite_word);
-        let mut obs = Observation {
+        let obs = Observation {
             words,
             detects,
             evidence_stale,
@@ -479,183 +467,9 @@ impl BotEngine {
             popup_buttons: Vec::new(),
             ..Default::default()
         };
-        let mut cacheable_menu = false;
-        // Keep the full OCR for scene/popup recognition. Reread only missing
-        // numeric fields from this exact frame, never on an external backend.
-        if fresh_ocr
-            && !obs.evidence_stale && !obs.mostly_black && !looks_like_own_gui(&obs)
-        {
-            let page = self.match_brain.classify_with_probes(&obs, &obs.probes);
-            if page == PageKind::ItemList && obs.probes.league_item_focus.is_none()
-                && !obs.probes.dialog_panel_on_black && !obs.probes.unlabelled_popup_button
-                && self.active.is_some_and(|i| self.scenarios[i].wants_league_exp_reread(&self.cfg))
-                && crate::scenarios::classify_menu(&obs) == crate::scenarios::MenuScreen::ItemList
-            {
-                let start = Instant::now();
-                let mut attempted = false;
-                if let Some((row, in_use)) =
-                    crate::probes::recover_league_exp_focus(frame, &obs.words, |crop, review| {
-                        attempted = true;
-                        if review { vision.review_tiny_line(crop) }
-                        else { vision.recognize_text_line(crop).ok().flatten() }
-                    })
-                {
-                    if let Some(in_use) = in_use {
-                        obs.probes.league_item_focus = Some(crate::probes::LeagueItemFocus { row, in_use });
-                        obs.probes.league_item_reread_row = Some(row);
-                    } else {
-                        obs.probes.league_item_directional_row = Some(row);
-                    }
-                }
-                if attempted {
-                    self.add_roi_ocr_cost(start.elapsed());
-                }
-            }
-            let points = page == PageKind::PointsPage
-                && obs.probes.league_points_focus.is_some()
-                && crate::scenarios::classify_menu(&obs) == crate::scenarios::MenuScreen::PointsPage;
-            cacheable_menu = (points || matches!(page, PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage))
-                && !obs.yolo_timed_out
-                && !obs.words.is_empty()
-                && !obs.probes.unlabelled_popup_button
-                && !obs.probes.dialog_panel_on_black;
-            let start = Instant::now();
-            let mut attempted = false;
-            let recovered = crate::match_numbers::recover(frame, &obs, page, |crop| {
-                attempted = true;
-                vision.recognize_field(crop).ok()
-            });
-            if attempted {
-                self.add_roi_ocr_cost(start.elapsed());
-            }
-            if !recovered.is_empty() {
-                cacheable_menu = false;
-                let mut augmented = Observation {
-                    words: obs.words.iter().cloned().chain(recovered).collect(),
-                    joined_normalized: Default::default(),
-                    joined_normalized_lower: Default::default(),
-                    ..obs.clone()
-                };
-                // The reread must not change which page drives controller actions.
-                if self.match_brain.classify_with_probes(&augmented, &obs.probes) == page {
-                    self.last_words = augmented.words.clone();
-                    // Reset caches for calls that inspect the complete enriched observation.
-                    augmented.joined_normalized = Default::default();
-                    augmented.joined_normalized_lower = Default::default();
-                    obs = augmented;
-                }
-            }
-        }
-        // A replay title is tiny. Only a same-frame pairing of the title-bar
-        // and replay-control pixels permits one read of the known title box.
-        if fresh_ocr && cue == Some(MatchWakeCue::Replay) && !looks_like_own_gui(&obs) {
-            let page = self.match_brain.classify_with_probes(&obs, &obs.probes);
-            let start = Instant::now();
-            let mut attempted = false;
-            if let Some(word) = crate::match_transition_ocr::recover_replay_title(
-                frame, &obs, page, |crop| {
-                    attempted = true;
-                    vision.recognize_field(crop).ok()
-                },
-            ) {
-                let mut augmented = obs.clone();
-                augmented.replace_words(obs.words.iter().cloned().chain([word]).collect());
-                let classified = self.match_brain.classify_with_probes(&augmented, &obs.probes);
-                // Two exact replay titles are recognized by the normal classifier
-                // as HasConfirm. No other page reassignment is allowed.
-                if crate::match_brain::is_replay_cutscene(&augmented)
-                    && (classified == page || classified == PageKind::HasConfirm)
-                {
-                    self.last_words = augmented.words.clone();
-                    obs = augmented;
-                }
-            }
-            if attempted {
-                self.add_roi_ocr_cost(start.elapsed());
-            }
-        }
-        PopupBrain::observe_buttons(&mut obs, frame);
-        if fresh_ocr {
-            self.review_cancel(&mut obs, frame, vision);
-            self.review_league_inbox_ok(&mut obs, frame, vision);
-        }
-
-        // Weekly entry needs actual tile edges, not brightness inside a
-        // neighboring poster. Keep the cached/shared probe intact for other
-        // modes; both navigation and its input review see the weekly verdict.
-        if self.active_scenario_id() == Some("intlweekly")
-            && !obs.evidence_stale && !obs.mostly_black
-            && obs.popup_buttons.is_empty() && !obs.probes.dialog_panel_on_black
-            && !obs.probes.unlabelled_popup_button
-            && crate::hub_tiles::is_real_match_hub(
-                &obs,
-                crate::scenarios::classify_menu(&obs) == crate::scenarios::MenuScreen::MatchHub,
-            )
-        {
-            (obs.focused_hub_slot, obs.hub_focus_needs_retry) =
-                crate::probes::weekly_hub_focus(frame, (focused_hub_slot, hub_focus_needs_retry));
-        }
-
-        // The active scenario can ask for one missing UI label. The full frame
-        // must still agree on the page; popup/transition frames never use this scenario crop.
-        if (fresh_ocr || reuse_static)
-            && obs.popup_buttons.is_empty()
-            && !obs.evidence_stale && !obs.mostly_black && !obs.probes.dialog_panel_on_black
-            && !looks_like_own_gui(&obs)
-        {
-            if let Some(i) = self.active {
-                if let Some(request) = self.scenarios[i].ui_ocr_request(&obs, &self.cfg) {
-                    // Preserve on-demand rereads and don't carry augmented menu
-                    // words forward as a reusable full-frame result.
-                    cacheable_menu = false;
-                    self.static_ocr_pixels = None;
-                    let start = Instant::now();
-                    let recovered = crate::ui_ocr::recover_with_vision(frame, &obs, request, vision);
-                    self.add_roi_ocr_cost(start.elapsed());
-                    if let Some(word) = recovered.filter(|word| self.field_review.accept(
-                        prior_field, request, self.match_brain.classify_with_probes(&obs, &obs.probes),
-                        &obs, word, Instant::now(),
-                    )) {
-                        let mut augmented = Observation {
-                            words: obs.words.iter().cloned().chain([word]).collect(),
-                            joined_normalized: Default::default(),
-                            joined_normalized_lower: Default::default(),
-                            ..obs.clone()
-                        };
-                        if self.match_brain.classify_with_probes(&augmented, &obs.probes)
-                            == self.match_brain.classify_with_probes(&obs, &obs.probes)
-                            && crate::scenarios::classify_menu(&augmented)
-                                == crate::scenarios::classify_menu(&obs)
-                            && self.scenarios[i].accepts_ui_ocr(&obs, &augmented)
-                        {
-                            if matches!(request, crate::ui_ocr::UiOcrRequest::LeagueGo) {
-                                augmented.probes.league_go_match_focused =
-                                    crate::probes::go_focused(frame, &augmented.words);
-                            } else if matches!(request, crate::ui_ocr::UiOcrRequest::Difficulty(_, true)) {
-                                augmented.probes.league_difficulty =
-                                    crate::probes::recompute_league_difficulty(frame, &augmented.words);
-                            } else if matches!(request, crate::ui_ocr::UiOcrRequest::Difficulty(_, false)) {
-                                augmented.probes.weekly_difficulty_focus =
-                                    crate::probes::recompute_weekly_difficulty_focus(frame, &augmented.words);
-                            }
-                            PopupBrain::observe_buttons(&mut augmented, frame);
-                            self.last_words = augmented.words.clone();
-                            obs = augmented;
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(i) = review {
-            let start = Instant::now();
-            self.scenarios[i].review_frame(&obs, fresh_ocr, &mut |[x0, y0, x1, y1]| {
-                let crop = crate::match_numbers::Region { x0, y0, x1, y1 }.crop_line(frame)?;
-                vision.review_tiny_line(&crop)
-                    .or_else(|| vision.recognize_text_line(&crop).ok().flatten())
-                    .map(|w| w.text)
-            });
-            self.add_roi_ocr_cost(start.elapsed());
-        }
+        let (obs, cacheable_menu) = self.review_observation(frame, vision, obs, frame_review::ReviewRequest {
+            fresh_ocr, reuse_static, cue, prior_field, review,
+        });
         // Limit this cache to unambiguous menu frames, and bound retained
         // memory to at most one normal 4K BGRA capture. Recheck hub focus on each poll.
         if cacheable_menu && obs.popup_buttons.is_empty() && frame.bgra.len() <= 32 * 1024 * 1024 {
@@ -697,18 +511,6 @@ impl BotEngine {
         enriched.probes = compute_screen_probes(frame, &enriched.words);
         PopupBrain::observe_buttons(&mut enriched, frame);
         enriched
-    }
-
-    pub(super) fn evidence_is_stale(&self, frame_key: u64, detect_enabled: bool) -> bool {
-        self.last_ocr_frame != Some(frame_key)
-            || (detect_enabled && self.last_detect_frame != Some(frame_key))
-    }
-
-    pub(super) fn evidence_frame_key(frame: &Frame) -> u64 {
-        let mut hash = DefaultHasher::new();
-        (frame.w, frame.h, frame.stride).hash(&mut hash);
-        frame.bgra.hash(&mut hash);
-        hash.finish()
     }
 
     /// G02：OCR 词块的词典纠错（`OcrLexiconCorrector`）。

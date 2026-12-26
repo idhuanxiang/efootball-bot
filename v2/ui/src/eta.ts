@@ -61,7 +61,7 @@ type Task = NonNullable<import("./api").BotStatus["task_status"]>;
 
 export function recoveryText(task?: Task | null) {
   return !task ? null
-    : task.capture_attempts > 0 ? `正在恢复画面 · 第 ${task.capture_attempts} 次尝试`
+    : task.capture_attempts > 0 ? `正在恢复画面${task.capture_reason ? " · " + task.capture_reason : ""} · 第 ${task.capture_attempts} 次尝试`
     : task.recovery?.[0] === "vision_reload" ? `正在恢复识别 · 第 ${task.recovery[1]} 次重载，等待新画面`
     : task.recovery?.[0] === "step_retry" ? `等待有效识别 · 连续失败 ${task.recovery[1]} 次`
     : task.recovery?.[0] === "menu_review" ? `正在复核菜单 · 已操作 ${task.recovery[1]} 次`

@@ -48,7 +48,6 @@
 use std::error::Error as StdError;
 use std::fmt;
 use std::collections::VecDeque;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::Path;
 use std::cell::Cell;
@@ -219,6 +218,7 @@ mod execution;
 pub(crate) mod menu_labels;
 mod observation;
 mod visual_policy;
+mod frame_review;
 mod frame_costs;
 mod frame_health;
 mod lifecycle;

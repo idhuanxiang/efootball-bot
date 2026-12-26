@@ -18,6 +18,7 @@ pub struct MatchRecord {
 pub struct BotStatus {
     pub resume_offer: Option<checkpoint::Offer>,
     pub steam_rotation_active: bool,
+    pub next_task_label: Option<String>,
     pub running: bool,
     pub paused: bool,
     /// Requested mode is not confirmed until the worker reaches a tick boundary.

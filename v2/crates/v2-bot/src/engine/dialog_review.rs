@@ -298,16 +298,11 @@ fn receipt_body(obs: &Observation, button: &PopupButton) -> Option<String> {
         || !label_score(obs, button).is_some_and(|s| s.is_finite() && s >= 0.85) {
         return None;
     }
-    let mut lines = obs.words.iter().filter(|w| {
-        w.score.is_finite() && w.score >= 0.90 && (0.36..=0.64).contains(&crate::scenarios::cx(w))
-            && crate::scenarios::cy(w) >= 0.54 && crate::scenarios::cy(w) + 0.045 < button.center_y
-    }).filter_map(|w| {
-        let text: String = crate::ocr_norm::normalize_text(&w.text).chars()
-            .filter(|c| c.is_alphabetic()).take(48).collect();
-        (text.chars().count() >= 4).then_some(text)
-    });
-    let line = lines.next()?;
-    lines.next().is_none().then_some(line)
+    let heading = title(obs, button)?;
+    let title_y = obs.words.iter().filter(|w| (0.28..=0.72).contains(&crate::scenarios::cx(w))
+        && crate::ocr_norm::normalize_text(&w.text) == heading)
+        .map(crate::scenarios::cy).min_by(f32::total_cmp)?;
+    crate::popup_brain::receipt_text(obs, title_y, button.center_y)
 }
 
 struct Notice {
@@ -1292,7 +1287,7 @@ impl BotEngine {
                 prior.title = heading.clone();
             }
             let new_body = prior.last_confirm.is_some() && !prior.paired && prior.title == heading
-                && heading.is_some() && prior.body.as_ref().zip(body.as_ref()).is_some_and(|(a,b)| a != b);
+                && heading.is_some() && prior.body.as_ref().zip(body.as_ref()).is_some_and(|(a,b)| crate::popup_brain::distinct_receipt(a,b));
             let changed = new_body || prior.label != target.label || (prior.title != heading && !missing_heading)
                 || (target.center_x - prior.center.0).abs() > 0.06
                 || (target.center_y - prior.center.1).abs() > 0.06;
@@ -1902,6 +1897,39 @@ mod tests {
         ], ..Default::default() };
         track.probes.has_pixels = true;
         (reward, track)
+    }
+
+    #[test]
+    fn release_replay_handoff_handles_late_league_notice_without_spending() {
+        for (label, sensitive, confirm) in [
+            ("挑战已完成", "", true), ("物品已送到收件箱", "", true),
+            ("挑战已完成", "消耗", false), ("挑战已完成", "覆盖目前的物品", false),
+            ("挑战已完成", "扣除", false), ("挑战已完成", "签约", false),
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.my_league.stop_after_matches = 1;
+            let mut e = BotEngine::new(cfg);
+            for s in crate::scenarios::all_scenarios() { e.register(s); }
+            assert!(e.set_active("intl"));
+            e.enable_queue_return();
+            e.note_match_done(false);
+            let _ = e.poll_side_channels();
+            assert!(e.queue_return.is_some());
+            let mut o = league_residual_frame(&[(label,0.48,0.54), ("OK",0.48,0.75), (sensitive,0.4,0.65)]);
+            o.probes.back_only_footer = false;
+            o.popup_buttons = PopupBrain::find_buttons(&o);
+            assert_eq!(o.popup_buttons.len(),1);
+            o.popup_buttons[0].luma = 170;
+            o.popup_buttons[0].accent = 0.9;
+            let now = Instant::now();
+            let page = PageKind::LeaguePage;
+            assert!(!e.review_queue_return(&o,page,false,now).is_confirm());
+            o.yolo_timed_out = true;
+            assert!(!e.review_queue_return(&o,page,true,now).is_confirm());
+            o.yolo_timed_out = false;
+            assert_eq!(e.review_queue_return(&o,page,true,now).is_confirm(),confirm,"{label} {sensitive}");
+            assert!(!e.review_queue_return(&o,page,true,now).is_confirm());
+        }
     }
 
     #[test]

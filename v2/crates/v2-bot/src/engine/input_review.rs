@@ -40,6 +40,15 @@ fn fresh_dialog(page: PageKind, obs: &Observation, fresh: bool) -> bool {
     if page == PageKind::HasConfirm && !obs.probes.pitch_like && !obs.popup_buttons.is_empty() {
         return true;
     }
+    // Only interrupt the old wait. Scenario-specific focus and spending rules
+    // still decide whether this receipt can be dismissed.
+    if matches!(obs.popup_buttons.as_slice(), [b] if b.label == "ok" && b.is_confirm)
+        && !obs.probes.pitch_like && !obs.probes.unlabelled_popup_button
+        && !obs.probes.weekly_footer_unlabelled_button
+        && crate::popup_brain::PopupBrain::is_current_known_notice(obs, true, true)
+    {
+        return true;
+    }
     // A late reward can overlay the hub before the page classifier changes.
     // Release the old wait, leaving authorization to the scenario.
     if !obs.popup_buttons.is_empty() && crate::scenarios::weekly::verified_footer_notice(obs) {
@@ -576,6 +585,18 @@ impl MenuSettleReview {
         self.budget_ms = until.saturating_duration_since(started).as_millis() as u64;
     }
 
+    // Polling only schedules a new observation. Never shorten the input gap,
+    // alter the transition deadline or accelerate a purchase/training action.
+    pub(super) fn adaptive_poll_ms(&self, now: Instant, cost: Duration, eligible: bool) -> u64 {
+        let normal = self.poll_ms(now);
+        if !eligible || cost.is_zero() || cost > Duration::from_millis(55)
+            || !matches!(self.mode, "intl" | "intlweekly" | "intlladder")
+            || !matches!(self.from, Some(MenuIdentity::Main | MenuIdentity::Hub))
+            || self.label.is_some() || now.saturating_duration_since(self.started) >= Duration::from_millis(600)
+        { return normal; }
+        normal.min(if cost <= Duration::from_millis(30) { 75 } else { 95 })
+    }
+
     pub(super) fn timing_summary(&self, now: Instant) -> (u64, u64, u64) {
         let elapsed = now.saturating_duration_since(self.started).as_millis() as u64;
         let saved = self.budget_ms.saturating_sub(elapsed);
@@ -638,8 +659,7 @@ impl MenuSettleReview {
         &self,
         mode: Option<&str>,
         page: PageKind,
-        words: &[crate::Word],
-        probes: &crate::probes::ScreenProbes,
+        lite: &Observation,
         fresh_ocr: bool,
         frame_changed: bool,
         now: Instant,
@@ -652,6 +672,7 @@ impl MenuSettleReview {
         if !frame_changed {
             return false;
         }
+        let probes = &lite.probes;
         if !probes.has_pixels
             || probes.dialog_panel_on_black
             || probes.unlabelled_popup_button
@@ -665,10 +686,13 @@ impl MenuSettleReview {
         if page == PageKind::HasConfirm {
             return false;
         }
-        let mut lite = Observation::default();
-        lite.probes = *probes;
-        lite.words = words.to_vec();
-        !menu_identity(self.mode, page, &lite).is_some_and(|to| self.expected(to))
+        if lite.words.iter().any(|w| {
+            let text = w.text.trim();
+            text.eq_ignore_ascii_case("ok") || text.eq_ignore_ascii_case("0k") || matches!(text, "确定" | "确认" | "取消")
+        }) {
+            return false;
+        }
+        !menu_identity(self.mode, page, lite).is_some_and(|to| self.expected(to))
     }
 
     pub(super) fn check(pending: &mut Option<Self>, mode: Option<&str>, page: PageKind,
@@ -783,6 +807,16 @@ fn menu_settle_popup_interrupt_backoff_stud_edges_and_timing() {
         started: now, budget_ms: 2500, until: now + Duration::from_millis(2500),
     };
     assert_eq!(review.poll_ms(now + Duration::from_millis(200)), 120);
+    for (ms, eligible, expected) in [(0,true,120), (27,true,75), (51,true,95), (56,true,120), (20,false,120)] {
+        assert_eq!(review.adaptive_poll_ms(now, Duration::from_millis(ms), eligible), expected);
+    }
+    assert_eq!(review.adaptive_poll_ms(now + Duration::from_millis(700), Duration::from_millis(10), true), 220);
+    let mut notice = popup.clone();
+    notice.replace_words(vec![crate::Word {text:"挑战已完成".into(), x:0.4,y:0.5,w:0.2,h:0.03,score:0.99}]);
+    assert!(fresh_dialog(PageKind::LeaguePage, &notice, true));
+    assert!(!fresh_dialog(PageKind::LeaguePage, &notice, false));
+    notice.evidence_stale = true;
+    assert!(!fresh_dialog(PageKind::LeaguePage, &notice, true));
     assert_eq!(review.poll_ms(now + Duration::from_millis(700)), 220);
     assert_eq!(review.timing_summary(now + Duration::from_millis(450)), (450, 2500, 2050));
 

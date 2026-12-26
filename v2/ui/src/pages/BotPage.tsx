@@ -1000,6 +1000,9 @@ export default function BotPage({
                         </div>
                         {isIdle ? <div className="shrink-0 self-center">{primaryAction}</div> : null}
                       </div>
+                      {running && !statusError && !status?.stop_pending && status?.next_task_label && (
+                        <p className="text-sm">当前账号下一项 · {status.next_task_label}</p>
+                      )}
                       {showRunStep && !viewingOtherTask ? (
                         <RunStepIndicator
                           active={running && !paused && !pausePending && !status?.stop_pending && !recovery && !statusError}

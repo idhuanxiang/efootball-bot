@@ -1095,7 +1095,13 @@ impl BotEngine {
             {
                 input_review::Outcome::Wait => {
                     self.diagnostic_reason("menu_transition_review", "按键已松开，短间隔复核目标页面，不重复发送指令。");
-                    return BotAction::Wait(self.page_transition.menu_settle.as_ref().map(|r| r.poll_ms(now)).unwrap_or(120));
+                    let eligible = fresh_ocr && self.inference_pressure == 0 && !self.cfg.timing.compat_mode
+                        && !obs.mostly_black && !obs.yolo_timed_out && obs.probes.has_pixels
+                        && !obs.probes.dialog_panel_on_black && obs.popup_buttons.is_empty()
+                        && !obs.probes.unlabelled_popup_button && !self.collection_guard;
+                    let delay = self.page_transition.menu_settle.as_ref()
+                        .map(|r| r.adaptive_poll_ms(now, self.costs.total(), eligible)).unwrap_or(120);
+                    return BotAction::Wait(delay);
                 }
                 input_review::Outcome::Proceed => {
                     if let (Some(perf), Some((elapsed, _budget, saved))) = (self.session_performance.as_ref(), timing) {

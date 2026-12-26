@@ -14,6 +14,8 @@ pub(super) struct Progress {
     // Only the plan digest is persisted. Keep the actual account set in memory.
     #[serde(skip)]
     accounts: Vec<u32>,
+    #[serde(skip)]
+    task_count: usize,
     saved: i64,
     // One prefix length per account, indexed by sorted ID, never by login order.
     counts: Vec<usize>,
@@ -58,7 +60,8 @@ impl Progress {
     // A trusted end-of-match can precede the worker's final cleanup. On explicit
     // resume consume this boundary without replaying the last match or its inputs.
     pub(super) fn validate_resume(&mut self, cfg: &AppConfig, ids: &[u32], tasks: &[String]) -> Result<Preview, String> {
-        if !self.same_accounts(ids) || self.details.len() != ids.len() {
+        if !self.same_accounts(ids) || self.details.len() != ids.len()
+            || tasks.len() != self.task_count || self.plan != Self::new(cfg, ids, tasks).plan {
             return Err("账号列表无效或重复，请重新核对队列。".into());
         }
         let mut preview = None;
@@ -93,7 +96,7 @@ impl Progress {
         let key = serde_json::to_vec(&(1, &sorted, tasks, cfg.task_queue_enabled,
             cfg.steam_rotation_enabled, cfg.steam_rotation_manual_order, &cfg.steam_rotation_accounts,
             &cfg.my_league, &cfg.weekly, &cfg.ai_ladder, &cfg.stud_training)).expect("serializable plan");
-        Self { accounts: sorted, plan: Sha256::digest(key).into(), saved: 0, counts: vec![0; ids.len()], details: vec![Detail::default(); ids.len()] }
+        Self { task_count: tasks.len(), accounts: sorted, plan: Sha256::digest(key).into(), saved: 0, counts: vec![0; ids.len()], details: vec![Detail::default(); ids.len()] }
     }
 
     fn read(dir: &Path) -> Option<Self> {
@@ -117,11 +120,11 @@ impl Progress {
     }
 
     pub(super) fn restore(&mut self, dir: &Path, total: usize) -> Result<(), String> {
-        let saved = Self::read(dir).filter(|p| p.plan == self.plan
+        let saved = Self::read(dir).filter(|p| total == self.task_count && p.plan == self.plan
             && p.counts.len() == self.counts.len() && p.counts.iter().zip(&p.details).all(|(&k,d)| d.valid(k, total))
             && p.counts.iter().any(|&k| k < total) && (p.counts.iter().any(|&k| k > 0) || p.details.iter().any(|d| d.matches.0 > 0)))
             .ok_or("队列进度已过期或账号、任务、设置有变化。未启动，请检查后选择重新开始。")?;
-        *self = Self { accounts: std::mem::take(&mut self.accounts), ..saved };
+        *self = Self { task_count: total, accounts: std::mem::take(&mut self.accounts), ..saved };
         Ok(())
     }
 
@@ -152,6 +155,7 @@ impl Progress {
 
     pub(super) fn save_matches(&mut self, dir: &Path, ids: &[u32], target: u32, matches: (u32,u32)) -> io::Result<()> {
         let i = self.write_index(ids, target)?;
+        if self.counts[i] >= self.task_count { return Err(io::Error::other("队列已完成，拒绝迟到的场次记录")); }
         let prev = self.details[i].matches;
         if matches == prev { return Ok(()); }
         if matches.0 <= prev.0 || matches.1 < prev.1 || matches.1 > matches.0 || matches.0 > 10000
@@ -165,7 +169,7 @@ impl Progress {
 
     pub(super) fn record(&mut self, dir: &Path, ids: &[u32], target: u32, done: usize, skipped: bool) -> io::Result<()> {
         let index = self.write_index(ids, target)?;
-        if !(1..=4).contains(&done) || done != self.counts[index] + 1 {
+        if done > self.task_count || !(1..=4).contains(&done) || done != self.counts[index] + 1 {
             return Err(io::Error::other("任务进度重复或越界，保留原断点"));
         }
         let mut next = self.clone();
@@ -202,6 +206,18 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finished_queue_rejects_late_events_and_changed_tasks() {
+        let cfg = AppConfig::default();
+        let mut p = Progress::new(&cfg, &[7], &["intl".into()]);
+        assert!(p.validate_resume(&cfg, &[7], &["intlweekly".into()]).is_err());
+        p.counts[0] = 1;
+        let path = Path::new(file!());
+        assert!(p.save_matches(path, &[7], 7, (1,0)).unwrap_err().to_string().contains("队列已完成"));
+        assert!(p.record(path, &[7], 7, 2, false).unwrap_err().to_string().contains("越界"));
+        assert_eq!(p.completed(&[7], 7), 1);
+    }
+
     #[test]
     fn failed_checkpoint_cannot_advance_or_skip_tasks() {
         let tasks = vec!["intl".into(), "intlweekly".into()];

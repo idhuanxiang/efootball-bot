@@ -11,6 +11,7 @@ pub struct TaskStatus {
     pub target: u32,
     pub key_target: u32,
     pub capture_attempts: u32,
+    pub capture_reason: Option<&'static str>,
     pub recovery: Option<(&'static str, u32)>,
     pub initial_completed: u32,
     pub started_ms: Option<u64>,
@@ -54,6 +55,7 @@ impl TaskStatus {
 
     pub(super) fn finish_capture(&mut self) {
         self.capture_attempts = 0;
+        self.capture_reason = None;
     }
 
     pub(super) fn update(&mut self, sample: TaskSample, paused: bool) {
@@ -109,6 +111,7 @@ mod tests {
         task.update(sample(7), false);
         assert!(task.last_completed_ms.is_none());
         task.begin_capture();
+        task.capture_reason = Some("等待游戏窗口");
         task.begin_capture();
         task.update(sample(8), true);
         assert!(task.last_completed_ms.is_some());
@@ -125,5 +128,6 @@ mod tests {
         assert_eq!(task.paused_ms, 0);
         assert_eq!((task.initial_completed, task.target, task.key_target), (0, 0, 0));
         assert_eq!((task.capture_attempts, task.recovery), (0, None));
+        assert!(task.capture_reason.is_none());
     }
 }

@@ -28,6 +28,9 @@ function Invoke-ReplaySuite {
 }
 
 $expectedLibReplays = @(
+    'popup_brain::tests::release_replay_same_layout_reward_changes_require_fresh_reads_and_keep_budget',
+    'engine::dialog_review::tests::release_replay_handoff_handles_late_league_notice_without_spending',
+    'engine::static_menu::release_replay_heavy_repaints_preserve_post_input_priority',
     'scenarios::weekly::tests::release_replay_team_notice_single_ok_is_not_team_choice',
     'engine::detection::release_replay_yolo_recovery_needs_real_detection_after_reload',
     'scenarios::my_league::league_difficulty_route_tests::release_replay_key_difficulty_uses_visible_names_and_checks_footer',

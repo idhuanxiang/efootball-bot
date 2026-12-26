@@ -301,6 +301,10 @@ impl Snapshot {
                 last["frame"], last["page"].as_str().unwrap_or("未知页面"), last["action"].as_str().unwrap_or("未知动作")));
             lines.extend(Self::decision_guide(&last));
         }
+        if let Some(task) = self.status.task_status.filter(|task| task.capture_attempts > 0) {
+            lines.push(format!("画面恢复中 · {} · 已尝试 {} 次。请先核对窗口和捕获记录，再判断手柄响应。",
+                task.capture_reason.unwrap_or("等待有效画面"), task.capture_attempts));
+        }
         if self.images.is_empty() {
             lines.push("本包无截图。可选择生成带图反馈包；只有 WGC 游戏窗口画面会被附上。".into());
             return lines.join("\n");
@@ -681,6 +685,8 @@ impl Snapshot {
             "inference_backend":status.inference_backend_active,"inference_threads":status.inference_threads_active,
             "inference_fallback_cpu":status.inference_fallback_cpu,
             "inference_devices":status.inference_device_summary,
+            "next_task":status.next_task_label,
+            "capture_recovery":status.task_status.map(|s| json!({"attempts":s.capture_attempts,"reason":s.capture_reason})),
             "pre_match":status.task_status.and_then(|s| s.pre_match),
             "task_peak_ms":status.task_status.map(|s| json!({"yolo":s.inference_peak_ms[0],"ocr":s.inference_peak_ms[1]})),
             "yolo_inference_ms":status.yolo_inference_ms,"ocr_inference_ms":status.ocr_inference_ms,

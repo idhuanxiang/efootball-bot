@@ -50,6 +50,7 @@ test("progress separates checkpoint history, recovery and key-match limits", () 
   assert.equal(taskPresentation({...task, target: 0}, false).percent, null);
   assert.equal(taskPresentation({...task, key_target: 3}, false).eta, undefined);
   assert.equal(taskPresentation({...task, capture_attempts: 1}, true).review, null);
+  assert.match(taskPresentation({...task, capture_attempts: 2, capture_reason: "等待可用首帧"}, false).review, /等待可用首帧.*第 2 次/);
   for (const [patch, text] of [[{capture_attempts: 2}, /第 2 次/],
     [{recovery: ["step_retry", 4]}, /连续失败 4/], [{recovery: ["menu_review", 3]}, /复核菜单/]]) {
     const recovering = taskPresentation({...task, ...patch}, false, 601_000);

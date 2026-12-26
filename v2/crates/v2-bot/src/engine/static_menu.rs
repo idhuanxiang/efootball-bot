@@ -21,7 +21,9 @@ impl Snapshot {
         probes: ScreenProbes,
         previous: Option<Self>,
     ) -> Self {
-        let pressure = previous.as_ref().map_or(0, |s| s.pressure);
+        let pressure = previous.as_ref()
+            .filter(|s| s.layout == (frame.w, frame.h, frame.stride))
+            .map_or(0, |s| s.pressure);
         let mut pixels = previous.map(|s| s.pixels).unwrap_or_default();
         // Release an oversized snapshot after a large resolution drop.
         if pixels.capacity() > 8 * 1024 * 1024 && pixels.capacity() > frame.bgra.len().saturating_mul(3) {
@@ -82,6 +84,23 @@ impl Snapshot {
     pub(super) fn settled(&self) -> bool {
         self.repeats >= 2
     }
+}
+
+#[test]
+fn release_replay_heavy_repaints_preserve_post_input_priority() {
+    let f = Frame { dbg: String::new(), w: 1, h: 1, stride: 4, bgra: vec![0;4] };
+    let mut s = Snapshot::capture(&f, 42, ScreenProbes::default(), None);
+    for _ in 0..2 {
+        s.set_cost(std::time::Duration::from_millis(95));
+        assert_eq!(s.exact_key(&f), Some(42));
+    }
+    // A passive repaint can itself be a new focus, even under load.
+    assert_eq!(s.navigation_ms(false), 120);
+    assert_eq!(s.navigation_ms(true), 120);
+    let resized = Frame { dbg: String::new(), w: 2, h: 1, stride: 8, bgra: vec![0;8] };
+    let next = Snapshot::capture(&resized, 43, Default::default(), Some(s));
+    assert!(!next.under_pressure());
+    assert!(!next.settled());
 }
 
 #[test]

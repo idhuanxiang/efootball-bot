@@ -24,6 +24,36 @@ pub(super) fn capture_health(
     (stale, !stale && tracker.has_persistent_black(timeout), timeout)
 }
 
+// Startup and rebind share the same readiness rule.
+pub(super) fn ready_to_resize(sample: &mut Option<(u64, (i32, i32))>, seq: u64, page: v2_bot::match_brain::PageKind, size: Option<(i32, i32)>) -> bool {
+    use v2_bot::match_brain::PageKind::*;
+    let Some(size) = size.filter(|&(w,h)| w > 100 && h > 100) else { *sample = None; return false; };
+    if seq == 0 || !matches!(page, TitleScreen | MainMenu | MatchHub | LeaguePage | PointsPage | DifficultyPage | ItemList | InMatch | FullTime) {
+        *sample = None;
+        return false;
+    }
+    // The same observation sampled during a resize cannot establish a new baseline.
+    if sample.is_some_and(|(previous, _)| previous == seq) { return false; }
+    let prior = sample.replace((seq, size));
+    prior.is_some_and(|(previous, old)| previous != seq && old == size)
+}
+
+#[test]
+fn loading_window_waits_for_distinct_recognized_frames_and_stable_dimensions() {
+    use v2_bot::match_brain::PageKind::*;
+    let mut s = None;
+    let mut ready = |seq, page, w| ready_to_resize(&mut s, seq, page, Some((w, 720)));
+    assert!(!ready(1, Unknown, 640));
+    assert!(!ready(2, Black, 640));
+    assert!(!ready(3, TitleScreen, 640));
+    assert!(!ready(4, MainMenu, 1920));
+    assert!(!ready(4, MainMenu, 1920));
+    assert!(ready(5, MainMenu, 1920));
+    assert!(!ready(5, MainMenu, 1280));
+    assert!(!ready(6, MainMenu, 1280));
+    assert!(ready(7, MainMenu, 1280));
+}
+
 /// Keep throttling and backend rotation independent of the worker's I/O.
 /// A menu-only probe never consumes a failure or changes the fallback order.
 #[derive(Default)]

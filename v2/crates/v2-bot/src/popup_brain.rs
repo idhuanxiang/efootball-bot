@@ -234,8 +234,44 @@ enum NoticeKind {
     InboxDelivery,
 }
 
+/// Compare central receipt lines, never the dimmed menu, button, OSD or countdown.
+/// Keep only quantities explicitly tied to rewards, not generic changing counters.
+pub(crate) fn receipt_text(obs: &Observation, title_y: f32, ok_y: f32) -> Option<String> {
+    let mut body = String::new();
+    let mut rows = 0;
+    for line in crate::perception::grouped_lines(&obs.words) {
+        let mut raw = String::new();
+        for w in line {
+            let (x, y) = center(w);
+            if !(0.32..=0.68).contains(&x) || y <= title_y + 0.035 || y + 0.043 >= ok_y { continue; }
+            if w.score < 0.90 { return None; }
+            raw.push_str(&w.text);
+        }
+        if raw.is_empty() { continue; }
+        let text = crate::ocr_norm::normalize_text(&raw).to_lowercase();
+        if text.contains("倒计时") || text.contains("剩余时间") || raw.contains(':') || raw.contains('：') { continue; }
+        let amount = ["积分", "经验值", "gp", "代币", "奖励数量"].iter().any(|unit| text.contains(unit))
+            && !text.contains("还差") && !text.contains("剩余");
+        let value: String = text.chars()
+            .filter(|c| c.is_alphabetic() || (amount && c.is_ascii_digit())).take(64).collect();
+        if value.chars().count() < 4 { continue; }
+        rows += 1;
+        if rows > 4 { return None; }
+        body.push('|');
+        body.push_str(&value);
+    }
+    (rows > 0).then(|| format!("{rows}{body}"))
+}
+
+// A missing or extra OCR line does not prove a different receipt.
+pub(crate) fn distinct_receipt(a: &str, b: &str) -> bool {
+    a.as_bytes().first() == b.as_bytes().first() && a != b
+}
+
 #[derive(Debug)]
 struct ForegroundNotice {
+    body: Option<String>,
+    candidate: Option<String>,
     kind: NoticeKind,
     last_ok_y: Option<f32>,
     refreshed: bool,
@@ -273,7 +309,7 @@ impl ForegroundNotice {
     }
 
     fn new(kind: NoticeKind) -> Self {
-        Self { kind, last_ok_y: None, refreshed: false, first_seen: std::time::Instant::now(), confirmed_at: None, confirms: 0 }
+        Self { kind, body: None, candidate: None, last_ok_y: None, refreshed: false, first_seen: std::time::Instant::now(), confirmed_at: None, confirms: 0 }
     }
 }
 
@@ -779,10 +815,12 @@ impl PopupBrain {
     ) -> Option<BotAction> {
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
         if obs.evidence_stale || obs.mostly_black || !fresh_ocr {
+            if let Some(n) = self.foreground_notice.as_mut() { n.candidate = None; }
             return self.foreground_notice_pending().then_some(wait);
         }
         let white_rating = allow_white_rating && Self::has_white_rating_ok(obs);
         let Some((kind, title_y)) = Self::current_known_notice(obs, allow_league_points, white_rating) else {
+            if let Some(n) = self.foreground_notice.as_mut() { n.candidate = None; }
             if self.foreground_notice.as_ref().is_some_and(|n| n.missing_title(obs)) {
                 return Some(wait);
             }
@@ -796,6 +834,7 @@ impl PopupBrain {
         // These receipts only own one OK. Never reinterpret a purchase,
         // replacement or a partly read choice as a receipt.
         let state = self.foreground_notice.as_mut().expect("current notice");
+        let previous = state.candidate.take();
         let [ok] = obs.popup_buttons.as_slice() else { return Some(wait); };
         if ok.label != "ok" || !ok.is_confirm || obs.probes.unlabelled_popup_button
             || obs.probes.weekly_footer_unlabelled_button
@@ -807,7 +846,7 @@ impl PopupBrain {
             return Some(wait);
         }
         state.last_ok_y = Some(ok.center_y);
-        if !state.can_submit(obs.probes.has_pixels) { return Some(wait); }
+        if state.expired() || state.confirms >= state.limit() { return Some(wait); }
         let highlighted = ok.luma >= FOCUSED_BUTTON_LUMA && ok.accent >= FOCUSED_ACCENT_SHARE;
         let verified = match kind {
             NoticeKind::ChallengeComplete | NoticeKind::InboxDelivery => obs.probes.has_pixels
@@ -820,6 +859,17 @@ impl PopupBrain {
                     .is_some_and(|body| title_y < body && body < ok.center_y),
         };
         if verified {
+            let body = receipt_text(obs, title_y, ok.center_y);
+            let changed = obs.probes.has_pixels && !obs.yolo_timed_out
+                && !obs.contains_any(&["签约", "抽取", "扣除", "花费", "训练课", "重试"])
+                && state.body.as_deref().zip(body.as_deref()).is_some_and(|(a,b)| distinct_receipt(a,b));
+            if changed && previous != body {
+                state.candidate = body;
+                return Some(wait);
+            }
+            if !changed && !state.can_submit(obs.probes.has_pixels) { return Some(wait); }
+            // Content can shorten the retry delay but never replenish the session budget.
+            if body.is_some() { state.body = body; }
             let now = std::time::Instant::now();
             state.confirmed_at = Some(now);
             state.confirms += 1;
@@ -1222,6 +1272,43 @@ mod tests {
         assert_eq!(run(&mut brain, &Observation::default(), true), None);
         assert_eq!(brain.notice_status(), None);
         assert!(!brain.foreground_notice_pending());
+    }
+
+    #[test]
+    fn release_replay_center_lines_ignore_animation_and_require_matching_structure() {
+        let read = |body: &str, footer: &str, background: &str| {
+            let mut obs = Observation::default();
+            obs.replace_words(vec![word(background, 0.10, 0.44), word(body, 0.46, 0.44),
+                word(footer, 0.46, 0.56), word("倒计时10秒", 0.46, 0.65)]);
+            receipt_text(&obs, 0.30, 0.79).unwrap()
+        };
+        let first = read("挑战奖励", "获得1,000积分", "上一场比赛");
+        assert_eq!(first, read("挑战奖励", "获得1000积分", "下一场比赛"));
+        assert!(distinct_receipt(&first, &read("挑战奖励","获得1500积分","上一场比赛")));
+        assert!(distinct_receipt(&first, &read("挑战奖励","物品已送达","上一场比赛")));
+        assert!(!distinct_receipt(&first, &read("挑战奖励","","上一场比赛")));
+    }
+
+    #[test]
+    fn release_replay_same_layout_reward_changes_require_fresh_reads_and_keep_budget() {
+        let mut brain = PopupBrain::new();
+        let mut obs = verified_item_expiry();
+        obs.popup_buttons[0].center_y = 0.78;
+        obs.probes.has_pixels = true;
+        let mut run = |body: &str, fresh| {
+            obs.replace_words(vec![word("挑战已完成",0.46,0.50),word(body,0.46,0.62),word("OK",0.46,0.76)]);
+            brain.arbitrate_foreground_notice(&obs, fresh, true, false).unwrap().is_confirm()
+        };
+        assert!(run("获得100积分",true));
+        assert!(!run("获得100积分",true));
+        assert!(!run("获得200积分",true));
+        assert!(!run("获得200积分",false));
+        assert!(!run("获得200积分",true));
+        assert!(run("获得200积分",true));
+        assert!(!run("获得300积分",true));
+        assert!(run("获得300积分",true));
+        assert!(!run("获得400积分",true));
+        assert!(!run("获得400积分",true));
     }
 
     #[test]

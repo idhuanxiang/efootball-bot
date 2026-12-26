@@ -217,7 +217,15 @@ pub struct Observation {
 }
 
 impl Observation {
-    /// Replace the text evidence and invalidate both lazy match caches together.
+    /// Append a local reread without cloning the original word list twice.
+    pub(crate) fn with_additional_words(&self, extra: impl IntoIterator<Item = Word>) -> Self {
+        let mut enriched = self.clone();
+        enriched.words.extend(extra.into_iter().filter(is_finite_word));
+        enriched.joined_normalized.take();
+        enriched.joined_normalized_lower.take();
+        enriched
+    }
+
     pub(crate) fn replace_words(&mut self, mut words: Vec<Word>) {
         words.retain(is_finite_word);
         self.words = words;

@@ -278,6 +278,10 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
     BotStatus {
         resume_offer: st.resume_checkpoint.as_ref().map(checkpoint::Checkpoint::offer),
         steam_rotation_active: st.rotation_owner.is_some(),
+        next_task_label: st.rotation_owner.as_ref()
+            .filter(|_| st.rotation_view.phase == "running" && st.running)
+            .and_then(|_| st.rotation_view.upcoming_tasks.first())
+            .map(|task| rotation::task_display_name(task).to_owned()),
         running: st.running || st.rotation_owner.is_some(),
         paused: st.paused,
         pause_pending: st.pending_pause,

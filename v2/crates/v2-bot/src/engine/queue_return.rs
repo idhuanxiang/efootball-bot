@@ -105,6 +105,28 @@ impl BotEngine {
             state.target_seen = false;
             return wait;
         }
+        // During handoff the outgoing scenario is inactive, but late receipts
+        // still belong to it. Share its focus, freshness and spending guards.
+        if self.session.paused || obs.yolo_timed_out {
+            state.target_seen = false;
+            return wait;
+        }
+        let sensitive = obs.contains_any(&["取消", "扣除", "支付", "花费", "签约", "抽取"]);
+        let guarded = protected(obs);
+        if state.presses < max_presses && !sensitive && !guarded {
+            if let Some(action) = self.review_foreground_notice(obs, page, fresh) {
+                if let Some(state) = self.queue_return.as_mut() {
+                    state.target_seen = false;
+                    if action.is_confirm() {
+                        state.presses += 1;
+                        state.last = Some(now);
+                        state.last_back = None;
+                    }
+                }
+                return action;
+            }
+        }
+        let Some(state) = &mut self.queue_return else { return wait };
         let at_target = match state.target {
             HandoffTarget::MainMenu => page == PageKind::MainMenu,
             HandoffTarget::MatchHubOrMainMenu => {
@@ -205,7 +227,7 @@ impl BotEngine {
             ])
             && (is_stud_contract || !obs.contains_any(&["合约"]))
             && !obs.words.iter().any(|w| w.text.contains("兑换") && !w.text.contains("兑换积分"));
-        if state.presses >= max_presses || (!safe_module_back && protected(obs)) || obs.contains_any(&["取消", "扣除", "支付", "花费", "签约", "抽取"]) {
+        if state.presses >= max_presses || (!safe_module_back && guarded) || sensitive {
             return wait;
         }
         let action = match obs.popup_buttons.as_slice() {

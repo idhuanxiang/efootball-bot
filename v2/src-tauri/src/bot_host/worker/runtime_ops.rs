@@ -41,8 +41,26 @@ pub(super) fn maybe_rebuild_capture(
         return None;
     }
     tick.capture_retry.begin(now);
-    lock(state).task_status.begin_capture();
     let recover_black = persistent_black && !no_frames;
+    if !probe_only {
+        // Do not hold a previous input while opening a replacement session.
+        pad.publish(&v2_input::PadState::neutral());
+        tick.resize_sample = None;
+    }
+    let cause = if tick.rebind_required {
+        "窗口已更换"
+    } else if probe_only {
+        "菜单停滞"
+    } else if recover_black {
+        "持续黑屏"
+    } else {
+        "无新帧"
+    };
+    {
+        let mut st = lock(state);
+        st.task_status.begin_capture();
+        st.task_status.capture_reason = Some(cause);
+    }
     let window = crate::tools::find_game_window().or_else(|| {
         if tick.rebind_required || !matches!(tick.capturer.backend_name(), "wgc" | "gdi") {
             return None;
@@ -61,15 +79,6 @@ pub(super) fn maybe_rebuild_capture(
                 probe_only,
                 allow_screen_capture,
             );
-            let cause = if tick.rebind_required {
-                "窗口已更换"
-            } else if probe_only {
-                "菜单停滞"
-            } else if recover_black {
-                "持续黑屏"
-            } else {
-                "无新帧"
-            };
             lock(state).push_log(
                 "warn",
                 format!("捕获{cause}：尝试 {backend}，等待首张可用画面"),
@@ -105,7 +114,10 @@ pub(super) fn maybe_rebuild_capture(
             return None;
         }
         None => {
-            pad.publish(&v2_input::PadState::neutral());
+            lock(state).task_status.capture_reason = Some("等待游戏窗口");
+            if tick.last_hwnd_gone.is_none() {
+                lock(state).diagnostic_telemetry.record_recovery("capture", false, "未找到窗口，等待重新枚举");
+            }
             if let Some(first) = tick.last_hwnd_gone {
                 if now.saturating_duration_since(first) >= restart::WINDOW_WAIT {
                     let reason = "捕获中断后 120 秒仍未找到游戏窗口，已停止并请求保存诊断";
@@ -183,6 +195,7 @@ pub(super) fn maybe_rebuild_capture(
                 let mut st = lock(state);
                 st.diagnostic_telemetry
                     .record_recovery("capture", false, "首帧验证失败");
+                st.task_status.capture_reason = Some("等待可用首帧");
                 st.push_log("warn", format!("捕获重建未通过首帧验证：{e}"));
             }
             tick.stale

@@ -46,6 +46,22 @@ impl FramePolicy {
     }
 }
 
+// Both detectors must describe the same layout and source pixels.
+impl super::BotEngine {
+    pub(super) fn evidence_is_stale(&self, frame_key: u64, detect_enabled: bool) -> bool {
+        self.last_ocr_frame != Some(frame_key)
+            || (detect_enabled && self.last_detect_frame != Some(frame_key))
+    }
+
+    pub(super) fn evidence_frame_key(frame: &super::Frame) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        (frame.w, frame.h, frame.stride).hash(&mut hash);
+        frame.bgra.hash(&mut hash);
+        hash.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
