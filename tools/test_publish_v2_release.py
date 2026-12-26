@@ -1,4 +1,6 @@
 import json
+import hashlib
+import zipfile
 from pathlib import Path
 import shutil
 import tempfile
@@ -6,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from package_yolo import model_pins, package, recovery_key, verify_archive as verify_yolo_archive
 from publish_v2_release import Publisher, archive_metadata, is_preview, previous_release_tag, previous_release_tags, release_identity, seal_archive, verify_archive, version_key
 
 
@@ -24,6 +27,107 @@ class ReleaseTests(unittest.TestCase):
             "R2_BUCKET": "releases", "R2_PUBLIC_BASE": "https://example.org",
             "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "GH_TOKEN": "jwt.opaque-="
         }, SimpleNamespace(assets=assets, notes=None), here)
+
+    def with_model(self, anchor="v2.0.2"):
+        here = self.p.exe.parent
+        model = here / "yolo.zip"
+        pair = {"yolo26n.onnx": b"model", "classes.txt": b"0"}
+        pins = {name: hashlib.sha256(data).hexdigest() for name, data in pair.items()}
+        with zipfile.ZipFile(model, "w") as archive:
+            for name, data in pair.items():
+                archive.writestr(name, data)
+        env = {
+            "GITHUB_REPOSITORY": "demo/project", "GITHUB_SHA": "abcdef",
+            "GITHUB_REF_NAME": "v2.0.3", "R2_ENDPOINT": "https://example.org",
+            "R2_BUCKET": "releases", "R2_PUBLIC_BASE": "https://example.org",
+            "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "GH_TOKEN": "jwt.opaque-="
+        }
+        with patch("publish_v2_release.model_pins", return_value=(pins, anchor)):
+            p = Publisher(env, SimpleNamespace(assets=here, notes=None), self.p.scratch)
+        return p, pair, pins
+
+    def test_repo_model_archive_matches_both_pins(self):
+        target = self.p.scratch / "official-model.zip"
+        package(target)
+        pins, tag = model_pins()
+        verify_yolo_archive(target, pins)
+        self.assertTrue(tag.startswith("v"))
+        version_key(tag[1:])
+
+    def test_unchanged_model_omits_current_release_asset_and_validates_anchor(self):
+        p, pair, pins = self.with_model()
+        self.assertNotIn("yolo.zip", p.artifacts)
+        self.assertTrue(p.model.is_file())
+        sha = hashlib.sha256(p.model.read_bytes()).hexdigest()
+        anchor = {"tag_name": "v2.0.2", "draft": False, "assets": [
+            {"name": "yolo.zip", "state": "uploaded", "size": p.model.stat().st_size,
+             "digest": f"sha256:{sha}"}]}
+        with patch.object(p, "gh", return_value=json.dumps(anchor)), \
+             patch.object(p, "download_github_asset", side_effect=lambda name, path, **kw: shutil.copyfile(p.model, path)) as dl:
+            p.verify_model_anchor()
+            self.assertEqual(dl.call_args.kwargs, {"tag": "v2.0.2"})
+
+    def test_new_model_first_release_contains_archive(self):
+        p, _, _ = self.with_model("v2.0.3")
+        self.assertIn("yolo.zip", p.artifacts)
+        with patch.object(p, "gh") as gh:
+            p.verify_model_anchor()
+            gh.assert_not_called()
+
+    def test_future_or_preview_anchor_rejected_for_stable_release(self):
+        for anchor in ["v2.0.4", "v2.0.2-alpha.1", "garbage"]:
+            with self.subTest(anchor=anchor), self.assertRaises((RuntimeError, ValueError)):
+                self.with_model(anchor)
+
+    def test_wrong_anchor_model_fails_before_any_publish_write(self):
+        p, pair, _ = self.with_model()
+        wrong = p.scratch / "wrong-model"
+        with zipfile.ZipFile(wrong, "w") as archive:
+            for name, data in {**pair, "classes.txt": b"1"}.items():
+                archive.writestr(name, data)
+        sha = hashlib.sha256(wrong.read_bytes()).hexdigest()
+        anchor = {"tag_name": "v2.0.2", "draft": False, "assets": [
+            {"name": "yolo.zip", "state": "uploaded", "size": wrong.stat().st_size,
+             "digest": f"sha256:{sha}"}]}
+        with patch.object(p, "verify_tag"), patch.object(p, "gh", return_value=json.dumps(anchor)), \
+             patch.object(p, "download_github_asset", side_effect=lambda name, path, **kw: shutil.copyfile(wrong, path)), \
+             patch.object(p, "stage_github") as draft, patch.object(p, "aws") as writes:
+            with self.assertRaisesRegex(ValueError, "Model integrity"):
+                p.run()
+            draft.assert_not_called()
+            writes.assert_not_called()
+
+    def test_shared_model_existing_object_verifies_pair_without_upload(self):
+        p, pair, pins = self.with_model()
+        differently_compressed = p.scratch / "other-zip"
+        with zipfile.ZipFile(differently_compressed, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, data in pair.items():
+                archive.writestr(name, data)
+        self.assertNotEqual(p.model.read_bytes(), differently_compressed.read_bytes())
+        with patch.object(p, "aws", return_value={"ContentLength": differently_compressed.stat().st_size}) as aws, \
+             patch.object(p, "fetch_public", side_effect=lambda key, path, timeout: shutil.copyfile(differently_compressed, path)):
+            p.stage_model_object()
+            aws.assert_called_once_with("head-object", recovery_key(pins), allow_missing=True)
+
+    def test_shared_model_first_use_uploads_conditionally_and_bad_existing_never_overwrites(self):
+        p, _, pins = self.with_model()
+        with patch.object(p, "aws", side_effect=[None, {}]) as aws, \
+             patch.object(p, "fetch_public", side_effect=lambda key, path, timeout: shutil.copyfile(p.model, path)):
+            p.stage_model_object()
+            self.assertEqual(aws.call_args_list[1].args[:2], ("put-object", recovery_key(pins)))
+            self.assertIn("--if-none-match", aws.call_args_list[1].args)
+        with patch.object(p, "aws", return_value={}) as aws, \
+             patch.object(p, "fetch_public", side_effect=lambda key, path, timeout: path.write_bytes(b"bad")):
+            with self.assertRaises(zipfile.BadZipFile):
+                p.stage_model_object()
+            aws.assert_called_once()
+
+    def test_archive_duplicate_or_extra_members_rejected(self):
+        p, pair, pins = self.with_model()
+        with zipfile.ZipFile(p.model, "a") as archive:
+            archive.writestr("unexpected", b"fake")
+        with self.assertRaisesRegex(ValueError, "member list"):
+            verify_yolo_archive(p.model, pins)
 
     def test_previews_are_ordered_numerically(self):
         self.assertLess(version_key("2.0.3-alpha.9"), version_key("2.0.3-alpha.10"))

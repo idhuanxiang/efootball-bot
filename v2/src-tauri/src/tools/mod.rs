@@ -420,9 +420,8 @@ pub fn fix_fullscreen() -> Result<OkMessage, String> {
 /// - ORT 动态库（仅 Windows）：`onnxruntime.dll`（exe 旁 / resources /
 ///   `ORT_DYLIB_PATH` 任一就位即合格）。
 /// 缺失时下载恢复：OCR → R2 `{base}/models/ppocr-v6.zip` → GitHub 同版本
-/// Release 资产；YOLO → R2 `{base}/models/yolo.zip` → GitHub 同版本资产
-/// （**yolo.zip 资产尚未上传到任何 Release，当前一定下不到**——先按惯例拼
-/// URL，上传后自动生效）；ORT → PyPI wheel（14.9MB）→ NuGet nupkg（159MB）。
+/// Release 资产；YOLO → R2 按模型及类别 SHA-256 定址 → GitHub 固定模型首发版本
+/// → 原 R2 版本路径；ORT → PyPI wheel（14.9MB）→ NuGet nupkg（159MB）。
 /// 全部下载先落临时文件、SHA-256 校验通过才写入目标位置，校验失败丢弃并报错。
 /// 进度经 `model-pack-progress` 事件推送（`ModelPackProgress`，snake_case；
 /// v2/ui 暂未接监听，事件契约先行，前端接上即可显示进度条）。

@@ -10,6 +10,8 @@ import tempfile
 from time import sleep
 from urllib.parse import quote, urlsplit
 
+from package_yolo import model_pins, recovery_key, verify_archive as verify_yolo_archive
+
 
 VERSION = re.compile(r"(?:[2-9]|[1-9][0-9]+)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.[0-9]+|-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
 MISSING = re.compile(r"\((?:(?:HTTP )?404|NoSuchKey|NotFound)\)")
@@ -171,6 +173,18 @@ class Publisher:
         self.assets = sorted(p for p in args.assets.iterdir() if p.is_file())
         if self.exe not in self.assets or not any(p.name.endswith("-setup.exe") for p in self.assets):
             raise RuntimeError("Missing portable EXE or NSIS installer")
+        self.model = next((p for p in self.assets if p.name == "yolo.zip"), None)
+        if self.model is not None:
+            self.model_pins, self.model_tag = model_pins()
+            verify_yolo_archive(self.model, self.model_pins)
+            if (not self.model_tag.startswith("v")
+                    or version_key(self.model_tag[1:]) > version_key(self.version)
+                    or (not self.preview and is_preview(self.model_tag[1:]))):
+                raise RuntimeError("Invalid YOLO recovery tag for this release channel")
+            if self.model_tag != self.tag:
+                # The sealed snapshot still carries a validated recovery archive,
+                # but unchanged models are not new GitHub release assets.
+                self.assets.remove(self.model)
         self.artifacts = {p.name: (p.stat().st_size, digest(p)) for p in self.assets}
         self.manifest = {
             "version": self.version,
@@ -311,8 +325,8 @@ class Publisher:
                     raise RuntimeError(f"GitHub download bytes mismatch: {name}")
         return existing
 
-    def download_github_asset(self, name, target):
-        url = f"https://github.com/{self.repo}/releases/download/{quote(self.tag)}/{quote(name)}"
+    def download_github_asset(self, name, target, *, tag=None):
+        url = f"https://github.com/{self.repo}/releases/download/{quote(tag or self.tag)}/{quote(name)}"
         subprocess.run(
             ["curl", "--fail", "--silent", "--show-error", "--location",
              "--proto", "=https", "--proto-redir", "=https", "--retry", "2",
@@ -335,6 +349,39 @@ class Publisher:
         self.fetch_public(key, tmp, 60)
         if tmp.stat().st_size != size or digest(tmp) != checksum:
             raise RuntimeError(f"R2 public asset mismatch: {key}; refusing to advance channel")
+
+    def verify_model_anchor(self):
+        if self.model is None or self.model_tag == self.tag:
+            return
+        raw = self.gh("api", f"repos/{self.repo}/releases/tags/{quote(self.model_tag)}")
+        release = json.loads(raw)
+        assets = [a for a in release["assets"] if a.get("name") == "yolo.zip"]
+        if release.get("tag_name") != self.model_tag or release.get("draft") or len(assets) != 1:
+            raise RuntimeError("YOLO recovery release is not public or its archive is missing")
+        asset = assets[0]
+        if asset.get("state") != "uploaded" or not re.fullmatch(r"sha256:[0-9a-f]{64}", asset.get("digest") or ""):
+            raise RuntimeError("YOLO recovery release archive metadata is invalid")
+        target = self.scratch / "yolo-anchor"
+        self.download_github_asset("yolo.zip", target, tag=self.model_tag)
+        if target.stat().st_size != asset["size"] or f"sha256:{digest(target)}" != asset["digest"]:
+            raise RuntimeError("YOLO recovery release download bytes mismatch")
+        verify_yolo_archive(target, self.model_pins)
+
+    def stage_model_object(self):
+        if self.model is None:
+            return
+        key = recovery_key(self.model_pins)
+        meta = self.aws("head-object", key, allow_missing=True)
+        if meta is None:
+            self.aws("put-object", key, "--body", str(self.model), "--if-none-match", "*",
+                     "--metadata", f"sha256={digest(self.model)}", "--content-type", "application/octet-stream",
+                     "--cache-control", "public, max-age=31536000, immutable")
+        # Existing immutable objects are reused, never overwritten. Verify both
+        # actual members rather than assuming identical ZIP compression bytes.
+        target = self.scratch / "yolo-public"
+        self.fetch_public(key, target, 60)
+        verify_yolo_archive(target, self.model_pins)
+        print(f"Verified shared YOLO recovery resource {key}", flush=True)
 
     def plan_pointer(self, pointer, allow_newer=False):
         file = self.scratch / "old-manifest.json"
@@ -359,6 +406,7 @@ class Publisher:
 
     def run(self):
         self.verify_tag()
+        self.verify_model_anchor()
         channels = {"v2/latest-pre.json": not self.preview}
         if not self.preview:
             channels = {"v2/latest.json": False, **channels}
@@ -368,9 +416,7 @@ class Publisher:
         # an updater pointer if that fails, or while GitHub is still only a draft.
         release = self.stage_github()
         self.stage_object(self.exe, self.manifest["file"])
-        for model in self.assets:
-            if model.name == "yolo.zip":
-                self.stage_object(model, f"models/{self.tag}/yolo.zip")
+        self.stage_model_object()
         for asset in self.assets:
             if re.fullmatch(r"patch-[0-9A-Za-z.-]+\.(?:bin|ebdp2)", asset.name):
                 self.stage_object(asset, f"v2/patches/{asset.name}")
@@ -417,6 +463,8 @@ def main():
         return
     source_run_id = args.source_run_id or os.environ["GITHUB_RUN_ID"]
     assets = verify_archive(args.archive, os.environ, source_run_id)
+    if not (assets.assets / "yolo.zip").is_file():
+        raise RuntimeError("Sealed release is missing its verified YOLO recovery archive")
     with tempfile.TemporaryDirectory(prefix="v2-release-") as target:
         Publisher(os.environ, assets, Path(target), allow_downgrade=args.allow_downgrade).run()
 

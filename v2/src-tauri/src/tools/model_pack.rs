@@ -199,14 +199,7 @@ pub(super) fn ensure_model_pack_inner(app: AppHandle, host: &BotHost) -> Result<
             notes.push(format!("YOLO 已从本地正式资源恢复 {restored} 个文件"));
         } else {
             let base = update_base(&cfg);
-            let urls = [
-                format!("{base}/models/v{}/yolo.zip", current_version()),
-                format!(
-                    "https://github.com/{}/releases/download/v{}/yolo.zip",
-                    update_repo(&cfg),
-                    current_version()
-                ),
-            ];
+            let urls = model_integrity::yolo_recovery_urls(&base, &update_repo(&cfg));
             // A successful HTTP response is not a validated model. In
             // particular R2 may still serve the previous version. Continue to
             // the alternate source only after rejecting a bad archive.
