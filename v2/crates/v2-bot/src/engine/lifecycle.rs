@@ -168,6 +168,8 @@ impl BotEngine {
         self.session = Default::default();
         self.queue_return = None;
         self.return_after_goal = false;
+        self.queue_chain.clear();
+        self.pending_queue_handoff = None;
         self.black_streak = 0;
         self.popup.reset();
         self.dialog_review = Default::default();

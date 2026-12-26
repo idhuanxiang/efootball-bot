@@ -24,16 +24,43 @@ impl BotEngine {
                 ..Default::default()
             };
         }
+        if let Some((completed, next)) = self.pending_queue_handoff.take() {
+            let mut logs = self.teaching.take_pending_logs();
+            logs.extend(std::mem::take(&mut self.diag_logs));
+            return SideChannelOutcome {
+                logs,
+                navigation: std::mem::take(&mut self.navigation_events),
+                handoff_switched: Some(next),
+                queue_task_completed: Some(completed),
+                ..Default::default()
+            };
+        }
         let mut out = self.poll_scenario_channels();
-        if self.session.stopped && self.session.task_completed && self.return_after_goal && !out.restart_requested
+        if self.session.stopped && self.session.task_completed && self.has_queued_next() && !out.restart_requested
             && !self.match_active && !self.collection_guard && !self.cfg.dry_run
-            && matches!(self.active_scenario_id(), Some("intl" | "intlweekly" | "intlladder"))
+            && matches!(
+                self.active_scenario_id(),
+                Some("intl" | "intlweekly" | "intlladder" | "intlstud" | "intlstudbuy" | "intlstudtrain")
+            )
         {
-            self.queue_return = Some(queue_return::QueueReturn::default());
+            let qr = if let (Some(done_id), Some(next_id)) = (
+                self.active_scenario_id().map(str::to_owned),
+                self.queue_chain.front().cloned(),
+            ) {
+                let dest = match queue_return::handoff_target_for(Some(&next_id)) {
+                    queue_return::HandoffTarget::MatchHubOrMainMenu => "比赛大厅/主菜单",
+                    queue_return::HandoffTarget::MainMenu => "主菜单",
+                };
+                out.logs.push(format!("[任务接力] 当前任务达标，无缝衔接下一项（{next_id}），定位{dest}"));
+                queue_return::QueueReturn::for_chain(done_id, next_id)
+            } else {
+                out.logs.push("[任务接力] 任务达标，尝试回到主菜单".into());
+                queue_return::QueueReturn::default()
+            };
+            self.queue_return = Some(qr);
             self.session.stopped = false;
             out.stop_requested = false;
             self.wait_watch.force_read = true;
-            out.logs.push("[任务接力] 任务达标，尝试回到主菜单".into());
         }
         out
     }

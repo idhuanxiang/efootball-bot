@@ -177,6 +177,7 @@ impl BotEngine {
         }
         if self.pending_match_stop && !self.finish_current_requested
             && (!self.waiting_post_match_exit()
+                || (!obs.evidence_stale && !obs.mostly_black && page == PageKind::MatchStartPage)
                 || self
                     .pending_match_stop_since
                     .is_some_and(|t| now.duration_since(t) >= MATCH_STOP_SETTLEMENT_MAX_WAIT))

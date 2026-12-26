@@ -2040,6 +2040,160 @@ mod tests {
     }
 
     #[test]
+    fn seamless_chain_switches_directly_on_match_hub_without_main_menu() {
+        let word = |text: &str, x, y| crate::Word {
+            text: text.into(), x, y, w: 0.12, h: 0.04, score: 0.99,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.my_league.stop_after_matches = 1;
+        let mut e = BotEngine::new(cfg);
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intlweekly"));
+        e.set_queue_chain(vec!["intl".into()]);
+        e.session.stopped = true;
+        e.session.task_completed = true;
+        let out = e.poll_side_channels();
+        assert!(!out.stop_requested && !e.session.stopped && e.queue_return.is_some());
+
+        let mut hub = Observation::default();
+        hub.probes.has_pixels = true;
+        hub.replace_words(vec![
+            word("我的联赛", 0.25, 0.45),
+            word("活动", 0.55, 0.45),
+            word("返回", 0.08, 0.90),
+        ]);
+        assert!(crate::hub_tiles::is_real_match_hub(&hub, true));
+        let at = Instant::now();
+        // First clean MatchHub frame confirms presence without pressing Back.
+        assert!(matches!(e.review_queue_return(&hub, PageKind::MatchHub, true, at), BotAction::Wait(_)));
+        // Second clean MatchHub frame hot-switches directly to `intl`.
+        let action = e.review_queue_return(&hub, PageKind::MatchHub, true, at + Duration::from_millis(400));
+        assert!(matches!(action, BotAction::Wait(_)));
+        assert_eq!(e.active_scenario_id(), Some("intl"));
+        assert!(!e.session.stopped && !e.session.task_completed && e.queue_return.is_none());
+        assert_eq!(e.task_counts(), (0, 0));
+        let handoff = e.poll_side_channels();
+        assert_eq!(handoff.queue_task_completed.as_deref(), Some("intlweekly"));
+        assert_eq!(handoff.handoff_switched.as_deref(), Some("intl"));
+    }
+
+    #[test]
+    fn seamless_chain_league_to_ladder_backs_only_to_match_hub() {
+        let word = |text: &str, x, y| crate::Word {
+            text: text.into(), x, y, w: 0.12, h: 0.04, score: 0.99,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.my_league.stop_after_matches = 1;
+        let mut e = BotEngine::new(cfg);
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intl"));
+        e.set_queue_chain(vec!["intlladder".into()]);
+        e.note_match_done(false);
+        assert!(e.task_completed());
+        let _ = e.poll_side_channels();
+        assert!(e.queue_return.is_some());
+
+        let at = Instant::now();
+        let mut league = Observation::default();
+        league.probes.has_pixels = true;
+        league.replace_words(vec![
+            word("前往比赛", 0.12, 0.24),
+            word("返回", 0.08, 0.90),
+        ]);
+        assert_eq!(e.review_queue_return(&league, PageKind::LeaguePage, true, at), BotAction::Back);
+
+        let mut hub = Observation::default();
+        hub.probes.has_pixels = true;
+        hub.replace_words(vec![
+            word("我的联赛", 0.25, 0.45),
+            word("eFootball联赛", 0.55, 0.45),
+            word("返回", 0.08, 0.90),
+        ]);
+        assert!(matches!(e.review_queue_return(&hub, PageKind::MatchHub, true, at + Duration::from_millis(1000)), BotAction::Wait(_)));
+        let _ = e.review_queue_return(&hub, PageKind::MatchHub, true, at + Duration::from_millis(1400));
+        assert_eq!(e.active_scenario_id(), Some("intlladder"));
+        assert!(!e.session.stopped && !e.session.task_completed);
+    }
+
+    #[test]
+    fn seamless_chain_match_to_stud_and_stud_to_match_uses_main_menu() {
+        let word = |text: &str, x, y| crate::Word {
+            text: text.into(), x, y, w: 0.12, h: 0.04, score: 0.99,
+        };
+        let mut e = BotEngine::new(AppConfig::default());
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        // Match → Stud: must back out from MatchHub to MainMenu.
+        assert!(e.set_active("intl"));
+        e.set_queue_chain(vec!["intlstudtrain".into()]);
+        e.session.stopped = true;
+        e.session.task_completed = true;
+        let _ = e.poll_side_channels();
+        let at = Instant::now();
+        let mut hub = Observation::default();
+        hub.probes.has_pixels = true;
+        hub.replace_words(vec![
+            word("我的联赛", 0.25, 0.45),
+            word("活动", 0.55, 0.45),
+            word("返回", 0.08, 0.90),
+        ]);
+        assert_eq!(e.review_queue_return(&hub, PageKind::MatchHub, true, at), BotAction::Back);
+        let mut main = Observation::default();
+        main.probes.has_pixels = true;
+        main.replace_words(vec![word("比赛", 0.15, 0.85), word("我的球队", 0.45, 0.85), word("合约", 0.65, 0.85)]);
+        assert!(matches!(e.review_queue_return(&main, PageKind::MainMenu, true, at + Duration::from_millis(1100)), BotAction::Wait(_)));
+        let _ = e.review_queue_return(&main, PageKind::MainMenu, true, at + Duration::from_millis(1500));
+        assert_eq!(e.active_scenario_id(), Some("intlstudtrain"));
+        let out = e.poll_side_channels();
+        assert_eq!(out.queue_task_completed.as_deref(), Some("intl"));
+        assert_eq!(out.handoff_switched.as_deref(), Some("intlstudtrain"));
+
+        // Stud → Match: also enters queue_return and hands off on MainMenu.
+        e.set_queue_chain(vec!["intlweekly".into()]);
+        e.session.stopped = true;
+        e.session.task_completed = true;
+        let _ = e.poll_side_channels();
+        assert!(e.queue_return.is_some());
+        let mut my_team = Observation::default();
+        my_team.probes.has_pixels = true;
+        my_team.replace_words(vec![
+            word("我的球队", 0.08, 0.06),
+            word("比赛计划", 0.20, 0.45),
+            word("球员", 0.45, 0.45),
+            word("球衣", 0.70, 0.45),
+            word("返回", 0.08, 0.90),
+        ]);
+        assert_eq!(e.review_queue_return(&my_team, PageKind::Unknown, true, at + Duration::from_millis(2600)), BotAction::Back);
+        assert!(matches!(e.review_queue_return(&main, PageKind::MainMenu, true, at + Duration::from_millis(3700)), BotAction::Wait(_)));
+        let _ = e.review_queue_return(&main, PageKind::MainMenu, true, at + Duration::from_millis(4100));
+        assert_eq!(e.active_scenario_id(), Some("intlweekly"));
+        let out = e.poll_side_channels();
+        assert_eq!(out.queue_task_completed.as_deref(), Some("intlstudtrain"));
+        assert_eq!(out.handoff_switched.as_deref(), Some("intlweekly"));
+    }
+
+    #[test]
+    fn seamless_chain_timeout_falls_back_cleanly_preserving_task_completed() {
+        let mut e = BotEngine::new(AppConfig::default());
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intlweekly"));
+        e.set_queue_chain(vec!["intl".into()]);
+        e.session.stopped = true;
+        e.session.task_completed = true;
+        let _ = e.poll_side_channels();
+        assert!(e.queue_return.is_some());
+        let at = Instant::now();
+        let o = Observation::default();
+        // At 15s (above legacy 12s, below chain 35s) still waiting.
+        assert!(matches!(e.review_queue_return(&o, PageKind::Unknown, false, at + Duration::from_secs(15)), BotAction::Wait(_)));
+        assert!(!e.session.stopped && e.queue_return.is_some());
+        // At 36s falls back cleanly with task_completed preserved and dump requested.
+        let _ = e.review_queue_return(&o, PageKind::Unknown, false, at + Duration::from_secs(36));
+        assert!(e.session.stopped && e.task_completed() && e.queue_return.is_none());
+        assert_eq!(e.last_page_kind(), PageKind::Unknown);
+        assert!(e.take_failure_dump_request());
+    }
+
+    #[test]
     fn release_replay_late_dialog_over_foreign_menu_preempts_back() {
         let word = |text: &str, x, y| crate::Word {
             text: text.into(), x, y, w: 0.1, h: 0.04, score: 0.99,

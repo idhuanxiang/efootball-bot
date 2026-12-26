@@ -310,6 +310,8 @@ pub struct SideChannelOutcome {
     pub stop_requested: bool,
     /// 接力成功切换到的场景 id。
     pub handoff_switched: Option<String>,
+    /// 队列任务在会话内无缝完成并移交下一项时，刚完成的场景 id（与 `handoff_switched` 成对出现）。
+    pub queue_task_completed: Option<String>,
     /// 接力目标不在注册表里（引擎未切换，宿主记错误）。
     pub handoff_unknown: Option<String>,
     /// 当前场景请求重启游戏（引擎已消费该请求；真重启是 Windows 进程操作，
@@ -785,6 +787,8 @@ pub struct BotEngine {
     input_not_responding: bool,
     return_after_goal: bool,
     queue_return: Option<queue_return::QueueReturn>,
+    queue_chain: VecDeque<String>,
+    pending_queue_handoff: Option<(String, String)>,
     /// 连续异常次数（G32：指数退避 1s→8s；10 次升级触发 failure-dump 信号）。
     step_faults: faults::StepFaults,
     consecutive_yolo_timeouts: u32,
@@ -960,6 +964,8 @@ impl BotEngine {
             input_not_responding: false,
             return_after_goal: false,
             queue_return: None,
+            queue_chain: VecDeque::new(),
+            pending_queue_handoff: None,
             step_faults: faults::StepFaults::default(),
             consecutive_yolo_timeouts: 0,
             latency: Default::default(),
@@ -1208,7 +1214,7 @@ impl BotEngine {
             self.finish_current_settling_at = Some(Instant::now());
             return;
         }
-        if self.collection_guard && self.waiting_post_match_exit() {
+        if (self.collection_guard || self.has_queued_next()) && self.waiting_post_match_exit() {
             self.pending_match_stop = true;
             self.pending_match_stop_since = Some(Instant::now());
             return;

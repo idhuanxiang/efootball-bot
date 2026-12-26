@@ -216,7 +216,9 @@ impl BotHost {
         #[cfg(windows)]
         {
             let st = lock(&self.state);
-            if st.rotation_owner.is_some() && st.rotation_view.has_next {
+            if st.rotation_owner.is_some() && !st.rotation_view.upcoming_tasks.is_empty() {
+                engine.set_queue_chain(st.rotation_view.upcoming_tasks.clone());
+            } else if st.rotation_owner.is_some() && st.rotation_view.has_next {
                 engine.enable_queue_return();
             }
         }

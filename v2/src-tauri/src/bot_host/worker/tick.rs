@@ -427,6 +427,18 @@ pub(super) fn worker_loop_windows_tick(
                 st.capture_active = Some(tick.capturer.backend_name());
                 st.engine_stopped = stopped;
                 apply_side_channel(&mut st, &outcome);
+                if let (Some(completed), Some(next)) =
+                    (&outcome.queue_task_completed, &outcome.handoff_switched)
+                {
+                    if st.rotation_owner.is_some() {
+                        let log_line = super::super::rotation::on_seamless_handoff(
+                            &mut st.rotation_view,
+                            completed,
+                            next,
+                        );
+                        st.push_log("info", log_line);
+                    }
+                }
             }
             let stop_reason_snap = stop_note.or_else(|| lock(state).stop_reason.clone());
             // G23：观测状态变迁（场次/满级/停机/错误）。

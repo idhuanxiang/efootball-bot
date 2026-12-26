@@ -58,6 +58,14 @@ pub(crate) struct QueueView {
     pub resume_issue: Option<String>,
     #[serde(skip)]
     pub(crate) has_next: bool,
+    #[serde(skip)]
+    pub(crate) upcoming_tasks: Vec<String>,
+    #[serde(skip)]
+    pub(crate) seamless_completed: std::collections::VecDeque<String>,
+    #[serde(skip)]
+    pub(crate) account_label: String,
+    #[serde(skip)]
+    pub(crate) task_order: Vec<String>,
     pub skipped_tasks: Vec<String>,
     pub skipped_task_count: usize,
     pub task_seconds: std::collections::BTreeMap<String, u64>,
@@ -269,6 +277,9 @@ fn set_account(view: &mut QueueView, account_id: &str) {
     view.skipped_tasks.clear();
     view.task_seconds.clear();
     view.retry_count = 0;
+    view.upcoming_tasks.clear();
+    view.seamless_completed.clear();
+    view.task_order.clear();
 }
 
 #[cfg(any(windows, test))]
@@ -322,8 +333,16 @@ fn skip_account(view: &mut QueueView, id: &str, login_unconfirmed: bool) {
     }
 }
 
+pub(super) fn task_display_name(task: &str) -> &str {
+    if task == "intlweekly" {
+        "每周活动"
+    } else {
+        super::find_module(task).map_or(task, |m| m.display_name)
+    }
+}
+
 #[cfg(any(windows, test))]
-fn task_finished(view: &mut QueueView, task: &str) {
+pub(super) fn task_finished(view: &mut QueueView, task: &str) {
     if view.completed_tasks.len() >= view.total_tasks
         || view.completed_tasks.iter().any(|done| done == task)
     {
@@ -335,6 +354,44 @@ fn task_finished(view: &mut QueueView, task: &str) {
             view.completed_accounts.push(account.clone());
         }
     }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn on_seamless_handoff(
+    view: &mut QueueView,
+    completed_task: &str,
+    next_task: &str,
+) -> String {
+    if let Some(start) = view.started.replace(std::time::Instant::now()) {
+        view.task_seconds
+            .insert(completed_task.to_owned(), start.elapsed().as_secs());
+    }
+    task_finished(view, completed_task);
+    view.seamless_completed.push_back(completed_task.to_owned());
+    if view.upcoming_tasks.first().map(String::as_str) == Some(next_task) {
+        view.upcoming_tasks.remove(0);
+    }
+    view.has_next = !view.upcoming_tasks.is_empty();
+    view.task_id = Some(next_task.to_owned());
+    view.retry_count = 0;
+    view.seed = (0, 0);
+    view.recoverable = false;
+    let pos = view
+        .task_order
+        .iter()
+        .position(|t| t == next_task)
+        .map_or(view.completed_tasks.len() + view.skipped_tasks.len() + 1, |i| i + 1);
+    let total = view.total_tasks.max(pos);
+    let done_label = task_display_name(completed_task);
+    let next_label = task_display_name(next_task);
+    let account = if view.account_label.is_empty() {
+        "当前账号"
+    } else {
+        view.account_label.as_str()
+    };
+    view.phase = "running";
+    view.message = format!("{account} · 第 {pos}/{total} 项：{next_label}");
+    format!("[任务接力] 无缝衔接：{done_label} 已完成 → 直接进入 {next_label}")
 }
 
 #[cfg(windows)]
@@ -715,29 +772,27 @@ mod runner {
                     }
                 }
                 current = Some(target);
-                for (task_idx, task) in tasks.iter().enumerate().skip(completed) {
+                let account = if switch_accounts {
+                    format!("第 {}/{} 个账号", idx + 1, ids.len())
+                } else {
+                    "当前账号".into()
+                };
+                let mut task_idx = completed;
+                while task_idx < tasks.len() {
                     if cancel.load(Ordering::Acquire) {
                         return Ok(());
                     }
+                    let task = &tasks[task_idx];
                     let mut retries = 0;
-                    let started = std::time::Instant::now();
-                    let limits = super::super::find_module(task).and_then(|m| m.resume_limits(cfg));
-                    let title =
+                    let mut started = std::time::Instant::now();
+                    let mut limits = super::super::find_module(task).and_then(|m| m.resume_limits(cfg));
+                    let mut title =
                         super::super::find_module(task).map_or(task.as_str(), |m| m.display_name);
-                    let account = if switch_accounts {
-                        format!("第 {}/{} 个账号", idx + 1, ids.len())
-                    } else {
-                        "当前账号".into()
-                    };
-                    let task_label = if task == "intlweekly" {
-                        "每周活动"
-                    } else {
-                        title
-                    };
-                    let progress = format!(
-                        "{account} · 第 {}/{} 项：{task_label}",
+                    let mut progress = format!(
+                        "{account} · 第 {}/{} 项：{}",
                         task_idx + 1,
-                        tasks.len()
+                        tasks.len(),
+                        task_display_name(task)
                     );
                     let skipped_task = 'attempt: loop {
                         if cancel.load(Ordering::Acquire) { return Ok(()); }
@@ -749,7 +804,11 @@ mod runner {
                             v.started = Some(started);
                             v.retry_count = retries;
                             v.seed = seed;
-                            v.has_next = task_idx + 1 < tasks.len();
+                            v.upcoming_tasks = tasks[task_idx + 1..].to_vec();
+                            v.seamless_completed.clear();
+                            v.account_label = account.clone();
+                            v.task_order = tasks.to_vec();
+                            v.has_next = !v.upcoming_tasks.is_empty();
                             v.recoverable = false;
                         }
                         let launch = TaskLaunch {
@@ -783,12 +842,52 @@ mod runner {
                         self.start_impl(task, None, Some(cancel), false)?;
                         loop {
                             // Keep disk writes and Steam queries outside the state lock.
-                            let (matches, finished, completed_ok) = {
-                                let st = lock(&self.state);
+                            let (seamless, matches, finished, completed_ok) = {
+                                let mut st = lock(&self.state);
+                                let drained: Vec<String> =
+                                    st.rotation_view.seamless_completed.drain(..).collect();
                                 let terminal = !st.worker_live() && !st.starting && !st.stopping;
-                                ((st.matches_done, st.key_matches), terminal, terminal && st.rotation_completed && st.last_error.is_none())
+                                let current_matches = if st.active_scenario.as_deref()
+                                    == tasks.get(task_idx).map(String::as_str)
+                                {
+                                    Some((st.task_status.completed, st.task_status.key_completed))
+                                } else {
+                                    None
+                                };
+                                (
+                                    drained,
+                                    current_matches,
+                                    terminal,
+                                    terminal && st.rotation_completed && st.last_error.is_none(),
+                                )
                             };
-                            if let Some((games, key)) = limits {
+                            for done_id in seamless {
+                                if tasks.get(task_idx).map(String::as_str) != Some(done_id.as_str()) {
+                                    continue;
+                                }
+                                if steam::active_user()? != Some(target) {
+                                    self.stop();
+                                    return Err("完成时账号已变化，未更新队列断点".into());
+                                }
+                                task_idx += 1;
+                                saved
+                                    .record(&self.data_dir, ids, target, task_idx, false)
+                                    .map_err(|e| format!("写入队列进度失败，已停止，{e}"))?;
+                                if let Some(next_task) = tasks.get(task_idx) {
+                                    started = std::time::Instant::now();
+                                    limits = super::super::find_module(next_task)
+                                        .and_then(|m| m.resume_limits(cfg));
+                                    title = super::super::find_module(next_task)
+                                        .map_or(next_task.as_str(), |m| m.display_name);
+                                    progress = format!(
+                                        "{account} · 第 {}/{} 项：{}",
+                                        task_idx + 1,
+                                        tasks.len(),
+                                        task_display_name(next_task)
+                                    );
+                                }
+                            }
+                            if let (Some((games, key)), Some(matches)) = (limits, matches) {
                                 let reached = (games > 0 && matches.0 >= games as u32)
                                     || (key > 0 && matches.1 >= key as u32);
                                 if matches != saved.partial(ids, target) {
@@ -807,6 +906,27 @@ mod runner {
                             }
                             if cancel.load(Ordering::Acquire) && !completed_ok { return Ok(()); }
                             if finished {
+                                let trailing: Vec<String> = lock(&self.state)
+                                    .rotation_view
+                                    .seamless_completed
+                                    .drain(..)
+                                    .collect();
+                                for done_id in trailing {
+                                    if tasks.get(task_idx).map(String::as_str) != Some(done_id.as_str()) {
+                                        continue;
+                                    }
+                                    if steam::active_user()? != Some(target) {
+                                        return Err("完成时账号已变化，未更新队列断点".into());
+                                    }
+                                    task_idx += 1;
+                                    saved
+                                        .record(&self.data_dir, ids, target, task_idx, false)
+                                        .map_err(|e| format!("写入队列进度失败，已停止，{e}"))?;
+                                }
+                                if task_idx >= tasks.len() {
+                                    break 'attempt false;
+                                }
+                                let active_task = &tasks[task_idx];
                                 let mut st = lock(&self.state);
                                 if st.running {
                                     st.transition(SessionEvent::Finished);
@@ -814,10 +934,12 @@ mod runner {
                                 }
                                 if st.rotation_completed && st.last_error.is_none() { break 'attempt false; }
                                 let reason = st.last_error.as_ref().or(st.stop_reason.as_ref()).cloned().unwrap_or_default();
-                                let at_limit = limits.is_some_and(|(games, keys)| (games > 0 && matches.0 >= games as u32)
-                                    || (keys > 0 && matches.1 >= keys as u32));
+                                let at_limit = limits.zip(matches).is_some_and(|((games, keys), m)| {
+                                    (games > 0 && m.0 >= games as u32)
+                                        || (keys > 0 && m.1 >= keys as u32)
+                                });
                                 let allowed = !at_limit && st.rotation_view.recoverable && st.last_error.is_none();
-                                match recover(cfg.queue_failure_policy, task, allowed, retries) {
+                                match recover(cfg.queue_failure_policy, active_task, allowed, retries) {
                                     QueueFailurePolicy::Stop => return Err(format!("{title} 未正常完成：{reason}")),
                                     QueueFailurePolicy::Skip => {
                                         st.push_log("warn", format!("[任务接力] 跳过 {progress}：{reason}"));
@@ -837,20 +959,25 @@ mod runner {
                         }
                     };
                     self.notify.session_stop();
+                    if task_idx >= tasks.len() {
+                        break;
+                    }
+                    let finished_task = &tasks[task_idx];
                     if steam::active_user()? != Some(target) {
                         return Err("完成时账号已变化，未更新队列断点".into());
                     }
-                    saved.record(&self.data_dir, ids, target, task_idx + 1, skipped_task)
+                    task_idx += 1;
+                    saved.record(&self.data_dir, ids, target, task_idx, skipped_task)
                         .map_err(|e| format!("写入队列进度失败，已停止，{e}"))?;
                     let mut st = lock(&self.state);
                     let view = &mut st.rotation_view;
                     view.started = None;
-                    view.task_seconds.insert(task.clone(), started.elapsed().as_secs());
+                    view.task_seconds.insert(finished_task.clone(), started.elapsed().as_secs());
                     if skipped_task {
-                        view.skipped_tasks.push(task.clone());
+                        view.skipped_tasks.push(finished_task.clone());
                         view.skipped_task_count += 1;
                     } else {
-                        task_finished(view, task);
+                        task_finished(view, finished_task);
                         st.push_log("info", format!("[任务接力] {progress}已完成"));
                     }
                 }
@@ -1008,5 +1135,45 @@ mod tests {
         assert_eq!(view.completed_tasks, ["intl", "intlweekly"]);
         assert_eq!(view.completed_accounts, ["1"]);
         assert!(validate_tasks(&[]).is_err());
+    }
+
+    #[test]
+    fn on_seamless_handoff_updates_view_progress_and_upcoming_tasks() {
+        let mut view = QueueView {
+            total_tasks: 3,
+            total_accounts: 1,
+            started: Some(std::time::Instant::now()),
+            account_label: "当前账号".into(),
+            task_order: vec!["intlweekly".into(), "intl".into(), "intlstudtrain".into()],
+            upcoming_tasks: vec!["intl".into(), "intlstudtrain".into()],
+            has_next: true,
+            ..Default::default()
+        };
+        set_account(&mut view, "acct1");
+        view.account_label = "当前账号".into();
+        view.task_order = vec!["intlweekly".into(), "intl".into(), "intlstudtrain".into()];
+        view.upcoming_tasks = vec!["intl".into(), "intlstudtrain".into()];
+        view.has_next = true;
+        view.started = Some(std::time::Instant::now());
+        view.task_id = Some("intlweekly".into());
+
+        let log1 = on_seamless_handoff(&mut view, "intlweekly", "intl");
+        assert!(log1.contains("无缝衔接"));
+        assert_eq!(view.completed_tasks, ["intlweekly"]);
+        assert_eq!(view.seamless_completed.iter().cloned().collect::<Vec<_>>(), ["intlweekly"]);
+        assert_eq!(view.task_id.as_deref(), Some("intl"));
+        assert_eq!(view.upcoming_tasks, ["intlstudtrain"]);
+        assert!(view.has_next);
+        assert!(view.task_seconds.contains_key("intlweekly"));
+        assert!(view.message.contains("第 2/3 项"));
+
+        let log2 = on_seamless_handoff(&mut view, "intl", "intlstudtrain");
+        assert!(log2.contains("无缝衔接"));
+        assert_eq!(view.completed_tasks, ["intlweekly", "intl"]);
+        assert_eq!(view.task_id.as_deref(), Some("intlstudtrain"));
+        assert!(view.upcoming_tasks.is_empty());
+        assert!(!view.has_next);
+        assert!(view.task_seconds.contains_key("intl"));
+        assert!(view.message.contains("第 3/3 项"));
     }
 }

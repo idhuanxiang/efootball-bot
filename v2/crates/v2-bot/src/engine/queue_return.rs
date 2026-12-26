@@ -1,19 +1,63 @@
-//! Bounded return to the main menu after a verified goal. The completed
+//! Bounded handoff to the next queued task after a verified goal. The completed
 //! scenario cannot consume inputs during this phase.
 use super::*;
 use super::dialog_review::{DialogReview, label_score, ordinary, protected, title};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HandoffTarget {
+    /// `intl` / `intlweekly` / `intlladder` all live under `MatchHub`, so hand off
+    /// as soon as a verified `MatchHub` or `MainMenu` is reached.
+    MatchHubOrMainMenu,
+    /// `intlstud*` (or legacy `enable_queue_return()` without `queue_chain`) requires `MainMenu`.
+    MainMenu,
+}
+
+pub(super) fn handoff_target_for(next_task: Option<&str>) -> HandoffTarget {
+    match next_task {
+        Some("intl" | "intlweekly" | "intlladder") => HandoffTarget::MatchHubOrMainMenu,
+        _ => HandoffTarget::MainMenu,
+    }
+}
 
 pub(super) struct QueueReturn {
     start: Instant,
     last: Option<Instant>,
     presses: u8,
-    home_seen: bool,
+    target_seen: bool,
+    target: HandoffTarget,
+    completed_task: Option<String>,
+    next_task: Option<String>,
     last_back: Option<PageKind>,
 }
 
 impl Default for QueueReturn {
     fn default() -> Self {
-        Self { start: Instant::now(), last: None, presses: 0, home_seen: false, last_back: None }
+        Self {
+            start: Instant::now(),
+            last: None,
+            presses: 0,
+            target_seen: false,
+            target: HandoffTarget::MainMenu,
+            completed_task: None,
+            next_task: None,
+            last_back: None,
+        }
+    }
+}
+
+impl QueueReturn {
+    pub(super) fn for_chain(completed_task: String, next_task: String) -> Self {
+        let target = handoff_target_for(Some(&next_task));
+        Self {
+            start: Instant::now(),
+            last: None,
+            presses: 0,
+            target_seen: false,
+            target,
+            completed_task: Some(completed_task),
+            next_task: Some(next_task),
+            last_back: None,
+        }
     }
 }
 
@@ -22,18 +66,33 @@ impl BotEngine {
         self.return_after_goal = true;
     }
 
+    pub fn set_queue_chain(&mut self, upcoming: Vec<String>) {
+        self.queue_chain = upcoming.into();
+        self.return_after_goal = !self.queue_chain.is_empty();
+    }
+
+    pub(super) fn has_queued_next(&self) -> bool {
+        self.return_after_goal || !self.queue_chain.is_empty()
+    }
+
     // During handoff the finished scenario cannot send inputs or count another match.
     pub(super) fn review_queue_return(&mut self, obs: &Observation, page: PageKind, fresh: bool, now: Instant) -> BotAction {
         let gap = self.input_gap_left(now);
         let Some(state) = &mut self.queue_return else { return BotAction::Nothing };
         self.last_page = PageKind::Unknown;
         self.last_screen_label = None;
-        if now.duration_since(state.start) >= Duration::from_secs(12) {
+        let is_chain = state.next_task.is_some();
+        let timeout = if is_chain { Duration::from_secs(35) } else { Duration::from_secs(12) };
+        let max_presses = if is_chain { 14 } else { 5 };
+        if now.duration_since(state.start) >= timeout {
+            let target = state.target;
+            let presses = state.presses;
+            self.queue_return = None;
             self.session.stopped = true;
             self.session.failure_dump_requested = true;
             let labels: Vec<&str> = obs.popup_buttons.iter().map(|b| b.label.as_str()).collect();
-            self.diag_logs.push(format!("[任务接力] 未核实主菜单，改用重启定位 · 最后页面={page:?} 已按键={} 新识别={fresh} 过期={} 黑屏={} 按钮数={} 按钮={labels:?}",
-                state.presses, obs.evidence_stale, obs.mostly_black, obs.popup_buttons.len()));
+            self.diag_logs.push(format!("[任务接力] 未核实交接入口，改用重启定位 · 目标={target:?} 最后页面={page:?} 已按键={presses} 新识别={fresh} 过期={} 黑屏={} 按钮数={} 按钮={labels:?}",
+                obs.evidence_stale, obs.mostly_black, obs.popup_buttons.len()));
             return BotAction::Nothing;
         }
         self.wait_watch.force_read = true;
@@ -43,23 +102,61 @@ impl BotEngine {
             || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
             || state.last.is_some_and(|at| now.duration_since(at) < Duration::from_millis(950))
         {
-            state.home_seen = false;
+            state.target_seen = false;
             return wait;
         }
-        if page == PageKind::MainMenu && obs.popup_buttons.is_empty() && !DialogReview::has_next_footer(obs)
+        let at_target = match state.target {
+            HandoffTarget::MainMenu => page == PageKind::MainMenu,
+            HandoffTarget::MatchHubOrMainMenu => {
+                page == PageKind::MainMenu
+                    || (page == PageKind::MatchHub
+                        && crate::hub_tiles::is_real_match_hub(obs, true))
+            }
+        };
+        if at_target
+            && obs.popup_buttons.is_empty()
+            && !DialogReview::has_next_footer(obs)
             && !obs.contains_any(&["确认", "取消", "付款", "购买", "消耗", "删除"])
         {
-            if !state.home_seen {
-                state.home_seen = true;
+            if !state.target_seen {
+                state.target_seen = true;
                 return wait;
             }
+            let next_task = state.next_task.clone();
+            let completed_task = state.completed_task.clone();
+            if let Some(next_id) = next_task {
+                let hub_name = if page == PageKind::MatchHub { "比赛大厅" } else { "主菜单" };
+                self.queue_return = None;
+                if self.queue_chain.front().map(String::as_str) == Some(next_id.as_str()) {
+                    self.queue_chain.pop_front();
+                }
+                if self.set_active(&next_id) {
+                    self.session.stopped = false;
+                    self.session.task_completed = false;
+                    self.session.stop_note = None;
+                    self.return_after_goal = !self.queue_chain.is_empty();
+                    self.last_page = page;
+                    self.last_screen_label = None;
+                    self.wait_watch.force_read = true;
+                    if let Some(done_id) = completed_task {
+                        self.pending_queue_handoff = Some((done_id, next_id.clone()));
+                    }
+                    self.diag_logs.push(format!("[任务接力] 已在{hub_name}核实入口，无缝衔接下一项：{next_id}"));
+                    return BotAction::Wait(400);
+                }
+                self.session.stopped = true;
+                self.diag_logs.push(format!("[任务接力] 下一项 {next_id} 未注册，停止队列"));
+                return BotAction::Nothing;
+            }
+            // Legacy `enable_queue_return()` path (no `next_task`): stop at verified MainMenu.
+            self.queue_return = None;
             self.last_page = page;
             self.last_screen_label = None;
             self.session.stopped = true;
             self.diag_logs.push("[任务接力] 已核实主菜单，复用游戏窗口".into());
             return BotAction::Nothing;
         }
-        state.home_seen = false;
+        state.target_seen = false;
         let has_back = obs.words.iter().any(|w|
             w.text.trim() == "返回" && w.score >= 0.85 && crate::scenarios::cx(w) < 0.25
                 && crate::scenarios::cy(w) > 0.84);
@@ -92,7 +189,8 @@ impl BotEngine {
             crate::scenarios::ai_ladder::AlScreen::DivisionHome
                 | crate::scenarios::ai_ladder::AlScreen::CategorySelect
         );
-        let is_hub_or_league = matches!(page, PageKind::MatchHub | PageKind::LeaguePage);
+        let is_hub_or_league = page == PageKind::LeaguePage
+            || (page == PageKind::MatchHub && state.target == HandoffTarget::MainMenu);
         let safe_module_back = page != PageKind::MainMenu
             && has_back
             && non_modal_buttons
@@ -107,7 +205,7 @@ impl BotEngine {
             ])
             && (is_stud_contract || !obs.contains_any(&["合约"]))
             && !obs.words.iter().any(|w| w.text.contains("兑换") && !w.text.contains("兑换积分"));
-        if state.presses >= 5 || (!safe_module_back && protected(obs)) || obs.contains_any(&["取消", "扣除", "支付", "花费", "签约", "抽取"]) {
+        if state.presses >= max_presses || (!safe_module_back && protected(obs)) || obs.contains_any(&["取消", "扣除", "支付", "花费", "签约", "抽取"]) {
             return wait;
         }
         let action = match obs.popup_buttons.as_slice() {
