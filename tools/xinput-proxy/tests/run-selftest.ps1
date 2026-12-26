@@ -69,6 +69,9 @@ $runs = @(
     @{ Name = 'DLL 在游戏目录、调用方在别处（模拟 Steam overlay）'; Text = $ini; Args = @("--expect-foreign-caller", "--dll=$foreignDll") }
 )
 
+if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($localDll)).Contains('EFOOTBALL_BOT_PROXY_RUST_V2')) {
+    foreach ($case in $runs) { $case.Args += "--read-slot=$Variant" }
+}
 $code = 0
 $abiLine = $null
 foreach ($case in $runs) {

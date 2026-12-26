@@ -121,6 +121,9 @@ pub mod off {
     pub const PROXY_QUERY_CALLS: usize = 80;
     pub const PROXY_SET_STATE_CALLS: usize = 84;
     pub const PROXY_LAST_SERVED_SEQ: usize = 88;
+    // reserved[5..=6], zero when unavailable. Never used to drive input.
+    pub const READ_13: usize = 92;
+    pub const READ_14: usize = 96;
     pub const RESERVED: usize = 72;
 }
 
@@ -338,6 +341,8 @@ impl<'a> PadWriter<'a> {
             write_u32(base, off::PROXY_QUERY_CALLS, 0);
             write_u32(base, off::PROXY_SET_STATE_CALLS, 0);
             write_u32(base, off::PROXY_LAST_SERVED_SEQ, 0);
+            write_u32(base, off::READ_13, 0);
+            write_u32(base, off::READ_14, 0);
             let existing = read_i64(base, off::SEQ);
             self.seq = if existing % 2 == 0 {
                 existing
@@ -431,6 +436,13 @@ impl<'a> PadWriter<'a> {
         self.publish(&PadState::neutral());
     }
 
+    /// Confirms the shared state only, not hardware or game consumption.
+    pub fn release_confirmed(&self) -> bool {
+        PadReader::new(self.buf).ok().and_then(|r| r.read_snapshot())
+            .is_some_and(|s| s.header_valid() && !s.is_active() && s.seq == self.seq
+                && s.state() == PadState::neutral())
+    }
+
     /// 夺回被别的进程改写的映射：恢复 writer_pid / `ACTIVE | READY` / 目标位，清 `PANIC`，
     /// 再发布一次当前状态。只在总闸世代未变时调用。
     pub fn reclaim(&mut self, writer_pid: u32, target_mask: u32, state: &PadState) {
@@ -476,6 +488,7 @@ impl<'a> PadWriter<'a> {
                 query_calls: read_u32(base, off::PROXY_QUERY_CALLS),
                 set_state_calls: read_u32(base, off::PROXY_SET_STATE_CALLS),
                 last_served_seq: read_u32(base, off::PROXY_LAST_SERVED_SEQ),
+                dll_read_seq: [read_u32(base, off::READ_13), read_u32(base, off::READ_14)],
             }
         }
     }
@@ -491,6 +504,7 @@ pub struct ProxyReply {
     pub query_calls: u32,
     pub set_state_calls: u32,
     pub last_served_seq: u32,
+    pub dll_read_seq: [u32; 2],
 }
 
 impl ProxyReply {
@@ -793,7 +807,9 @@ mod tests {
         w.publish(&PadState::neutral().with_button(buttons::A));
         assert!(w.is_owned(1));
 
+        assert!(!w.release_confirmed());
         w.panic_release();
+        assert!(w.release_confirmed());
         assert!(!w.is_owned(1));
         let flags = u32::from_le_bytes(buf[32..36].try_into().unwrap());
         assert_eq!(flags & FLAG_ACTIVE, 0);

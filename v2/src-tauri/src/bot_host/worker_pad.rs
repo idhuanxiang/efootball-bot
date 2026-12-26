@@ -121,6 +121,7 @@ mod proxy_heartbeat_sampling_tests {
                     query_calls: 2,
                     set_state_calls: 1,
                     last_served_seq: 12,
+                    dll_read_seq: [12, 0],
                 }
             },
             || time.get(),

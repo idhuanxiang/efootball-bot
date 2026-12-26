@@ -63,6 +63,19 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(bundled_directml)");
     println!("cargo:rustc-check-cfg=cfg(bundled_viiper)");
     stage_resources();
+    // Pin both packaging formats to the bytes staged for this host.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && (std::env::var("PROFILE").as_deref() == Ok("release")
+            || std::env::var_os("CARGO_FEATURE_EMBED_RESOURCES").is_some())
+    {
+        use sha2::{Digest, Sha256};
+        let stage = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("resources");
+        for (name, key) in [("xinput1_3.dll", "PAD13_SHA"), ("xinput1_4.dll", "PAD14_SHA")] {
+            let bytes = std::fs::read(stage.join(name)).expect("missing staged XInput DLL");
+            let digest: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+            println!("cargo:rustc-env={key}={digest}");
+        }
+    }
     if std::env::var_os("CARGO_FEATURE_EMBED_RESOURCES").is_some() {
         let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
         let stage = manifest.join("resources");

@@ -755,6 +755,14 @@ fn worker_loop_windows(deps: LoopDeps) {
             // Release input before device/window cleanup or writes. A failed
             // neutral submission is reported but does not bypass restoration.
             pad.panic_release();
+            if let WorkerPad::Proxy(writer) = &pad {
+                let released = writer.release_confirmed();
+                let reply = writer.proxy_reply();
+                let mut st = lock(&state);
+                let health = &mut st.diagnostic_telemetry.pad_health;
+                health.writer_released = Some(released);
+                health.dll_read_seq = reply.dll_read_seq;
+            }
             let submit_error = (pad.take_pad_submit_failures() != 0)
                 .then(|| pad.last_pad_submit_error().unwrap_or_else(|| "原因未知".into()));
             // Drop the parker (restoring the window) before any device or

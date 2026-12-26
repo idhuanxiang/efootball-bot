@@ -147,26 +147,6 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     ),
   },
   {
-    id: "human-pacing",
-    section: "按键响应",
-    title: "拟人节奏",
-    desc: "随机调整按键时长和间隔，偶尔短暂停顿。",
-    badge: "建议保持",
-    keywords: "拟人 节奏 抖动 human pacing",
-    paths: ["Timing.HumanPacingEnabled"],
-    render: (d, p) => (
-      <Toggle
-        label="拟人节奏"
-        checked={d.Timing?.HumanPacingEnabled ?? true}
-        onChange={(v) =>
-          p((c) => {
-            c.Timing = { ...(c.Timing ?? {}), HumanPacingEnabled: v };
-          })
-        }
-      />
-    ),
-  },
-  {
     id: "schedule",
     section: "运行计划",
     title: "作息调度",

@@ -8,6 +8,7 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::cell::Cell;
 use std::sync::atomic::{fence, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 pub const PAD_SHM_NAME_UTF16: &[u16] = &[
@@ -227,7 +228,19 @@ static LAST_SCOPE_LOG: AtomicU64 = AtomicU64::new(0);
 static WATCHDOG_STOP: AtomicI32 = AtomicI32::new(0);
 static WATCHDOG_THREAD: AtomicIsize = AtomicIsize::new(0);
 static SHM_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static READ_SLOT: AtomicU32 = AtomicU32::new(0);
 static SHM_PTR: AtomicPtr<PadSharedV1> = AtomicPtr::new(null_mut());
+
+#[derive(Clone, Copy)]
+struct ScopeCache {
+    until_ms: u64,
+    verdict: bool,
+}
+thread_local! {
+    static SCOPE_CACHE: Cell<ScopeCache> =
+        const { Cell::new(ScopeCache { until_ms: 0, verdict: false }) };
+}
+const SCOPE_CACHE_MS: u64 = 250;
 
 static SELF_MODULE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static mut CAPTURE_FN: Option<PfnRtlCapture> = None;
@@ -674,6 +687,13 @@ unsafe fn init_slow() {
 
     let mut name_buf = [0u8; 64];
     let nlen = u16_slice_to_utf8(self_name, &mut name_buf);
+    // Diagnostic only. Never infer a source from the fallback library name.
+    let slot = match &name_buf[..nlen] {
+        n if n.eq_ignore_ascii_case(b"xinput1_3.dll") => 5,
+        n if n.eq_ignore_ascii_case(b"xinput1_4.dll") => 6,
+        _ => 0,
+    };
+    READ_SLOT.store(slot, Ordering::Relaxed);
     let self_name_str = std::str::from_utf8(&name_buf[..nlen]).unwrap_or("xinput1_3.dll");
     log_utf8(&format!(
         "Rust 代理({}/EFOOTBALL_BOT_PROXY_V2/EFOOTBALL_BOT_PROXY_RUST_V2)已加载：Enable={} 白名单={} 心跳超时={}ms 共享内存={:p} 真身={:p}",
@@ -704,7 +724,7 @@ unsafe fn init_slow() {
     INIT_STATE.store(2, Ordering::Release);
 }
 
-unsafe fn caller_is_game_module() -> bool {
+unsafe fn caller_is_game_module_uncached() -> bool {
     if !CALLER_SCOPE {
         return true;
     }
@@ -750,6 +770,25 @@ unsafe fn caller_is_game_module() -> bool {
         return inside;
     }
     false
+}
+
+unsafe fn caller_is_game_module() -> bool {
+    if !CALLER_SCOPE {
+        return true;
+    }
+    let now = GetTickCount64();
+    let cached = SCOPE_CACHE.with(|cache| cache.get());
+    if now <= cached.until_ms {
+        return cached.verdict;
+    }
+    let verdict = caller_is_game_module_uncached();
+    SCOPE_CACHE.with(|cache| {
+        cache.set(ScopeCache {
+            until_ms: now.saturating_add(SCOPE_CACHE_MS),
+            verdict,
+        })
+    });
+    verdict
 }
 
 fn normalize_timeout(raw: i32) -> u64 {
@@ -879,23 +918,29 @@ unsafe fn note_proxy_use(kind: ProxyCall, seq: i64) {
     }
     match kind {
         ProxyCall::State => {
-            (*calls).fetch_add(1, Ordering::AcqRel);
-            (*reserved.add(1)).fetch_add(1, Ordering::AcqRel);
+            let slot = READ_SLOT.load(Ordering::Relaxed);
+            if slot != 0 && (*reserved.add(slot as usize)).load(Ordering::Relaxed) != seq as u32 {
+                (*reserved.add(slot as usize)).store(seq as u32, Ordering::Relaxed);
+            }
+            (*calls).fetch_add(1, Ordering::Relaxed);
+            (*reserved.add(1)).fetch_add(1, Ordering::Relaxed);
             (*reserved.add(4)).store(seq as u32, Ordering::Release);
-            // Offset 52 has only 4-byte alignment. Concurrent readers of the
-            // controller may report at once. Use aligned words; the timestamp
-            // is diagnostic only and never proves consumption by itself.
-            let seen = std::ptr::addr_of_mut!((*shm).proxy_seen_ms).cast::<AtomicU32>();
-            let now = GetTickCount64();
-            (*seen.add(1)).store((now >> 32) as u32, Ordering::Relaxed);
-            (*seen).store(now as u32, Ordering::Release);
+            // Sequence reporting is exact. The timestamp is diagnostic only,
+            // so sample it every eighth state to keep the XInput hot path free
+            // of a clock read.
+            if (seq as u64 & 7) == 0 {
+                let seen = std::ptr::addr_of_mut!((*shm).proxy_seen_ms).cast::<AtomicU32>();
+                let now = GetTickCount64();
+                (*seen.add(1)).store((now >> 32) as u32, Ordering::Relaxed);
+                (*seen).store(now as u32, Ordering::Release);
+            }
         }
         ProxyCall::Query => { (*reserved.add(2)).fetch_add(1, Ordering::Relaxed); }
         ProxyCall::Vibration => { (*reserved.add(3)).fetch_add(1, Ordering::Relaxed); }
     }
 }
 
-#[inline]
+#[inline(always)]
 unsafe fn filter_get_state(idx: u32, st: *mut XINPUT_STATE, is_ex: bool) -> u32 {
     let mut snap = std::mem::zeroed::<PadSharedV1>();
     if !st.is_null() && bot_owns(idx, &mut snap) {

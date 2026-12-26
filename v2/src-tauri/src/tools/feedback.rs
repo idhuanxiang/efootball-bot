@@ -181,6 +181,31 @@ fn current_visit<T>(
 
 // Restrict the conclusion to what the current visit actually proves.
 fn input_summary(telemetry: &serde_json::Value) -> String {
+    let mut summary = input_counts(telemetry);
+    let pad = &telemetry["pad_health"];
+    let seq = |i: usize| pad["dll_read_seq"][i].as_u64().filter(|&n| n > 0)
+        .map(|n| n.to_string()).unwrap_or_else(|| "未知".into());
+    if pad["writer_released"].is_boolean() || seq(0) != "未知" || seq(1) != "未知" {
+        summary.push_str(&format!(" 代理读取序号 1.3 / 1.4 为 {} / {}。同一序号可被多次轮询，不代表连按。", seq(0), seq(1)));
+        match pad["writer_released"].as_bool() {
+            Some(true) => summary.push_str(" 已确认助手撤销接管并归中。系统识别和游戏重新读取实体手柄尚未核验。"),
+            Some(false) => summary.push_str(" 未能确认助手已撤销接管并归中。"),
+            None => {}
+        }
+    }
+    summary
+}
+
+#[test]
+fn release_evidence_is_not_hardware_confirmation() {
+    let report = input_summary(&json!({"pad_health":{"writer_released":true,"dll_read_seq":[12,12]}}));
+    assert!(report.contains("12 / 12") && report.contains("尚未核验"));
+    let missing = input_summary(&json!({"pad_health":{"writer_released":false,"dll_read_seq":[12,0]}}));
+    assert!(missing.contains("12 / 未知") && missing.contains("未能确认"));
+    assert_eq!(input_summary(&json!({})), "无按键采样");
+}
+
+fn input_counts(telemetry: &serde_json::Value) -> String {
     let Some(entries) = telemetry["recent_inputs"].as_array() else {
         return "无按键采样".into();
     };

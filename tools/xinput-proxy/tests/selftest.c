@@ -60,10 +60,13 @@ int main(int argc, char** argv)
            offsetof(PadSharedV1, proxyCalls));
 
     const char* dllOverride = NULL;
+    int readSlot = 0;
     bool expectPassthrough = false;
     bool expectForeignCaller = false;
     for (int i = 1; i < argc; i++) {
         if (strncmp(argv[i], "--dll=", 6) == 0) dllOverride = argv[i] + 6;
+        else if (strcmp(argv[i], "--read-slot=1_3") == 0) readSlot = 5;
+        else if (strcmp(argv[i], "--read-slot=1_4") == 0) readSlot = 6;
         else if (strcmp(argv[i], "--expect-passthrough") == 0) expectPassthrough = true;
         else if (strcmp(argv[i], "--expect-foreign-caller") == 0) expectForeignCaller = true;
     }
@@ -263,6 +266,12 @@ int main(int argc, char** argv)
           && st.Gamepad.sThumbLY == 5678 && st.Gamepad.bRightTrigger == 22
           && g_shm->reserved[4] == (uint32_t)g_shm->seq, "resume after PANIC", r, 0);
     Check(g_shm->proxyFlags == 0x41, "reassert flag after reset without losing unrelated bits", g_shm->proxyFlags, 0x41);
+    if (readSlot) {
+        Check(g_shm->reserved[readSlot] == (uint32_t)g_shm->seq,
+              "DLL reports sequence", g_shm->reserved[readSlot], (uint32_t)g_shm->seq);
+        Check(g_shm->reserved[11 - readSlot] == 0,
+              "other DLL slot untouched", g_shm->reserved[11 - readSlot], 0);
+    }
     if (GetEnvironmentVariableA("EFB_AB_TIMING", NULL, 0)) {
         LARGE_INTEGER freq, start, end;
         QueryPerformanceFrequency(&freq);

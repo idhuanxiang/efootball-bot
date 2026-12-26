@@ -49,18 +49,18 @@ pub(crate) fn ensure_proxy_ini(bin: &Path) -> Option<String> {
 /// 必然报"找不到可投放的代理 DLL"。随包附带后，安装完即可直接投放。
 #[cfg(target_os = "windows")]
 pub(super) fn proxy_source(file_name: &str, app: Option<&AppHandle>) -> Option<PathBuf> {
+    if let Some(dir) = crate::embedded_assets::extracted_dir() {
+        let p = dir.join(file_name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     if let Some(app) = app {
         if let Ok(dir) = app.path().resource_dir() {
             let p = dir.join(file_name);
             if p.is_file() {
                 return Some(p);
             }
-        }
-    }
-    if let Some(dir) = crate::embedded_assets::extracted_dir() {
-        let p = dir.join(file_name);
-        if p.is_file() {
-            return Some(p);
         }
     }
     let p = exe_dir()?.join(file_name);
@@ -437,6 +437,25 @@ pub(super) fn proxy_owned(path: &Path, receipt: &Path, bundled: Option<&Path>) -
 }
 
 
+// Only validate the assistant's bundled sources. Legacy game files still
+// follow the existing backup and rollback rules.
+fn check_proxy_pair(expected: [Option<&str>; 2], actual: [&str; 2]) -> Result<(), String> {
+    if expected != [Some(actual[0]), Some(actual[1])] || actual[0] == actual[1] {
+        return Err("手柄代理文件缺失或版本不匹配，请修复安装包。游戏目录未更改。".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn proxy_pair_requires_both_original_variants() {
+    let pair = [Some("13"), Some("14")];
+    assert!(check_proxy_pair(pair, ["13", "14"]).is_ok());
+    assert!(check_proxy_pair(pair, ["14", "13"]).is_err());
+    assert!(check_proxy_pair(pair, ["13", "old"]).is_err());
+    assert!(check_proxy_pair([Some("13"), None], ["13", "14"]).is_err());
+    assert!(check_proxy_pair([Some("13"); 2], ["13"; 2]).is_err());
+}
+
 pub(super) fn proxy_install_inner(
     host: &BotHost,
     app: &AppHandle,
@@ -450,13 +469,15 @@ pub(super) fn proxy_install_inner(
     }
     #[cfg(target_os = "windows")]
     {
-        let src13 = proxy_source(PROXY_DLLS[0], Some(app)).ok_or(
-            "找不到可投放的代理 DLL：安装目录里没有 xinput1_3.dll。\
-这通常意味着安装包不完整（resources 未解出），请重新安装；\
-临时可用：把 C# 版程序目录下的 xinput1_3.dll / xinput1_4.dll 复制到本程序目录"
-                .to_string(),
-        )?;
+        let src13 = proxy_source(PROXY_DLLS[0], Some(app))
+            .ok_or("缺少 xinput1_3.dll，请修复安装包。游戏目录未更改。")?;
         let src14 = proxy_source(PROXY_DLLS[1], Some(app));
+        let bundled = [option_env!("PAD13_SHA"), option_env!("PAD14_SHA")];
+        let verify_pair = !cfg!(debug_assertions) || cfg!(feature = "embed-resources") || bundled.iter().any(Option::is_some);
+        if verify_pair {
+            let other = src14.as_deref().ok_or("缺少 xinput1_4.dll，请修复安装包。游戏目录未更改。")?;
+            check_proxy_pair(bundled, [&sha256_file(&src13)?, &sha256_file(other)?])?;
+        }
         let bin = match game_dir {
             Some(dir) => {
                 let dir = PathBuf::from(dir);
@@ -496,6 +517,9 @@ dir = dir.display()
                 fs::copy(&src, &staged).map_err(|e| format!("暂存 {name} 失败：{e}"))?;
                 let digest = sha256_file(&src)?;
                 verify_sha256(&staged, &digest, name)?;
+                if verify_pair && bundled[usize::from(name == PROXY_DLLS[1])] != Some(digest.as_str()) {
+                    return Err(format!("{name} 在安装期间发生变化，已中止安装"));
+                }
                 let owned_or_legacy =
                     proxy_owned(&dst, &receipt, Some(&src))? || is_legacy_own_proxy_dll(&dst);
                 if proxy_regular_file(&dst)? && !owned_or_legacy {

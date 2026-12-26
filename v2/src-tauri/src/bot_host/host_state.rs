@@ -225,6 +225,8 @@ pub(crate) struct PadHealthSnapshot {
     pub(crate) query_calls: u32,
     pub(crate) set_state_calls: u32,
     pub(crate) last_served_seq: u32,
+    pub(crate) dll_read_seq: [u32; 2],
+    pub(crate) writer_released: Option<bool>,
     pub(crate) submit_failures: u32,
     pub(crate) rebuild_attempts: u32,
     pub(crate) rebuild_ok: u32,
@@ -247,6 +249,7 @@ impl PadHealthSnapshot {
         self.query_calls = reply.query_calls;
         self.set_state_calls = reply.set_state_calls;
         self.last_served_seq = reply.last_served_seq;
+        self.dll_read_seq = reply.dll_read_seq;
     }
 }
 

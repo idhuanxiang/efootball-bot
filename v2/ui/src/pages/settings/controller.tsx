@@ -347,5 +347,25 @@ export function controllerRows(c: Context): RowDef[] {
         />
       ),
     },
+    {
+      id: "pad-human-pacing",
+      section: "手柄",
+      title: "挂机按键拟人节奏",
+      desc: "仅影响挂机发出的按键。开启后按键会按下、保持、松开，并使用短间隔，减少轮询造成的重复输入。手动游戏仍走原生手柄透传。",
+      badge: "建议开启",
+      keywords: "手柄 输入 按键 拟人 节奏 按下 松开 human pacing",
+      paths: ["Timing.HumanPacingEnabled"],
+      render: (d, p) => (
+        <Toggle
+          label="启用挂机拟人节奏"
+          checked={d.Timing?.HumanPacingEnabled ?? true}
+          onChange={(v) =>
+            p((config) => {
+              config.Timing = { ...(config.Timing ?? {}), HumanPacingEnabled: v };
+            })
+          }
+        />
+      ),
+    },
   ];
 }
