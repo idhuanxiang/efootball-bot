@@ -331,8 +331,8 @@ impl ForegroundNotice {
                 let (x, y) = center(w);
                 (0.28..=0.72).contains(&x) && y + 0.05 < ok.center_y
                     && w.text.chars().count() >= 4 && !w.text.contains("获取新物品")
-                    && !(matches!(self.kind, NoticeKind::ChallengeComplete | NoticeKind::ChallengeFailed)
-                        && core(&w.text) == "新的挑战出炉")
+                    && !(self.kind == NoticeKind::ChallengeComplete && core(&w.text) == "新的挑战出炉")
+                    && !(self.kind == NoticeKind::ChallengeFailed && PopupBrain::in_challenge_body(w, 0.47, ok.center_y))
             })
     }
 
@@ -895,8 +895,7 @@ impl PopupBrain {
                 && highlighted && (0.68..=0.84).contains(&ok.center_y),
             NoticeKind::ChallengeFailed => obs.probes.has_pixels && highlighted
                 && (0.68..=0.84).contains(&ok.center_y)
-                && Self::centered_notice_title_y(obs, "新的挑战出炉")
-                    .is_some_and(|body| title_y < body && body < ok.center_y),
+                && Self::has_challenge_message(obs, title_y, ok.center_y),
             NoticeKind::RatingUnchanged => white_rating || highlighted,
             NoticeKind::LeaguePointsAward => (0.70..=0.89).contains(&ok.center_y)
                 && (ok.luma >= 220 || (obs.probes.has_pixels && highlighted)),
@@ -943,6 +942,27 @@ impl PopupBrain {
                 })
             })
             .map(|y| (NoticeKind::RatingUnchanged, y)))
+    }
+
+    fn in_challenge_body(w: &crate::Word, title_y: f32, ok_y: f32) -> bool {
+        let (x, y) = center(w);
+        (0.25..=0.75).contains(&x) && (0.57..=0.70).contains(&y)
+            && title_y + 0.025 < y && y + 0.025 < ok_y
+    }
+
+    // The notice can announce a new challenge or season results. Verify the
+    // message area without depending on exact wording or OCR segmentation.
+    fn has_challenge_message(obs: &Observation, title_y: f32, ok_y: f32) -> bool {
+        if crate::engine::popup_safety::sensitive_reason(obs).is_some()
+            || obs.contains_any(&["签约", "签下", "抽取", "扣除", "训练课", "重试", "是否"])
+        {
+            return false;
+        }
+        obs.words.iter()
+            .filter(|w| Self::in_challenge_body(w, title_y, ok_y))
+            .flat_map(|w| w.text.chars())
+            .filter(|c| c.is_alphabetic())
+            .nth(2).is_some()
     }
 
     fn challenge_notice(obs: &Observation) -> Option<(NoticeKind, f32)> {
@@ -1411,6 +1431,46 @@ mod tests {
         let mut two = failed.clone(); two.popup_buttons.push(PopupButton { label: "取消".into(),
             is_confirm: false, ..failed.popup_buttons[0].clone() });
         assert_eq!(run(&mut PopupBrain::new(),&two,true),wait);
+    }
+
+    #[test]
+    fn release_replay_challenge_season_end_requires_current_safe_single_ok() {
+        let mut notice = verified_item_expiry();
+        notice.popup_buttons[0].center_y = 0.76;
+        notice.probes.has_pixels = true;
+        let wait = Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+        let run = |b: &mut PopupBrain, o: &Observation| b.arbitrate_foreground_notice(o, true, true, false);
+        for body in ["本赛季的挑战已全部结束。", "本赛李的桃战已全部结束。", "本轮挑战结束，数据已更新。"] {
+            let words = vec![word("挑战失败",0.46,0.53),word(body,0.36,0.64),
+                word("查看结果。",0.55,0.64),word("OK",0.46,0.74)];
+            notice.replace_words(words.clone());
+            let mut brain = PopupBrain::new();
+            assert!(run(&mut brain, &notice).unwrap().is_confirm());
+            assert_eq!(run(&mut brain, &notice), wait);
+            let mut residual = notice.clone();
+            residual.replace_words(words[1..].to_vec());
+            assert_eq!(run(&mut brain, &residual), wait);
+            assert!(brain.challenge_notice_pending());
+            let mut unsafe_frame = notice.clone();
+            unsafe_frame.evidence_stale = true;
+            assert_eq!(run(&mut brain, &unsafe_frame), wait);
+            unsafe_frame.evidence_stale = false;
+            unsafe_frame.probes.unlabelled_popup_button = true;
+            assert_eq!(run(&mut PopupBrain::new(), &unsafe_frame), wait);
+            unsafe_frame.popup_buttons.clear();
+            assert_eq!(run(&mut PopupBrain::new(), &unsafe_frame), wait);
+            for blocked in ["付款", "取消", "覆盖", "签约", "扣除100GP", "花 费", "是否重试"] {
+                let mut bad = words.clone();
+                bad.push(word(blocked, 0.40, 0.41));
+                residual.replace_words(bad);
+                assert_eq!(run(&mut PopupBrain::new(), &residual), wait);
+            }
+            let mut bad = words.clone();
+            bad[1].y = 0.90;
+            bad[2].y = 0.90;
+            residual.replace_words(bad);
+            assert_eq!(run(&mut PopupBrain::new(), &residual), wait);
+        }
     }
 
     #[test]
