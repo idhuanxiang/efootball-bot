@@ -422,8 +422,15 @@ pub(super) fn batch(
         return Err("自动草稿达到 256 MiB 限额，已暂停".into());
     }
     let path = models.join("yolo/yolo26n.onnx");
-    let mut engine = YoloEngine::new(path.to_str().ok_or("模型路径无效")?, None, 1, Ep::Cpu)
-        .map_err(|e| e.to_string())?;
+    let classes_path = models.join("yolo/classes.txt");
+    let classes_arg = classes_path.is_file().then_some(classes_path);
+    let mut engine = YoloEngine::new(
+        path.to_str().ok_or("模型路径无效")?,
+        classes_arg.as_deref().and_then(|p| p.to_str()),
+        1,
+        Ep::Cpu,
+    )
+    .map_err(|e| e.to_string())?;
     let mut stats = [0usize; 4];
     let mut errors = vec![];
     for (rel, sha) in items {
