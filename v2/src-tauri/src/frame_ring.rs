@@ -318,6 +318,18 @@ fn downsample_rgb(
         return Some((rgb, w, h));
     }
     let stride = stride as usize;
+    // Native 720p / 1440p preview: exact power-of-two nearest-neighbour sampling.
+    if matches!(w / out_w, 2 | 4) && w % out_w == 0 {
+        let step = (w / out_w) as usize;
+        rgb.resize(out_w as usize * out_h as usize * 3, 0);
+        for (y, dest) in rgb.chunks_exact_mut(out_w as usize * 3).enumerate() {
+            let row = (y * step).min(h as usize - 1) * stride;
+            for (src, dst) in bgra[row..row + row_bytes].chunks_exact(4 * step).zip(dest.chunks_exact_mut(3)) {
+                dst.copy_from_slice(&[src[2], src[1], src[0]]);
+            }
+        }
+        return Some((rgb, out_w, out_h));
+    }
     let src_xs: Vec<usize> = (0..out_w)
         .map(|x| ((f64::from(x) / scale) as usize).min((w - 1) as usize))
         .collect();
@@ -832,6 +844,25 @@ mod tests {
             }
         }
         (bgra, w * 4)
+    }
+
+    #[test]
+    fn power_of_two_preview_preserves_sampling_and_padding() {
+        for step in [2u32, 4] {
+            let w = step * 5;
+            let pitch = w * 4 + 8;
+            let bytes: Vec<u8> = (0..pitch*7).map(|i| i as u8).collect();
+            let (rgb, width, height) = downsample_rgb(&bytes, w, 7, pitch, 5).unwrap();
+            assert_eq!((width,height), (5, 8/step));
+            let mut expected = Vec::new();
+            for y in 0..height {
+                for x in 0..width {
+                    let i = (step * (y*pitch + x*4)) as usize;
+                    expected.extend_from_slice(&[bytes[i+2],bytes[i+1],bytes[i]]);
+                }
+            }
+            assert_eq!(rgb, expected);
+        }
     }
 
     #[test]

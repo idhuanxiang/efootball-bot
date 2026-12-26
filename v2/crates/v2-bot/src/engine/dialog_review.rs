@@ -1870,6 +1870,7 @@ mod tests {
         o.popup_buttons.clear();
         o.replace_words(vec![crate::Word{text:"返回".into(),x:0.08,y:0.9,w:0.1,h:0.04,score:0.99}]);
         assert_eq!(run(&mut e,&o,PageKind::LeaguePage,true,2700),BotAction::Back);
+        assert_eq!(run(&mut e,&o,PageKind::LeaguePage,true,3700),BotAction::Wait(300));
         let (reward, track) = campaign_samples();
         assert!(run(&mut e,&reward,PageKind::HasConfirm,true,3900).is_confirm());
         assert!(run(&mut e,&track,PageKind::Unknown,true,5100).is_confirm());

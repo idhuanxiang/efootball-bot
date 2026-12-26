@@ -135,7 +135,11 @@ fn input_summary(telemetry: &serde_json::Value) -> String {
         matches!((e["page_before"].as_str(), e["page_after"].as_str()),
             (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() && a != b)
     }).count();
-    format!("最近 {} 次输入，提交成功 {submitted} 次，确认游戏读取 {read} 次，后续页面变化 {changed} 次。缺少回报不能判定按键失败。", entries.len())
+    let pending = entries.iter().filter(|e| e["submitted"] == true && e["game_read"].is_null()).count();
+    let failed = entries.iter().filter(|e| e["submitted"] == false).count();
+    let same = entries.iter().filter(|e| e["submitted"] == true && e["game_read"] == true
+        && e["page_before"].as_str().is_some_and(|s| !s.is_empty()) && e["page_before"] == e["page_after"]).count();
+    format!("最近 {} 次输入，提交成功 {submitted} 次，确认游戏读取 {read} 次，后续页面变化 {changed} 次。未提交 {failed} 次，读取状态未知 {pending} 次，已读且首帧同页 {same} 次。焦点移动可能保持同页，缺少回报不能判定按键失败。", entries.len())
 }
 
 #[test]
@@ -144,6 +148,7 @@ fn pending_input_is_not_a_failed_read_or_transition() {
         {"submitted":true,"game_read":null,"page_before":"A","page_after":""},
         {"submitted":true,"game_read":true,"page_before":"A","page_after":"B"}
     ]}));
+    assert!(summary.contains("读取状态未知 1 次，已读且首帧同页 0 次"));
     assert!(summary.contains("提交成功 2 次，确认游戏读取 1 次，后续页面变化 1 次"));
 }
 

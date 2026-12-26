@@ -60,12 +60,15 @@ fn size(h: HWND) -> Result<(i32, i32), String> {
     Ok((r.right - r.left, r.bottom - r.top))
 }
 fn corrected(outer: (i32, i32), client: (i32, i32), target: (i32, i32)) -> Result<(i32, i32), String> {
-    let dx = outer.0 - client.0;
-    let dy = outer.1 - client.1;
+    let dx = outer.0.saturating_sub(client.0);
+    let dy = outer.1.saturating_sub(client.1);
     if !(0..=512).contains(&dx) || !(0..=512).contains(&dy) || client.0 <= 0 || client.1 <= 0 {
         return Err("窗口边框尺寸异常".into());
     }
-    Ok((target.0 + dx, target.1 + dy))
+    match (target.0.checked_add(dx), target.1.checked_add(dy)) {
+        (Some(w), Some(h)) if target.0 > 0 && target.1 > 0 => Ok((w, h)),
+        _ => Err("恢复目标窗口尺寸异常".into()),
+    }
 }
 // Preserve intentional placement unless the title / top of the client is
 // unreachable (e.g. an external display was unplugged while parked).
@@ -497,6 +500,8 @@ mod tests {
     }
     #[test]
     fn client_pixels_ignore_frame_and_scale() {
+        assert!(corrected((1288, 752), (1280, 720), (i32::MAX, 720)).is_err());
+        assert!(corrected((1288, 752), (1280, 720), (1280, 0)).is_err());
         for (x, y) in [(0, 0), (2, 44), (16, 48), (32, 96)] {
             assert_eq!(
                 corrected((1920 + x, 1080 + y), (1920, 1080), (1280, 720)).unwrap(),

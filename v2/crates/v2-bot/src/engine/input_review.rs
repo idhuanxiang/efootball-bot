@@ -40,6 +40,11 @@ fn fresh_dialog(page: PageKind, obs: &Observation, fresh: bool) -> bool {
     if page == PageKind::HasConfirm && !obs.probes.pitch_like && !obs.popup_buttons.is_empty() {
         return true;
     }
+    // A late reward can overlay the hub before the page classifier changes.
+    // Release the old wait, leaving authorization to the scenario.
+    if !obs.popup_buttons.is_empty() && crate::scenarios::weekly::verified_footer_notice(obs) {
+        return true;
+    }
     super::outage_watch::OutageWatch::classify(page, obs).is_some()
         || crate::popup_brain::PopupBrain::is_reconnect_dialog(obs)
         || obs.contains_any(&["重新登录", "技能训练道具不足"])
@@ -314,6 +319,22 @@ mod tests {
         let mut pending = Some(DifficultyReview { row: 3, until: now + Duration::from_millis(420) });
         assert_eq!(DifficultyReview::check(&mut pending, PageKind::HasConfirm, &popup, true, now), Outcome::Proceed);
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn late_footer_cancels_hub_wait_only_with_fresh_evidence() {
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+        obs.replace_words(vec![
+            crate::Word { text:"本场获得的奖励".into(), x:0.36,y:0.24,w:0.28,h:0.06,score:0.99 },
+            crate::Word { text:"OK".into(), x:0.48,y:0.91,w:0.04,h:0.04,score:0.99 },
+        ]);
+        obs.popup_buttons = crate::popup_brain::PopupBrain::find_buttons(&obs);
+        obs.popup_buttons[0].luma = 255;
+        assert!(fresh_dialog(MatchHub, &obs, true));
+        assert!(!fresh_dialog(MatchHub, &obs, false));
+        obs.probes.weekly_footer_unlabelled_button = true;
+        assert!(!fresh_dialog(MatchHub, &obs, true));
     }
 
     #[test]

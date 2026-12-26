@@ -43,6 +43,13 @@ fn decode_sample(bytes: &[u8]) -> std::io::Result<Frame> {
 
 const TIMED_ROUNDS: usize = 5;
 
+#[test]
+fn sustained_tail_is_costlier_than_isolated_peak() {
+    let stable = Timing { median: 10., p95: 12., worst: 40., warmup_peak: 200. };
+    assert!(stable.cost() < Timing { p95: 36., ..stable }.cost());
+    assert_eq!(stable.cost(), Timing { warmup_peak: 0., ..stable }.cost());
+}
+
 #[derive(Clone, Copy)]
 struct Timing {
     median: f64,
@@ -63,7 +70,7 @@ impl Timing {
     // A fast median never offsets a materially worse tail or peak.
     // Keep the existing CPU safety margins and penalize stalls in ranking.
     fn cost(self) -> f64 {
-        self.median + (self.p95 - self.median) / 3.0 + (self.worst - self.p95) / 3.0
+        self.median + (self.p95 - self.median) / 3.0 + (self.worst - self.p95) / 6.0
     }
 
     fn wins(self, cpu: Self, incumbent: f64) -> bool {

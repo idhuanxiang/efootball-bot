@@ -11,6 +11,8 @@ type Winners = [Option<i32>; 2];
 #[derive(Clone, PartialEq)]
 struct Request {
     models: PathBuf,
+    files: Vec<(PathBuf, u64, Option<std::time::SystemTime>)>,
+    adapters: Vec<(i32, String)>,
     options: VisionOptions,
     auto: [bool; 2],
 }
@@ -19,6 +21,39 @@ pub(super) struct Benchmark {
     request: Request,
     result: OnceLock<Winners>,
     cancel: AtomicBool,
+}
+
+// Revalidate at calibration boundaries only. No hashing or I/O per frame.
+fn model_stamp(root: &Path) -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
+    let mut files = Vec::new();
+    for dir in ["yolo", "v6", "v6_tiny"] {
+        for entry in std::fs::read_dir(root.join(dir)).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    files.push((path, meta.len(), meta.modified().ok()));
+                }
+            }
+        }
+    }
+    files.sort_unstable();
+    files
+}
+
+#[test]
+fn calibration_key_tracks_in_place_model_replacement() {
+    let root = std::env::temp_dir().join(format!("calibration-{}", std::process::id()));
+    let dir = root.join("yolo");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("test.onnx");
+    std::fs::write(&path, b"old").unwrap();
+    let old = model_stamp(&root);
+    assert_eq!(model_stamp(&root), old);
+    std::fs::write(&path, b"new-model").unwrap();
+    assert_ne!(model_stamp(&root), old);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
 
 impl Benchmark {
@@ -60,11 +95,15 @@ impl Plan {
             low_cpu_impact: cfg.ocr_perf.desktop_smooth_mode,
             ..VisionOptions::default()
         };
+        let models = resolve_models_dir(&runtime.models_dir, data_dir);
+        let auto = choices.map(|s| !cfg.load_failed && s.eq_ignore_ascii_case("auto"));
+        let (files, adapters) = if auto.contains(&true) {
+            (model_stamp(&models), inference_selection::eligible_adapters().into_iter()
+                .map(|a| (a.index, a.name.to_string())).collect())
+        } else { (Vec::new(), Vec::new()) };
         Self {
             request: Request {
-                models: resolve_models_dir(&runtime.models_dir, data_dir),
-                options,
-                auto: choices.map(|s| !cfg.load_failed && s.eq_ignore_ascii_case("auto")),
+                models, files, adapters, options, auto,
             },
             manual: choices.map(inference_selection::parse),
             pending: None,
@@ -75,18 +114,30 @@ impl Plan {
     /// Reuse one result per host and configuration. A changed tier/model, or
     /// switching from a pinned provider to auto, needs a fresh comparison.
     pub fn prepare(&mut self, state: &Arc<Mutex<HostState>>, allow_start: bool) {
-        if !self.request.auto.contains(&true) { return; }
+        let _ = self.schedule(state, allow_start, false);
+    }
+
+    fn schedule(&mut self, state: &Arc<Mutex<HostState>>, allow_start: bool, manual: bool) -> Result<(), String> {
+        if !self.request.auto.contains(&true) {
+            return Err("请先保存至少一项自动推理设备设置".into());
+        }
         let job = {
             let mut st = lock(state);
+            if manual && (st.running || st.starting || st.stopping || st.rotation_owner.is_some() || st.collection.is_some()) {
+                return Err("请等挂机、轮换或采集结束后再测速".into());
+            }
             if let Some(current) = &st.calibration {
-                if current.request == self.request {
-                    self.pending = Some(Arc::clone(current));
-                    return;
+                if manual && current.result.get().is_none() {
+                    return Err("后台正在测速，请稍后查看视觉日志".into());
                 }
-                if !allow_start { return; }
+                if !manual && current.request == self.request {
+                    self.pending = Some(Arc::clone(current));
+                    return Ok(());
+                }
+                if !allow_start { return Ok(()); }
                 current.cancel.store(true, Ordering::Release);
             } else if !allow_start {
-                return;
+                return Ok(());
             }
             let job = Arc::new(Benchmark {
                 request: self.request.clone(), result: OnceLock::new(), cancel: AtomicBool::new(false),
@@ -111,7 +162,9 @@ impl Plan {
         if let Err(e) = spawn {
             if let Some(job) = self.pending.take() { let _ = job.result.set([None; 2]); }
             lock(state).push_log("warn", format!("[视觉] 后台测速未启动，使用 CPU：{e}"));
+            return Err(e.to_string());
         }
+        Ok(())
     }
 
     /// Consume a completed benchmark once, at startup or between actions.
@@ -185,6 +238,10 @@ impl Plan {
 }
 
 impl BotHost {
+    pub(super) fn recalibrate(&self) -> Result<(), String> {
+        Plan::new(&self.load_config(), &self.data_dir).schedule(&self.state, true, true)
+    }
+
     pub(crate) fn start_inference_calibration(&self) {
         Plan::new(&self.load_config(), &self.data_dir).prepare(&self.state, true);
     }
@@ -233,6 +290,18 @@ mod tests {
         if let Some(value) = result { job.result.set(value).unwrap(); }
         state.calibration = Some(job);
         Arc::new(Mutex::new(state))
+    }
+
+    #[test]
+    fn manual_recheck_does_not_cancel_a_live_job_or_disturb_running_tasks() {
+        let mut p = plan("auto", "cpu");
+        let state = prime(&p, None);
+        assert!(p.schedule(&state, true, true).is_err());
+        let job = lock(&state).calibration.clone().unwrap();
+        job.result.set([None; 2]).unwrap();
+        lock(&state).running = true;
+        assert!(p.schedule(&state, true, true).is_err());
+        assert!(!job.cancel.load(Ordering::Acquire));
     }
 
     #[test]

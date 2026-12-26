@@ -1973,6 +1973,11 @@ pub async fn get_logs(app: AppHandle, limit: usize) -> Result<Vec<LogEntry>, Str
     run_blocking(app, move |host| host.logs(limit)).await
 }
 
+#[tauri::command]
+pub fn rerun_inference_calibration(host: State<'_, BotHost>) -> Result<(), String> {
+    host.recalibrate()
+}
+
 /// 打开外部词典覆盖文件（不存在时自动生成空模板）。
 #[tauri::command(rename_all = "snake_case")]
 pub fn lexicon_overrides_open(host: State<'_, BotHost>) -> Result<crate::tools::OkMessage, String> {

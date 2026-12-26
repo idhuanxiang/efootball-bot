@@ -229,7 +229,11 @@ impl PadSink for InputProbe<'_, '_> {
         }
     }
     fn heartbeat(&mut self, now_ms: u64) { self.pad.heartbeat(now_ms); }
-    fn panic_release(&mut self) { self.pressed = None; self.pad.panic_release(); }
+    fn panic_release(&mut self) {
+        self.sample();
+        self.pressed = None;
+        self.pad.panic_release();
+    }
 }
 
 #[cfg(target_os = "windows")]

@@ -8,11 +8,12 @@ pub(super) struct QueueReturn {
     last: Option<Instant>,
     presses: u8,
     home_seen: bool,
+    last_back: Option<PageKind>,
 }
 
 impl Default for QueueReturn {
     fn default() -> Self {
-        Self { start: Instant::now(), last: None, presses: 0, home_seen: false }
+        Self { start: Instant::now(), last: None, presses: 0, home_seen: false, last_back: None }
     }
 }
 
@@ -123,6 +124,14 @@ impl BotEngine {
             _ if safe_module_back => BotAction::Back,
             _ => return wait,
         };
+        // Do not spend the handoff budget on a slow outgoing screen.
+        // Different pages and successive reward notices keep the normal gap.
+        if action == BotAction::Back && state.last_back == Some(page)
+            && state.last.is_some_and(|at| now.duration_since(at) < Duration::from_millis(1800))
+        {
+            return wait;
+        }
+        state.last_back = (action == BotAction::Back).then_some(page);
         state.presses += 1;
         state.last = Some(now);
         self.diag_logs.push(format!("[任务接力] {page:?} → {action:?}，等待页面变化"));

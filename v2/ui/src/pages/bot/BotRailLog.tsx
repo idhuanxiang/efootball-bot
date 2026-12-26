@@ -23,6 +23,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
   const polled = useRuntimeLogHistory(connected, 2000);
   const [filter, setFilter] = useState<RailLogFilter>("Normal");
   const [query, setQuery] = useState("");
+  const [moduleTag, setModuleTag] = useState("");
   const [onlyAbnormal, setOnlyAbnormal] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [detail, setDetail] = useState<CollapsedLogRow | null>(null);
@@ -56,6 +57,27 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
     return out.slice(0, RUNTIME_LOG_HISTORY_LIMIT);
   }, [events, polled]);
 
+  const tags = useMemo(() => {
+    const names = new Set<string>();
+    for (const row of merged) {
+      if (clearedAt && Date.parse(row.ts) <= clearedAt) continue;
+      const tag = splitLogTag(row.message).tag;
+      if (tag) names.add(tag);
+    }
+    if (moduleTag) names.add(moduleTag);
+    return [...names].sort();
+  }, [merged, clearedAt, moduleTag]);
+
+  // Show nearby raw events even when the filter hides routine input and page changes.
+  const context = useMemo(() => {
+    if (!detail) return [];
+    const index = merged.findIndex(e => e.ts === detail.ts && e.level === detail.level && e.message === detail.raw);
+    if (index < 0) return [];
+    return merged.slice(Math.max(0, index - 2), index + 3).reverse()
+      .filter(e => !clearedAt || Date.parse(e.ts) > clearedAt)
+      .map(e => (e === merged[index] ? "▶ " : "") + hms(e.ts) + " " + formatStandardRuntimeLog(e));
+  }, [detail, merged, clearedAt]);
+
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     return merged.filter((e) => {
@@ -63,6 +85,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
         const t = Date.parse(e.ts);
         if (Number.isFinite(t) && t <= clearedMsRef.current) return false;
       }
+      if (moduleTag && splitLogTag(e.message).tag !== moduleTag) return false;
       if (onlyAbnormal && levelRank(e.level) < 3) return false;
       if (filter === "Normal") {
         if (!passesStandardRuntimeLog(e)) return false;
@@ -76,7 +99,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
       }
       return true;
     });
-  }, [merged, filter, query, onlyAbnormal, clearedAt]);
+  }, [merged, filter, query, onlyAbnormal, moduleTag, clearedAt]);
 
   // 顺序：merged 是「最新在前」（事件流与 get_logs 都是倒序），而界面是从上往下
   // 追加、自动跟随底部——所以这里翻回「旧→新」，否则滚到底看到的是最早一条。
@@ -151,7 +174,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
     setDetail(null);
     setShown(400);
     scrollToLatest();
-  }, [filter, query, onlyAbnormal, scrollToLatest]);
+  }, [filter, query, onlyAbnormal, moduleTag, scrollToLatest]);
 
   const onScroll = useCallback(() => {
     const el = listRef.current;
@@ -282,13 +305,18 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
         </span>
       </div>
       <div className="mt-1.5 flex shrink-0 items-center gap-2">
+        <select aria-label="日志模块" value={moduleTag} onChange={e => setModuleTag(e.target.value)}
+          className="surface-field h-[26px] max-w-[28%] rounded-lg px-1 text-xs">
+          <option value="">全部模块</option>
+          {tags.map(tag => <option key={tag} value={tag}>{tag}</option>)}
+        </select>
         <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Escape") setQuery("");
           }}
-          placeholder="搜索日志 · 单击记录查看详情"
+          placeholder="搜索日志" title="搜索日志 · 单击记录查看详情"
           aria-label="筛选日志"
           className="surface-field h-[26px] min-w-0 flex-1 rounded-lg px-2.5 text-xs outline-none"
         />
@@ -309,7 +337,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
         >
           {rows.length === 0 ? (
             <p className="text-mut px-3 py-6 text-center leading-5" style={{ fontFamily: "inherit" }}>
-              {query || onlyAbnormal ? "没有符合筛选条件的记录" : "开始挂机后，这里会显示运行进度"}
+              {query || onlyAbnormal || moduleTag ? "没有符合筛选条件的记录" : "开始挂机后，这里会显示运行进度"}
               <br />
               上翻可暂停跟随，右下角按钮回到最新
             </p>
@@ -395,6 +423,10 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
           </div>
           <div key={detail.ts + detail.raw} className="mt-1 min-h-0 overflow-y-auto whitespace-pre-wrap text-xs leading-5 tabular-nums [overflow-wrap:anywhere]">
             {visionTimingLog(detail.raw)?.detail ?? detail.raw}
+            {context.length > 1 && <details className="mt-2">
+              <summary className="cursor-pointer text-mut">查看前后记录（含被筛选的日志）</summary>
+              {context.join("\n")}
+            </details>}
           </div>
         </section>
       )}

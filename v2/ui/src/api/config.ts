@@ -164,6 +164,7 @@ export interface LearningConfig {
 }
 
 export interface DmlAdapter { index: number; name: string; kind: string }
+export function rerunInferenceCalibration() { return call<void>("rerun_inference_calibration"); }
 export function inferenceAdapters() { return call<DmlAdapter[]>("inference_adapters"); }
 
 export interface VisionRuntimeConfig {

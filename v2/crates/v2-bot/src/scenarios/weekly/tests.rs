@@ -658,6 +658,11 @@
             let cfg = AppConfig::default();
             let mut scenario = WeeklyScenario::new();
             assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(220));
+            let mut quick = WeeklyScenario::new();
+            assert_eq!(quick.step(&frame, &cfg), BotAction::Wait(220));
+            quick.footer_stall.as_mut().unwrap().1 -= Duration::from_millis(225);
+            assert_eq!(quick.step(&frame, &cfg), BotAction::Confirm);
+            assert_eq!(quick.step(&frame, &cfg), BotAction::Wait(220));
             scenario.footer_stall.as_mut().unwrap().1 -= Duration::from_secs(1);
             assert_eq!(scenario.step(&frame, &cfg), BotAction::Confirm);
             assert_eq!(scenario.step(&frame, &cfg), BotAction::Wait(220));

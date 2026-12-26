@@ -364,7 +364,10 @@ impl BotEngine {
         use super::detection::DetectionRead;
         // A failed OCR attempt cannot authorize input, even on an unchanged image.
         // Keep the old words for diagnostics, but never mix them with new boxes.
-        let precomputed_probes = if !mostly_black {
+        // Only a pending settle review consumes probes before detection.
+        // Otherwise compute once below after validating cached evidence.
+        let precomputed_probes = if !mostly_black && self.page_transition.menu_settle.is_some()
+            && !self.collection_guard && !self.session.step_once && !popup_or_transition {
             Some(
                 self.static_ocr_pixels
                     .as_ref()

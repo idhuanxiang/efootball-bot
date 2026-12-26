@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   friendlyInvokeError,
-  inferenceAdapters,
+  inferenceAdapters, rerunInferenceCalibration,
   type DmlAdapter,
   type LexiconOverrideStatus,
   lexiconOverridesStatus,
@@ -258,6 +258,29 @@ function InferenceChoice({
   return <Dropdown width={290} value={value} onChange={onChange} ariaLabel={label} className="h-9 rounded-xl px-3.5 text-sm" options={options} />;
 }
 
+function RecheckDevices() {
+  const { status } = useBotStatus();
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function run() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await rerunInferenceCalibration();
+      cachedAdaptersPromise = null;
+      setMessage("已启动，结果见挂机日志的「视觉」模块。");
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <div className="flex max-w-[290px] flex-col items-end gap-1">
+    <GhostButton disabled={busy || !!status?.running} onClick={run}>重新测速</GhostButton>
+    {message && <span role="status" className="text-xs text-mut">{message}</span>}
+  </div>;
+}
+
 export const recognitionRows: RowDef[] = [
   // ---- 1. 画面捕获 ----
   {
@@ -329,6 +352,15 @@ export const recognitionRows: RowDef[] = [
       />
     ),
   })),
+  {
+    id: "inference-recheck",
+    section: "识别模型与设备",
+    title: "重新比较 CPU 与显卡",
+    desc: "空闲时按已保存的自动选项测速，分别比较 YOLO 和 OCR。手动指定的设备保持不变。",
+    keywords: "DirectML GPU 显卡 推理 CPU 测速",
+    paths: ["VisionSidecar.Ep", "VisionSidecar.OcrEp"],
+    render: () => <RecheckDevices />,
+  },
   {
     id: "ocr-interval",
     section: "识别模型与设备",
