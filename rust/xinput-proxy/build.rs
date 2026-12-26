@@ -5,10 +5,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=XINPUT_PROXY_VARIANT");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let variant = env::var("XINPUT_PROXY_VARIANT").unwrap_or_else(|_| "1_3".to_string());
-    let def_name = if variant == "1_4" {
-        "xinput1_4.def"
-    } else {
-        "xinput1_3.def"
+    let def_name = match variant.as_str() {
+        "1_3" => "xinput1_3.def",
+        "1_4" => "xinput1_4.def",
+        _ => panic!("Unknown XINPUT_PROXY_VARIANT: {variant}"),
     };
     let def_path = manifest_dir
         .join("..")
@@ -16,6 +16,7 @@ fn main() {
         .join("tools")
         .join("xinput-proxy")
         .join(def_name);
+    println!("cargo:rerun-if-changed={}", def_path.display());
     assert!(def_path.is_file(), "missing .def file: {}", def_path.display());
     let def_str = def_path.to_string_lossy().replace('\\', "/");
 

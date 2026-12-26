@@ -117,6 +117,7 @@ else {
     }
 }
 
+if ($name -eq 'xinput1_3.dll') { $expected.Add(1, 'ProxyOrdinal1') }
 $fail = 0
 foreach ($kv in $expected.GetEnumerator()) {
     $hit = $info.Exports | Where-Object { $_.Ordinal -eq [int]$kv.Key -and $_.Name -eq $kv.Value }
@@ -129,11 +130,15 @@ foreach ($kv in $expected.GetEnumerator()) {
 }
 
 foreach ($ord in 100, 101, 102, 103) {
-    $hit = $info.Exports | Where-Object { $_.Ordinal -eq $ord }
+    $hit = $info.Exports | Where-Object { $_.Ordinal -eq $ord -and $_.Name -eq '(NONAME)' }
     if ($hit) { Write-Host ("  OK   #{0,-3} (NONAME)" -f $ord) -ForegroundColor Green }
-    else { Write-Host ("  WARN #{0,-3} 缺未文档化导出" -f $ord) -ForegroundColor Yellow }
+    else { Write-Host ("  FAIL #{0,-3} 缺未文档化导出" -f $ord) -ForegroundColor Red; $fail++ }
 }
 
 Write-Host ""
-if ($fail -eq 0) { Write-Host "PASS: 序号布局与 System32\\xinput1_3.dll 一致" -ForegroundColor Green; exit 0 }
+if ($info.Exports.Count -ne ($expected.Count + 4)) {
+    Write-Host "Unexpected export count for $name : $($info.Exports.Count)"
+    $fail++
+}
+if ($fail -eq 0) { Write-Host "PASS: $name 导出与对应 .def 一致" -ForegroundColor Green; exit 0 }
 Write-Host "FAIL: $fail 项序号不匹配" -ForegroundColor Red; exit 1

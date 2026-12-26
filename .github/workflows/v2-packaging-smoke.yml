@@ -83,35 +83,37 @@ jobs:
         with:
           workspaces: v2
 
-      - name: Setup MinGW for the V2 proxy DLL
+      - name: Setup MinGW for DLL linking and C tests
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
           update: false
           install: mingw-w64-ucrt-x86_64-gcc
 
-      - name: Build and verify the bundled V2 proxy DLLs
+      - name: Select the MinGW linker for the Rust archive
+        shell: msys2 {0}
+        run: echo "EFB_PROXY_GCC=$(cygpath -w /ucrt64/bin/gcc.exe)" >> "$GITHUB_ENV"
+
+      - name: Build and verify bundled Rust proxy DLLs
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-gnu
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tools/xinput-proxy/build-rust.ps1 -OutputDir ./tools/xinput-proxy
+
+      - name: Build independent proxy test harness
         shell: msys2 {0}
         working-directory: tools/xinput-proxy
-        run: |
-          set -e
-          gcc -shared -O2 -Wall -o xinput1_3.dll xinput1_3.c xinput1_3.def -lkernel32 -luser32 -static-libgcc
-          gcc -shared -O2 -Wall -o xinput1_4.dll xinput1_3.c xinput1_4.def -lkernel32 -luser32 -static-libgcc
-          gcc -O2 -Wall -static-libgcc -o pad-proxy-ci-selftest.exe tests/selftest.c -lkernel32 -luser32
+        run: gcc -O2 -Wall -static-libgcc -o pad-proxy-ci-selftest.exe tests/selftest.c -lkernel32 -luser32
 
-      - name: Verify DLL exports
+      - name: Test both Rust DLL variants in isolated harness
         shell: pwsh
         working-directory: tools/xinput-proxy
         run: |
-          ./verify-dll.ps1 -Path ./xinput1_3.dll
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./verify-dll.ps1 -Path ./xinput1_4.dll
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Test DLL telemetry in an isolated harness
-        shell: pwsh
-        working-directory: tools/xinput-proxy
-        run: ./tests/run-selftest.ps1 -HarnessExe ./pad-proxy-ci-selftest.exe
+          foreach ($variant in '1_3','1_4') {
+            ./tests/run-selftest.ps1 -HarnessExe ./pad-proxy-ci-selftest.exe -Variant $variant
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Stage official DirectML runtime
         shell: pwsh
@@ -140,7 +142,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = (Get-Content v2/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          ./tools/package-v2.ps1 -Version $ver -AssetsDir release-v2
+          ./tools/package-v2.ps1 -Version $ver -AssetsDir release-v2 -ProxyAlreadyVerified
 
       - name: Save smoke artifacts (never publish)
         uses: actions/upload-artifact@v7

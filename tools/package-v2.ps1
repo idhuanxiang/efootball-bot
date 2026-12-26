@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$Version,
-    [string]$AssetsDir = 'release-v2'
+    [string]$AssetsDir = 'release-v2',
+    [switch]$ProxyAlreadyVerified
 )
 $ErrorActionPreference = 'Stop'
 $Repo = Split-Path -Parent $PSScriptRoot
@@ -14,9 +15,27 @@ if (-not $env:EFOOTBALL_BUNDLE_DML -or -not $env:EFOOTBALL_BUNDLE_VIIPER) {
     throw 'Stage DirectML and official VIIPER resources before packaging'
 }
 if (-not (Test-Path -LiteralPath 'v2/ui/dist/index.html')) { throw 'Frontend build missing' }
+if (-not $ProxyAlreadyVerified) {
+    & ./tools/xinput-proxy/build-rust.ps1 -OutputDir ./tools/xinput-proxy
+}
+foreach ($name in 'xinput1_3.dll', 'xinput1_4.dll') {
+    & ./tools/xinput-proxy/verify-dll.ps1 -Path "tools/xinput-proxy/$name"
+    if ($LASTEXITCODE) { throw "Invalid proxy exports: $name" }
+    $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath "tools/xinput-proxy/$name").Path)
+    if (-not [Text.Encoding]::ASCII.GetString($bytes).Contains('EFOOTBALL_BOT_PROXY_RUST_V2')) {
+        throw "Refusing to package non-Rust proxy: $name"
+    }
+}
+
 $timer = [Diagnostics.Stopwatch]::StartNew()
 & cargo build --locked --manifest-path v2/Cargo.toml --release -p efootball-bot
 if ($LASTEXITCODE -ne 0) { throw 'Single release binary build failed' }
+foreach ($name in 'xinput1_3.dll', 'xinput1_4.dll') {
+    if ((Get-FileHash -LiteralPath "tools/xinput-proxy/$name").Hash -ne
+        (Get-FileHash -LiteralPath "v2/src-tauri/resources/$name").Hash) {
+        throw "Staged proxy differs from tested DLL: $name"
+    }
+}
 Write-Host "Single host compile: $($timer.Elapsed.TotalSeconds) seconds"
 
 $assets = (New-Item -ItemType Directory -Force -Path $AssetsDir).FullName

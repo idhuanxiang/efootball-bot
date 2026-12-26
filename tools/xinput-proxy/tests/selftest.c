@@ -70,6 +70,11 @@ int main(int argc, char** argv)
     const char* shmName = "Local\\EfootballBot-Intl.Pad.v1";   // 必须与 pad_shared.h 一致
     HANDLE map = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
                                     sizeof(PadSharedV1), shmName);
+    if (map && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(map);
+        fprintf(stderr, "Shared controller already in use; refusing to modify a live session.\n");
+        return 2;
+    }
     if (!map) { printf("FATAL: CreateFileMapping failed %lu\n", GetLastError()); return 2; }
     g_shm = (PadSharedV1*)MapViewOfFile(map, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(PadSharedV1));
     if (!g_shm) { printf("FATAL: MapViewOfFile failed\n"); return 2; }
@@ -99,11 +104,16 @@ int main(int argc, char** argv)
     typedef DWORD (WINAPI *PFN_SET)(DWORD, XI_VIBRATION*);
     typedef DWORD (WINAPI *PFN_CAPS)(DWORD, DWORD, XI_CAPS*);
     typedef DWORD (WINAPI *PFN_KEY)(DWORD, DWORD, XI_KEYSTROKE*);
+    typedef void (WINAPI *PFN_ENABLE)(BOOL);
     PFN_GET  GetState  = (PFN_GET)GetProcAddress(h, MAKEINTRESOURCEA(2));
     PFN_SET  SetState  = (PFN_SET)GetProcAddress(h, MAKEINTRESOURCEA(3));
     PFN_CAPS GetCaps   = (PFN_CAPS)GetProcAddress(h, MAKEINTRESOURCEA(4));
     PFN_KEY  GetKey    = (PFN_KEY)GetProcAddress(h, MAKEINTRESOURCEA(8));
-    Check(GetState && SetState && GetCaps && GetKey, "按序号取到 #2/#3/#4/#8", 0, 0);
+    PFN_GET GetStateEx = (PFN_GET)GetProcAddress(h, MAKEINTRESOURCEA(100));
+    PFN_ENABLE Enable = (PFN_ENABLE)GetProcAddress(h, MAKEINTRESOURCEA(5));
+    Check(GetState && SetState && GetCaps && GetKey && GetStateEx && Enable,
+          "按序号取到 #2/#3/#4/#5/#8/#100", 0, 0);
+    if (g_fail) return 1;
 
     XI_STATE st; memset(&st, 0, sizeof(st));
     Publish(0x1000 /* XINPUT_GAMEPAD_A */, 12345, -12345);
@@ -134,6 +144,12 @@ int main(int argc, char** argv)
     r = GetState(1, &st);
     Check(r == XI_ERROR_DEVICE_NOT_CONNECTED, "slot1 透传（无设备 → 1167）", r, XI_ERROR_DEVICE_NOT_CONNECTED);
 
+    const LONG stateBeforeQuery = g_shm->proxyCalls;
+    const LONG64 seenBeforeQuery = g_shm->proxySeenMs;
+    const uint32_t seqBeforeQuery = g_shm->reserved[4];
+    Check(stateBeforeQuery == 1 && g_shm->reserved[1] == 1 &&
+          seqBeforeQuery == (uint32_t)g_shm->seq, "状态消费记录实际序号", stateBeforeQuery, 1);
+
     XI_CAPS caps; memset(&caps, 0, sizeof(caps));
     r = GetCaps(0, 0, &caps);
     Check(r == 0 && caps.Type == 1 && caps.SubType == 1 && caps.Gamepad.wButtons != 0,
@@ -146,6 +162,33 @@ int main(int argc, char** argv)
     r = GetKey(0, 0, &ks);
     Check(r == XI_ERROR_EMPTY, "ACTIVE: GetKeystroke = 1168", r, XI_ERROR_EMPTY);
 
+    Check(g_shm->proxyCalls == stateBeforeQuery && g_shm->proxySeenMs == seenBeforeQuery
+          && g_shm->reserved[4] == seqBeforeQuery && g_shm->reserved[1] == 1
+          && g_shm->reserved[2] == 2 && g_shm->reserved[3] == 1,
+          "查询与震动不能冒充状态消费", g_shm->proxyCalls, stateBeforeQuery);
+
+    /* Both variants must support the ordinal-only extended read. */
+    Publish(0x2000, -321, 456);
+    memset(&st, 0, sizeof(st));
+    r = GetStateEx(0, &st);
+    Check(r == 0 && st.Gamepad.wButtons == 0x2000 && st.Gamepad.sThumbLX == -321
+          && g_shm->reserved[4] == (uint32_t)g_shm->seq && g_shm->proxyCalls == 2
+          && g_shm->reserved[1] == 2, "GetStateEx 确实消费新序号", g_shm->proxyCalls, 2);
+    /* Neutral is an actual state, not a physical-controller passthrough. */
+    Publish(0, 0, 0);
+    g_shm->seq++;
+    MemoryBarrier();
+    g_shm->leftTrigger = 0; g_shm->rightTrigger = 0;
+    MemoryBarrier();
+    g_shm->seq++;
+    memset(&st, 0xff, sizeof(st));
+    r = GetState(0, &st);
+    Check(r == 0 && st.Gamepad.wButtons == 0 && st.Gamepad.bLeftTrigger == 0 &&
+          st.Gamepad.bRightTrigger == 0 && st.Gamepad.sThumbLX == 0 &&
+          g_shm->proxyCalls == 3 && g_shm->reserved[4] == (uint32_t)g_shm->seq,
+          "ACTIVE 中性帧正常消费", g_shm->proxyCalls, 3);
+    Publish(0x1000, 12345, -12345);
+
     /* 心跳失效 → 立刻透传，透传不能冒充消费回报。 */
     const LONG callsBeforePass = g_shm->proxyCalls;
     const LONG64 seenBeforePass = g_shm->proxySeenMs;
@@ -155,6 +198,31 @@ int main(int argc, char** argv)
     Check(!(r == 0 && st.Gamepad.sThumbLX == 12345), "心跳过期: 不再返回合成状态", r, 0);
     Check(g_shm->proxyCalls == callsBeforePass && g_shm->proxySeenMs == seenBeforePass,
           "透传不推进消费回报", g_shm->proxyCalls, callsBeforePass);
+
+    Publish(0x1000, 12345, -12345);
+    g_shm->heartbeatMs = (LONG64)GetTickCount64() + 5000;
+    memset(&st, 0, sizeof(st));
+    r = GetState(0, &st);
+    Check(!(r == 0 && st.Gamepad.sThumbLX == 12345), "未来心跳: 透传", r, 0);
+    Publish(0x1000, 12345, -12345);
+    g_shm->structSize = sizeof(PadSharedV1) - 1;
+    memset(&st, 0, sizeof(st));
+    r = GetState(0, &st);
+    Check(!(r == 0 && st.Gamepad.sThumbLX == 12345), "ABI 大小错误: 透传", r, 0);
+    g_shm->structSize = sizeof(PadSharedV1);
+    g_shm->seq++;
+    memset(&st, 0, sizeof(st));
+    r = GetState(0, &st);
+    Check(!(r == 0 && st.Gamepad.sThumbLX == 12345), "写入中奇数序号: 透传", r, 0);
+    g_shm->seq++;
+    Publish(0x1000, 12345, -12345);
+    Enable(FALSE);
+    memset(&st, 0, sizeof(st));
+    r = GetState(0, &st);
+    Check(!(r == 0 && st.Gamepad.sThumbLX == 12345), "XInputEnable(FALSE): 透传", r, 0);
+    Enable(TRUE);
+    Check(g_shm->proxyCalls == callsBeforePass && g_shm->proxySeenMs == seenBeforePass,
+          "异常条件不增加消费", g_shm->proxyCalls, callsBeforePass);
 
     /* 目标位不匹配 → 透传。用一个真正未分配的位：PAD_TARGET_CN(0x0002) 已标为保留位，
        拿它当负例会让「保留位被复用」这种事故测不出来。 */
@@ -180,10 +248,47 @@ int main(int argc, char** argv)
     Check(r == 0 && st.Gamepad.wButtons == 0 && st.Gamepad.sThumbLX == 0,
           "PANIC: 全零状态（无卡键）", r, 0);
 
-    Check(g_shm->proxyCalls == callsBeforePass + 1, "中性状态也只回报一次", g_shm->proxyCalls, callsBeforePass + 1);
+    Check(g_shm->proxyCalls == callsBeforePass + 1 && g_shm->reserved[1] == (uint32_t)(callsBeforePass + 1)
+          && g_shm->reserved[4] == (uint32_t)g_shm->seq,
+          "PANIC 状态只回报一次实际序号", g_shm->proxyCalls, callsBeforePass + 1);
     Check(g_shm->proxyPid == GetCurrentProcessId(), "代理回写 proxyPid = 本进程", g_shm->proxyPid, GetCurrentProcessId());
     Check(g_shm->proxySeenMs > 0, "代理回写 proxySeenMs", g_shm->proxySeenMs, 1);
 
+    g_shm->proxyFlags = 0x40;
+    /* Confirm that a fresh session recovers after panic, with every axis intact. */
+    g_shm->flags = PAD_FLAG_ACTIVE | PAD_FLAG_READY;
+    Publish(0x2000, -1234, 5678);
+    r = GetState(0, &st);
+    Check(r == 0 && st.Gamepad.wButtons == 0x2000 && st.Gamepad.sThumbLX == -1234
+          && st.Gamepad.sThumbLY == 5678 && st.Gamepad.bRightTrigger == 22
+          && g_shm->reserved[4] == (uint32_t)g_shm->seq, "resume after PANIC", r, 0);
+    Check(g_shm->proxyFlags == 0x41, "reassert flag after reset without losing unrelated bits", g_shm->proxyFlags, 0x41);
+    if (GetEnvironmentVariableA("EFB_AB_TIMING", NULL, 0)) {
+        LARGE_INTEGER freq, start, end;
+        QueryPerformanceFrequency(&freq);
+        unsigned errors = 0;
+        for (int k = 0; k < 12; ++k) {
+            const WORD button = k % 2 ? 0x1000 : 0x2000;
+            const short lx = (short)(-1234 - k);
+            Publish(button, lx, 5678);
+            const DWORD cpu = GetCurrentProcessorNumber();
+            LONG before = g_shm->proxyCalls;
+            QueryPerformanceCounter(&start);
+            for (int j = 0; j < 10000; ++j) {
+                if (GetState(0, &st) || st.Gamepad.wButtons != button
+                    || st.Gamepad.sThumbLX != lx || st.Gamepad.sThumbLY != 5678
+                    || st.Gamepad.sThumbRX || st.Gamepad.sThumbRY
+                    || st.Gamepad.bLeftTrigger != 11 || st.Gamepad.bRightTrigger != 22
+                    || g_shm->reserved[4] != (uint32_t)g_shm->seq) ++errors;
+            }
+            QueryPerformanceCounter(&end);
+            const DWORD after = GetCurrentProcessorNumber();
+            if (g_shm->proxyCalls - before != 10000) ++errors;
+            if (k >= 2) printf("cpu_start=%lu cpu_end=%lu\n", cpu, after);
+            if (k >= 2) printf("read_ns=%.2f\n", (end.QuadPart-start.QuadPart)*1e5/freq.QuadPart);
+        }
+        Check(!errors, "timed reads and consumption count", errors, 0);
+    }
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     FreeLibrary(h);
     return g_fail == 0 ? 0 : 1;

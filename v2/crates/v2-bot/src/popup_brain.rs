@@ -237,6 +237,7 @@ enum NoticeKind {
 /// Compare central receipt lines, never the dimmed menu, button, OSD or countdown.
 /// Keep only quantities explicitly tied to rewards, not generic changing counters.
 pub(crate) fn receipt_text(obs: &Observation, title_y: f32, ok_y: f32) -> Option<String> {
+    if !title_y.is_finite() || !ok_y.is_finite() || title_y >= ok_y { return None; }
     let mut body = String::new();
     let mut rows = 0;
     for line in crate::perception::grouped_lines(&obs.words) {
@@ -244,14 +245,26 @@ pub(crate) fn receipt_text(obs: &Observation, title_y: f32, ok_y: f32) -> Option
         for w in line {
             let (x, y) = center(w);
             if !(0.32..=0.68).contains(&x) || y <= title_y + 0.035 || y + 0.043 >= ok_y { continue; }
-            if w.score < 0.90 { return None; }
+            if !y.is_finite() || !(0.90..=1.0).contains(&w.score) { return None; }
             raw.push_str(&w.text);
         }
         if raw.is_empty() { continue; }
         let text = crate::ocr_norm::normalize_text(&raw).to_lowercase();
-        if text.contains("倒计时") || text.contains("剩余时间") || raw.contains(':') || raw.contains('：') { continue; }
+        if text.contains("倒计时") || text.contains("剩余时间") { continue; }
         let amount = ["积分", "经验值", "gp", "代币", "奖励数量"].iter().any(|unit| text.contains(unit))
             && !text.contains("还差") && !text.contains("剩余");
+        // A labelled quantity can have a colon. Keep clocks and ambiguous
+        // counters out of the receipt, even when another word mentions GP.
+        if raw.contains([':', '：']) {
+            let mut parts = raw.split([':', '：']);
+            let label = parts.next()?.trim();
+            let number = parts.next()?.trim();
+            if !amount || !matches!(label, "积分" | "经验值" | "GP" | "gp" | "代币" | "奖励数量")
+                || parts.next().is_some() || !number.chars().any(|c| c.is_ascii_digit())
+                || !number.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '，')) {
+                continue;
+            }
+        }
         let value: String = text.chars()
             .filter(|c| c.is_alphabetic() || (amount && c.is_ascii_digit())).take(64).collect();
         if value.chars().count() < 4 { continue; }
@@ -1272,6 +1285,26 @@ mod tests {
         assert_eq!(run(&mut brain, &Observation::default(), true), None);
         assert_eq!(brain.notice_status(), None);
         assert!(!brain.foreground_notice_pending());
+    }
+
+    #[test]
+    fn release_replay_reward_labels_are_not_clocks_or_invalid_confidences() {
+        let read = |s: &str, score: f32| {
+            let mut obs = Observation::default();
+            let mut w = word(s, 0.46, 0.48);
+            w.score = score;
+            obs.replace_words(vec![w]);
+            receipt_text(&obs, 0.30, 0.79)
+        };
+        assert_eq!(read("奖励数量：1,000", 0.99), read("奖励数量:1000", 0.99));
+        assert!(distinct_receipt(&read("奖励数量：1000", 0.99).unwrap(),
+            &read("奖励数量：1500", 0.99).unwrap()));
+        for s in ["剩余时间：00:59", "GP 01:45", "积分:10:59", "积分还差：1000"] {
+            assert!(read(s, 0.99).is_none());
+        }
+        for score in [f32::NAN, f32::INFINITY, 0.88] {
+            assert!(read("获得积分2000", score).is_none());
+        }
     }
 
     #[test]

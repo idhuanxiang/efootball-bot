@@ -1,12 +1,8 @@
 //! `xinput_proxy` — Rust 版虚拟手柄「进程内代理」DLL（兼容 `tools/xinput-proxy/pad_shared.h` ABI v1）。
 //! 与 `xinput1_3.def` / `xinput1_4.def` 导出序号完全一致；零第三方 crate 依赖。
 //!
-//! 空闲透传（与 C# v1.2.5 修法一致）：bot 快照全空闲且非 PANIC 时，
-//! slot0 交还真实手柄（`GetState`/`SetState` 含振动）；透传时仍更新
-//! `proxySeenMs` 保 `WaitForProxy` 判活（不增 `proxyCalls`、不置 `proxyFlags`）；
-//! PANIC 仍返全零；bot 主动按键时仍喂合成状态。
-//! 开关 `PassthroughWhenIdle`（`xinput_proxy.ini` `[proxy]` 段，默认 1，
-//! 0 = 恢复旧行为：接管中一律喂合成状态，哪怕全零）。
+//! 与正式 C 代理的 ABI v1 与输入消费语义保持一致：ACTIVE 时中性状态也必须被
+//! 游戏消费；仅 GetState(Ex) 写消费计数及快照序号，查询和震动单独计数。
 
 #![allow(non_snake_case, non_camel_case_types, static_mut_refs)]
 
@@ -27,6 +23,8 @@ pub const PAD_FLAG_ACTIVE: u32 = 0x0001;
 pub const PAD_FLAG_PANIC: u32 = 0x0004;
 pub const PAD_TARGET_GLOBAL: u32 = 0x0001;
 pub const PAD_HEARTBEAT_TIMEOUT_MS: u64 = 1500;
+const PAD_HEARTBEAT_TIMEOUT_MIN_MS: u64 = 250;
+const PAD_HEARTBEAT_TIMEOUT_MAX_MS: u64 = 10000;
 
 /// 供 `PadProxyAssets.IsOwnProxyDll` 识别自有代理 DLL 的 ASCII 字面量标记。
 #[used]
@@ -65,7 +63,19 @@ pub struct PadSharedV1 {
     pub reserved: [u32; 8],
 }
 
-const _: () = assert!(std::mem::size_of::<PadSharedV1>() == 104);
+const PRODUCER_BYTES: usize = std::mem::offset_of!(PadSharedV1, proxy_seen_ms);
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<PadSharedV1>() == 104 && PRODUCER_BYTES == 52);
+    assert!(offset_of!(PadSharedV1, seq) == 12);
+    assert!(offset_of!(PadSharedV1, heartbeat_ms) == 20);
+    assert!(offset_of!(PadSharedV1, buttons) == 40);
+    assert!(offset_of!(PadSharedV1, proxy_pid) == 60);
+    assert!(offset_of!(PadSharedV1, proxy_calls) == 64);
+    assert!(offset_of!(PadSharedV1, proxy_flags) == 68);
+    assert!(offset_of!(PadSharedV1, reserved) == 72);
+    assert!(size_of::<XINPUT_GAMEPAD>() == 12 && size_of::<XINPUT_STATE>() == 16);
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -157,18 +167,19 @@ const MAX_PATH: usize = 260;
 const INVALID_HANDLE_VALUE: isize = -1;
 const PAGE_READWRITE: u32 = 0x04;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
-const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+const FILE_MAP_READ_WRITE: u32 = 0x0006;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
+const FILE_APPEND_DATA: u32 = 0x0000_0004;
 const FILE_SHARE_READ: u32 = 0x0000_0001;
 const FILE_SHARE_WRITE: u32 = 0x0000_0002;
 const OPEN_EXISTING: u32 = 3;
 const OPEN_ALWAYS: u32 = 4;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const FILE_BEGIN: u32 = 0;
-const FILE_END: u32 = 2;
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x0000_0001;
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
 const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
 const DLL_PROCESS_ATTACH: u32 = 1;
@@ -228,7 +239,6 @@ static mut TARGETS: [[u16; 64]; 8] = [[0; 64]; 8];
 static mut TARGET_COUNT: usize = 0;
 static mut WHITELISTED: bool = false;
 static mut PROXY_ENABLED: bool = true;
-static mut PASSTHROUGH_WHEN_IDLE: bool = true;
 static mut LOG_ENABLED: bool = true;
 static mut COUNTER_HOOK: bool = true;
 static mut CALLER_SCOPE: bool = true;
@@ -294,7 +304,7 @@ unsafe fn log_utf8(msg: &str) {
     }
     let f = CreateFileW(
         LOG_PATH.as_ptr(),
-        GENERIC_WRITE,
+        FILE_APPEND_DATA,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         null(),
         OPEN_ALWAYS,
@@ -304,7 +314,6 @@ unsafe fn log_utf8(msg: &str) {
     if f == INVALID_HANDLE_VALUE || f == 0 {
         return;
     }
-    SetFilePointer(f, 0, null_mut(), FILE_END);
     let mut st = SYSTEMTIME::default();
     GetLocalTime(&mut st);
     let line = format!(
@@ -382,7 +391,7 @@ unsafe fn normalize_ini(ini_path: *const u16) {
         && head == [0xEF, 0xBB, 0xBF]
     {
         let mut size = 0i64;
-        if GetFileSizeEx(f, &mut size) != 0 && size >= 3 {
+        if GetFileSizeEx(f, &mut size) != 0 && (3..=1024 * 1024).contains(&size) {
             let rest = (size - 3) as usize;
             let mut buf = vec![0u8; rest.max(1)];
             let mut got = 0u32;
@@ -408,7 +417,7 @@ unsafe fn normalize_ini(ini_path: *const u16) {
 
 unsafe fn open_shared() {
     let mut created_empty = false;
-    let mut h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, PAD_SHM_NAME_UTF16.as_ptr());
+    let mut h = OpenFileMappingW(FILE_MAP_READ_WRITE, 0, PAD_SHM_NAME_UTF16.as_ptr());
     if h == 0 {
         h = CreateFileMappingW(
             INVALID_HANDLE_VALUE,
@@ -421,7 +430,7 @@ unsafe fn open_shared() {
         created_empty = h != 0;
     }
     if h != 0 {
-        let p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, std::mem::size_of::<PadSharedV1>());
+        let p = MapViewOfFile(h, FILE_MAP_READ_WRITE, 0, 0, std::mem::size_of::<PadSharedV1>());
         if !p.is_null() {
             SHM_HANDLE.store(h, Ordering::Release);
             SHM_PTR.store(p as *mut PadSharedV1, Ordering::Release);
@@ -434,62 +443,96 @@ unsafe fn open_shared() {
     }
 }
 
-unsafe fn patch_jmp(at: *mut c_void, to: *const c_void) {
-    let mut old = 0u32;
-    if VirtualProtect(at, 8, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-        return;
+// Preserve the existing proxy's reversible entry lifecycle. Only modify exactly
+// the bytes just inspected, and only at an aligned address. External changes
+// are never overwritten on restoration.
+unsafe fn replace_entry(at: *mut u8, expected: u64, desired: u64) -> bool {
+    if (at as usize) & 7 != 0 { return false; }
+    let mut protect = 0u32;
+    if VirtualProtect(at.cast(), 8, PAGE_EXECUTE_READWRITE, &mut protect) == 0 {
+        return false;
     }
-    let slot = at as *mut AtomicU64;
-    let rel = ((to as isize) - ((at as isize) + 5)) as i32;
-    for _ in 0..4 {
-        let cur = (*slot).load(Ordering::Acquire);
-        let mut bytes = cur.to_ne_bytes();
-        bytes[0] = 0xE9;
-        bytes[1..5].copy_from_slice(&rel.to_ne_bytes());
-        let next = u64::from_ne_bytes(bytes);
-        if (*slot).compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            break;
-        }
-    }
-    VirtualProtect(at, 8, old, &mut old);
-    FlushInstructionCache(GetCurrentProcess(), at, 8);
+    let slot = &*at.cast::<AtomicU64>();
+    let ok = slot.compare_exchange(expected, desired, Ordering::AcqRel, Ordering::Acquire).is_ok();
+    let mut ignored = 0u32;
+    VirtualProtect(at.cast(), 8, protect, &mut ignored);
+    if ok { FlushInstructionCache(GetCurrentProcess(), at.cast(), 8); }
+    ok
 }
 
 unsafe extern "system" fn filter_get_state_hook(idx: u32, st: *mut XINPUT_STATE) -> u32 {
     filter_get_state(idx, st, false)
 }
 
-unsafe fn ensure_own_hook() {
-    if !COUNTER_HOOK {
-        return;
+fn entry_target(entry: usize, bytes: u64) -> Option<usize> {
+    let b = bytes.to_le_bytes();
+    if b[0] != 0xE9 { return None; }
+    let delta = i32::from_le_bytes(b[1..5].try_into().unwrap());
+    entry.checked_add(5)?.checked_add_signed(delta as isize)
+}
+
+fn replacement_entry(entry: usize, target: usize, current: u64) -> Option<u64> {
+    let end = entry.checked_add(5)?;
+    let delta = i32::try_from((target as i128) - (end as i128)).ok()?;
+    let mut b = current.to_le_bytes();
+    b[0] = 0xE9;
+    b[1..5].copy_from_slice(&delta.to_le_bytes());
+    Some(u64::from_le_bytes(b))
+}
+
+unsafe fn bot_is_active_now() -> bool {
+    if !PROXY_ENABLED || !WHITELISTED || USER_ENABLED.load(Ordering::Acquire) == 0 {
+        return false;
     }
-    let p = XInputGetState as *mut u8;
-    if *p != 0xE9 {
-        return;
-    }
-    let mut rel_bytes = [0u8; 4];
-    std::ptr::copy_nonoverlapping(p.add(1), rel_bytes.as_mut_ptr(), 4);
-    let rel = i32::from_ne_bytes(rel_bytes);
-    let target = p.offset(5 + rel as isize) as *const c_void;
-    if target == (filter_get_state_hook as *const c_void) {
-        return;
-    }
-    patch_jmp(p as *mut c_void, filter_get_state_hook as *const c_void);
-    log_utf8(&format!("反 hook：XInputGetState 被改写为 {:p}，已指回本代理", target));
+    let mut snap = std::mem::zeroed::<PadSharedV1>();
+    read_snapshot(&mut snap) && snap.flags & PAD_FLAG_PANIC == 0
+        && validate_snapshot(&snap, GetTickCount64(), HEARTBEAT_TIMEOUT)
 }
 
 unsafe extern "system" fn hook_watchdog(_unused: *mut c_void) -> u32 {
+    let entry = XInputGetState as *mut u8;
+    if entry as usize & 7 != 0 {
+        log_utf8("代理入口未满足原子写对齐要求，禁用可选入口同步");
+        return 0;
+    }
+    let target = filter_get_state_hook as *const c_void as usize;
+    let mut owned: Option<(u64, u64)> = None;
     while WATCHDOG_STOP.load(Ordering::Acquire) == 0 {
-        Sleep(1000);
-        if WATCHDOG_STOP.load(Ordering::Acquire) != 0 {
-            break;
+        Sleep(250);
+        if WATCHDOG_STOP.load(Ordering::Acquire) != 0 { break; }
+        if INIT_STATE.load(Ordering::Acquire) != 2 { continue; }
+        let current = (&*entry.cast::<AtomicU64>()).load(Ordering::Acquire);
+        if bot_is_active_now() {
+            if let Some(previous) = entry_target(entry as usize, current) {
+                if previous != target {
+                    if let Some(desired) = replacement_entry(entry as usize, target, current) {
+                        if replace_entry(entry, current, desired) {
+                            owned = Some((current, desired));
+                        }
+                    }
+                }
+            }
+        } else if let Some((original, ours)) = owned {
+            if current != ours {
+                owned = None; // changed externally; never restore over it
+            } else if replace_entry(entry, ours, original) {
+                owned = None;
+            }
         }
-        ensure_own_hook();
     }
     0
 }
 
+#[inline]
 unsafe fn init_once() {
+    // Avoid a locked read-modify-write on every call once initialization completed.
+    if INIT_STATE.load(Ordering::Acquire) == 2 { return; }
+    init_slow();
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn init_slow() {
     if INIT_STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
         while INIT_STATE.load(Ordering::Acquire) != 2 {
             Sleep(1);
@@ -542,7 +585,6 @@ unsafe fn init_once() {
     let k_id = wide_lit::<12>(b"TargetId");
     let k_log = wide_lit::<8>(b"Log");
     let k_en = wide_lit::<8>(b"Enable");
-    let k_pt = wide_lit::<24>(b"PassthroughWhenIdle");
     let k_ch = wide_lit::<16>(b"CounterHook");
     let k_cs = wide_lit::<16>(b"CallerScope");
     let k_hb = wide_lit::<24>(b"HeartbeatTimeoutMs");
@@ -551,12 +593,9 @@ unsafe fn init_once() {
     let target_id = GetPrivateProfileIntW(sec.as_ptr(), k_id.as_ptr(), 1, INI_PATH.as_ptr());
     LOG_ENABLED = GetPrivateProfileIntW(sec.as_ptr(), k_log.as_ptr(), 1, INI_PATH.as_ptr()) != 0;
     PROXY_ENABLED = GetPrivateProfileIntW(sec.as_ptr(), k_en.as_ptr(), 1, INI_PATH.as_ptr()) != 0;
-    // 空闲透传开关（C# v1.2.5 实体手柄修法）：1 = bot 快照全空闲时把 slot0
-    // 交还给真实手柄；0 = 恢复旧行为（接管中一律喂合成状态，哪怕全零）。
-    PASSTHROUGH_WHEN_IDLE = GetPrivateProfileIntW(sec.as_ptr(), k_pt.as_ptr(), 1, INI_PATH.as_ptr()) != 0;
     COUNTER_HOOK = GetPrivateProfileIntW(sec.as_ptr(), k_ch.as_ptr(), 1, INI_PATH.as_ptr()) != 0;
     CALLER_SCOPE = GetPrivateProfileIntW(sec.as_ptr(), k_cs.as_ptr(), 1, INI_PATH.as_ptr()) != 0;
-    HEARTBEAT_TIMEOUT = GetPrivateProfileIntW(sec.as_ptr(), k_hb.as_ptr(), PAD_HEARTBEAT_TIMEOUT_MS as i32, INI_PATH.as_ptr()) as u64;
+    HEARTBEAT_TIMEOUT = normalize_timeout(GetPrivateProfileIntW(sec.as_ptr(), k_hb.as_ptr(), PAD_HEARTBEAT_TIMEOUT_MS as i32, INI_PATH.as_ptr()) as i32);
 
     if target_id != 1 {
         log_utf8(&format!("xinput_proxy.ini 的 TargetId={} 已废弃，已按 TargetId=1 处理", target_id));
@@ -591,17 +630,22 @@ unsafe fn init_once() {
     let mut sys = [0u16; MAX_PATH];
     let sys_len = GetSystemDirectoryW(sys.as_mut_ptr(), MAX_PATH as u32) as usize;
     let mut real_path = [0u16; MAX_PATH];
-    build_path(&sys, sys_len, self_name, &mut real_path);
-    let mut real = LoadLibraryExW(real_path.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    if real.is_null() {
-        real = LoadLibraryExW(real_path.as_ptr(), null_mut(), 0);
-    }
-    if real.is_null() {
-        let fallback = wide_lit::<16>(b"xinput1_3.dll");
-        build_path(&sys, sys_len, &fallback, &mut real_path);
-        real = LoadLibraryExW(real_path.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        if real.is_null() {
-            real = LoadLibraryExW(real_path.as_ptr(), null_mut(), 0);
+    let mut real = null_mut();
+    let x14 = wide_lit::<16>(b"xinput1_4.dll");
+    let x13 = wide_lit::<16>(b"xinput1_3.dll");
+    let x91 = wide_lit::<16>(b"xinput9_1_0.dll");
+    let candidates = [self_name, &x14[..cstr16_len(&x14)], &x13[..cstr16_len(&x13)], &x91[..cstr16_len(&x91)]];
+    if sys_len > 0 && sys_len < MAX_PATH {
+        for (i, candidate) in candidates.iter().enumerate() {
+            if candidates[..i].iter().any(|prior| eq_ignore_ascii_case_u16(prior, candidate)) {
+                continue;
+            }
+            build_path(&sys, sys_len, candidate, &mut real_path);
+            real = LoadLibraryExW(real_path.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            if real.is_null() {
+                real = LoadLibraryExW(real_path.as_ptr(), null_mut(), 0);
+            }
+            if !real.is_null() { break; }
         }
     }
     if !real.is_null() {
@@ -632,19 +676,28 @@ unsafe fn init_once() {
     let nlen = u16_slice_to_utf8(self_name, &mut name_buf);
     let self_name_str = std::str::from_utf8(&name_buf[..nlen]).unwrap_or("xinput1_3.dll");
     log_utf8(&format!(
-        "Rust 代理({})已加载：Enable={} 空闲透传={} 白名单={} 共享内存={:p} 真身={:p}",
+        "Rust 代理({}/EFOOTBALL_BOT_PROXY_V2/EFOOTBALL_BOT_PROXY_RUST_V2)已加载：Enable={} 白名单={} 心跳超时={}ms 共享内存={:p} 真身={:p}",
         self_name_str,
         PROXY_ENABLED as u8,
-        PASSTHROUGH_WHEN_IDLE as u8,
         WHITELISTED as u8,
+        HEARTBEAT_TIMEOUT,
         SHM_PTR.load(Ordering::Acquire),
         real
     ));
 
-    if PROXY_ENABLED && WHITELISTED && COUNTER_HOOK {
-        let th = CreateThread(null(), 0, hook_watchdog, null_mut(), 0, null_mut());
-        if th != 0 {
-            WATCHDOG_THREAD.store(th, Ordering::Release);
+    // A live watchdog must never execute from an unloaded DLL. Pin only the
+    // enabled target process; if pinning fails, leave the optional watchdog off.
+    if PROXY_ENABLED && WHITELISTED {
+        let mut pinned = null_mut();
+        let pin_ok = GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            init_once as *const c_void, &mut pinned,
+        ) != 0;
+        if COUNTER_HOOK && pin_ok {
+            let th = CreateThread(null(), 0, hook_watchdog, null_mut(), 0, null_mut());
+            if th != 0 {
+                WATCHDOG_THREAD.store(th, Ordering::Release);
+            }
         }
     }
 
@@ -655,6 +708,7 @@ unsafe fn caller_is_game_module() -> bool {
     if !CALLER_SCOPE {
         return true;
     }
+    if DLL_DIR_LEN == 0 { return false; }
     let Some(capture) = CAPTURE_FN else {
         return true;
     };
@@ -676,7 +730,7 @@ unsafe fn caller_is_game_module() -> bool {
         }
         let mut path = [0u16; MAX_PATH];
         let plen = GetModuleFileNameW(m, path.as_mut_ptr(), MAX_PATH as u32) as usize;
-        if plen == 0 || plen < DLL_DIR_LEN {
+        if plen == 0 || plen >= MAX_PATH || plen < DLL_DIR_LEN {
             return false;
         }
         let inside = eq_ignore_ascii_case_u16(&path[..DLL_DIR_LEN], &DLL_DIR[..DLL_DIR_LEN])
@@ -698,8 +752,14 @@ unsafe fn caller_is_game_module() -> bool {
     false
 }
 
+fn normalize_timeout(raw: i32) -> u64 {
+    if raw <= 0 { PAD_HEARTBEAT_TIMEOUT_MS }
+    else { (raw as u64).clamp(PAD_HEARTBEAT_TIMEOUT_MIN_MS, PAD_HEARTBEAT_TIMEOUT_MAX_MS) }
+}
+
 pub fn validate_snapshot(snap: &PadSharedV1, now_ms: u64, timeout_ms: u64) -> bool {
-    if snap.magic != PAD_SHM_MAGIC || snap.version != PAD_SHM_VERSION {
+    if snap.magic != PAD_SHM_MAGIC || snap.version != PAD_SHM_VERSION
+        || snap.struct_size != std::mem::size_of::<PadSharedV1>() as u32 {
         return false;
     }
     if (snap.flags & PAD_FLAG_ACTIVE) == 0 {
@@ -712,7 +772,7 @@ pub fn validate_snapshot(snap: &PadSharedV1, now_ms: u64, timeout_ms: u64) -> bo
         return false;
     }
     let hb = snap.heartbeat_ms as u64;
-    if now_ms > hb && (now_ms - hb) > timeout_ms {
+    if hb > now_ms || now_ms - hb > timeout_ms {
         return false;
     }
     true
@@ -720,23 +780,42 @@ pub fn validate_snapshot(snap: &PadSharedV1, now_ms: u64, timeout_ms: u64) -> bo
 
 /// 从未对齐 packed 共享内存读取 seqlock 快照（零未对齐原子/易失 UB）。
 pub unsafe fn read_packed_seqlock(shm: *const PadSharedV1, out: &mut PadSharedV1) -> bool {
-    if shm.is_null() {
-        return false;
-    }
-    let seq_ptr = std::ptr::addr_of!((*shm).seq);
+    if shm.is_null() { return false; }
+    let base = shm.cast::<u8>();
+    let read_seq = || {
+        if base as usize & 3 == 0 {
+            let low = std::ptr::read_volatile(base.add(12).cast::<u32>());
+            let high = std::ptr::read_volatile(base.add(16).cast::<u32>());
+            ((high as u64) << 32 | low as u64) as i64
+        } else {
+            let mut bytes = [0u8; 8];
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = std::ptr::read_volatile(base.add(12 + i));
+            }
+            i64::from_le_bytes(bytes)
+        }
+    };
     for _ in 0..8 {
+        let s1 = read_seq();
+        if s1 & 1 != 0 { std::hint::spin_loop(); continue; }
         fence(Ordering::Acquire);
-        let s1 = std::ptr::read_unaligned(seq_ptr);
-        if (s1 & 1) != 0 {
-            std::hint::spin_loop();
-            continue;
+        let mut raw = [0u8; std::mem::size_of::<PadSharedV1>()];
+        // Only read the producer-owned prefix; the other half is independently
+        // updated by one or both DLLs and is not part of the seqlock snapshot.
+        if base as usize & 3 == 0 {
+            for i in 0..PRODUCER_BYTES / 4 {
+                let word = std::ptr::read_volatile(base.cast::<u32>().add(i));
+                raw[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        } else {
+            for (i, b) in raw[..PRODUCER_BYTES].iter_mut().enumerate() {
+                *b = std::ptr::read_volatile(base.add(i));
+            }
         }
         fence(Ordering::Acquire);
-        *out = std::ptr::read_unaligned(shm);
-        fence(Ordering::Acquire);
-        let s2 = std::ptr::read_unaligned(seq_ptr);
-        if s2 == s1 {
-            return true;
+        if read_seq() == s1 {
+            *out = std::ptr::read_unaligned(raw.as_ptr().cast::<PadSharedV1>());
+            if out.seq == s1 { return true; }
         }
         std::hint::spin_loop();
     }
@@ -767,93 +846,78 @@ unsafe fn bot_owns(idx: u32, snap: &mut PadSharedV1) -> bool {
     if !PROXY_ENABLED || !WHITELISTED || idx != 0 {
         return false;
     }
-    if !caller_is_game_module() {
-        return false;
-    }
     if USER_ENABLED.load(Ordering::Acquire) == 0 {
         return false;
     }
     if !read_snapshot(snap) {
         return false;
     }
-    validate_snapshot(snap, GetTickCount64(), HEARTBEAT_TIMEOUT)
+    validate_snapshot(snap, GetTickCount64(), HEARTBEAT_TIMEOUT) && caller_is_game_module()
 }
 
-/// 只更新存活时间戳（`proxySeenMs` + `proxyPid`，Worker 的 `WaitForProxy` 靠它判活）。
-/// 偏移 52（proxy_seen_ms）仅 4 字节对齐，必须走 write_unaligned 避免 UB。
-unsafe fn write_proxy_seen() {
+#[derive(Clone, Copy)]
+enum ProxyCall { State, Query, Vibration }
+
+// ABI v1 reserves [1..4] for the distinct counters and last served sequence.
+// A query or vibration is not evidence that the game consumed an input state.
+#[inline]
+unsafe fn note_proxy_use(kind: ProxyCall, seq: i64) {
     let shm = SHM_PTR.load(Ordering::Acquire);
-    if shm.is_null() {
-        return;
+    if shm.is_null() { return; }
+    let pid = std::ptr::addr_of_mut!((*shm).proxy_pid) as *const AtomicU32;
+    let flags = std::ptr::addr_of_mut!((*shm).proxy_flags) as *const AtomicU32;
+    let calls = std::ptr::addr_of_mut!((*shm).proxy_calls) as *const AtomicI32;
+    let reserved = std::ptr::addr_of_mut!((*shm).reserved).cast::<AtomicU32>();
+    let process = GetCurrentProcessId();
+    if (*pid).load(Ordering::Relaxed) != process {
+        (*pid).store(process, Ordering::Relaxed);
     }
-    // 偏移 52（proxy_seen_ms）仅 4 字节对齐，必须走 write_unaligned 避免 UB；
-    // 偏移 64（proxy_calls）与 68（proxy_flags）为 4 字节对齐，走 AtomicI32/AtomicU32。
-    std::ptr::write_unaligned(
-        std::ptr::addr_of_mut!((*shm).proxy_seen_ms),
-        GetTickCount64() as i64,
-    );
-    std::ptr::write_unaligned(
-        std::ptr::addr_of_mut!((*shm).proxy_pid),
-        GetCurrentProcessId(),
-    );
-}
-
-unsafe fn note_proxy_use() {
-    write_proxy_seen();
-    let shm = SHM_PTR.load(Ordering::Acquire);
-    if shm.is_null() {
-        return;
+    // The flag is sticky until the host clears the mapping. Avoid a locked
+    // write on every poll, but preserve other bits and reassert after reset.
+    if (*flags).load(Ordering::Relaxed) & 1 == 0 {
+        (*flags).fetch_or(1, Ordering::Relaxed);
     }
-    let calls_ptr = std::ptr::addr_of!((*shm).proxy_calls) as *const AtomicI32;
-    let flags_ptr = std::ptr::addr_of!((*shm).proxy_flags) as *const AtomicU32;
-    (*calls_ptr).fetch_add(1, Ordering::Relaxed);
-    (*flags_ptr).fetch_or(1, Ordering::Relaxed);
+    match kind {
+        ProxyCall::State => {
+            (*calls).fetch_add(1, Ordering::AcqRel);
+            (*reserved.add(1)).fetch_add(1, Ordering::AcqRel);
+            (*reserved.add(4)).store(seq as u32, Ordering::Release);
+            // Offset 52 has only 4-byte alignment. Concurrent readers of the
+            // controller may report at once. Use aligned words; the timestamp
+            // is diagnostic only and never proves consumption by itself.
+            let seen = std::ptr::addr_of_mut!((*shm).proxy_seen_ms).cast::<AtomicU32>();
+            let now = GetTickCount64();
+            (*seen.add(1)).store((now >> 32) as u32, Ordering::Relaxed);
+            (*seen).store(now as u32, Ordering::Release);
+        }
+        ProxyCall::Query => { (*reserved.add(2)).fetch_add(1, Ordering::Relaxed); }
+        ProxyCall::Vibration => { (*reserved.add(3)).fetch_add(1, Ordering::Relaxed); }
+    }
 }
 
-/// 空闲透传时仍更新存活时间戳（Worker 的 WaitForProxy 靠 proxySeenMs 判活），
-/// 但不计入 proxyCalls、不置 proxyFlags：这次没喂合成状态（与 C# `NoteProxyAlive` 一致）。
-unsafe fn note_proxy_alive() {
-    write_proxy_seen();
-}
-
-/// 合成快照是否全空闲（bot 没按任何键/扳机/摇杆）：全空闲时把 slot0 交还给真实手柄，
-/// 否则 bot 一接管、哪怕在发呆写全零，实体手柄在游戏里也永远没反应
-///（与 C# `SnapshotIsIdle` 一致，纯函数可单测）。
-pub fn snapshot_is_idle(snap: &PadSharedV1) -> bool {
-    snap.buttons == 0
-        && snap.left_trigger == 0
-        && snap.right_trigger == 0
-        && snap.thumb_lx == 0
-        && snap.thumb_ly == 0
-        && snap.thumb_rx == 0
-        && snap.thumb_ry == 0
-}
-
+#[inline]
 unsafe fn filter_get_state(idx: u32, st: *mut XINPUT_STATE, is_ex: bool) -> u32 {
     let mut snap = std::mem::zeroed::<PadSharedV1>();
     if !st.is_null() && bot_owns(idx, &mut snap) {
-        // 空闲透传（C# v1.2.5 实体手柄修法）：bot 接管中但快照全空闲 → 不回填全零，
-        // 落到下面的真身调用，把 slot0 交还给真实手柄。PANIC 仍按旧行为回全零
-        // （紧急松手，不可透传）；bot 正在按东西时仍喂合成状态，挂机不受干扰。
-        if (snap.flags & PAD_FLAG_PANIC) == 0 && PASSTHROUGH_WHEN_IDLE && snapshot_is_idle(&snap) {
-            note_proxy_alive();
+        let pad = if snap.flags & PAD_FLAG_PANIC != 0 {
+            XINPUT_GAMEPAD::default()
         } else {
-            *st = XINPUT_STATE::default();
-            (*st).dwPacketNumber = (PACKET_SEQ.fetch_add(1, Ordering::Relaxed) + 1) as u32;
-            if (snap.flags & PAD_FLAG_PANIC) != 0 {
-                note_proxy_use();
-                return ERROR_SUCCESS;
+            XINPUT_GAMEPAD {
+                wButtons: snap.buttons,
+                bLeftTrigger: snap.left_trigger,
+                bRightTrigger: snap.right_trigger,
+                sThumbLX: snap.thumb_lx,
+                sThumbLY: snap.thumb_ly,
+                sThumbRX: snap.thumb_rx,
+                sThumbRY: snap.thumb_ry,
             }
-            (*st).Gamepad.wButtons = snap.buttons;
-            (*st).Gamepad.bLeftTrigger = snap.left_trigger;
-            (*st).Gamepad.bRightTrigger = snap.right_trigger;
-            (*st).Gamepad.sThumbLX = snap.thumb_lx;
-            (*st).Gamepad.sThumbLY = snap.thumb_ly;
-            (*st).Gamepad.sThumbRX = snap.thumb_rx;
-            (*st).Gamepad.sThumbRY = snap.thumb_ry;
-            note_proxy_use();
-            return ERROR_SUCCESS;
-        }
+        };
+        *st = XINPUT_STATE {
+            dwPacketNumber: PACKET_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u32,
+            Gamepad: pad,
+        };
+        note_proxy_use(ProxyCall::State, snap.seq);
+        return ERROR_SUCCESS;
     }
     if is_ex {
         if let Some(f) = REAL_GET_STATE_EX {
@@ -886,13 +950,8 @@ unsafe extern "system" fn XInputSetState(idx: u32, vib: *mut XINPUT_VIBRATION) -
     init_once();
     let mut snap = std::mem::zeroed::<PadSharedV1>();
     if bot_owns(idx, &mut snap) {
-        // 空闲透传：bot 没按东西时震动也交给真实手柄，否则手动玩时没有震动。
-        if (snap.flags & PAD_FLAG_PANIC) == 0 && PASSTHROUGH_WHEN_IDLE && snapshot_is_idle(&snap) {
-            note_proxy_alive();
-        } else {
-            note_proxy_use();
-            return ERROR_SUCCESS; // 震动不落到真实手柄
-        }
+        note_proxy_use(ProxyCall::Vibration, snap.seq);
+        return ERROR_SUCCESS;
     }
     match REAL_SET_STATE {
         Some(f) => f(idx, vib),
@@ -923,7 +982,7 @@ unsafe extern "system" fn XInputGetCapabilities(idx: u32, flags: u32, caps: *mut
                 wRightMotorSpeed: 0xFF,
             },
         };
-        note_proxy_use();
+        note_proxy_use(ProxyCall::Query, snap.seq);
         return ERROR_SUCCESS;
     }
     match REAL_GET_CAPS {
@@ -948,7 +1007,7 @@ unsafe extern "system" fn XInputGetBatteryInformation(idx: u32, dev_type: u8, b:
     if !b.is_null() && bot_owns(idx, &mut snap) {
         (*b).BatteryType = BATTERY_TYPE_WIRED;
         (*b).BatteryLevel = BATTERY_LEVEL_FULL;
-        note_proxy_use();
+        note_proxy_use(ProxyCall::Query, snap.seq);
         return ERROR_SUCCESS;
     }
     match REAL_GET_BATTERY {
@@ -962,7 +1021,7 @@ unsafe extern "system" fn XInputGetKeystroke(idx: u32, reserved: u32, ks: *mut X
     init_once();
     let mut snap = std::mem::zeroed::<PadSharedV1>();
     if bot_owns(idx, &mut snap) {
-        note_proxy_use();
+        note_proxy_use(ProxyCall::Query, snap.seq);
         return XI_ERROR_EMPTY;
     }
     match REAL_GET_KEYSTROKE {
@@ -1007,7 +1066,7 @@ unsafe extern "system" fn XInputGetAudioDeviceIds(
         if !capture.is_null() && !capture_count.is_null() {
             *capture_count = 0;
         }
-        note_proxy_use();
+        note_proxy_use(ProxyCall::Query, snap.seq);
         return ERROR_SUCCESS;
     }
     match REAL_GET_AUDIO_IDS {
@@ -1072,6 +1131,26 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_do_not_copy_consumer_telemetry() {
+        for start in 0..8 {
+            let mut bytes = [0u8; 112];
+            let data = &mut bytes[start..start+104];
+            data[12..20].copy_from_slice(&42i64.to_le_bytes());
+            data[40..42].copy_from_slice(&0x2000u16.to_le_bytes());
+            data[52..].fill(0xff);
+            unsafe {
+                let mut out = std::mem::zeroed::<PadSharedV1>();
+                assert!(read_packed_seqlock(data.as_ptr().cast(), &mut out));
+                assert_eq!({out.buttons}, 0x2000);
+                assert_eq!({out.proxy_seen_ms}, 0);
+                assert_eq!({out.proxy_calls}, 0);
+                data[12] = 43;
+                assert!(!read_packed_seqlock(data.as_ptr().cast(), &mut out));
+            }
+        }
+    }
+
+    #[test]
     fn unaligned_seqlock_read_and_validate() {
         let mut src = unsafe { std::mem::zeroed::<PadSharedV1>() };
         src.magic = PAD_SHM_MAGIC;
@@ -1095,22 +1174,36 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_is_idle_only_when_all_inputs_zero() {
-        let idle = unsafe { std::mem::zeroed::<PadSharedV1>() };
-        assert!(snapshot_is_idle(&idle));
-        let mut pressed = idle;
-        pressed.buttons = 0x1000;
-        assert!(!snapshot_is_idle(&pressed));
-        let mut trigger = idle;
-        trigger.left_trigger = 1;
-        assert!(!snapshot_is_idle(&trigger));
-        let mut stick = idle;
-        stick.thumb_rx = -1;
-        assert!(!snapshot_is_idle(&stick));
-        // PANIC 与否不影响 idle 判定本身（透传门禁在调用方另查 flags）。
-        let mut panic_idle = idle;
-        panic_idle.flags = PAD_FLAG_PANIC;
-        assert!(snapshot_is_idle(&panic_idle));
+    fn rejected_future_and_incompatible_snapshots_and_clamped_timeout() {
+        let mut snap: PadSharedV1 = unsafe { std::mem::zeroed() };
+        snap.magic = PAD_SHM_MAGIC;
+        snap.version = PAD_SHM_VERSION;
+        snap.struct_size = 104;
+        snap.flags = PAD_FLAG_ACTIVE;
+        snap.target_mask = PAD_TARGET_GLOBAL;
+        snap.heartbeat_ms = 5000;
+        assert!(!validate_snapshot(&snap, 4999, 1500));
+        assert!(validate_snapshot(&snap, 6500, 1500));
+        assert!(!validate_snapshot(&snap, 6501, 1500));
+        snap.struct_size = 103;
+        assert!(!validate_snapshot(&snap, 5000, 1500));
+        assert_eq!(normalize_timeout(-1), 1500);
+        assert_eq!(normalize_timeout(1), 250);
+        assert_eq!(normalize_timeout(1500), 1500);
+        assert_eq!(normalize_timeout(10001), 10000);
+    }
+
+    #[test]
+    fn entry_encoding_preserves_tail_and_rejects_unreachable_target() {
+        let original = u64::from_le_bytes([0xE9, 0, 0, 0, 0, 0x90, 0xCC, 0xCC]);
+        let at = 0x2000usize;
+        for target in [0x1100usize, 0x3000] {
+            let next = replacement_entry(at, target, original).unwrap();
+            assert_eq!(entry_target(at, next), Some(target));
+            assert_eq!(&next.to_le_bytes()[5..], &original.to_le_bytes()[5..]);
+        }
+        assert!(entry_target(at, 0).is_none());
+        assert!(replacement_entry(at, usize::MAX, original).is_none());
     }
 
     #[test]

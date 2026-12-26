@@ -12,7 +12,7 @@
 | 挂机模块 | [场景注册表](v2/crates/v2-bot/src/scenarios/mod.rs) 的 `MODULES` 定义模块信息，`all_scenarios()` 创建挂机场景。引擎通过 [Scenario](v2/crates/v2-bot/src/scenario.rs) 调用，场景之间不直接依赖对方的实现。 |
 | 判页、导航、弹窗 | [共享判页](v2/crates/v2-bot/src/match_brain/) 和 [引擎](v2/crates/v2-bot/src/engine/) 负责通用决策、比赛节奏和场次记账。同帧文字与像素复核集中在 [frame_review.rs](v2/crates/v2-bot/src/engine/frame_review.rs)，菜单复核节奏由 [input_review.rs](v2/crates/v2-bot/src/engine/input_review.rs) 管理。专属页面和导航状态留在[各场景](v2/crates/v2-bot/src/scenarios/)。 |
 | 捕获与识别 | [v2-vision](v2/crates/v2-vision/) 处理捕获、GoRustOcr 和 YOLO，保留捕获和推理的降级路径。 |
-| 手柄输入 | 默认使用 XInputProxy。[Rust 端](v2/crates/v2-input/src/pad.rs)与[代理端](tools/xinput-proxy/pad_shared.h)的共享数据布局须一致。[VIIPER 后端](v2/crates/v2-input/src/viiper.rs)通过本地服务提供虚拟手柄。 |
+| 手柄输入 | 默认使用 XInputProxy。[正式 Rust 代理](rust/xinput-proxy/)通过 [构建脚本](tools/xinput-proxy/build-rust.ps1)链接两个导出表，C 版保留做同机对照。[Rust 端](v2/crates/v2-input/src/pad.rs)与[代理端](tools/xinput-proxy/pad_shared.h)的共享数据布局须一致。[VIIPER 后端](v2/crates/v2-input/src/viiper.rs)通过本地服务提供虚拟手柄。 |
 | 配置、队列、恢复 | [v2-core](v2/crates/v2-core/) 管理配置，[bot_host](v2/src-tauri/src/bot_host/) 管理会话、换号和断点。兼容旧配置，识别或设备故障时不静默改写用户设置。 |
 | 界面与系统工具 | 前端通过 [API](v2/ui/src/api/) 调用宿主，[工具](v2/src-tauri/src/tools/) 与挂机流程解耦。按[界面设计规范](DESIGN.md)安排导航和排版，复用[共享控件](v2/ui/src/components/ui.tsx)和[主题样式](v2/ui/src/index.css)，避免硬编码颜色和字号。 |
 

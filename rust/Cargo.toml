@@ -9,7 +9,7 @@ codegen-units = 1
 strip = "symbols"
 
 [profile.release.package.xinput-proxy]
-opt-level = "z"
+opt-level = 3
 
 [profile.bench]
 inherits = "release"

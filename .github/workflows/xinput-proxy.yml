@@ -6,6 +6,8 @@ on:
     paths:
       - 'tools/xinput-proxy/**'
       - 'rust/xinput-proxy/**'
+      - 'rust/Cargo.lock'
+      - 'rust/Cargo.toml'
       - '.github/workflows/xinput-proxy.yml'
 
 jobs:
@@ -33,7 +35,11 @@ jobs:
       - name: Run isolated proxy functional self-test
         shell: pwsh
         working-directory: tools/xinput-proxy
-        run: ./tests/run-selftest.ps1 -HarnessExe ./pad-proxy-ci-selftest.exe
+        run: |
+          foreach ($variant in '1_3','1_4') {
+            ./tests/run-selftest.ps1 -HarnessExe ./pad-proxy-ci-selftest.exe -Variant $variant
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Verify export ordinals
         shell: pwsh
@@ -58,25 +64,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Test rust xinput-proxy
-        run: cargo test --release --manifest-path rust/Cargo.toml -p xinput-proxy
+        run: cargo test --locked --release --manifest-path rust/Cargo.toml -p xinput-proxy
+
+      - name: Setup MinGW for DLL linking and C tests
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: Select the MinGW linker for the Rust archive
+        shell: msys2 {0}
+        run: echo "EFB_PROXY_GCC=$(cygpath -w /ucrt64/bin/gcc.exe)" >> "$GITHUB_ENV"
 
       - name: Build Rust xinput1_3.dll and xinput1_4.dll
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force rust-proxy-out | Out-Null
-          $env:XINPUT_PROXY_VARIANT = '1_3'
-          cargo build --release --manifest-path rust/Cargo.toml -p xinput-proxy
-          Copy-Item rust\target\release\xinput_proxy.dll rust-proxy-out\xinput1_3.dll -Force
-          $env:XINPUT_PROXY_VARIANT = '1_4'
-          cargo build --release --manifest-path rust/Cargo.toml -p xinput-proxy
-          Copy-Item rust\target\release\xinput_proxy.dll rust-proxy-out\xinput1_4.dll -Force
+          rustup target add x86_64-pc-windows-gnu
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tools/xinput-proxy/build-rust.ps1 -OutputDir ./rust-proxy-out
 
-      - name: Verify Rust export ordinals
+      - name: Compile the same independent harness as the C proxy job
+        shell: msys2 {0}
+        working-directory: tools/xinput-proxy
+        run: gcc -O2 -Wall -static-libgcc -o pad-proxy-ci-selftest.exe tests/selftest.c -lkernel32 -luser32
+
+      - name: Run both Rust variants through C ABI and functional tests
         shell: pwsh
         run: |
-          ./tools/xinput-proxy/verify-dll.ps1 -Path ./rust-proxy-out/xinput1_3.dll
-          ./tools/xinput-proxy/verify-dll.ps1 -Path ./rust-proxy-out/xinput1_4.dll
+          foreach ($variant in '1_3','1_4') {
+            ./tools/xinput-proxy/tests/run-selftest.ps1 -HarnessExe ./tools/xinput-proxy/pad-proxy-ci-selftest.exe -ProxyDir ./rust-proxy-out -Variant $variant
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - uses: actions/upload-artifact@v7
         with:

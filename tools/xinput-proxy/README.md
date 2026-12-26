@@ -1,13 +1,21 @@
-# tools/xinput-proxy —— 目标游戏进程内的 XInput1_3 代理（**测试内容**）
+# XInput 手柄代理
 
-> 状态：**v6.5 起正式构建可用**（设置里可选「进程内代理（不占设备）」，默认仍是 ViGEmBus）。
-> `PadBackendInfo.ProxyBackendEnabled` 保留为编译期急停位。投放脚本 `install.ps1` 不随产品分发，
-> 需显式 `-Install -ConfirmProxy` 才会写游戏目录。
+正式包使用 `rust/xinput-proxy`。同一 Rust 静态库按两个 .def 文件分别链接，避免把额外符号导出到保留序号。不要将 cargo build 的 cdylib 直接当成发行文件。
 
-只对**目标游戏进程**生效的虚拟手柄通道：Worker 写共享内存，代理把 XInput slot 0 换成这份状态；
-系统 XInput、真实手柄、前台其他应用完全不受影响。
+在仓库根目录准备 x64 MinGW GCC 和 Rust GNU 目标，输出到独立目录。
 
-设计文档：`docs/plans/2026-11-11-background-pad-xinput-proxy.md`
+```powershell
+rustup target add x86_64-pc-windows-gnu
+./tools/xinput-proxy/build-rust.ps1 -OutputDir ./rust-proxy-out
+foreach ($v in '1_3','1_4') {
+    ./tools/xinput-proxy/tests/run-selftest.ps1 -ProxyDir ./rust-proxy-out -Variant $v
+    if ($LASTEXITCODE) { throw "Failed $v" }
+}
+```
+
+- C 源码、头文件、独立 C 测试程序及原构建脚本保留作对照/回退；正式打包不编译 C 代理本体。
+- 两版均需通过同一真实 DLL 加载、共享内存 ABI、消费回报、失活及调用方隔离测试；游戏实机及性能对比结果不得由离线测试替代。
+- 下文 C 构建及旧 C# 安装流程只作为保留参考。
 
 ## 为什么是 xinput1_3（不是 1_4）
 
@@ -102,7 +110,7 @@ powershell -File tools\xinput-proxy\install.ps1 -Install -ConfirmProxy   # 投�
 | `xinput1_3.c` | 代理实现（转发 + 合成 + 反 hook + 日志） |
 | `xinput1_3.def` | 导出/序号锁定 |
 | `pad_shared.h` | 共享内存 ABI v1（与 C# 写侧一致） |
-| `csharp/SharedPadWriter.cs` | Worker 侧写侧参考实现（seqlock） |
+| `v2/crates/v2-input/src/pad.rs` | V2 Rust Worker 写侧（seqlock） |
 | `xinput_proxy.ini.example` | 配置样例 |
 | `build.bat` | 本地构建（MSVC） |
 | `verify-dll.ps1` | 导出序号校验（不需要 dumpbin） |
