@@ -5,9 +5,19 @@ import { transformWithOxc } from "vite";
 
 const source = await readFile(new URL("../src/runtimeLogFilter.ts", import.meta.url), "utf8");
 const { code: outputText } = await transformWithOxc(source, "fixture.ts");
-const { passesStandardRuntimeLog: show, formatStandardRuntimeLog: format, passesQuietRuntimeLog: quiet, formatQuietRuntimeLog: formatQuiet, detailedRuntimeLogMarker: marker, formatRecentTime, recentRuntimeRows } = await import(
+const { visionTimingLog, passesStandardRuntimeLog: show, formatStandardRuntimeLog: format, passesQuietRuntimeLog: quiet, formatQuietRuntimeLog: formatQuiet, detailedRuntimeLogMarker: marker, formatRecentTime, recentRuntimeRows } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
+
+test("benchmark summary keeps independent choices and full per-device detail", () => {
+  const raw = "[视觉] 逐帧测速(ms) YOLO 10帧 / OCR Tiny 20帧 CPU init=437.1; YOLO[P50=23.3 P95=24.5 MAX=24.5 warm-up MAX=32.0] OCR[未测]; RTX 5060 init=928.9; RTX 5060 YOLO[P50=2.2 P95=2.4 MAX=2.4 warm-up MAX=3.5]; Intel 初始化失败； YOLO 选择 GPU 1 OCR 选择 CPU";
+  assert.equal(format({ level: "info", message: raw }), "[测速] YOLO → GPU 1 · OCR → CPU");
+  const details = visionTimingLog(raw).detail;
+  for (const part of ["CPU · 初始化 437.1", "RTX 5060 · 初始化 928.9", "预热峰值 3.5", "Intel 初始化失败", "OCR[未测]"]) assert.ok(details.includes(part));
+  assert.equal(visionTimingLog(raw.replace(" YOLO 选择 GPU 1", "")).summary, "[测速] OCR → CPU");
+  assert.equal(format({ level: "warn", message: raw }), raw);
+  assert.equal(visionTimingLog("[视觉] 测速失败"), null);
+});
 
 test("standard keeps ordinary progress, success, warnings and errors", () => {
   for (const [level, message] of [

@@ -642,17 +642,23 @@ pub(super) fn match_start_from_text(
     let bottom_settings = obs.words.iter().any(|w| {
         word_cy(w) > 0.78 && w.x < 0.45 && crate::ocr_norm::normalize_text(&w.text).contains("设置")
     });
-    let bottom_right_next_frag = obs.words.iter().any(|w| {
-        word_cy(w) > 0.78 && w.x + w.w * 0.5 > 0.60 && crate::ocr_norm::normalize_text(&w.text).contains('下')
-    }) && obs.words.iter().any(|w| {
-        word_cy(w) > 0.78 && w.x + w.w * 0.5 > 0.60 && crate::ocr_norm::normalize_text(&w.text).contains('步')
-    });
-    if bottom_settings
-        && !non_stadium_menu
-        && (bottom_word("下一步")
-            || find_bottom_push_word(obs, 0.80).is_some()
-            || bottom_right_next_frag
-            || obs.probes.blue_advance_button)
+    // Keep a clipped "下-" with a blue footer, but never use color alone
+    // or an unrelated push word as evidence of the stadium page.
+    let right = |w: &crate::Word| word_cy(w) > 0.78 && w.x + w.w * 0.5 > 0.60;
+    if bottom_settings && !non_stadium_menu && !obs.probes.dialog_panel_on_black
+        && obs.popup_buttons.is_empty()
+        && !["奖励已发送", "活动奖励", "使用物品", "覆盖", "购买", "消耗", "收件箱"]
+            .into_iter().any(&contains_text)
+        && obs.words.iter().any(|w| {
+            if !right(w) { return false; }
+            let label = crate::ocr_norm::normalize_text(&w.text);
+            label.contains("下一步") || (label.starts_with('下') && label.chars().count() <= 2
+                && (obs.probes.blue_advance_button || obs.words.iter().any(|b| {
+                    right(b) && (word_cy(w) - word_cy(b)).abs() < 0.05
+                        && (0.0..=0.20).contains(&(b.x - w.x))
+                        && crate::ocr_norm::normalize_text(&b.text).ends_with('步')
+                })))
+        })
     {
         return true;
     }

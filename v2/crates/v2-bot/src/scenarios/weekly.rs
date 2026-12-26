@@ -663,6 +663,14 @@ impl WeeklyScenario {
         }
         let (started, detail_seen) = self.intro_pending?;
         let age = started.elapsed();
+        // A verified informational OK is already the destination. Keep ambiguous
+        // and two-choice prompts out of this shortcut, including stale frames.
+        if fresh && wk == WkScreen::TeamConfirm
+            && Self::ordinary_popup_choice(obs, true).0.is_confirm()
+        {
+            self.reset_intro_entry();
+            return Some(self.handle_popup_with_page(obs, Some(wk)));
+        }
         if fresh && is_intro_destination(wk) {
             self.reset_intro_entry();
             return None;
@@ -684,10 +692,6 @@ impl WeeklyScenario {
             return None;
         }
         if age >= Duration::from_secs(8) {
-            if is_team_confirm_popup(obs) && obs.popup_buttons.len() == 1 {
-                self.intro_pending = Some((Instant::now(), false));
-                return Some(self.handle_popup(obs));
-            }
             return Some(self.stop_intro_entry("按 A 后未确认到达下一页"));
         }
         Some(BotAction::Wait(250))

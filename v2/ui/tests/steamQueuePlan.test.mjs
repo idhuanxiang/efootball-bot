@@ -9,6 +9,18 @@ const { checkQueueProgress, resumeLabel, CORE_TASKS, resolveStudFlags, inferStud
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
+test("legacy workshop mode overrides dormant counts until explicitly changed", () => {
+  for (const mode of ["intlstudbuy", "intlstudtrain", "intlstud"]) {
+    const cfg = { SteamRotationTasks: ["intlweekly", mode], StudTraining: { BuyOutfieldCount: 1, SkillCardCount: 3 } };
+    assert.equal(inferStudTask(cfg), mode);
+    cfg.StudTraining.SkillCardAll = true;
+    assert.equal(inferStudTask(cfg), mode);
+    cfg.StudTraining.BuyEnabled = false;
+    cfg.StudTraining.TrainEnabled = true;
+    assert.equal(inferStudTask(cfg), "intlstudtrain");
+  }
+});
+
 test("only selected tasks need goals, weekly can finish naturally", () => {
   assert.deepEqual(missingTaskGoals({}, ["intlweekly", "intl"]), ["intl"]);
   assert.deepEqual(missingTaskGoals({ MyLeague: { StopAfterKeyMatches: 1 } }, ["intl", "intlladder"]), ["intlladder"]);

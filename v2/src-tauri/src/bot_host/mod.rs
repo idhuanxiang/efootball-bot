@@ -1329,7 +1329,30 @@ impl BotHost {
         if patch {
             let mut saved = serde_json::to_value(old.as_ref().map_err(|e| format!("读取现有配置失败：{e}"))?)
                 .map_err(|e| format!("读取现有配置失败：{e}"))?;
+            let change_mode = config.get("SteamRotationTasks").is_none()
+                && ["BuyEnabled", "TrainEnabled"].iter().any(|&k| {
+                    config["StudTraining"][k].is_boolean()
+                        && config["StudTraining"][k] != saved["StudTraining"][k]
+                });
             merge_config_fields(&mut saved, config);
+            // Only explicit switch edits may change a queued workshop task.
+            // Apply to the current disk order in the same write, never a stale UI copy.
+            if change_mode {
+                let flags = &saved["StudTraining"];
+                let mode = match (flags["BuyEnabled"].as_bool(), flags["TrainEnabled"].as_bool()) {
+                    (Some(true), Some(true)) => Some("intlstud"),
+                    (Some(true), Some(false)) => Some("intlstudbuy"),
+                    (Some(false), Some(true)) => Some("intlstudtrain"),
+                    _ => None,
+                };
+                if let (Some(mode), Some(tasks)) = (mode, saved["SteamRotationTasks"].as_array_mut()) {
+                    for task in tasks {
+                        if matches!(task.as_str(), Some("intlstud" | "intlstudbuy" | "intlstudtrain")) {
+                            *task = serde_json::Value::from(mode);
+                        }
+                    }
+                }
+            }
             config = saved;
         }
         // 右栏宽由 `set_right_panel_width` 独占写入。设置页保存时前端拿到的

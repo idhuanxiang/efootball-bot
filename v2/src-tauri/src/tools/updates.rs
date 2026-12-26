@@ -1064,6 +1064,17 @@ fn prepare_verified_update(
         }
         None => {
             emit("切换下载完整更新包", 0, info.size);
+            // TempGuard deletes the per-attempt directory. Move only an interrupted
+            // package to a digest-specific slot, never a verified executable.
+            if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("更新包摘要无效".into());
+            }
+            let partial = data_dir.join("tmp").join(format!("update-{expected_sha256}.part"));
+            if let Ok(meta) = fs::symlink_metadata(&partial) {
+                if meta.is_file() && meta.len() > 0 && info.size.is_none_or(|n| meta.len() < n) {
+                    let _ = fs::rename(&partial, &tmp_file);
+                }
+            }
             let download_result = crate::http_client::http_download_resumable(
                 &info.download_url,
                 &tmp_file,
@@ -1072,6 +1083,9 @@ fn prepare_verified_update(
                 |downloaded, total| emit("下载完整更新包", downloaded, total.or(info.size)),
             );
             if let Err(e) = download_result {
+                if fs::metadata(&tmp_file).is_ok_and(|m| m.len() > 0 && info.size.is_none_or(|n| m.len() < n)) {
+                    let _ = fs::rename(&tmp_file, &partial);
+                }
                 append_update_log(data_dir, &format!("下载失败：{e}"));
                 return Err(e);
             }

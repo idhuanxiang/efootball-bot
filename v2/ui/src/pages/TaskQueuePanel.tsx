@@ -37,7 +37,9 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
   const goals = draft ?? cfg;
   const inferredStud = inferStudTask(goals);
   const effectiveStud: StudTask = inferredStud ?? stud;
-  const savedStudTask: StudTask = inferStudTask(cfg) ?? stud;
+  // Viewing or reordering a saved queue must not change the selected operation.
+  const savedStudTask: StudTask = cfg?.SteamRotationTasks?.some(id => coreKey(id) === "stud")
+    ? stud : inferStudTask(cfg) ?? stud;
   const orderedTasks = order.filter((key) => selected.includes(key));
   const queueTasks: QueueTask[] = orderedTasks.map((key) => key === "stud" ? savedStudTask : key);
 

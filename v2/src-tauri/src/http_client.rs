@@ -200,7 +200,7 @@ where
     Ok(())
 }
 
-fn parse_content_range(header: Option<&str>) -> Option<(u64, Option<u64>)> {
+fn parse_content_range(header: Option<&str>) -> Option<(u64, u64, Option<u64>)> {
     let raw = header?.trim();
     let rest = raw.strip_prefix("bytes ")
         .or_else(|| raw.strip_prefix("BYTES "))
@@ -217,7 +217,8 @@ fn parse_content_range(header: Option<&str>) -> Option<(u64, Option<u64>)> {
     } else {
         Some(total_part.trim().parse::<u64>().ok()?)
     };
-    Some((start, total))
+    if total.is_some_and(|n| end >= n) { return None; }
+    Some((start, end.checked_add(1)?, total))
 }
 
 /// 支持 HTTP Range 断点续传与有限次数自动重试的流式下载（用于整包更新下载）。
@@ -247,11 +248,8 @@ where
 {
     let mut last_err = String::new();
     for attempt in 0..=max_retries {
-        let existing = if attempt > 0 {
-            std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0)
-        } else {
-            0
-        };
+        let existing = std::fs::metadata(dst).map(|m| m.len())
+            .ok().filter(|n| *n < max_bytes).unwrap_or(0);
         let mut req = agent(timeout_secs)
             .get(url)
             .header("User-Agent", "efootball-bot-v2");
@@ -289,14 +287,14 @@ where
         if !resp.status().is_success() {
             return Err(format!("下载失败（HTTP {}）", resp.status()));
         }
-        let is_partial = if status == 206 {
+        let range = if status == 206 {
             let parsed = parse_content_range(
                 resp.headers()
                     .get("content-range")
                     .and_then(|v| v.to_str().ok()),
             );
             match parsed {
-                Some((start, _)) if existing > 0 && start == existing => true,
+                Some((start, end, total)) if existing > 0 && start == existing => Some((end, total)),
                 _ => {
                     let _ = std::fs::remove_file(dst);
                     last_err = "服务端返回的断点范围与本地文件不一致，将从头重试".to_string();
@@ -307,18 +305,10 @@ where
                 }
             }
         } else {
-            false
-        };
-        let range_total = if is_partial {
-            parse_content_range(
-                resp.headers()
-                    .get("content-range")
-                    .and_then(|v| v.to_str().ok()),
-            )
-            .and_then(|(_, total)| total)
-        } else {
             None
         };
+        let is_partial = range.is_some();
+        let range_total = range.and_then(|(_, total)| total);
         let body = resp.into_body();
         let content_len = body.content_length();
         let total = if is_partial {
@@ -371,6 +361,20 @@ where
             }
         }
         file.flush().map_err(|e| format!("写临时文件失败：{e}"))?;
+        drop(file);
+        if stream_err.is_none() {
+            if let Some((end, full)) = range {
+                if downloaded != end {
+                    let _ = std::fs::remove_file(dst);
+                    stream_err = Some("分段长度与响应头不一致，重新下载".into());
+                } else if full != Some(downloaded) {
+                    if full.is_none() { let _ = std::fs::remove_file(dst); }
+                    stream_err = Some("分段未覆盖完整更新包，继续下载".into());
+                }
+            } else if total.is_some_and(|n| n != downloaded) {
+                stream_err = Some("下载未完成，继续下载".into());
+            }
+        }
         if let Some(err) = stream_err {
             last_err = err;
             if attempt < max_retries {
@@ -723,6 +727,29 @@ mod tests {
     }
 
     #[test]
+    fn resume_existing_file_and_continue_after_a_short_valid_range() {
+        assert!(parse_content_range(Some("bytes 8-16/16")).is_none());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            for (start, part) in [(2, "cd"), (4, "ef")] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                assert!(String::from_utf8_lossy(&buf[..n]).to_lowercase()
+                    .contains(&format!("range: bytes={start}-")));
+                write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/6\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{part}", start + 1).unwrap();
+            }
+        });
+        let dst = std::env::temp_dir().join(format!("efb-range-{}.part", std::process::id()));
+        std::fs::write(&dst, b"ab").unwrap();
+        http_download_resumable(&format!("http://{addr}/file"), &dst, 4, 1, |_, _| {}).unwrap();
+        worker.join().unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"abcdef");
+        std::fs::remove_file(dst).unwrap();
+    }
+
+    #[test]
     fn resumable_download_resets_on_http_416_and_mismatched_content_range() {
         let full = b"ABCDEFGHIJKLMNOPQRST";
         let listener = TcpListener::bind("127.0.0.1:0").expect("本地监听应成功");
@@ -773,8 +800,8 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), full);
         let _ = std::fs::remove_file(&dst);
 
-        assert_eq!(parse_content_range(Some("bytes 8-15/16")), Some((8, Some(16))));
-        assert_eq!(parse_content_range(Some("bytes 8-15/*")), Some((8, None)));
+        assert_eq!(parse_content_range(Some("bytes 8-15/16")), Some((8, 16, Some(16))));
+        assert_eq!(parse_content_range(Some("bytes 8-15/*")), Some((8, 16, None)));
         assert_eq!(parse_content_range(Some("bytes 15-8/16")), None);
         assert_eq!(parse_content_range(Some("invalid")), None);
     }

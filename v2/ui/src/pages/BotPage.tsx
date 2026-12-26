@@ -28,7 +28,6 @@ import {
   changedConfigFields,
   patchConfig,
   setRightPanelWidth,
-  steamQueueSave,
 } from "../api";
 import type { AppConfig, BotModule, BotStatus } from "../api";
 import { ProxyUpdateDialog, type ProxyUpdatePrompt } from "../components/ProxyUpdateDialog";
@@ -399,6 +398,9 @@ export default function BotPage({
   planRef.current = plan;
 
   const syncSavedStudQueue = useCallback((savedCfg: AppConfig) => {
+    const before = savedRef.current ? (JSON.parse(savedRef.current) as AppConfig).StudTraining : undefined;
+    if (before?.BuyEnabled === savedCfg.StudTraining?.BuyEnabled &&
+        before?.TrainEnabled === savedCfg.StudTraining?.TrainEnabled) return;
     const inferred = inferStudTask(savedCfg);
     if (!inferred) return;
     const enabled = planRef.current?.enabled ?? savedCfg.TaskQueueEnabled ?? false;
@@ -413,9 +415,8 @@ export default function BotPage({
       return t;
     });
     if (!changed) return;
-    void steamQueueSave(undefined, undefined, nextTasks)
-      .then(() => onPlan(enabled, nextTasks))
-      .catch(() => {});
+    // The host commits mode and queue together under the config write lock.
+    onPlan(enabled, nextTasks);
   }, [onPlan]);
 
   const [configSaveTick, setConfigSaveTick] = useState(0);
@@ -425,8 +426,8 @@ export default function BotPage({
     setConfigMsg(null);
     try {
       const receipt = await saveModuleConfig(config, savedRef.current);
-      savedRef.current = JSON.stringify(config);
       syncSavedStudQueue(config);
+      savedRef.current = JSON.stringify(config);
       setConfigSaveTick((t) => t + 1);
       setConfigMsg(receipt?.pending ? receipt.message : "模块设置已保存");
     } catch (err) {
@@ -448,8 +449,8 @@ export default function BotPage({
       setConfigMsg(null);
       try {
         const receipt = await saveModuleConfig(next, savedRef.current);
-        savedRef.current = JSON.stringify(next);
         syncSavedStudQueue(next);
+        savedRef.current = JSON.stringify(next);
         setConfigSaveTick((t) => t + 1);
         setConfigMsg(receipt?.pending ? receipt.message : "模块设置已保存");
         return true;

@@ -52,6 +52,7 @@ export function logBodyColor(level: string, tag: string, body: string): string {
 }
 
 export interface CollapsedLogRow {
+  raw: string;
   ts: string;
   level: string;
   tag: string;

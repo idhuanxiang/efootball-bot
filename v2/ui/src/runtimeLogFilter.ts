@@ -52,10 +52,42 @@ export function passesStandardRuntimeLog(entry: { level: string; message: string
   return !isTechnicalLogTag(tag) && !isRoutineLogBody(body);
 }
 
+// Only reformat the benchmark emitted by inference_selection. Never infer GPU
+// indices from enumeration order, or treat the benchmark as the active backend.
+export function visionTimingLog(message: string) {
+  if (!message.startsWith("[视觉] 逐帧测速(ms)")) return null;
+  const selected = [...message.matchAll(/(YOLO|OCR) 选择 (GPU \d+|CPU)/g)];
+  if (!selected.length) return null;
+  const summary = "[测速] " + selected.map(([, model, device]) => model + " → " + device).join(" · ");
+  const lines = [summary];
+  const header = /逐帧测速\(ms\) (.+?) CPU init=/.exec(message);
+  if (!header) return null;
+  lines.push(header[1] + " · 单位 ms");
+  let device = "";
+  for (const segment of message.slice(header.index + header[0].length - "CPU init=".length).split(/[;；]/)) {
+    let line = segment.trim().replace(/(?:\s*(?:YOLO|OCR) 选择 (?:GPU \d+|CPU))+$/, "").trim();
+    if (!line) continue;
+    const init = /^(.+) init=([\d.]+)$/.exec(line);
+    if (init) {
+      device = init[1];
+      lines.push("", device + " · 初始化 " + init[2]);
+      continue;
+    }
+    if (device && line.startsWith(device + " ")) line = line.slice(device.length + 1);
+    lines.push(line.replace(/\] OCR\[/g, "]\nOCR[").replace(
+      /(YOLO|OCR)\[P50=([\d.]+) P95=([\d.]+) MAX=([\d.]+) warm-up MAX=([\d.]+)\]/g,
+      "$1   P50 $2   P95 $3   峰值 $4   预热峰值 $5",
+    ));
+  }
+  return { summary, detail: lines.join("\n") };
+}
+
 // 仅改标准档的显示文字；诊断、原文检索和详细档仍使用原始日志。
 export function formatStandardRuntimeLog(entry: { level: string; message: string }): string {
   const original = entry.message;
   if (levelRank(entry.level) >= 3) return original;
+  const timing = visionTimingLog(original);
+  if (timing) return timing.summary;
   const { tag, body } = splitLogTag(original);
   if (tag === "[感知]") {
     if (body === "持续等待同帧 OCR/YOLO，暂不发送按键") {

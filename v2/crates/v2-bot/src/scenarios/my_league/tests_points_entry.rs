@@ -284,14 +284,25 @@
         scenario.pending_target = Some(MlItemTarget { kind: MlItemKind::ExpBoost, level: "4x".into() });
         assert!(scenario.accepts_item_charge(9000, &cfg));
         assert!(!scenario.accepts_item_charge(6000, &cfg));
+        // The archived window has a blue 9,000 button and white Cancel.
+        // Exercise it unchanged first, then inject the opposite focus separately.
+        if debit.probes.has_pixels {
+            assert_eq!(debit.probes.league_debit_focus, Some(true), "archived price-focused debit");
+            let mut direct = crate::engine::BotEngine::new(cfg.clone());
+            let mut active = MyLeagueScenario::new();
+            active.phase = PurchasePhase::Buying;
+            active.pending_target = scenario.pending_target.clone();
+            direct.register(Box::new(active));
+            assert!(direct.tick(&debit).is_confirm());
+            assert!(matches!(direct.tick(&debit), BotAction::Wait(_)));
+            assert_eq!(direct.tick(&replace).inner(), &BotAction::DpadUp);
+            assert!(direct.tick(&replace).is_confirm());
+        }
         let mut buying = crate::engine::BotEngine::new(cfg);
         buying.register(Box::new(scenario));
-        // The captured debit is cancel-focused; repeating it must never
-        // authorize A. Only a new observation proving the price-button
-        // focus is allowed to submit. The replacement path is unchanged.
         let mut debit = debit;
         if debit.probes.has_pixels {
-            assert_eq!(debit.probes.league_debit_focus, Some(false), "real cancel-focused debit");
+            debit.probes.league_debit_focus = Some(false);
         } else {
             assert!(matches!(buying.tick(&debit), BotAction::Wait(_)));
             debit.probes.league_debit_focus = Some(false);

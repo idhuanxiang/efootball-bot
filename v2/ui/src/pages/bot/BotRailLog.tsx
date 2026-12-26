@@ -12,6 +12,7 @@ import {
   levelRank,
   passesStandardRuntimeLog,
   splitLogTag,
+  visionTimingLog,
 } from "../../runtimeLogFilter";
 import { createUnreadLogTracker } from "../../unreadLogs";
 import { Checkbox, GhostButton } from "../../components/ui";
@@ -24,6 +25,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
   const [query, setQuery] = useState("");
   const [onlyAbnormal, setOnlyAbnormal] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [detail, setDetail] = useState<CollapsedLogRow | null>(null);
   const clearedMsRef = useRef(0);
   const [clearedAt, setClearedAt] = useState(0);
   // 回到最新：用户往上翻后不再自动跟随，新日志到时记未读数并浮出按钮。
@@ -93,7 +95,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
         last &&
         last.level.toLowerCase() === e.level.toLowerCase() &&
         last.tag === tag &&
-        last.body === body &&
+        last.body === body && last.raw === e.message &&
         Number.isFinite(tMs) &&
         Number.isFinite(prevTimeMs) &&
         tMs - prevTimeMs >= 0 &&
@@ -103,7 +105,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
         last.count += 1;
         prevTimeMs = tMs;
       } else {
-        out.push({ ts: e.ts, level: e.level, tag, body, count: 1 });
+        out.push({ ts: e.ts, level: e.level, tag, body, raw: e.message, count: 1 });
         prevTimeMs = tMs;
       }
     }
@@ -111,9 +113,12 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
   }, [ordered, filter]);
   // 渲染窗口：先画最近 400 条，上翻到顶再加 400，避免一次塞进上千个节点。
   const [shown, setShown] = useState(400);
+  // Keep a bounded snapshot while reading. The live ring may rotate underneath it.
+  const [pausedRows, setPausedRows] = useState<CollapsedLogRow[] | null>(null);
+  const displayRows = pausedRows ?? collapsed;
   const rows = useMemo(
-    () => collapsed.slice(Math.max(0, collapsed.length - shown)),
-    [collapsed, shown],
+    () => displayRows.slice(-shown),
+    [displayRows, shown],
   );
 
   const [scrollTop, setScrollTop] = useState(0);
@@ -134,23 +139,35 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
     const el = listRef.current;
     if (!el) return;
     el.scrollTo({ top: el.scrollHeight });
-    setScrollTop(el.scrollHeight);
+    setScrollTop(el.scrollTop);
+    setPausedRows(null);
     atBottomRef.current = true;
     setAtBottom(true);
     unreadTracker.markRead();
     setUnread(0);
   }, [unreadTracker]);
 
+  useEffect(() => {
+    setDetail(null);
+    setShown(400);
+    scrollToLatest();
+  }, [filter, query, onlyAbnormal, scrollToLatest]);
+
   const onScroll = useCallback(() => {
     const el = listRef.current;
     if (!el) return;
     setScrollTop(el.scrollTop);
-    if (el.scrollTop < 40 && collapsed.length > shown) {
-      const before = el.scrollHeight;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight >= 24) {
+      if (atBottomRef.current) setPausedRows(collapsed);
+      atBottomRef.current = false;
+      setAtBottom(false);
+    }
+    if (el.scrollTop < 40 && displayRows.length > shown && !atBottomRef.current) {
+      const before = el.scrollHeight - el.scrollTop;
       setShown((n) => n + 400);
       requestAnimationFrame(() => {
         const now = listRef.current;
-        if (now) now.scrollTop = now.scrollHeight - before + 40;
+        if (now) now.scrollTop = now.scrollHeight - before;
       });
       return;
     }
@@ -158,10 +175,11 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
     atBottomRef.current = bottom;
     setAtBottom(bottom);
     if (bottom) {
+      setPausedRows(null);
       unreadTracker.markRead();
       setUnread(0);
     }
-  }, [ordered.length, shown, unreadTracker]);
+  }, [collapsed, displayRows.length, shown, unreadTracker]);
 
   // 虚拟滚动窗口（> 120 条时只渲染可视区域 ±16 行，防止长挂机 DOM 膨胀）
   const VIRTUAL_THRESHOLD = 120;
@@ -169,7 +187,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
   const OVERSCAN = 16;
   const virtualized = rows.length > VIRTUAL_THRESHOLD;
   const startIdx = virtualized
-    ? Math.max(0, Math.floor(scrollTop / ESTIMATED_ROW_PX) - OVERSCAN)
+    ? Math.max(0, Math.min(rows.length, Math.floor(scrollTop / ESTIMATED_ROW_PX)) - OVERSCAN)
     : 0;
   const endIdx = virtualized
     ? Math.min(
@@ -187,7 +205,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
       listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
     }
     setUnread(unreadTracker.update(merged, visible, atBottomRef.current));
-  }, [merged, visible, unreadTracker]);
+  }, [merged, visible, unreadTracker, viewportH, pausedRows]);
 
   const copyText = (text: string, ok: string) => {
     if (!text) {
@@ -203,13 +221,15 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
 
   const onCopy = () =>
     copyText(
-      visible.map((e) => `${hms(e.ts)} [${e.level}] ${e.message}`).join("\n"),
+      ordered.map((e) => `${hms(e.ts)} [${e.level}] ${e.message}`).join("\n"),
       `已复制 ${visible.length} 行可见日志`,
     );
 
   const onClear = () => {
     const now = Date.now();
     clearedMsRef.current = now;
+    setDetail(null);
+    setPausedRows(null);
     setClearedAt(now);
     atBottomRef.current = true;
     setAtBottom(true);
@@ -221,7 +241,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
         <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-sm font-semibold">
           <span
             aria-hidden="true"
@@ -230,7 +250,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
           />
           运行日志
         </span>
-        <span className="ml-auto flex shrink-0 items-center gap-1">
+        <span className="ml-auto flex flex-wrap items-center gap-1">
           <span
             role="group"
             aria-label="日志显示档位"
@@ -268,7 +288,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
           onKeyDown={(e) => {
             if (e.key === "Escape") setQuery("");
           }}
-          placeholder="筛选日志…"
+          placeholder="搜索日志 · 单击记录查看详情"
           aria-label="筛选日志"
           className="surface-field h-[26px] min-w-0 flex-1 rounded-lg px-2.5 text-xs outline-none"
         />
@@ -289,7 +309,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
         >
           {rows.length === 0 ? (
             <p className="text-mut px-3 py-6 text-center leading-5" style={{ fontFamily: "inherit" }}>
-              开始挂机后，这里会显示运行进度
+              {query || onlyAbnormal ? "没有符合筛选条件的记录" : "开始挂机后，这里会显示运行进度"}
               <br />
               上翻可暂停跟随，右下角按钮回到最新
             </p>
@@ -303,16 +323,21 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
                 const barColor = isSuccessLevel(e.level)
                   ? "var(--success)"
                   : levelColor(e.level);
-                const copyLine = `${hms(e.ts)} ${e.tag ? `${e.tag} ` : ""}${e.body}${e.count > 1 ? ` ×${e.count}` : ""}`;
+                const copyLine = hms(e.ts) + " " + e.raw;
                 return (
                   <div
                     key={`${e.ts}|${e.level}|${e.tag}|${e.body}#${i}`}
-                    className="flex h-[27px] min-w-0 cursor-default items-center gap-1.5 rounded px-1.5 hover:bg-white/[0.05]"
-                    title={
-                      e.count > 1
-                        ? `${copyLine}（重复 ${e.count} 次）`
-                        : copyLine
-                    }
+                    className="flex h-[27px] min-w-0 cursor-pointer items-center gap-1.5 rounded px-1.5 hover:bg-white/[0.05]"
+                    title="单击查看详情，双击复制原文"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => setDetail(e)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        setDetail(e);
+                      } else if (event.key === "Escape") setDetail(null);
+                    }}
                     onDoubleClick={() => copyText(copyLine, "已复制该行日志")}
                   >
                     {showBar ? (
@@ -325,7 +350,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
                     </span>{" "}
                     {e.tag ? (
                       <>
-                        <span className="text-sec shrink-0">
+                        <span className="text-sec max-w-[30%] shrink-0 truncate">
                           {e.tag}
                         </span>{" "}
                       </>
@@ -334,7 +359,7 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
                       {filter === "Debug" ? `${detailedRuntimeLogMarker(e.tag, e.body)}${e.body}` : e.body}
                     </span>
                     {e.count > 1 ? (
-                      <span className="text-mut"> ×{e.count}</span>
+                      <span className="text-mut shrink-0 tabular-nums">×{e.count}</span>
                     ) : null}
                   </div>
                 );
@@ -358,6 +383,21 @@ export const BotRailLog = memo(function BotRailLog({ tall }: { tall?: boolean })
           </button>
         ) : null}
       </div>
+      {detail && (
+        <section className="surface-subtle mt-2 flex max-h-[42%] min-h-0 shrink-0 flex-col rounded-lg px-3 py-2"
+          aria-label="日志详情" onKeyDown={event => { if (event.key === "Escape") setDetail(null); }}>
+          <div className="flex shrink-0 items-center gap-2 text-xs">
+            <span className="text-mut tabular-nums">{hms(detail.ts)}</span>
+            <span style={{ color: levelColor(detail.level) }}>{detail.level}</span>
+            {detail.count > 1 && <span>×{detail.count}</span>}
+            <button type="button" className="ml-auto" onClick={() => copyText(detail.ts + " " + detail.raw, "已复制原文")}>复制原文</button>
+            <button type="button" onClick={() => setDetail(null)}>关闭</button>
+          </div>
+          <div key={detail.ts + detail.raw} className="mt-1 min-h-0 overflow-y-auto whitespace-pre-wrap text-xs leading-5 tabular-nums [overflow-wrap:anywhere]">
+            {visionTimingLog(detail.raw)?.detail ?? detail.raw}
+          </div>
+        </section>
+      )}
       {msg ? (
         <p className="mt-2 text-[11px]" style={{ color: "var(--text-secondary)" }}>
           {msg}

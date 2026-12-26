@@ -41,8 +41,12 @@ export type QueueTask = Exclude<CoreTask, "stud"> | StudTask;
 
 export function resolveStudFlags(cfg?: AppConfig | null): { buy: boolean; train: boolean } {
   const s = cfg?.StudTraining;
-  const buy = s?.BuyEnabled ?? ((s?.BuyGoalkeeperCount ?? 0) + (s?.BuyOutfieldCount ?? 1) > 0);
-  const train = s?.TrainEnabled ?? (Boolean(s?.SkillCardAll) || (s?.SkillCardCount ?? 0) > 0);
+  // Legacy saves keep inactive counts. Their queued mode is the only explicit choice.
+  const saved = cfg?.SteamRotationTasks?.find(t => coreKey(t) === "stud");
+  const buy = s?.BuyEnabled ?? (saved ? saved !== "intlstudtrain"
+    : (s?.BuyGoalkeeperCount ?? 0) + (s?.BuyOutfieldCount ?? 1) > 0);
+  const train = s?.TrainEnabled ?? (saved ? saved !== "intlstudbuy"
+    : Boolean(s?.SkillCardAll) || (s?.SkillCardCount ?? 0) > 0);
   return { buy, train };
 }
 

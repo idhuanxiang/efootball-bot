@@ -28,6 +28,7 @@ function Invoke-ReplaySuite {
 }
 
 $expectedLibReplays = @(
+    'scenarios::weekly::tests::release_replay_team_notice_single_ok_is_not_team_choice',
     'engine::detection::release_replay_yolo_recovery_needs_real_detection_after_reload',
     'scenarios::my_league::league_difficulty_route_tests::release_replay_key_difficulty_uses_visible_names_and_checks_footer',
     'engine::dialog_review::tests::release_replay_missing_heading_keeps_original_retry_budget',

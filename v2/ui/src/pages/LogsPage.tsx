@@ -1,3 +1,4 @@
+import { visionTimingLog } from "../runtimeLogFilter";
 import { createUnreadLogTracker } from "../unreadLogs";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { friendlyInvokeError, getLogs, isTauri } from "../api";
@@ -67,7 +68,7 @@ const LogRow = memo(function LogRow({
       {e.module ? (
         <span style={{ color: "var(--text-muted)" }}>[{e.module}]</span>
       ) : null}{" "}
-      <span>{e.message}</span>
+      <span className="tabular-nums [overflow-wrap:anywhere]">{visionTimingLog(e.message)?.detail ?? e.message}</span>
     </div>
   );
 });
@@ -152,7 +153,7 @@ export default function LogsPage() {
         if (levelRank(e.level) < (FILTER_MIN_RANK[filter] ?? 0)) return false;
         if (
           q &&
-          !`${e.ts} ${e.level} ${e.message}`.toLowerCase().includes(q)
+          !`${e.ts} ${e.level} ${e.message} ${visionTimingLog(e.message)?.detail ?? ""}`.toLowerCase().includes(q)
         )
           return false;
         return true;

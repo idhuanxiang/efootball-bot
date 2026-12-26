@@ -8,7 +8,7 @@ use windows::{
     core::w,
     Win32::{
         Foundation::{HANDLE, HWND, RECT},
-        Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+        Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
         UI::WindowsAndMessaging::*,
     },
 };
@@ -67,6 +67,17 @@ fn corrected(outer: (i32, i32), client: (i32, i32), target: (i32, i32)) -> Resul
     }
     Ok((target.0 + dx, target.1 + dy))
 }
+// Preserve intentional placement unless the title / top of the client is
+// unreachable (e.g. an external display was unplugged while parked).
+fn reachable_origin([x, y, w, h]: [i32; 4], work: RECT) -> (i32, i32) {
+    if x.saturating_add(w) >= work.left + 48 && x <= work.right - 48
+        && y >= work.top && y <= work.bottom - 32 {
+        return (x, y);
+    }
+    (work.left + (work.right - work.left - w).max(0) / 2,
+     work.top + (work.bottom - work.top - h).max(0) / 2)
+}
+
 fn path(dir: &Path) -> PathBuf {
     dir.join("window-720-v1.json")
 }
@@ -165,6 +176,7 @@ pub fn recover(dir: &Path) -> Result<(), String> {
                 let mut style_ok = false;
                 let mut size_ok = false;
                 let mut last_size = None;
+                let mut corrected_outer = None;
                 for attempt in 0..5 {
                     if !is_min_or_hidden && IsIconic(h).as_bool() {
                         let _ = ShowWindow(h, SW_RESTORE);
@@ -175,13 +187,26 @@ pub fn recover(dir: &Path) -> Result<(), String> {
                     if !is_min_or_hidden && !is_max {
                         if let Some([l, t, r, b]) = s.outer {
                             if r > l && b > t {
+                                let (width, height) = corrected_outer.unwrap_or((r - l, b - t));
+                                let rect = RECT { left: l, top: t, right: r, bottom: b };
+                                let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+                                let mut info = MONITORINFO {
+                                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                                    ..Default::default()
+                                };
+                                let (x, y) = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                                    let area = if s.style as u32 & WS_CAPTION.0 == 0 {
+                                        info.rcMonitor
+                                    } else { info.rcWork };
+                                    reachable_origin([l, t, width, height], area)
+                                } else { (l, t) };
                                 SetWindowPos(
                                     h,
                                     None,
-                                    l,
-                                    t,
-                                    r - l,
-                                    b - t,
+                                    x,
+                                    y,
+                                    width,
+                                    height,
                                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                                 )
                                 .map_err(|e| e.to_string())?;
@@ -228,7 +253,22 @@ pub fn recover(dir: &Path) -> Result<(), String> {
                         match size(h) {
                             Ok((aw, ah)) => {
                                 last_size = Some((aw, ah));
-                                (aw - cw).abs() <= 2 && (ah - ch).abs() <= 2
+                                if is_max {
+                                    // The maximized client follows the current monitor, not the old DPI.
+                                    IsZoomed(h).as_bool() && aw > 0 && ah > 0
+                                } else {
+                                    let ok = (aw - cw).abs() <= 2 && (ah - ch).abs() <= 2;
+                                    if !ok && s.outer.is_some() {
+                                        let mut actual = RECT::default();
+                                        if GetWindowRect(h, &mut actual).is_ok() {
+                                            corrected_outer = corrected(
+                                                (actual.right - actual.left, actual.bottom - actual.top),
+                                                (aw, ah), (cw, ch),
+                                            ).ok();
+                                        }
+                                    }
+                                    ok
+                                }
                             }
                             Err(_) => false,
                         }
@@ -550,6 +590,17 @@ mod tests {
             }
         }
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn disconnected_monitor_and_changed_frame_metrics_recover() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert_eq!(reachable_origin([2150, 12, 1280, 720], work), (320, 180));
+        assert_eq!(reachable_origin([-2000, -300, 2560, 1440], work), (0, 0));
+        assert_eq!(reachable_origin([22, 43, 1280, 720], work), (22, 43));
+        let left = RECT { left: -1920, right: 0, ..work };
+        assert_eq!(reachable_origin([-1750, 55, 1280, 720], left), (-1750, 55));
+        assert_eq!(corrected((1296, 759), (1272, 700), (1280, 720)).unwrap(), (1304, 779));
     }
 
     #[test]

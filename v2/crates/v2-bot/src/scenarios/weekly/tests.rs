@@ -15,6 +15,26 @@
         let cfg = AppConfig::default();
         assert!(s.step(&o, &cfg).is_confirm());
         assert!(!s.step(&o, &cfg).is_confirm());
+        let mut entering = WeeklyScenario::new();
+        entering.set_phase(WkPhase::IntroPopups);
+        let mut intro = obs(vec![w("进入", 0.24, 0.73), w("详情", 0.25, 0.83)]);
+        intro.probes.weekly_intro_focus = crate::probes::WeeklyIntroFocus::Enter;
+        assert!(entering.step(&intro, &cfg).is_confirm());
+        assert!(entering.intro_pending.is_some());
+        let mut old = o.clone();
+        old.evidence_stale = true;
+        assert!(!entering.step(&old, &cfg).is_confirm());
+        assert!(entering.intro_pending.is_some());
+        assert!(entering.step(&o, &cfg).is_confirm());
+        assert!(entering.intro_pending.is_none());
+        assert!(!entering.step(&o, &cfg).is_confirm());
+        for extra in ["取消", "消耗", "购买", "覆盖", "删除"] {
+            let mut pending = WeeklyScenario::new();
+            pending.intro_pending = Some((Instant::now(), false));
+            let unsafe_frame = notice("选择活动球队", extra);
+            assert_eq!(pending.verify_intro_entry(WkScreen::TeamConfirm, &unsafe_frame),
+                Some(BotAction::Wait(250)));
+        }
         o.evidence_stale = true;
         assert!(!WeeklyScenario::ordinary_popup_choice(&o, false).0.is_confirm());
         for extra in ["取消", "消耗", "购买", "覆盖", "删除"] {

@@ -877,6 +877,23 @@ fn net_status_defaults_are_honest() {
 }
 
 #[test]
+fn workshop_switch_and_queue_commit_together_without_reinterpreting_counts() {
+    let dir = std::env::temp_dir().join(format!("efb-workshop-{}", std::process::id()));
+    let host = BotHost::with_data_dir(dir.clone());
+    let save = |v| host.write_config(v, true).unwrap();
+    let tasks = || AppConfig::load_from(&config_path(&dir), false).unwrap().steam_rotation_tasks;
+    save(serde_json::json!({"SteamRotationTasks":["intlweekly","intlstudtrain","intl"]}));
+    save(serde_json::json!({"StudTraining":{"BuyOutfieldCount":1,"SkillCardCount":3}}));
+    assert_eq!(tasks(), ["intlweekly","intlstudtrain","intl"]);
+    save(serde_json::json!({"StudTraining":{"BuyEnabled":true,"TrainEnabled":true}}));
+    assert_eq!(tasks(), ["intlweekly","intlstud","intl"]);
+    save(serde_json::json!({"StudTraining":{"TrainEnabled":false}}));
+    assert_eq!(tasks(), ["intlweekly","intlstudbuy","intl"]);
+    drop(host);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn config_patch_preserves_saved_fields_and_replaces_lan_credentials() {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};

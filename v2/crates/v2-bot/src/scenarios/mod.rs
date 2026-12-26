@@ -745,6 +745,11 @@ mod tests {
         );
         with_blue.probes.blue_advance_button = true;
         assert_eq!(classify_menu(&with_blue), MenuScreen::MatchStartPage);
+        for label in ["", "继续", "活动设置", "活动奖励", "使用物品", "前往比赛", "比赛历史"] {
+            let mut other = obs(vec![w("设置", 0.12, 0.88), w(label, 0.74, 0.88)], vec![]);
+            other.probes.blue_advance_button = true;
+            assert_ne!(classify_menu(&other), MenuScreen::MatchStartPage, "{label}");
+        }
 
         let league_home = obs(
             vec![w("前往比赛", 0.45, 0.88), w("设置", 0.12, 0.88), w("下", 0.74, 0.88), w("步", 0.80, 0.88)],

@@ -1,3 +1,4 @@
+import { resolveStudFlags } from "../steamQueuePlan";
 import { Dropdown } from "./Dropdown";
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
@@ -631,7 +632,7 @@ export function StudBuySettings({
   const gk = s.BuyGoalkeeperCount ?? 0;
   const outfield = s.BuyOutfieldCount ?? 1;
   const total = gk + outfield;
-  const buyOn = s.BuyEnabled ?? total > 0;
+  const buyOn = resolveStudFlags(draft).buy;
   const setOutfield = (v: number) =>
     patch((c) => {
       c.StudTraining = {
@@ -667,6 +668,7 @@ export function StudBuySettings({
                 const curOut = cur.BuyOutfieldCount ?? 1;
                 c.StudTraining = {
                   ...cur,
+                  TrainEnabled: resolveStudFlags(c).train,
                   BuyEnabled: on,
                   ...(on && curGk + curOut <= 0 ? { BuyOutfieldCount: 1 } : {}),
                 };
@@ -744,7 +746,7 @@ export function StudTrainSettings({
   const isAll = Boolean(s.SkillCardAll);
   const count = s.SkillCardCount ?? 0;
   const trainGk = Boolean(s.TrainGoalkeepers);
-  const trainOn = s.TrainEnabled ?? (isAll || count > 0);
+  const trainOn = resolveStudFlags(draft).train;
   const setCount = (v: number) =>
     patch((c) => {
       const safe = Number.isFinite(v) ? Math.floor(v) : 1;
@@ -782,6 +784,7 @@ export function StudTrainSettings({
                 const curCount = cur.SkillCardCount ?? 0;
                 c.StudTraining = {
                   ...cur,
+                  BuyEnabled: resolveStudFlags(c).buy,
                   TrainEnabled: on,
                   ...(on && !curAll && curCount <= 0 ? { SkillCardCount: 1 } : {}),
                 };
