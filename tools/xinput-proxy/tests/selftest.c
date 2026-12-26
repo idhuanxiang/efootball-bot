@@ -48,7 +48,7 @@ static void Publish(WORD buttons, short lx, short ly)
 
 int main(int argc, char** argv)
 {
-    /* ABI 自描述：与 C# SharedPadWriter 的常量逐个比对（跨语言唯一真凭据是偏移，不是名字） */
+    /* ABI 自描述：与 Rust 写侧的字段偏移逐个比对（跨语言唯一真凭据是偏移，不是名字） */
     printf("ABI size=%zu seq=%zu hb=%zu flags=%zu mask=%zu buttons=%zu lt=%zu rt=%zu lx=%zu ly=%zu rx=%zu ry=%zu seen=%zu calls=%zu\n",
            sizeof(PadSharedV1),
            offsetof(PadSharedV1, seq), offsetof(PadSharedV1, heartbeatMs),

@@ -1,7 +1,6 @@
 //! `PadSharedV1` seqlock 写侧 / 读侧：与 `tools/xinput-proxy/pad_shared.h` 的 ABI 逐字节对应。
 //!
-//! 布局（`#pragma pack(push, 1)`，小端，共 104 字节；偏移与 C# `SharedPadWriter` 的
-//! `Off*` 常量、`tools/xinput-proxy/pad_shared.h` 完全一致）：
+//! 布局（`#pragma pack(push, 1)`，小端，共 104 字节；偏移与 `tools/xinput-proxy/pad_shared.h` 完全一致）：
 //! ```text
 //! off  0  u32 magic        0x44415045 'EPAD'
 //! off  4  u32 version      1
@@ -25,7 +24,7 @@
 //! off 72  u32 reserved[8]  reserved[0] = 手动总闸世代号（见 PadPanicGate）
 //! ```
 //!
-//! 写协议（与 C# `SharedPadWriter.Publish`、`xinput1_3.c` 的 `ReadSnapshot` 配对）：
+//! 写协议（与 Rust 代理及备用 C 代理的读取协议配对）：
 //! 写侧 `seq +1`（变奇数）→ 全 fence → 写 12 字节载荷（off 40..52）→ 全 fence →
 //! `seq +1`（变偶数）。读侧最多重试 8 次：读 `s1`，奇数则跳过；拷贝整块后复核 `seq == s1`
 //! 才算一次无撕裂快照；另由调用方校验 `magic` / `version` / `ACTIVE` / 心跳新鲜度
@@ -33,8 +32,7 @@
 //!
 //! 对齐说明：头文件是 `#pragma pack(1)`，`seq` 落在偏移 12（仅 4 字节对齐），
 //! 因此 `i64` 字段不能用原子类型直接寻址；本模块一律用非对齐读写（`read_unaligned` /
-//! `write_unaligned`）配合 `SeqCst` fence，与 C# 侧对同一地址的 `Volatile long*` 访问
-//! 行为一致。x86-64 上 12..20 不跨缓存行，单次 8 字节非对齐访问在实践中是原子的，
+//! `write_unaligned`）配合 `SeqCst` fence。x86-64 上 12..20 不跨缓存行，单次 8 字节非对齐访问在实践中是原子的，
 //! 但协议本身不依赖这一点——读侧只认"首尾 seq 相等且为偶数"的快照。
 
 use std::mem::{offset_of, size_of};
@@ -89,7 +87,7 @@ pub mod buttons {
     pub const Y: u16 = 0x8000;
 }
 
-/// 字段偏移（与 `pad_shared.h` / C# `SharedPadWriter.Off*` 逐一核对）。
+/// 字段偏移（与 `pad_shared.h` 逐一核对）。
 pub mod off {
     pub const MAGIC: usize = 0;
     pub const VERSION: usize = 4;
@@ -281,7 +279,7 @@ impl PadSink for PadWriter<'_> {
 
 /// 写侧：独占一块 104 字节共享内存，按 seqlock 协议发布手柄状态。
 ///
-/// 单写者假设（与 C# `SharedPadWriter` 相同）：同一时刻只有一个写者调用
+/// 单写者假设：同一时刻只有一个写者调用
 /// [`PadWriter::publish`]；多写者会互相撕裂序列号。读侧见 [`PadReader`]。
 pub struct PadWriter<'a> {
     buf: &'a mut [u8],

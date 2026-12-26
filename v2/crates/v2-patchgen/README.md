@@ -21,7 +21,5 @@ generated patch with the existing V2 client decoder, and checks the reconstructe
 bytes match the new input before reporting success. A failed release delta step
 continues to use the full-package fallback.
 
-The previous C# implementation remains available in the repository history
-and as a compatibility reference at src/EfootballBot/Core/System/DeltaPatch.cs.
-Optional C# diagnostics such as tools/pingfind are not part of V2 CI or releases;
-their SDK pin is scoped to that tool (run from its directory).
+The previous C# implementation and retired C# ping diagnostics remain available
+in repository history. V2 uses the Rust patch generator and decoder.
