@@ -305,13 +305,13 @@ export const recognitionRows: RowDef[] = [
       />
     ),
   },
-  // ---- 2. 识别模型与设备 ----
+  // ---- 2. 文字识别与设备选择 ----
   {
     id: "ocr-engine",
-    section: "识别模型与设备",
+    section: "文字识别",
     badge: "下次启动挂机",
     title: "文字识别模型（OCR）",
-    desc: "日常选 Tiny 更快更省；小字或长文本漏读时切 Small。",
+    desc: "日常使用推荐 Tiny。小字或长文本经常漏读时，可切换到 Small。",
     descText: "PP-OCRv6 Tiny 更快 默认 PP-OCRv6 Small 精度优先 日常选 Tiny 小字长文漏读切换 Small",
     keywords: "ocr gorustocr 瞬读 flashread rust 识别 引擎 模型 离线 tiny small",
     paths: ["OcrTier", "OcrTierMigrated"],
@@ -335,13 +335,13 @@ export const recognitionRows: RowDef[] = [
   },
   ...(["Ep", "OcrEp"] as const).map((key): RowDef => ({
     id: "inference-" + key,
-    section: "识别模型与设备",
+    section: "推理设备与测速",
     badge: "下次启动挂机",
     title: key === "Ep" ? "YOLO 推理设备" : "OCR 推理设备",
     desc:
       key === "Ep"
-        ? "检测比赛与菜单元素；自动模式在启动后后台测速，显卡更稳更快时才切换。"
-        : "DirectML 负责文字检测、CPU 识别文字；自动模式测速后按需切换，失败自动回退 CPU。",
+        ? "检测比赛与菜单元素。自动模式会在后台测速，比较 CPU 和显卡。"
+        : "选用显卡时，DirectML 检测文字位置，CPU 识别文字。显卡不可用时回退到 CPU。",
     keywords: "DirectML GPU 显卡 推理 CPU",
     paths: ["VisionSidecar." + key],
     render: (d, p) => (
@@ -354,7 +354,7 @@ export const recognitionRows: RowDef[] = [
   })),
   {
     id: "inference-recheck",
-    section: "识别模型与设备",
+    section: "推理设备与测速",
     title: "重新比较 CPU 与显卡",
     desc: "空闲时按已保存的自动选项测速，分别比较 YOLO 和 OCR。手动指定的设备保持不变。",
     keywords: "DirectML GPU 显卡 推理 CPU 测速",
@@ -363,7 +363,7 @@ export const recognitionRows: RowDef[] = [
   },
   {
     id: "ocr-interval",
-    section: "识别模型与设备",
+    section: "文字识别",
     title: "识别间隔",
     desc: "比赛平稳时至少 4 秒；弹窗提前识别，相同菜单自动复用。",
     keywords: "识别 频率 间隔 ocr 屏幕 帧率",

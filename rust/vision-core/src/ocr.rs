@@ -277,8 +277,8 @@ mod tests {
         let dict = ["a".to_string(), "b".to_string(), "c".to_string()];
         let mut logits = vec![0.0f32; 3 * 4];
         // t-major [T, C]：t0 -> 'a'(1)，t1 -> 'b'(2)，t2 -> 'a'(1)
-        logits[0 * 4 + 1] = 2.0;
-        logits[1 * 4 + 2] = 2.0;
+        logits[1] = 2.0;
+        logits[4 + 2] = 2.0;
         logits[2 * 4 + 1] = 2.0;
         let (text, score) = ctc_decode(&logits, 3, 4, &dict, true);
         assert_eq!(text, "aba");

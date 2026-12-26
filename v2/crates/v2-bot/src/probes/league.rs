@@ -900,6 +900,87 @@ pub fn corner_loading_spinner(frame: &Frame, blue_advance: bool, back_only: bool
         || (!back_only && check_corner(0.02, 0.12, 0.84, 0.96))
 }
 
+/// Recover a missing single digit only in the free GP player dialog. Check
+/// the full amount row before cropping so a suffix of a price cannot be used.
+pub(crate) fn recover_free_gp_focus(
+    frame: &Frame,
+    words: &[Word],
+    mut read: impl FnMut(&v2_vision::Bgra<'_>) -> Option<Word>,
+) -> Option<bool> {
+    use crate::match_numbers::Region;
+    let v = BgraView::from_frame(frame)?;
+    let in_row = |w: &Word| {
+        (0.35..=0.65).contains(&(w.x + w.w * 0.5)) && (0.51..0.60).contains(&(w.y + w.h * 0.5))
+    };
+    if !words.iter().any(|w| w.text.contains("付款确认"))
+        || !words
+            .iter()
+            .any(|w| w.text.to_ascii_uppercase().contains("GP"))
+        || words.iter().filter(|w| in_row(w)).any(|w| {
+            !matches!(
+                w.text.trim().to_ascii_lowercase().as_str(),
+                "g" | "gp" | "go" | "o"
+            )
+        })
+    {
+        return None;
+    }
+    // The GP icon precedes one centred character. With a wider price the
+    // icon shifts left. Reject extra ink on either side, even if OCR missed it.
+    let (x0, x1, y0, y1) = v.rect(0.36, 0.64, 0.53, 0.565);
+    let selected = v.px(x0, (y0 + y1) / 2).2 < 120;
+    let mut icon = 0;
+    let mut extent = None::<(usize, usize)>;
+    for x in x0..x1 {
+        let mut hits = 0;
+        for y in y0..y1 {
+            let (b, g, r) = v.px(x, y);
+            if b > 125 && r < 100 && g < 110 && b.saturating_sub(g) > 70 {
+                if x * 1000 < 484 * v.w || x * 1000 > 510 * v.w {
+                    return None;
+                }
+                icon += 1;
+            } else if (selected && r > 180 && g > 180 && b > 180)
+                || (!selected && r < 110 && g < 110 && b < 110)
+            {
+                hits += 1;
+            }
+        }
+        if hits >= 2 {
+            extent = Some((extent.map_or(x, |(left, _)| left), x));
+        }
+    }
+    let (left, right) = extent?;
+    let width = (right + 1 - left) as f32 / v.w as f32;
+    if icon < v.w * v.h / 10000
+        || left * 1000 < 506 * v.w
+        || right * 1000 > 523 * v.w
+        || !(0.004..=0.010).contains(&width)
+    {
+        return None;
+    }
+    let x0 = left as f32 / v.w as f32 - 0.002;
+    let region = Region {
+        x0,
+        x1: x0 + 0.021,
+        y0: 0.531,
+        y1: 0.565,
+    };
+    let digit = read(&region.crop_line(frame)?)?;
+    if digit.text.trim() != "0" || !(0.85..=1.0).contains(&digit.score) {
+        return None;
+    }
+    let mut augmented = words.to_vec();
+    augmented.push(Word {
+        x: region.x0,
+        y: region.y0,
+        w: region.x1 - region.x0,
+        h: region.y1 - region.y0,
+        ..digit
+    });
+    stud_transaction_focus(frame, &augmented)
+}
+
 /// Numeric stud transaction controls are not ordinary text buttons. Require
 /// the exact 0GP / random-x1 transaction intent and a unique current fill,
 /// never infer confirmation from a previous directional press.
@@ -918,7 +999,7 @@ fn stud_transaction_focus(frame: &Frame, words: &[Word]) -> Option<bool> {
     }
     let heading = text(0.29, 0.41);
     if !heading.contains("付款确认") && !heading.contains("执行训练课") { return None; }
-    let body = text(0.41, 0.49);
+    let body = text(0.41, 0.49).to_ascii_uppercase();
     let payment = heading.contains("付款确认") && body.contains("使用GP签下")
         && body.contains("球员");
     let training = heading.contains("执行训练课") && body.contains("随机技巧代币")
@@ -928,8 +1009,8 @@ fn stud_transaction_focus(frame: &Frame, words: &[Word]) -> Option<bool> {
     }
     // Exactly one numeric label in the amount-button band. Any ambiguous or
     // paid amount stays blocked, including selected-skill x100.
-    let mut amounts = words.iter().filter(|w| band(w, 0.43, 0.58, 0.51, 0.60)
-        && w.text.chars().any(|c| c.is_ascii_digit()));
+    let mut amounts = words.iter().filter(|w| band(w, 0.35, 0.65, 0.51, 0.60)
+        && w.text.chars().any(|c| c.is_numeric()));
     let amount = amounts.next()?;
     if amounts.next().is_some() { return None; }
     let label = crate::ocr_norm::normalize_text(&amount.text).to_ascii_lowercase();
@@ -938,7 +1019,7 @@ fn stud_transaction_focus(frame: &Frame, words: &[Word]) -> Option<bool> {
     // icon prefix only with explicit ×1/x1, not arbitrary text or digits.
     let raw_amount: String = amount.text.chars().filter(|c| !c.is_whitespace())
         .map(crate::ocr_norm::normalize_char).collect();
-    if !(payment && matches!(label.as_str(), "0" | "g0" | "gp0")
+    if !(payment && matches!(raw_amount.to_ascii_lowercase().as_str(), "0" | "g0" | "gp0")
         || training && (matches!(label.as_str(), "1" | "x1")
             || matches!(raw_amount.to_ascii_lowercase().as_str(), "王×1" | "王x1"))) { return None; }
     let mut cancels = words.iter().filter(|w| band(w, 0.42, 0.58, 0.60, 0.72)

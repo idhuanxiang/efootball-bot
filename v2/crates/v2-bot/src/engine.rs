@@ -1891,6 +1891,8 @@ impl BotEngine {
                 })),
                 "focus": navigation_focus(self.last_page, &obs), "evidence": evidence,
                 "ocr_tier": model, "ocr_words": obs.words.len(), "menu_labels": labels,
+                "stud_transaction_focus": obs.probes.stud_transaction_focus.map(|selected|
+                    if selected { "action" } else { "cancel" }),
                 "league_points_focus": obs.probes.league_points_focus.map(|f| format!("{f:?}")),
                 "item_reread_row": obs.probes.league_item_reread_row,
                 "popup_buttons": obs.popup_buttons.len(),

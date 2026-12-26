@@ -212,7 +212,9 @@ pub(super) fn worker_loop_windows_tick(
             thread::sleep(TICK_INTERVAL);
             continue;
         }
-        let constrained = tick.collection.is_none() && load.sample(Instant::now());
+        let sampled_at = Instant::now();
+        let constrained = tick.collection.is_none() && load.sample(sampled_at);
+        let sources = tick.collection.is_none().then(|| load.sources(sampled_at));
         adaptive.constrained = constrained;
         let mut steam_blocked = false;
         if recorder.waiting() {
@@ -233,7 +235,7 @@ pub(super) fn worker_loop_windows_tick(
                 let mut guard = lock(engine);
                 let e = guard.as_mut()?;
                 apply_pending_controls(e, state);
-                e.set_pressure_level(if constrained { load.pressure_level(Instant::now()) } else { 0 });
+                e.set_pressure_level(if constrained { load.pressure_level(sampled_at) } else { 0 });
                 lock(&tick.ring).configure_history(e.config().learning.diagnostic_replay);
                 // G-教学：每拍同步游戏窗口是否前台（录制门）。
                 e.set_teaching_foreground(is_game_foreground(tick.hwnd));
@@ -466,6 +468,7 @@ pub(super) fn worker_loop_windows_tick(
                 st.current_match_id = counters.8;
                 st.last_screen = Some(counters.10.to_string());
                 st.task_status.update(counters.11, counters.4);
+                st.task_status.pressure_sources = sources.filter(|_| !counters.4);
                 capture_pending = st.task_status.capture_attempts > 0;
                 st.capture_active = Some(tick.capturer.backend_name());
                 st.engine_stopped = stopped;

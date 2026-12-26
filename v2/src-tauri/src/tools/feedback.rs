@@ -529,6 +529,10 @@ impl Snapshot {
             if let (Some(at), Some(start)) = (ms, status.started_at_ms) {
                 if at >= start {
                     let code = match log.message.as_str() {
+                        m if m.starts_with("[任务接力] 未核实交接入口") => Some("queue_relocate"),
+                        m if m.starts_with("[任务接力] 已在") && m.contains("核实入口") => Some("queue_reuse"),
+                        m if m.starts_with("[任务接力] 重试 ") => Some("queue_retry"),
+                        m if m.starts_with("[任务接力] 跳过 ") => Some("queue_skip"),
                         m if m.starts_with("[任务接力] 未核实主菜单") => Some("queue_restart"),
                         m if m.starts_with("[任务接力] 已核实主菜单") => Some("queue_reuse"),
                         m if m.starts_with("[任务接力]") => Some("queue_transition"),
@@ -759,7 +763,7 @@ impl Snapshot {
             .and_then(|_| super::sha256_file(&self.model_file).ok());
         #[cfg(not(windows))]
         let model_sha: Option<String> = None;
-        let timeline = redactor.config(json!({
+        let mut report = json!({
             "yolo_file_sha256_at_report": model_sha,
             "schema":1, "group_id":group, "last_change_frame":progress.map(|n| n.frame),
             "working_set_median_delta_mb": delta,
@@ -803,7 +807,11 @@ impl Snapshot {
             "diagnostic_telemetry": &self.diagnostic_telemetry,
             "match_id":status.match_id,"config_pending":status.config_pending,"stop_reason":status.stop_reason,
             "events":events
-        }));
+        });
+        report["schedule_pressure"] = status.task_status.and_then(|s| s.pressure_sources)
+            .map(|[cpu, yolo, ocr]| json!({"cpu":cpu, "dml_yolo":yolo, "dml_ocr":ocr}))
+            .unwrap_or(serde_json::Value::Null);
+        let timeline = redactor.config(report);
         let path = dir.join("timeline.json");
         write_text(
             &path,
@@ -928,6 +936,7 @@ mod tests {
         let host = BotHost::with_report_test_frame(base.clone(), Some(Arc::new(frame)));
         let mut snap = Snapshot::capture(&host);
         snap.status.running = true;
+        snap.status.task_status.get_or_insert_with(Default::default).pressure_sources = Some([true, false, true]);
         snap.status.session_phase = "running";
         snap.status.last_error = Some("private-error fake-monitor-key".into());
         snap.resource_samples = vec![(0,5,100),(300,6,120),(600,5,110),(900,8,125),(1200,9,123),(1500,8,128)];
@@ -976,6 +985,7 @@ mod tests {
         assert_eq!(timeline["thread_median_delta"], 3);
         assert_eq!(timeline["handle_median_delta"], 15);
         assert_eq!(timeline["worker_elapsed_sec_working_set_mb"], json!([[0,124],[300,126]]));
+        assert_eq!(timeline["schedule_pressure"], json!({"cpu":true, "dml_yolo":false, "dml_ocr":true}));
         assert_eq!(timeline["recovery_events"], json!([[1000, "capture_ready"]]));
         let events = &timeline["events"];
         assert_eq!(events[0]["log"]["ts"], "2026-12-12T14:00:01Z");

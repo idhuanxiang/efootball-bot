@@ -677,6 +677,8 @@ impl MenuSettleReview {
             || probes.dialog_panel_on_black
             || probes.unlabelled_popup_button
             || probes.activity_inbox_overlay
+            || probes.weekly_footer_unlabelled_button
+            || probes.corner_loading_spinner
         {
             return false;
         }
@@ -797,6 +799,16 @@ fn menu_settle_popup_interrupt_backoff_stud_edges_and_timing() {
         mode: "intl", from: Some(Hub), key: MenuKey::Confirm, label: None,
         started: now, budget_ms: 2500, until: now + Duration::from_millis(2500),
     });
+    let defer = |lite: &Observation| r.as_ref().unwrap().can_defer_yolo(
+        Some("intl"), PageKind::Unknown, lite, false, true, now);
+    let mut lite = Observation::default();
+    lite.probes.has_pixels = true;
+    assert!(defer(&lite));
+    lite.probes.weekly_footer_unlabelled_button = true;
+    assert!(!defer(&lite));
+    lite.probes.weekly_footer_unlabelled_button = false;
+    lite.probes.corner_loading_spinner = true;
+    assert!(!defer(&lite));
     assert_eq!(MenuSettleReview::check(&mut r, Some("intl"), PageKind::HasConfirm, &popup, false, false, now), Outcome::Wait);
     assert_eq!(MenuSettleReview::check(&mut r, Some("intl"), PageKind::HasConfirm, &popup, true, false, now), Outcome::Proceed);
     assert!(r.is_none());

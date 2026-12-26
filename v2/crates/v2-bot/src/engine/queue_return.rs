@@ -23,7 +23,7 @@ pub(super) struct QueueReturn {
     start: Instant,
     last: Option<Instant>,
     presses: u8,
-    target_seen: bool,
+    target_seen: Option<PageKind>,
     target: HandoffTarget,
     completed_task: Option<String>,
     next_task: Option<String>,
@@ -36,7 +36,7 @@ impl Default for QueueReturn {
             start: Instant::now(),
             last: None,
             presses: 0,
-            target_seen: false,
+            target_seen: None,
             target: HandoffTarget::MainMenu,
             completed_task: None,
             next_task: None,
@@ -52,7 +52,7 @@ impl QueueReturn {
             start: Instant::now(),
             last: None,
             presses: 0,
-            target_seen: false,
+            target_seen: None,
             target,
             completed_task: Some(completed_task),
             next_task: Some(next_task),
@@ -62,6 +62,12 @@ impl QueueReturn {
 }
 
 impl BotEngine {
+    pub(super) fn invalidate_handoff_frame(&mut self) {
+        if let Some(state) = &mut self.queue_return {
+            state.target_seen = None;
+        }
+    }
+
     pub fn enable_queue_return(&mut self) {
         self.return_after_goal = true;
     }
@@ -102,13 +108,13 @@ impl BotEngine {
             || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
             || state.last.is_some_and(|at| now.duration_since(at) < Duration::from_millis(950))
         {
-            state.target_seen = false;
+            state.target_seen = None;
             return wait;
         }
         // During handoff the outgoing scenario is inactive, but late receipts
         // still belong to it. Share its focus, freshness and spending guards.
         if self.session.paused || obs.yolo_timed_out {
-            state.target_seen = false;
+            state.target_seen = None;
             return wait;
         }
         let sensitive = obs.contains_any(&["取消", "扣除", "支付", "花费", "签约", "抽取"]);
@@ -116,7 +122,7 @@ impl BotEngine {
         if state.presses < max_presses && !sensitive && !guarded {
             if let Some(action) = self.review_foreground_notice(obs, page, fresh) {
                 if let Some(state) = self.queue_return.as_mut() {
-                    state.target_seen = false;
+                    state.target_seen = None;
                     if action.is_confirm() {
                         state.presses += 1;
                         state.last = Some(now);
@@ -140,8 +146,8 @@ impl BotEngine {
             && !DialogReview::has_next_footer(obs)
             && !obs.contains_any(&["确认", "取消", "付款", "购买", "消耗", "删除"])
         {
-            if !state.target_seen {
-                state.target_seen = true;
+            // Two different eligible pages in a transition are not a stable destination.
+            if state.target_seen.replace(page) != Some(page) {
                 return wait;
             }
             let next_task = state.next_task.clone();
@@ -178,7 +184,7 @@ impl BotEngine {
             self.diag_logs.push("[任务接力] 已核实主菜单，复用游戏窗口".into());
             return BotAction::Nothing;
         }
-        state.target_seen = false;
+        state.target_seen = None;
         let has_back = obs.words.iter().any(|w|
             w.text.trim() == "返回" && w.score >= 0.85 && crate::scenarios::cx(w) < 0.25
                 && crate::scenarios::cy(w) > 0.84);

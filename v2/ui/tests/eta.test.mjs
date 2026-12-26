@@ -5,9 +5,17 @@ import { transformWithOxc } from "vite";
 
 const source = await readFile(new URL("../src/eta.ts", import.meta.url), "utf8");
 const { code: outputText } = await transformWithOxc(source, "fixture.ts");
-const { computeMatchEta, taskPresentation } = await import(
+const { computeMatchEta, taskPresentation, scheduleText } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
+
+test("pressure distinguishes unavailable, healthy and independently constrained devices", () => {
+  assert.equal(scheduleText(null), null);
+  assert.equal(scheduleText(undefined), null);
+  assert.equal(scheduleText([false,false,false]), "调度负载正常");
+  assert.equal(scheduleText([true,false,true]), "调度负载较高 · CPU、OCR（显卡）");
+  assert.equal(scheduleText([false,true,false]), "调度负载较高 · YOLO（显卡）");
+});
 
 test("computeMatchEta returns null before first match or 30s elapsed", () => {
   const now = 1_000_000;

@@ -1,7 +1,7 @@
 //! v2-input：efootball-bot v2 的虚拟手柄 / 键盘输入。
 //!
 //! M1 落地内容：
-//! - [`pad`]：`PadSharedV1` seqlock 写侧（与 `tools/xinput-proxy/pad_shared.h`
+//! - [`pad`]：`PadSharedV1` seqlock 写侧（与 `rust/xinput-proxy/src/pad_abi.rs`
 //!   的 ABI 逐字节对齐，104 字节）+ 读侧快照；平台无关，可在 Linux 上单测；
 //! - [`shm`]（Windows-only）：命名共享内存 `Local\EfootballBot-Intl.Pad.v1`
 //!   的创建/打开与映射，复用 `历史 C 版侧车共享帧环实现` 的 `FrameRing` 模式；

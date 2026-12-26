@@ -10,6 +10,7 @@ on:
     paths:
       - 'v2/**'
       - 'rust/vision-core/**'
+      - 'rust/xinput-proxy/src/pad_abi.rs'
       - 'rust/Cargo.toml'
       - 'rust/Cargo.lock'
       - 'rust/net-probe/**'
@@ -33,6 +34,7 @@ on:
       - 'tools/*compare_ocr_matrix.py'
       - 'v2/**'
       - 'rust/vision-core/**'
+      - 'rust/xinput-proxy/src/pad_abi.rs'
       - 'rust/Cargo.toml'
       - 'rust/Cargo.lock'
       - 'rust/net-probe/**'

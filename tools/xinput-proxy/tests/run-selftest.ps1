@@ -1,8 +1,7 @@
 ﻿# 构建并运行 XInput 代理自测（不需要游戏、不需要 MSVC）
 # 覆盖：正常 ini / 带 BOM 的 ini（部署脚本常见坑）/ 非白名单进程（不串台）/ ABI 偏移
 param(
-    # 不写死路径：默认从 PATH 找 gcc（msys2 的 mingw64\bin / w64devkit 都可），找不到再用 -Gcc 指定
-    [string]$Gcc,
+    [string]$Rustc = 'rustc',
     [string]$HarnessExe,
     [string]$ProxyDir,
     [ValidateSet('1_3','1_4')][string]$Variant = '1_3'
@@ -25,17 +24,8 @@ if ($HarnessExe) {
     $built = (Resolve-Path -LiteralPath $HarnessExe).Path
     Copy-Item -LiteralPath $built -Destination (Join-Path $run 'pad_proxy_selftest.exe')
 } else {
-    if (-not $Gcc) {
-        $cmd = Get-Command gcc -ErrorAction SilentlyContinue
-        if ($cmd) { $Gcc = $cmd.Source }
-    }
-    if (-not $Gcc -or -not (Test-Path $Gcc)) {
-        Write-Host "缺少 gcc：请把 gcc 放进 PATH（msys2 的 mingw64\bin），或用 -Gcc 指定完整路径。" -ForegroundColor Red
-        exit 2
-    }
-
-    Write-Host "== 构建 selftest ==" -ForegroundColor Cyan
-    & $Gcc -O2 -Wall -o (Join-Path $run 'pad_proxy_selftest.exe') (Join-Path $here 'selftest.c') -lkernel32 -luser32
+    Write-Host "== 构建 Rust selftest ==" -ForegroundColor Cyan
+    & $Rustc --edition=2021 -O (Join-Path $here 'selftest.rs') -o (Join-Path $run 'pad_proxy_selftest.exe')
     if ($LASTEXITCODE -ne 0) { Write-Host "编译失败" -ForegroundColor Red; exit 2 }
 }
 
@@ -86,7 +76,7 @@ foreach ($case in $runs) {
     if ($rc -ne 0) { $code = $rc }
 }
 
-Write-Host "== ABI 偏移断言（C 侧 vs Rust PadSharedV1） ==" -ForegroundColor Cyan
+Write-Host "== ABI 偏移断言（Rust PadSharedV1 vs ABI v1） ==" -ForegroundColor Cyan
 $expected = 'ABI size=104 seq=12 hb=20 flags=32 mask=36 buttons=40 lt=42 rt=43 lx=44 ly=46 rx=48 ry=50 seen=52 calls=64'
 if ($abiLine -and ("$abiLine".Trim() -eq $expected)) {
     Write-Host ("  PASS  " + "$abiLine".Trim()) -ForegroundColor Green

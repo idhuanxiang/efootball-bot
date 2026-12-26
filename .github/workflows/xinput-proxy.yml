@@ -24,13 +24,23 @@ jobs:
           update: false
           install: mingw-w64-ucrt-x86_64-gcc
 
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Generate comparison ABI and compile Rust selftest
+        shell: pwsh
+        working-directory: tools/xinput-proxy
+        run: |
+          rustc --edition=2021 emit-abi.rs -o emit-abi.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./emit-abi.exe pad_abi.generated.h
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustc --edition=2021 -O tests/selftest.rs -o pad-proxy-ci-selftest.exe
+
       - name: Build proxies
         shell: msys2 {0}
         working-directory: tools/xinput-proxy
         run: |
           gcc -shared -O2 -Wall -o xinput1_3.dll xinput1_3.c xinput1_3.def -lkernel32 -luser32 -static-libgcc
           gcc -shared -O2 -Wall -o xinput1_4.dll xinput1_3.c xinput1_4.def -lkernel32 -luser32 -static-libgcc
-          gcc -O2 -Wall -static-libgcc -o pad-proxy-ci-selftest.exe tests/selftest.c -lkernel32 -luser32
 
       - name: Run isolated proxy functional self-test
         shell: pwsh
@@ -85,9 +95,9 @@ jobs:
           ./tools/xinput-proxy/build-rust.ps1 -OutputDir ./rust-proxy-out
 
       - name: Compile the same independent harness as the C proxy job
-        shell: msys2 {0}
+        shell: pwsh
         working-directory: tools/xinput-proxy
-        run: gcc -O2 -Wall -static-libgcc -o pad-proxy-ci-selftest.exe tests/selftest.c -lkernel32 -luser32
+        run: rustc --edition=2021 -O tests/selftest.rs -o pad-proxy-ci-selftest.exe
 
       - name: Run both Rust variants through C ABI and functional tests
         shell: pwsh

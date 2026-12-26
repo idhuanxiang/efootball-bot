@@ -22,6 +22,17 @@ impl BotEngine {
             && !obs.evidence_stale && !obs.mostly_black && !looks_like_own_gui(&obs)
         {
             let page = self.match_brain.classify_with_probes(&obs, &obs.probes);
+            if page == PageKind::PaymentConfirmDialog
+                && matches!(self.active_scenario_id(), Some("intlstud" | "intlstudbuy"))
+                && obs.probes.stud_transaction_focus.is_none()
+            {
+                let start = Instant::now();
+                obs.probes.stud_transaction_focus =
+                    crate::probes::recover_free_gp_focus(frame, &obs.words, |crop| {
+                        vision.review_tiny_line(crop).or_else(|| vision.recognize_text_line(crop).ok().flatten())
+                    });
+                self.add_roi_ocr_cost(start.elapsed());
+            }
             if page == PageKind::ItemList && obs.probes.league_item_focus.is_none()
                 && !obs.probes.dialog_panel_on_black && !obs.probes.unlabelled_popup_button
                 && self.active.is_some_and(|i| self.scenarios[i].wants_league_exp_reread(&self.cfg))

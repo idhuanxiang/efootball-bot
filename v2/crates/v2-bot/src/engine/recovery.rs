@@ -80,6 +80,11 @@ impl BotEngine {
     /// Preserve scenario, counters and the stall deadline across backend changes.
     /// Never transfer old pixels or a pending confirmation to a new capture.
     pub fn capture_rebound(&mut self) {
+        // A new capture stream has no comparable motion or page history.
+        // Keep task counters, input budgets and the original handoff deadline.
+        self.last_luma_grid = None;
+        self.page_stabilizer.reset();
+        self.invalidate_handoff_frame();
         self.latency = Default::default();
         self.costs = Default::default();
         self.progress.invalidate_read();

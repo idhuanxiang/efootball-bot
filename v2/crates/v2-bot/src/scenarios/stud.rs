@@ -2522,6 +2522,29 @@ mod is_at_menu_tests {
             // OCR boxes are annotated to the actual public fixture. Its
             // native pixels prove the initial blue cancel state.
             let words = transaction_words(training);
+            if !training {
+                let mut incomplete = words.clone();
+                let zero = incomplete.remove(2);
+                let recover = |text: &str| crate::probes::recover_free_gp_focus(&frame, &incomplete,
+                    |_| Some(Word { text: text.into(), ..zero.clone() }));
+                assert_eq!(recover("0"), Some(false));
+                let mut paid_pixels = Frame { bgra: frame.bgra.clone(), w, h, stride: w * 4, dbg: String::new() };
+                for y in h*54/100..h*55/100 {
+                    let offset = (y * w + w*53/100) as usize * 4;
+                    paid_pixels.bgra[offset..offset+12].fill(0);
+                }
+                assert_eq!(crate::probes::recover_free_gp_focus(&paid_pixels, &incomplete,
+                    |_| panic!("extra digit must not be cropped away")), None);
+                for bad in ["O","Go","1","00","10","1,000","-0"] {
+                    assert_eq!(recover(bad), None);
+                }
+                for bad in ["10", "1,000", "-0", "０１", "100GP"] {
+                    let mut paid = words.clone();
+                    paid[2].text = bad.into();
+                    assert_eq!(compute_screen_probes(&frame, &paid).stud_transaction_focus, None);
+                    assert_eq!(crate::probes::recover_free_gp_focus(&frame, &paid, |_| panic!("paid reread")), None);
+                }
+            }
             assert_eq!(compute_screen_probes(&frame, &words).stud_transaction_focus,
                 Some(false), "{name}");
             let mut wrong = words.clone();
@@ -2773,6 +2796,96 @@ mod is_at_menu_tests {
         frame.replace_words(confirmation);
         assert_eq!(super::classify_stud(&frame), super::StudScreen::SkillConfirm);
         assert!(!super::owns_training_menu(&frame));
+    }
+
+    #[test]
+    #[ignore = "requires local OCR models and optional EFB_STUD_FREE_PAYMENT image"]
+    fn actual_free_payment_focus_for_both_tiers() {
+        use v2_core::config::OcrModelTier;
+        use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut samples = vec![root.join("tests/EfootballBot.Tests/TestData/stud/stud_09_payment.png")];
+        samples.extend(
+            std::env::split_paths(&std::env::var_os("EFB_STUD_FREE_PAYMENT").unwrap_or_default())
+                .filter(|p| !p.as_os_str().is_empty()),
+        );
+        let mut errors = 0;
+        for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+            let mut cfg = v2_core::AppConfig::default();
+            cfg.ocr_tier = tier;
+            for sample in &samples {
+                let (bgra, w, h) = load_image_bgra(sample).unwrap();
+                let mut cases = Vec::new();
+                if w == 2560 && h == 1440 {
+                    for width in [1280usize, 1273] {
+                        let mut scaled = Vec::new();
+                        for y in 0..720 {
+                            for x in 0..width {
+                                let i = (y * 2560 + x) * 8;
+                                for k in i..i + 4 {
+                                    scaled.push(
+                                        ((bgra[k] as u16
+                                            + bgra[k + 4] as u16
+                                            + bgra[k + 10240] as u16
+                                            + bgra[k + 10244] as u16)
+                                            / 4) as u8,
+                                    );
+                                }
+                            }
+                        }
+                        cases.push((scaled, width as u32, 720));
+                    }
+                }
+                cases.push((bgra, w, h));
+                for (bgra, w, h) in cases {
+                    let mut e = crate::engine::BotEngine::new(cfg.clone());
+                    e.register(Box::new(StudScenario::buy()));
+                    assert!(e.set_active("intlstudbuy"));
+                    let mut vision = Vision::from_models_dir(
+                        &root.join("src/EfootballBot/models"),
+                        Ep::Cpu,
+                        VisionOptions {
+                            tier,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    let frame = Frame {
+                        bgra,
+                        w,
+                        h,
+                        stride: w * 4,
+                        dbg: String::new(),
+                    };
+                    let obs = e.observe(&frame, &mut vision).unwrap();
+                    let focus = obs.probes.stud_transaction_focus;
+                    let mut scenario = StudScenario::buy();
+                    scenario.ensure_cfg(&cfg);
+                    scenario.phase = super::Phase::BuyPayment;
+                    assert_eq!(
+                        scenario.step(&obs, &cfg),
+                        crate::BotAction::DpadUp.with_wait(500)
+                    );
+                    let mut missing = obs.words.clone();
+                    missing.retain(|w| {
+                        !(0.51..0.60).contains(&(w.y + w.h * 0.5))
+                            || !(0.35..0.65).contains(&(w.x + w.w * 0.5))
+                    });
+                    let recovered = crate::probes::recover_free_gp_focus(&frame, &missing, |crop| {
+                        vision
+                            .review_tiny_line(crop)
+                            .or_else(|| vision.recognize_text_line(crop).unwrap())
+                    });
+                    println!("{tier:?} {w}x{h} focus={focus:?} missing-digit recovery={recovered:?}");
+                    errors += usize::from(recovered != Some(false));
+                    errors += usize::from(
+                        focus != Some(false)
+                            || super::classify_stud(&obs) != super::StudScreen::PaymentConfirm,
+                    );
+                }
+            }
+        }
+        assert_eq!(errors, 0);
     }
 
     #[test]

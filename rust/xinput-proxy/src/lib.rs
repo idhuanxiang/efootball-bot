@@ -1,4 +1,4 @@
-//! `xinput_proxy` — Rust 版虚拟手柄「进程内代理」DLL（兼容 `tools/xinput-proxy/pad_shared.h` ABI v1）。
+//! `xinput_proxy` — Rust 版虚拟手柄「进程内代理」DLL（兼容 `pad_abi.rs` ABI v1）。
 //! 与 `xinput1_3.def` / `xinput1_4.def` 导出序号完全一致；零第三方 crate 依赖。
 //!
 //! 与正式 C 代理的 ABI v1 与输入消费语义保持一致：ACTIVE 时中性状态也必须被
@@ -11,21 +11,15 @@ use std::ptr::{null, null_mut};
 use std::cell::Cell;
 use std::sync::atomic::{fence, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
-pub const PAD_SHM_NAME_UTF16: &[u16] = &[
-    b'L' as u16, b'o' as u16, b'c' as u16, b'a' as u16, b'l' as u16, b'\\' as u16,
-    b'E' as u16, b'f' as u16, b'o' as u16, b'o' as u16, b't' as u16, b'b' as u16,
-    b'a' as u16, b'l' as u16, b'l' as u16, b'B' as u16, b'o' as u16, b't' as u16,
-    b'-' as u16, b'I' as u16, b'n' as u16, b't' as u16, b'l' as u16, b'.' as u16,
-    b'P' as u16, b'a' as u16, b'd' as u16, b'.' as u16, b'v' as u16, b'1' as u16, 0,
-];
-pub const PAD_SHM_MAGIC: u32 = 0x4441_5045; // 'EPAD'
-pub const PAD_SHM_VERSION: u32 = 1;
-pub const PAD_FLAG_ACTIVE: u32 = 0x0001;
-pub const PAD_FLAG_PANIC: u32 = 0x0004;
-pub const PAD_TARGET_GLOBAL: u32 = 0x0001;
-pub const PAD_HEARTBEAT_TIMEOUT_MS: u64 = 1500;
-const PAD_HEARTBEAT_TIMEOUT_MIN_MS: u64 = 250;
-const PAD_HEARTBEAT_TIMEOUT_MAX_MS: u64 = 10000;
+mod pad_abi;
+pub use pad_abi::{
+    PadSharedV1, MAGIC as PAD_SHM_MAGIC, VERSION as PAD_SHM_VERSION,
+    FLAG_ACTIVE as PAD_FLAG_ACTIVE, FLAG_PANIC as PAD_FLAG_PANIC, TARGET_GLOBAL as PAD_TARGET_GLOBAL,
+    HEARTBEAT_TIMEOUT_MS as PAD_HEARTBEAT_TIMEOUT_MS,
+};
+use pad_abi::{HEARTBEAT_TIMEOUT_MIN_MS as PAD_HEARTBEAT_TIMEOUT_MIN_MS,
+    HEARTBEAT_TIMEOUT_MAX_MS as PAD_HEARTBEAT_TIMEOUT_MAX_MS};
+pub const PAD_SHM_NAME_UTF16: &[u16] = &pad_abi::NAME_WIDE;
 
 /// 供 `PadProxyAssets.IsOwnProxyDll` 识别自有代理 DLL 的 ASCII 字面量标记。
 #[used]
@@ -39,30 +33,6 @@ const XINPUT_DEVSUBTYPE_GAMEPAD: u8 = 0x01;
 const BATTERY_TYPE_WIRED: u8 = 0x01;
 const BATTERY_LEVEL_FULL: u8 = 0x03;
 
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct PadSharedV1 {
-    pub magic: u32,
-    pub version: u32,
-    pub struct_size: u32,
-    pub seq: i64,
-    pub heartbeat_ms: i64,
-    pub writer_pid: u32,
-    pub flags: u32,
-    pub target_mask: u32,
-    pub buttons: u16,
-    pub left_trigger: u8,
-    pub right_trigger: u8,
-    pub thumb_lx: i16,
-    pub thumb_ly: i16,
-    pub thumb_rx: i16,
-    pub thumb_ry: i16,
-    pub proxy_seen_ms: i64,
-    pub proxy_pid: u32,
-    pub proxy_calls: i32,
-    pub proxy_flags: u32,
-    pub reserved: [u32; 8],
-}
 
 const PRODUCER_BYTES: usize = std::mem::offset_of!(PadSharedV1, proxy_seen_ms);
 const _: () = {
@@ -922,13 +892,12 @@ unsafe fn note_proxy_use(kind: ProxyCall, seq: i64) {
             if slot != 0 && (*reserved.add(slot as usize)).load(Ordering::Relaxed) != seq as u32 {
                 (*reserved.add(slot as usize)).store(seq as u32, Ordering::Relaxed);
             }
-            (*calls).fetch_add(1, Ordering::Relaxed);
+            let previous_reads = (*calls).fetch_add(1, Ordering::Relaxed);
             (*reserved.add(1)).fetch_add(1, Ordering::Relaxed);
             (*reserved.add(4)).store(seq as u32, Ordering::Release);
-            // Sequence reporting is exact. The timestamp is diagnostic only,
-            // so sample it every eighth state to keep the XInput hot path free
-            // of a clock read.
-            if (seq as u64 & 7) == 0 {
+            // Sample the first read and every eighth read thereafter. Producer
+            // sequence numbers can skip multiples of eight or stay unchanged.
+            if previous_reads & 7 == 0 {
                 let seen = std::ptr::addr_of_mut!((*shm).proxy_seen_ms).cast::<AtomicU32>();
                 let now = GetTickCount64();
                 (*seen.add(1)).store((now >> 32) as u32, Ordering::Relaxed);

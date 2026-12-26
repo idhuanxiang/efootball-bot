@@ -43,6 +43,7 @@ export interface BotStatus {
     started_ms: number | null;
     last_completed_ms?: number | null;
     paused_ms?: number;
+    pressure_sources?: [boolean, boolean, boolean] | null;
     capture_attempts: number;
     capture_reason?: string | null;
     recovery: ["menu_review" | "step_retry" | "vision_reload", number] | null;

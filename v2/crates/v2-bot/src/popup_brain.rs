@@ -249,6 +249,13 @@ pub(crate) fn receipt_text(obs: &Observation, title_y: f32, ok_y: f32) -> Option
             raw.push_str(&w.text);
         }
         if raw.is_empty() { continue; }
+        // A change in digit width is an OCR variation, not another receipt.
+        if raw.contains(['０','１','２','３','４','５','６','７','８','９']) {
+            raw = raw.chars().map(|c| match c {
+                '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+                _ => c,
+            }).collect();
+        }
         let text = crate::ocr_norm::normalize_text(&raw).to_lowercase();
         if text.contains("倒计时") || text.contains("剩余时间") { continue; }
         let amount = ["积分", "经验值", "gp", "代币", "奖励数量"].iter().any(|unit| text.contains(unit))
@@ -259,6 +266,11 @@ pub(crate) fn receipt_text(obs: &Observation, title_y: f32, ok_y: f32) -> Option
             let mut parts = raw.split([':', '：']);
             let label = parts.next()?.trim();
             let number = parts.next()?.trim();
+            // Reject split clocks and broken thousands separators (e.g. 1,00).
+            let mut groups = number.split([',', '，']);
+            let first = groups.next()?;
+            if first.is_empty() || (number != first && first.len() > 3)
+                || groups.any(|g| g.len() != 3) { continue; }
             if !amount || !matches!(label, "积分" | "经验值" | "GP" | "gp" | "代币" | "奖励数量")
                 || parts.next().is_some() || !number.chars().any(|c| c.is_ascii_digit())
                 || !number.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '，')) {
@@ -1299,7 +1311,10 @@ mod tests {
         assert_eq!(read("奖励数量：1,000", 0.99), read("奖励数量:1000", 0.99));
         assert!(distinct_receipt(&read("奖励数量：1000", 0.99).unwrap(),
             &read("奖励数量：1500", 0.99).unwrap()));
-        for s in ["剩余时间：00:59", "GP 01:45", "积分:10:59", "积分还差：1000"] {
+        assert_eq!(read("奖励数量：１，０００", 0.99), read("奖励数量:1000", 0.99));
+        assert!(distinct_receipt(&read("奖励数量：１，０００", 0.99).unwrap(),
+            &read("奖励数量：１，５００", 0.99).unwrap()));
+        for s in ["积分:1,00", "积分:12,,345", "积分:１：３０", "剩余时间：00:59", "GP 01:45", "积分:10:59", "积分还差：1000"] {
             assert!(read(s, 0.99).is_none());
         }
         for score in [f32::NAN, f32::INFINITY, 0.88] {

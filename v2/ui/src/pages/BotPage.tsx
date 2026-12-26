@@ -4,7 +4,7 @@ import "./botWorkspace.css";
 import TaskQueuePanel from "./TaskQueuePanel";
 import { inferStudTask, missingTaskGoals, studFlowLabel, taskOrderLabel, taskSummary } from "../steamQueuePlan";
 import { botRailStats } from "../botRailStats";
-import { recoveryText, taskPresentation } from "../eta";
+import { recoveryText, scheduleText, taskPresentation } from "../eta";
 import { resolveRecentIssue } from "../recentIssue";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
@@ -1391,6 +1391,9 @@ export default function BotPage({
               {railTab === "stats" ? (
                 <div className="shrink-0">
                   {statsBlock}
+                  {running && !paused && status?.task_status?.pressure_sources && (
+                    <p className="mt-2 text-sm">{scheduleText(status.task_status.pressure_sources)}</p>
+                  )}
                   {status?.task_status?.inference_peak_ms?.some(ms => ms > 0) && (
                     <p className="mt-2 text-sm" style={{ color: "var(--text-muted)" }}>
                       本任务推理峰值 · {status.task_status.inference_peak_ms.map((ms, i) =>

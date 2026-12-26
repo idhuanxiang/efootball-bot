@@ -4,6 +4,9 @@ use super::*;
 #[derive(Debug, Default, Clone, Copy, Serialize)]
 pub struct TaskStatus {
     pub pre_match: Option<&'static str>,
+    /// Current pressure sources (system CPU, DirectML YOLO, DirectML OCR).
+    /// No sample during collection or while paused.
+    pub pressure_sources: Option<[bool; 3]>,
     /// Peak successful inference call in milliseconds, ordered YOLO, OCR.
     pub inference_peak_ms: [u64; 2],
     pub completed: u32,

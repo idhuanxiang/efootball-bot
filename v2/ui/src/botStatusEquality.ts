@@ -57,6 +57,9 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.task_status?.last_completed_ms === b.task_status?.last_completed_ms &&
     a.task_status?.paused_ms === b.task_status?.paused_ms &&
     a.task_status?.pre_match === b.task_status?.pre_match &&
+    a.task_status?.pressure_sources?.[0] === b.task_status?.pressure_sources?.[0] &&
+    a.task_status?.pressure_sources?.[1] === b.task_status?.pressure_sources?.[1] &&
+    a.task_status?.pressure_sources?.[2] === b.task_status?.pressure_sources?.[2] &&
     a.task_status?.capture_attempts === b.task_status?.capture_attempts &&
     a.task_status?.capture_reason === b.task_status?.capture_reason &&
     a.task_status?.recovery?.[0] === b.task_status?.recovery?.[0] &&

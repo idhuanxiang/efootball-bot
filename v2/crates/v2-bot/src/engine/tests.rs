@@ -2118,6 +2118,7 @@ fn restored_counts_stop_at_goal_without_recounting_daily_totals() {
 #[test]
 fn rebound_preserves_checkpoint_and_discards_perception() {
     let mut engine = test_engine();
+    engine.last_luma_grid = Some([240; 16]);
     engine.matches_done = 7;
     engine.key_matches = 2;
     engine.matches_baseline = 3;
@@ -2129,6 +2130,7 @@ fn rebound_preserves_checkpoint_and_discards_perception() {
     assert!(engine.take_capture_reopen_request());
     assert!(!engine.take_capture_reopen_request());
     engine.capture_rebound();
+    assert!(engine.last_luma_grid.is_none());
     assert_eq!((engine.matches_done(), engine.key_matches_done(), engine.matches_baseline), (7, 2, 3));
     assert_eq!(engine.progress.actions, 3);
     assert!(engine.last_ocr_frame.is_none() && engine.last_detect_frame.is_none());

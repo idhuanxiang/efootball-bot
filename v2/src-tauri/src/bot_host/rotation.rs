@@ -37,6 +37,11 @@ enum Route {
 }
 
 #[cfg(any(windows, test))]
+fn attempt_task(tasks: &[String], index: usize) -> Result<&str, String> {
+    tasks.get(index).map(String::as_str).ok_or_else(|| "待执行任务已不在队列中".into())
+}
+
+#[cfg(any(windows, test))]
 fn queue_prefix(switch_accounts: bool) -> &'static str {
     if switch_accounts { "[Steam 换号]" } else { "[任务接力]" }
 }
@@ -799,25 +804,27 @@ mod runner {
                     if cancel.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    let task = &tasks[task_idx];
+                    let initial_task = &tasks[task_idx];
                     let mut retries = 0;
                     let mut started = std::time::Instant::now();
-                    let mut limits = super::super::find_module(task).and_then(|m| m.resume_limits(cfg));
+                    let mut limits = super::super::find_module(initial_task).and_then(|m| m.resume_limits(cfg));
                     let mut title =
-                        super::super::find_module(task).map_or(task.as_str(), |m| m.display_name);
+                        super::super::find_module(initial_task).map_or(initial_task.as_str(), |m| m.display_name);
                     let mut progress = format!(
                         "{account} · 第 {}/{} 项：{}",
                         task_idx + 1,
                         tasks.len(),
-                        task_display_name(task)
+                        task_display_name(initial_task)
                     );
                     let skipped_task = 'attempt: loop {
                         if cancel.load(Ordering::Acquire) { return Ok(()); }
+                        // An in-session handoff can advance task_idx before a retry.
+                        let task = attempt_task(tasks, task_idx)?;
                         let seed = saved.partial(ids, target);
                         {
                             let mut st = lock(&self.state);
                             let v = &mut st.rotation_view;
-                            v.task_id = Some(task.clone());
+                            v.task_id = Some(task.to_owned());
                             v.started = Some(started);
                             v.retry_count = retries;
                             v.seed = seed;
@@ -880,14 +887,15 @@ mod runner {
                                 if tasks.get(task_idx).map(String::as_str) != Some(done_id.as_str()) {
                                     continue;
                                 }
-                                if steam::active_user()? != Some(target) {
+                                if steam::active_user().ok().flatten() != Some(target) {
                                     self.stop();
                                     return Err("完成时账号已变化，未更新队列断点".into());
                                 }
                                 task_idx += 1;
-                                saved
-                                    .record(&self.data_dir, ids, target, task_idx, false)
-                                    .map_err(|e| format!("写入队列进度失败，已停止，{e}"))?;
+                                if let Err(e) = saved.record(&self.data_dir, ids, target, task_idx, false) {
+                                    self.stop();
+                                    return Err(format!("写入队列进度失败，已停止，{e}"));
+                                }
                                 if let Some(next_task) = tasks.get(task_idx) {
                                     retries = 0; // Retry budget belongs to the newly active task.
                                     started = std::time::Instant::now();
@@ -1013,6 +1021,18 @@ mod runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_retry_uses_current_task_and_cannot_wrap_to_first() {
+        let tasks = vec!["intlweekly".to_string(), "intl".to_string(), "intlladder".to_string()];
+        for (index, expected) in ["intlweekly", "intl", "intlladder"].into_iter().enumerate() {
+            let task = attempt_task(&tasks, index).unwrap();
+            assert_eq!(task, expected);
+            assert!(matches!(recover(QueueFailurePolicy::Retry, task, true, 0), QueueFailurePolicy::Retry));
+            assert!(matches!(recover(QueueFailurePolicy::Retry, task, true, 3), QueueFailurePolicy::Stop));
+        }
+        assert!(attempt_task(&tasks, tasks.len()).is_err());
+    }
 
     #[test]
     fn single_account_never_closes_game_or_labels_as_rotation() {

@@ -1933,6 +1933,30 @@ mod tests {
     }
 
     #[test]
+    fn release_replay_queue_needs_the_same_destination_after_rebind() {
+        let mut e = BotEngine::new(AppConfig::default());
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intlweekly"));
+        e.queue_return = Some(queue_return::QueueReturn::for_chain("intlweekly".into(), "intl".into()));
+        let mut hub = Observation::default();
+        hub.probes.has_pixels = true;
+        hub.replace_words(["我的联赛", "活动", "返回"].into_iter().zip([(0.25,0.45),(0.55,0.45),(0.08,0.9)])
+            .map(|(s,(x,y))| crate::Word { text:s.into(), x,y,w:0.12,h:0.04,score:0.99 }).collect());
+        assert!(crate::hub_tiles::is_real_match_hub(&hub, true));
+        let mut main = Observation::default();
+        main.probes.has_pixels = true;
+        main.replace_words(vec![crate::Word { text:"主菜单".into(),x:0.08,y:0.1,w:0.1,h:0.04,score:0.99 }]);
+        let at = Instant::now();
+        for (i, obs, page) in [(0,&main,PageKind::MainMenu),(1,&hub,PageKind::MatchHub),(2,&hub,PageKind::MatchHub)] {
+            if i == 2 { e.capture_rebound(); }
+            assert!(matches!(e.review_queue_return(obs,page,true,at + Duration::from_millis(i*400)), BotAction::Wait(_)));
+            assert_eq!(e.active_scenario_id(), Some("intlweekly"));
+        }
+        e.review_queue_return(&hub,PageKind::MatchHub,true,at + Duration::from_millis(1200));
+        assert_eq!(e.active_scenario_id(), Some("intl"));
+    }
+
+    #[test]
     fn release_replay_queue_returns_only_on_fresh_safe_frames() {
         let mut cfg = AppConfig::default();
         cfg.my_league.stop_after_matches = 1;

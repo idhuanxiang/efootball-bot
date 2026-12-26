@@ -102,9 +102,9 @@ jobs:
           ./tools/xinput-proxy/build-rust.ps1 -OutputDir ./tools/xinput-proxy
 
       - name: Build independent proxy test harness
-        shell: msys2 {0}
+        shell: pwsh
         working-directory: tools/xinput-proxy
-        run: gcc -O2 -Wall -static-libgcc -o pad-proxy-ci-selftest.exe tests/selftest.c -lkernel32 -luser32
+        run: rustc --edition=2021 -O tests/selftest.rs -o pad-proxy-ci-selftest.exe
 
       - name: Test both Rust DLL variants in isolated harness
         shell: pwsh

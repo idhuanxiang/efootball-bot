@@ -21,7 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
-#include "pad_shared.h"
+#include "pad_abi.generated.h"
 
 #ifndef _countof
 #define _countof(a) (sizeof(a) / sizeof((a)[0]))

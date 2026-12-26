@@ -13,7 +13,7 @@ foreach ($v in '1_3','1_4') {
 }
 ```
 
-- C 源码、头文件、独立 C 测试程序及原构建脚本保留作对照/回退；正式打包不编译 C 代理本体。
+- C 版代理保留作对照。两种实现使用同一个独立 Rust 自测程序。C 对照构建从共享 Rust 定义生成头文件，正式打包无需生成。
 - 两版均需通过同一真实 DLL 加载、共享内存 ABI、消费回报、失活及调用方隔离测试；游戏实机及性能对比结果不得由离线测试替代。
 - 下文 C 构建及旧 C# 安装流程只作为保留参考。
 
@@ -60,7 +60,7 @@ CI（`.github/workflows/xinput-proxy.yml`）用的是 **msys2 的 mingw-w64 gcc*
 |---|---|
 | `TargetProcess` | 进程名白名单，分号分隔；不命中则整体透传 |
 | `TargetId` | 固定 1（targetMask bit0），必须与 Worker 写侧一致 |
-| `SharedName` | 共享内存名，默认 `Local\EfootballBot-Intl.Pad.v1`。**仅留档**：代理只认编译期内置名（见 `pad_shared.h`），不跟 ini 走 |
+| `SharedName` | 共享内存名，默认 `Local\EfootballBot-Intl.Pad.v1`。**仅留档**：代理只认编译期内置名（见 `rust/xinput-proxy/src/pad_abi.rs`），不跟 ini 走 |
 | `Enable` | 0 = 永远透传（对照实验） |
 | `CounterHook` | 1 = 每秒复检并抢回被 Steam overlay 改写的导出入口 |
 | `HeartbeatTimeoutMs` | Worker 心跳超时，超时立即透传（fail-safe） |
@@ -87,16 +87,18 @@ CI（`.github/workflows/xinput-proxy.yml`）用的是 **msys2 的 mingw-w64 gcc*
 ## 本机无 MSVC 也能构建/验证
 
 仓库**不自带**编译器（`tools/_toolchain` 不入库）。装 msys2 的 mingw-w64 或 w64devkit，
-把 `gcc` 放进 PATH 即可：
+准备好 Rust 和 PATH 中的 `gcc` 后，在仓库根目录运行以下对照构建。
 
 ```powershell
+rustc --edition=2021 tools/xinput-proxy/emit-abi.rs -o tools/xinput-proxy/emit-abi.exe
+./tools/xinput-proxy/emit-abi.exe tools/xinput-proxy/pad_abi.generated.h
 gcc -shared -O2 -Wall -o tools\xinput-proxy\xinput1_3.dll `
   tools\xinput-proxy\xinput1_3.c tools\xinput-proxy\xinput1_3.def -lkernel32 -luser32 -static-libgcc
 gcc -shared -O2 -Wall -o tools\xinput-proxy\xinput1_4.dll `
   tools\xinput-proxy\xinput1_3.c tools\xinput-proxy\xinput1_4.def -lkernel32 -luser32 -static-libgcc
 
 powershell -File tools\xinput-proxy\verify-dll.ps1        # 序号校验（PASS/FAIL）
-powershell -File tools\xinput-proxy\tests\run-selftest.ps1   # 13 项功能自测（gcc 不在 PATH 时用 -Gcc 指定）
+powershell -File tools\xinput-proxy\tests\run-selftest.ps1   # 独立 Rust 自测，可用 -Rustc 指定编译器路径
 powershell -File tools\xinput-proxy\install.ps1 -Install -ConfirmProxy   # 投放（缺省 DryRun）
 ```
 
@@ -109,11 +111,11 @@ powershell -File tools\xinput-proxy\install.ps1 -Install -ConfirmProxy   # 投�
 |---|---|
 | `xinput1_3.c` | 代理实现（转发 + 合成 + 反 hook + 日志） |
 | `xinput1_3.def` | 导出/序号锁定 |
-| `pad_shared.h` | 共享内存 ABI v1（与 C# 写侧一致） |
+| `rust/xinput-proxy/src/pad_abi.rs` | 共享内存 ABI v1（与 C# 写侧一致） |
 | `v2/crates/v2-input/src/pad.rs` | V2 Rust Worker 写侧（seqlock） |
 | `xinput_proxy.ini.example` | 配置样例 |
 | `build.bat` | 本地构建（MSVC） |
 | `verify-dll.ps1` | 导出序号校验（不需要 dumpbin） |
 | `install.ps1` | 投放/卸载到游戏目录（缺省 DryRun） |
-| `tests/selftest.c` | 功能自测（伪造 Worker 共享内存 + LoadLibrary 按序号调用） |
+| `tests/selftest.rs` | 功能自测（伪造 Worker 共享内存 + LoadLibrary 按序号调用） |
 | `tests/run-selftest.ps1` | 构建并运行自测 |

@@ -11,6 +11,17 @@ const base = {
     capture_reason: "等待游戏窗口", recovery: null },
 };
 
+test("pressure source alone refreshes stats even when the pressure level is unchanged", () => {
+  const snapshot = pressure_sources => ({...base, task_status: {...base.task_status, pressure_sources}});
+  const normal = snapshot([false, false, false]);
+  assert.equal(sameBotStatus(base, normal), false);
+  assert.equal(sameBotStatus(normal, structuredClone(normal)), true);
+  for (const source of [[true,false,false], [false,true,false], [false,false,true]]) {
+    assert.equal(sameBotStatus(normal, snapshot(source)), false);
+  }
+  assert.equal(sameBotStatus(snapshot([false,true,false]), snapshot([false,false,true])), false);
+});
+
 test("identical status retains the shared reference without a spurious UI update", () => {
   assert.equal(sameBotStatus(base, structuredClone(base)), true);
   assert.equal(sameBotStatus(null, base), false);

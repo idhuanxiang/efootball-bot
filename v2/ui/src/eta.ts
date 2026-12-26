@@ -59,6 +59,12 @@ export function computeMatchEta(input: MatchEtaInput): MatchEtaResult | null {
 
 type Task = NonNullable<import("./api").BotStatus["task_status"]>;
 
+export function scheduleText(sources: Task["pressure_sources"]) {
+  if (!sources) return null;
+  const busy = ["CPU", "YOLO（显卡）", "OCR（显卡）"].filter((_, i) => sources[i]);
+  return busy.length ? "调度负载较高 · " + busy.join("、") : "调度负载正常";
+}
+
 export function recoveryText(task?: Task | null) {
   return !task ? null
     : task.capture_attempts > 0 ? `正在恢复画面${task.capture_reason ? " · " + task.capture_reason : ""} · 第 ${task.capture_attempts} 次尝试`

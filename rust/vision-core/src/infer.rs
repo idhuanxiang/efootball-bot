@@ -541,8 +541,8 @@ mod tests {
         let cols = 20usize;
         let mut data = vec![0.0f32; rows * cols];
         for (col, cls, score) in [(0, 4, 0.92f32), (1, 8, 0.78f32)] {
-            data[0 * cols + col] = 320.0;
-            data[1 * cols + col] = 180.0;
+            data[col] = 320.0;
+            data[cols + col] = 180.0;
             data[2 * cols + col] = 128.0;
             data[3 * cols + col] = 72.0;
             data[(4 + cls) * cols + col] = score;
@@ -680,20 +680,20 @@ mod tests {
         let cols = 8400usize;
         let mut data = vec![0.0f32; rows * cols];
         // anchor 0: class 4 (main_menu, 0.92)
-        data[0 * cols + 0] = 320.0;
-        data[1 * cols + 0] = 180.0;
-        data[2 * cols + 0] = 128.0;
-        data[3 * cols + 0] = 72.0;
-        data[(4 + 4) * cols + 0] = 0.92;
+        data[0] = 320.0;
+        data[cols] = 180.0;
+        data[2 * cols] = 128.0;
+        data[3 * cols] = 72.0;
+        data[(4 + 4) * cols] = 0.92;
         // anchor 1: class 8 (sort_arrow_down, 0.78)
-        data[0 * cols + 1] = 160.0;
-        data[1 * cols + 1] = 270.0;
+        data[1] = 160.0;
+        data[cols + 1] = 270.0;
         data[2 * cols + 1] = 64.0;
         data[3 * cols + 1] = 36.0;
         data[(4 + 8) * cols + 1] = 0.78;
         // anchor 2: class 8 重叠框 (0.60)，应被 NMS 抑制
-        data[0 * cols + 2] = 162.0;
-        data[1 * cols + 2] = 271.0;
+        data[2] = 162.0;
+        data[cols + 2] = 271.0;
         data[2 * cols + 2] = 64.0;
         data[3 * cols + 2] = 36.0;
         data[(4 + 8) * cols + 2] = 0.60;

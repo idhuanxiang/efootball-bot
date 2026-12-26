@@ -291,7 +291,7 @@ mod swap;
 pub use bgra::{area_factor, to_reference, count_green, count_red, count_blue, median_luma, band_luma, accent_share, is_dialog_panel_on_black, HUB_SLOTS, bright_percent, count_white_ring, find_focused_slot, find_focused_slot_with_diag, frame_luma_grid, frame_motion_mad};
 pub(crate) use bgra::{popup_has_unlabelled_button, weekly_footer_has_unlabelled_button, inspect_hub_focus, weekly_hub_focus};
 pub use league::{skip_banner_has_check, LeaguePurchaseFocus, WeeklySettingsRow, corner_loading_spinner, compute_screen_probes};
-pub(crate) use league::{MatchWakeCue, MatchWakeProbe, probe_match_wake, league_season_end_button, league_home_button, go_focused, recover_league_exp_focus};
+pub(crate) use league::{MatchWakeCue, MatchWakeProbe, probe_match_wake, league_season_end_button, league_home_button, go_focused, recover_free_gp_focus, recover_league_exp_focus};
 pub use weekly::{weekly_card_green_checks, weekly_main_reward_green_check, count_gray, detect_not_logged_in_focus, weekly_challenge_locks, weekly_challenge_checks, detect_weekly_intro_focus, detect_weekly_plan_badge, detect_weekly_sidebar_focus, LeagueDifficultyFocus, LeagueDifficultyProbe, stud_has_empty_skill_slot_pixels, stud_is_uncompleted_training_selected};
 pub(crate) use weekly::{recompute_weekly_difficulty_focus, recompute_league_difficulty};
 pub use swap::{ABILITY_BADGE_MIN_PIXELS, BRIGHT_CARD_MIN_SHARE, OVERALL_RATING_MIN_PIXELS, SORT_ARROW_MIN_TOTAL, BENCH_COLUMNS_FIXED, BENCH_ROW_TOPS, bench_column_centers, first_bright_card, overall_rating_checked, diag_sort_arrow, sort_arrow_up, compute_swap_probes};

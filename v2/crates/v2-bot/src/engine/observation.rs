@@ -375,7 +375,12 @@ impl BotEngine {
             None
         };
         let active_mode = self.active.map(|i| self.scenarios[i].id());
-        let defer_menu_settle_yolo = self.page_transition.menu_settle.as_ref().is_some_and(|review| {
+        // A deferred detector must not delay a same-frame retry or a pending receipt.
+        let review_pending = self.consecutive_yolo_timeouts > 0 || self.dialog_review.needs_read()
+            || self.popup.foreground_notice_pending() || self.loop_watch.needs_review()
+            || self.queue_return.is_some();
+        let defer_menu_settle_yolo = detect_enabled && !review_pending
+            && self.last_detect_frame != Some(frame_key) && self.page_transition.menu_settle.as_ref().is_some_and(|review| {
             !self.collection_guard
                 && !self.session.step_once
                 && !popup_or_transition
@@ -394,15 +399,14 @@ impl BotEngine {
             self.last_detect_frame = None;
             self.last_detects.clear();
             DetectionRead::Skipped
-        } else if detect_enabled && defer_menu_settle_yolo && self.last_detect_frame != Some(frame_key) {
+        } else if defer_menu_settle_yolo {
             if let Some(perf) = &self.session_performance { perf.defer_yolo(); }
             DetectionRead::Skipped
         } else if detect_enabled && !ocr_due && vision.has_ocr() && self.last_ocr_frame.is_some()
             && self.last_detect_frame != Some(frame_key)
             && policy.defer_menu_detection(self.last_page, ocr_changed,
                 self.pending_ui_refresh || self.collection_guard || self.match_active
-                    || self.consecutive_yolo_timeouts > 0 || self.dialog_review.needs_read()
-                    || self.loop_watch.needs_review() || self.queue_return.is_some())
+                    || review_pending)
         {
             if let Some(perf) = &self.session_performance { perf.defer_yolo(); }
             DetectionRead::Skipped

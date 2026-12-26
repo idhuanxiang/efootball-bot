@@ -101,10 +101,12 @@ impl Load {
         self.dml[index].record(now, elapsed, threshold);
     }
 
+    pub(super) fn sources(&self, now: Instant) -> [bool; 3] {
+        [self.hot >= 2, self.dml[0].hot(now), self.dml[1].hot(now)]
+    }
+
     pub(super) fn pressure_level(&self, now: Instant) -> u8 {
-        let cpu_hot = u8::from(self.hot >= 2);
-        let gpu_hot = self.dml.iter().filter(|engine| engine.hot(now)).count() as u8;
-        (cpu_hot + gpu_hot).min(3)
+        self.sources(now).into_iter().map(u8::from).sum()
     }
 
     fn busy(&self, now: Instant) -> bool {
@@ -159,6 +161,8 @@ fn load_pressure_needs_two_samples_and_expires() {
     assert!(!load.busy(now));
     load.record_gpu(now, 1, Duration::from_millis(130), false);
     assert!(load.busy(now));
+    assert_eq!(load.sources(now), [false, false, true]);
+    assert_eq!(load.sources(now + Duration::from_secs(12)), [false; 3]);
     assert!(!load.busy(now + Duration::from_secs(12)));
 }
 
@@ -226,7 +230,10 @@ impl Window {
         sorted.sort_unstable();
         let (median, tail, peak) = (sorted[9], sorted[18], sorted[19]);
         let change = if cpu {
+            // A recent severe CPU stall can hide above P95. Keep the single
+            // GPU retry until a short stable run, without delaying GPU failures.
             tail < limit && self.retry.is_some_and(|t| now >= t)
+                && (0..4).all(|i| self.ms[(self.len - 1 - i) % self.ms.len()] < limit * 2)
         } else {
             // Five severe stalls in twenty real calls can hide behind a fast median.
             // OCR additionally catches three dispersed heavy-tail stalls.
@@ -436,6 +443,29 @@ mod tests {
             }
             assert_eq!(change.map(|c| c.0), (spikes == 5).then_some([true, false]));
         }
+    }
+
+    #[test]
+    fn recent_cpu_spike_delays_retry_but_never_blocks_gpu_failure_recovery() {
+        let mut a = Adaptive::default();
+        let now = Instant::now();
+        a.finish(now, [true, false], true);
+        let at = now + Duration::from_secs(121);
+        let sample = |ms, failed| Some(InferenceSample { elapsed: Duration::from_millis(ms), failed });
+        for _ in 0..19 {
+            assert!(a.observe(at, [sample(10, false), None], [true; 2], true).is_none());
+        }
+        assert!(a.observe(at, [sample(500, false), None], [true; 2], true).is_none());
+        for _ in 0..3 {
+            assert!(a.observe(at, [sample(10, false), None], [true; 2], true).is_none());
+        }
+        let target = a.observe(at, [sample(10, false), None], [true; 2], true).unwrap().0;
+        assert_eq!(target, [false; 2]);
+        a.finish(at, target, true);
+        for _ in 0..2 {
+            assert!(a.observe(at, [sample(5, true), None], [true; 2], true).is_none());
+        }
+        assert_eq!(a.observe(at, [sample(5, true), None], [true; 2], true).unwrap().0, [true, false]);
     }
 
     #[test]
