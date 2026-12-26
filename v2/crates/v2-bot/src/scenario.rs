@@ -61,6 +61,9 @@ pub trait Scenario: Send {
     /// Discard menu input planned for the screen behind a verified dialog.
     fn clear_dialog_navigation(&mut self) {}
 
+    /// A scenario may own a specific control before generic popup handling.
+    fn priority_control(&mut self, _obs: &Observation, _cfg: &AppConfig) -> Option<BotAction> { None }
+
     /// The task may abandon a verified unrelated menu only while navigation is idle.
     fn permits_unrelated_submenu_exit(&self) -> bool { false }
 

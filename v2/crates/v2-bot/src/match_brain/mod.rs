@@ -659,6 +659,15 @@ impl MatchBrain {
         {
             return PageKind::MatchHistory;
         }
+        // Division history contains real scores. Never start a match from its scoreboard.
+        if contains_text("当前积分") && contains_text("比赛场次")
+            && (contains_text("组别分布") || obs.probes.ladder_skip_focus.is_some())
+            && crate::scenarios::ai_ladder::parse_division(obs).is_some()
+            && (obs.contains_joined("前往比赛") || obs.contains_joined("前往比賽"))
+            && !crate::scenarios::ai_ladder::popup_on_top(obs)
+        {
+            return PageKind::LeaguePage;
+        }
         // 确认按钮优先于比赛判定（剔除“跳过比赛✅”横幅右端的绿勾误检）。
         let mut confirm_btns = count(CLASS_BTN_CONFIRM);
         if contains_text("跳过比赛") {

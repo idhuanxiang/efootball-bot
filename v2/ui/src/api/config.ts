@@ -75,6 +75,7 @@ export interface WeeklyConfig {
 }
 
 export interface AiLadderConfig {
+  AutoSkipDivision?: boolean;
   StopAtDivision?: number;
   StopAfterMatches?: number;
   StopAtRating?: number;

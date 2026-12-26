@@ -41,6 +41,18 @@ fn compatible_yolo_classes(labels: &[String]) -> bool {
     labels == YOLO_CLASSES_11 || labels == YOLO_CLASSES
 }
 
+// The business layer consumes only the live vocabulary, including on rollback.
+fn legacy_live_id(id: i32) -> Option<i32> {
+    let name = YOLO_CLASSES.get(id as usize)?;
+    YOLO_CLASSES_11.iter().position(|label| label == name).map(|n| n as i32)
+}
+
+#[test]
+fn legacy_classes_never_alias_new_controls() {
+    assert_eq!((0..9).map(legacy_live_id).collect::<Vec<_>>(),
+        [Some(0), Some(1), Some(2), None, Some(3), Some(4), None, None, None]);
+}
+
 /// 官方模型的标准边长。推理时校验模型实际声明的固定宽高。
 pub const YOLO_INPUT_SIZE: u32 = 640;
 /// YOLO 默认置信度阈值（与 C# `YoloDetector` 默认参数一致）。
@@ -726,10 +738,7 @@ impl Vision {
             diagnostic.push_str(" smooth=true");
         }
         eprintln!("{diagnostic}");
-        let classes: Vec<String> = yolo
-            .as_ref()
-            .map(|e| e.classes.clone())
-            .unwrap_or_else(|| YOLO_CLASSES_11.iter().map(|s| (*s).to_string()).collect());
+        let classes: Vec<String> = YOLO_CLASSES_11.map(str::to_owned).into();
         let vision = Self {
             yolo,
             ocr,
@@ -858,7 +867,15 @@ impl Vision {
         let Some(yolo) = self.yolo.as_mut() else {
             return Err("YOLO 模型未加载（models/yolo/yolo26n.onnx 缺失）".into());
         };
-        yolo.detect(img, score_thresh, iou_thresh)
+        let mut boxes = yolo.detect(img, score_thresh, iou_thresh)?;
+        if yolo.classes.len() == YOLO_CLASSES.len() {
+            boxes.retain_mut(|d| {
+                let Some(id) = legacy_live_id(d.c) else { return false; };
+                d.c = id;
+                true
+            });
+        }
+        Ok(boxes)
     }
 
     /// 全帧 OCR，返回归一化坐标的词块。

@@ -12,7 +12,7 @@ use std::{
 #[cfg(any(windows, test))]
 pub(super) fn keep_after(reason: super::StopReason, completed: bool, cancelled: bool) -> bool {
     use super::StopReason::*;
-    !completed && !cancelled && matches!(reason, EngineStop | GameWindowGone | WorkerPanic)
+    !completed && !cancelled && matches!(reason, EngineStop | GameWindowGone | WindowUnavailable | WorkerPanic)
 }
 
 const FILE: &str = "match-resume.json";

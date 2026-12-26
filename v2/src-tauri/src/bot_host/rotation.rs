@@ -19,6 +19,7 @@ fn recover(policy: QueueFailurePolicy, task: &str, verified: bool, retries: u8) 
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct TaskLaunch {
+    single_account: bool,
     first_account: bool,
     after_switch: bool,
     resumed: bool,
@@ -36,13 +37,24 @@ enum Route {
 }
 
 #[cfg(any(windows, test))]
+fn queue_prefix(switch_accounts: bool) -> &'static str {
+    if switch_accounts { "[Steam 换号]" } else { "[任务接力]" }
+}
+
+#[cfg(any(windows, test))]
 impl TaskLaunch {
     fn route(&self) -> Route {
+        // A task boundary is not permission to close the current game.
+        if self.handoff && !self.retry && !self.partial {
+            return Route::Current(if self.at_home { "已回到主菜单，继续下一项" } else { "保留当前游戏，从当前画面定位下一项" });
+        }
+        if self.single_account {
+            return Route::Current("保留当前游戏，核对当前账号并定位任务");
+        }
         // Never use a previous task's home evidence for a retry or partial match.
         if self.retry { return Route::Restart("重新启动游戏并定位任务"); }
         if self.partial { return Route::Restart("恢复已结算场次，重新启动游戏以避免重复结算"); }
-        if self.handoff && self.at_home { return Route::Current("已回到主菜单，核对账号后定位下一项"); }
-        if self.handoff || (self.resumed && !self.after_switch) {
+        if self.resumed && !self.after_switch {
             return Route::Restart("上一项已结束，重新启动游戏并从主菜单定位");
         }
         if self.after_switch { return Route::AlreadyStarted; }
@@ -58,6 +70,8 @@ pub(crate) struct QueueView {
     pub resume_issue: Option<String>,
     #[serde(skip)]
     pub(crate) has_next: bool,
+    #[serde(skip)]
+    pub(crate) previous_task: Option<serde_json::Value>,
     #[serde(skip)]
     pub(crate) upcoming_tasks: Vec<String>,
     #[serde(skip)]
@@ -271,6 +285,7 @@ fn validate_tasks(tasks: &[String]) -> Result<(), String> {
 
 #[cfg(any(windows, test))]
 fn set_account(view: &mut QueueView, account_id: &str) {
+    view.previous_task = None;
     view.account_id = Some(account_id.to_owned());
     view.task_id = None;
     view.completed_tasks.clear();
@@ -615,7 +630,9 @@ mod runner {
                             }
                             st.rotation_owner = None;
                             st.rotation_game_account = None;
-                            let (phase, message) = if token.load(Ordering::Acquire) {
+                            let (phase, message) = if !switch_accounts && token.load(Ordering::Acquire) {
+                                ("stopped", "已停止当前账号的任务队列".to_string())
+                            } else if token.load(Ordering::Acquire) {
                                 (
                                     "stopped",
                                     format!(
@@ -650,14 +667,14 @@ mod runner {
                             st.rotation_view.phase = phase;
                             st.rotation_view.message = message.clone();
                             if phase == "failed" {
-                                st.note_error(format!("[Steam 换号] {message}"));
+                                st.note_error(format!("{} {message}", queue_prefix(switch_accounts)));
                                 terminal_notice = Some((
                                     crate::notifier::NotifyKind::Error,
                                     "‼ 队列/换号异常停止",
                                     message,
                                 ));
                             } else {
-                                st.push_log("info", format!("[Steam 换号] {message}"));
+                                st.push_log("info", format!("{} {message}", queue_prefix(switch_accounts)));
                                 let title = if phase == "complete" {
                                     completion_title(&st.rotation_view)
                                 } else {
@@ -686,11 +703,11 @@ mod runner {
             Ok(view)
         }
 
-        fn queue_message(&self, phase: &'static str, msg: &str) {
+        fn queue_message(&self, switch_accounts: bool, phase: &'static str, msg: &str) {
             let mut st = lock(&self.state);
             st.rotation_view.phase = phase;
             st.rotation_view.message = msg.into();
-            st.push_log("info", format!("[Steam 换号] {msg}"));
+            st.push_log("info", format!("{} {msg}", queue_prefix(switch_accounts)));
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -748,12 +765,12 @@ mod runner {
                     if !switch_accounts {
                         return Err("当前 Steam 账号已变化，未启动任务".into());
                     }
-                    self.queue_message(
+                    self.queue_message(switch_accounts,
                         "switching",
                         &format!("正在切换到第 {}/{} 个账号", idx + 1, ids.len()),
                     );
                     match steam::switch_and_launch(current, target, cancel, |stage| {
-                        self.queue_message("switching", stage)
+                        self.queue_message(switch_accounts, "switching", stage)
                     })? {
                         steam::SwitchOutcome::GameStarted => game_ready = true,
                         steam::SwitchOutcome::LoginNotConfirmed => {
@@ -812,6 +829,7 @@ mod runner {
                             v.recoverable = false;
                         }
                         let launch = TaskLaunch {
+                            single_account: !switch_accounts,
                             first_account: idx == 0 && initially_logged_in == Some(target),
                             after_switch: game_ready,
                             resumed: completed > 0,
@@ -822,11 +840,11 @@ mod runner {
                         };
                         match launch.route() {
                             Route::Current(message) => {
-                                self.queue_message("preparing", message);
+                                self.queue_message(switch_accounts, "preparing", message);
                                 steam::prepare_current_game(target, cancel)?;
                             }
                             Route::Restart(message) => {
-                                self.queue_message("preparing", message);
+                                self.queue_message(switch_accounts, "preparing", message);
                                 steam::prepare_game(target, cancel)?;
                             }
                             Route::AlreadyStarted => {}
@@ -837,7 +855,7 @@ mod runner {
                         if cancel.load(Ordering::Acquire) {
                             return Ok(());
                         }
-                        self.queue_message("running", &progress);
+                        self.queue_message(switch_accounts, "running", &progress);
                         lock(&self.state).rotation_game_account = Some(target);
                         self.start_impl(task, None, Some(cancel), false)?;
                         loop {
@@ -970,6 +988,10 @@ mod runner {
                     saved.record(&self.data_dir, ids, target, task_idx, skipped_task)
                         .map_err(|e| format!("写入队列进度失败，已停止，{e}"))?;
                     let mut st = lock(&self.state);
+                    st.rotation_view.previous_task = Some(serde_json::json!({
+                        "task": finished_task, "page": st.last_screen, "action": st.last_action,
+                        "reason": st.stop_reason, "inputs": st.diagnostic_telemetry.recent_inputs,
+                    }));
                     let view = &mut st.rotation_view;
                     view.started = None;
                     view.task_seconds.insert(finished_task.clone(), started.elapsed().as_secs());
@@ -993,12 +1015,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn single_account_never_closes_game_or_labels_as_rotation() {
+        assert_eq!(queue_prefix(false), "[任务接力]");
+        for mask in 0..16 {
+            let plan = TaskLaunch { single_account: true, retry: mask & 1 != 0, partial: mask & 2 != 0,
+                resumed: mask & 4 != 0, handoff: mask & 8 != 0, ..Default::default() };
+            assert!(matches!(plan.route(), Route::Current(_)));
+        }
+    }
+
+    #[test]
     fn queue_launches_reuse_only_verified_boundaries() {
         for switched in [false, true] {
             let mut plan = TaskLaunch { first_account: !switched, after_switch: switched, ..Default::default() };
             assert_eq!(matches!(plan.route(), Route::AlreadyStarted), switched);
             plan.handoff = true;
-            assert!(matches!(plan.route(), Route::Restart(_)));
+            assert!(matches!(plan.route(), Route::Current(_)));
             plan.at_home = true;
             assert!(matches!(plan.route(), Route::Current(_)));
             plan.partial = true;

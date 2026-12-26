@@ -212,7 +212,7 @@ impl BotEngine {
         let cue = quick.and_then(|q| q.cue);
         let edge_wake = self.match_wake_edge_due(cue, ocr_changed, now);
         let popup_early = ocr_changed
-            && (popup_or_transition || self.last_page == PageKind::HasConfirm)
+            && (popup_or_transition || self.last_page == PageKind::HasConfirm || self.dialog_review.needs_read() || self.popup.foreground_notice_pending())
             && !mostly_black
             && self
                 .last_ocr_attempt_at

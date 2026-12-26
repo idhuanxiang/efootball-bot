@@ -493,6 +493,15 @@ export function LadderRunSettings({
   const a = draft.AiLadder ?? {};
   return (
     <div>
+      <SettingRow title="提前晋级" desc="组别 10 至 4 出现「跳过」时，自动跳过本轮剩余比赛。达到目标组别后停止。">
+        <Toggle
+          label="提前晋级"
+          checked={a.AutoSkipDivision ?? false}
+          onChange={(v) => patch((c) => {
+            c.AiLadder = { ...c.AiLadder, AutoSkipDivision: v };
+          })}
+        />
+      </SettingRow>
       <SettingRow title="达到组别停止" desc="组别 1 最高。达到目标或更高组别后停止。">
         <StringSelect
           value={String(a.StopAtDivision ?? 0)}

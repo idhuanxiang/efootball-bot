@@ -4,7 +4,7 @@
 //! open a game window or a real controller. Input is local paths or JSONL steps.
 //
 //! Usage: vision_entry_replay MODELS tiny|small [--sequence] [--no-yolo]
-//!        [--league-exp4] SCENARIO...
+//!        [--league-exp4] [--ladder-skip] SCENARIO...
 //! Sequence JSONL: {"path":"image.png","delay_ms":250,"age_ms":0,
 //!   "expect":["Confirm"],"presses":[4096]}.
 //! A null path simulates no new frame. "expect" compares the action's inner
@@ -135,11 +135,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => return Err("expected tiny or small".into()),
     };
     let mut modes = Vec::new();
+    let mut ladder_skip = false;
     let (mut sequence, mut no_yolo, mut exp4) = (false, false, false);
     for arg in args {
         match arg.as_str() {
             "--sequence" => sequence = true,
             "--no-yolo" => no_yolo = true,
+            "--ladder-skip" => ladder_skip = true,
             "--league-exp4" => exp4 = true,
             a if a.starts_with("--") => return Err(format!("unknown option {a}").into()),
             _ => modes.push(arg),
@@ -153,6 +155,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ocr_tier: tier,
         ..Default::default()
     };
+    cfg.ai_ladder.auto_skip_division = ladder_skip;
     if exp4 {
         cfg.my_league.buy_exp_boost = true;
         cfg.my_league.exp_boost_level = "4x".into();

@@ -339,6 +339,8 @@ impl BotHost {
             st.division = 0;
             st.rating = 0;
             st.last_action = None;
+            #[cfg(windows)]
+            if st.rotation_owner.is_none() { st.rotation_view.previous_task = None; }
             st.diagnostic_telemetry = Default::default();
             st.last_screen = None;
             st.task_status = Default::default();

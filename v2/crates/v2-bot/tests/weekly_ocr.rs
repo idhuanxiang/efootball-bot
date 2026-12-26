@@ -599,6 +599,33 @@ fn real_fulltime_with_missing_score_advances_only_on_current_evidence() {
 }
 
 #[test]
+#[ignore = "LEAGUE_CHALLENGE_WINDOW: 1280x759 challenge complete window"]
+fn local_league_challenge() {
+    common::ensure_ort_dylib();
+    let path = std::env::var("LEAGUE_CHALLENGE_WINDOW").unwrap();
+    let (pixels, w, h) = load_image_bgra(Path::new(&path)).unwrap();
+    assert_eq!((w, h), (1280, 759));
+    let stride = w * 4;
+    let frame = Frame {
+        w, h: 720, stride,
+        bgra: pixels[38 * stride as usize..758 * stride as usize].to_vec(),
+        dbg: String::new(),
+    };
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), default_ep(), VisionOptions { tier, ..Default::default() }).unwrap();
+        let mut e = BotEngine::new(AppConfig { ocr_tier: tier, ..Default::default() });
+        for s in v2_bot::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intl"));
+        let mut o = e.observe(&frame, &mut vision).unwrap();
+        o.detects.clear(); // The live trace did not consistently detect a confirm button.
+        let a = e.tick(&o);
+        assert!(a.is_confirm(), "{tier:?} {a:?} {:?}", o.popup_buttons);
+        assert!(!e.tick(&o).is_confirm());
+    }
+}
+
+#[test]
 #[ignore = "WEEKLY_POINTS, WEEKLY_REWARD and WEEKLY_TRACK: 1280x759 local window screenshots"]
 fn local_weekly_reward_chain() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");

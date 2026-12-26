@@ -204,6 +204,17 @@ impl BotEngine {
         &mut self, frame_page: &FramePage<'_>, fresh_ocr: bool,
         reread: &mut crate::scenario::FragmentReread<'_>,
     ) -> BotAction {
+        let action = self.decide_frame(frame_page, fresh_ocr, reread);
+        if action.is_confirm() && !frame_page.obs.popup_buttons.is_empty() {
+            self.pending_ui_refresh = true;
+        }
+        action
+    }
+
+    fn decide_frame(
+        &mut self, frame_page: &FramePage<'_>, fresh_ocr: bool,
+        reread: &mut crate::scenario::FragmentReread<'_>,
+    ) -> BotAction {
         let obs = frame_page.obs;
         self.last_decision_reason = None;
         self.confirm_pacing = ConfirmPacing::Ordinary;
@@ -293,7 +304,20 @@ impl BotEngine {
 
         // 比赛会话跟踪：开赛/终场/超时判定 + 场次记账（B3），与派发无关。
         // G01：分类走带探针的入口。
-        let page = frame_page.get(&self.match_brain);
+        let mut page = frame_page.get(&self.match_brain);
+        if fresh_ocr && !obs.evidence_stale && !obs.mostly_black {
+            use crate::page_lite::{classify_detailed, Page};
+            let vote = classify_detailed(obs);
+            let stable = self.page_stabilizer.observe(vote);
+            // Only veto a weak pitch guess when the current menu agrees with
+            // the stable vote. Never infer a menu action from historical evidence.
+            if page == PageKind::InMatch && !self.match_active
+                && !crate::match_brain::has_live_match_hud(obs)
+                && stable == vote.vote.page && matches!(stable, Page::Hub | Page::Home)
+            {
+                page = PageKind::Unknown;
+            }
+        }
         // The training inventory notice is stop-only. Resolve its explicit
         // evidence before the geometry-only reconnect watcher can wait or
         // confirm the wrong modal. This cannot send input or touch other tasks.
@@ -420,11 +444,6 @@ impl BotEngine {
             }
         }
 
-        if !obs.evidence_stale && !obs.mostly_black {
-            let _stable_page = self
-                .page_stabilizer
-                .observe(crate::page_lite::classify_detailed(obs));
-        }
         if !self.session.stopped && !self.cfg.dry_run {
             match self.outage_watch.observe(page, obs, fresh_ocr, Instant::now()) {
                 outage_watch::OutageStatus::Clear | outage_watch::OutageStatus::Watching => {}
@@ -633,6 +652,14 @@ impl BotEngine {
             if let Some(i) = self.active {
                 let action = self.scenarios[i].step_on_frame(&frame_page.scenario, &self.cfg, reread);
                 self.diagnostic_reason("stud_training_menu", "专属菜单由技巧工坊训练流程处理。");
+                return action;
+            }
+        }
+
+        if let Some(i) = self.active {
+            if let Some(action) = self.scenarios[i].priority_control(obs, &self.cfg) {
+                self.match_brain.clear_sequence();
+                self.diagnostic_reason("ladder_promotion", "AI 排位提前晋级，按当前画面焦点逐步操作。");
                 return action;
             }
         }

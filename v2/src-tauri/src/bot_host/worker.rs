@@ -124,6 +124,11 @@ pub(super) struct WindowsTickState {
     pub(super) parker: Option<parker::Parker>,
     // Drop after Parker so the original placement wins.
     pub(super) window720: crate::window720::Window720,
+    pub(super) resize_target: Option<(i32, i32)>,
+    pub(super) resize_pending: bool,
+    pub(super) resize_sample: Option<(u64, (i32, i32))>,
+    pub(super) park_after_resize: bool,
+    park_interval: Duration,
     /// G-虚拟显示器：本次会话的停靠目标（重停靠时沿用；默认屏外）。
     pub(super) park_target: parker::ParkTarget,
     /// G-虚拟显示器：本次会话是否用了虚拟屏停靠（结束时 `try_disable` 用）。
@@ -284,7 +289,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             } else {
                 lock(&state).note_error("等待 eFootball 窗口超时，请打开游戏后重试".to_string());
                 notify.session_stop();
-                StopReason::GameWindowGone
+                StopReason::WindowUnavailable
             };
             finish_worker(&state, &stop, reason);
             return;
@@ -310,13 +315,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         .unwrap_or((false, (1280, 720), true));
     window720.configure(resize, target, restore_win);
     if resize {
-        match window720.bind(hwnd) {
-            Ok(()) => lock(&state).push_log(
-                "info",
-                format!("挂机窗口已核验 {}×{}", target.0, target.1),
-            ),
-            Err(e) => lock(&state).push_log("warn", format!("无法切换挂机窗口，沿用当前画面：{e}")),
-        }
+        lock(&state).push_log("info", "等待游戏加载完成后调整窗口");
     } else if let Err(e) = crate::window720::recover(&data_dir) {
         lock(&state).push_log("warn", format!("尝试恢复上次残留窗口记录失败：{e}"));
     }
@@ -603,6 +602,8 @@ fn worker_loop_windows(deps: LoopDeps) {
     // G-虚拟显示器：配置开启时先确保虚拟显示器（安装/激活最长等 35s+，
     // 在后台线程做），成功则停到虚拟屏左上角，失败记 warn 回退屏外停靠。
     let mut parker = None;
+    let mut park_after_resize = false;
+    let mut park_interval = Duration::from_millis(2500);
     let mut park_target = parker::ParkTarget::Offscreen;
     let mut virtual_display_enabled = false;
     {
@@ -650,11 +651,15 @@ fn worker_loop_windows(deps: LoopDeps) {
                 } else if transparent_ct && backend_wgc {
                     park_target = parker::ParkTarget::TransparentClickThrough;
                 }
+                park_interval = Duration::from_millis(watchdog_ms.clamp(500, 60_000) as u64);
+                if resize {
+                    park_after_resize = true;
+                } else {
                 match parker::Parker::start_with_options(
                     hwnd,
                     &data_dir,
                     park_target,
-                    Duration::from_millis(watchdog_ms.clamp(500, 60_000) as u64),
+                    park_interval,
                 ) {
                     Ok(p) => {
                         // P2-14：停靠记录落盘失败要记 error（崩溃后无法按记录还原窗口）。
@@ -677,6 +682,7 @@ fn worker_loop_windows(deps: LoopDeps) {
                         lock(&state).push_log("warn", format!("停靠失败（继续前台挂机）：{e}"))
                     }
                 }
+                }
             } else {
                 lock(&state).push_log(
                     "warn",
@@ -697,6 +703,11 @@ fn worker_loop_windows(deps: LoopDeps) {
         parker,
         park_target,
         window720,
+        resize_target: resize.then_some(target),
+        resize_pending: resize,
+        resize_sample: None,
+        park_after_resize,
+        park_interval,
         virtual_parked: virtual_display_enabled,
         blind: parker::ParkedBlindWatch::new(),
         blind_unparked: false,
@@ -783,11 +794,11 @@ fn worker_loop_windows(deps: LoopDeps) {
             }
             let stats_writer = end_daily_stats(&engine);
             finish_worker(&state, &stop, reason);
-            if reason == StopReason::GameWindowGone && !stop.load(Ordering::Acquire) {
+            if matches!(reason, StopReason::GameWindowGone | StopReason::WindowUnavailable) && !stop.load(Ordering::Acquire) {
                 let summary = {
                     let st = lock(&state);
                     session_events::NotifyWatcher::format_stop_notice(
-                        st.stop_reason.as_deref().or(Some("游戏进程已退出，自动停止挂机")),
+                        st.stop_reason.as_deref().or(Some("游戏或窗口不可用，自动停止挂机")),
                         st.matches_done,
                         st.key_matches,
                         st.maxed_count,

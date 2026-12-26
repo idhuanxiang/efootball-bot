@@ -84,6 +84,20 @@ fn reachable_origin([x, y, w, h]: [i32; 4], work: RECT) -> (i32, i32) {
 fn path(dir: &Path) -> PathBuf {
     dir.join("window-720-v1.json")
 }
+pub(crate) fn verified_capture_window(raw: isize) -> Option<HWND> {
+    let h = HWND(raw as _);
+    if raw == 0 || !game(h) || unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(h).as_bool() } {
+        return None;
+    }
+    size(h).ok().filter(|&(w, height)| w > 100 && height > 100).map(|_| h)
+}
+
+pub(crate) fn restore_minimized_game(raw: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindowAsync, SW_SHOWNOACTIVATE};
+    let h = HWND(raw as _);
+    game(h) && unsafe { IsIconic(h).as_bool() && ShowWindowAsync(h, SW_SHOWNOACTIVATE).as_bool() }
+}
+
 fn game(h: HWND) -> bool {
     #[cfg(test)]
     {

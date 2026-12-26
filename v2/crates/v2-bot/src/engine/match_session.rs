@@ -189,6 +189,14 @@ impl BotEngine {
         }
         if page == PageKind::InMatch {
             if !self.match_active {
+                // Startup videos and moving card backgrounds can look like a pitch.
+                // Keep page handling independent of opening a counted match.
+                if obs.probes.has_pixels && !crate::match_brain::has_live_match_hud(obs)
+                    && (obs.evidence_stale || !self.match_brain.in_settlement_chain()
+                        && self.steady_in_match_streak < STEADY_IN_MATCH_MIN_STREAK)
+                {
+                    return;
+                }
                 if self.match_need_menu {
                     if let Some(since) = self.match_need_menu_since {
                         if now.duration_since(since) < MATCH_MENU_GATE_MAX_WAIT {

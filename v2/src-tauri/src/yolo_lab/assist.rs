@@ -28,18 +28,29 @@ fn push(out: &mut Vec<Proposal>, p: Proposal) {
     }
 }
 
+fn draft_id(name: &str) -> Option<usize> {
+    YOLO_CLASSES_16.iter().position(|label| *label == name)
+}
+
+#[test]
+fn live_labels_map_by_name_and_unsupported_prompts_are_not_drafted() {
+    assert_eq!(v2_vision::YOLO_CLASSES_11.map(draft_id),
+        [Some(0), Some(1), Some(2), Some(4), Some(5), Some(9), Some(10), Some(13), Some(14), Some(15), None]);
+}
+
 fn detect(engine: &mut YoloEngine, frame: &Bgra<'_>) -> Result<Vec<Proposal>, String> {
     let mut out = vec![];
     for d in engine
         .detect(frame, 0.25, 0.45)
         .map_err(|e| e.to_string())?
     {
+        let Some(id) = engine.classes.get(d.c as usize).and_then(|name| draft_id(name)) else { continue; };
         let w = d.w.min(1. - d.x);
         let h = d.h.min(1. - d.y);
         push(
             &mut out,
             [
-                d.c as f64,
+                id as f64,
                 d.x as f64 + w as f64 / 2.,
                 d.y as f64 + h as f64 / 2.,
                 w as f64,
@@ -322,7 +333,7 @@ fn propose(root: &Path, rel: &str, digest: &str, engine: &mut YoloEngine) -> Res
     if active_review(root, digest, None)?.is_some() {
         return Ok(json!({"skip":true}));
     }
-    let dir = directory(root, &["yolo16", "proposals-v1"], true)?.unwrap();
+    let dir = directory(root, &["yolo16", "proposals-v2"], true)?.unwrap();
     let target = dir.join(format!("{digest}.json"));
     if let Some(existing) = cached(root, digest) {
         return Ok(existing);
@@ -356,7 +367,7 @@ pub(super) fn cached(root: &Path, sha: &str) -> Option<Value> {
     if !hex_sha(sha) {
         return None;
     }
-    let p = root.join("yolo16/proposals-v1").join(format!("{sha}.json"));
+    let p = root.join("yolo16/proposals-v2").join(format!("{sha}.json"));
     let raw = bounded(root, &p, MAX_TEXT).ok()??;
     let v: Value = serde_json::from_slice(&raw).ok()?;
     let rows: Vec<Proposal> = serde_json::from_value(v["suggestions"].clone()).ok()?;
@@ -411,7 +422,7 @@ pub(super) fn batch(
     let _lock = CANDIDATE_LOCK
         .try_lock()
         .map_err(|_| "验证中，请稍后继续")?;
-    let dir = directory(root, &["yolo16", "proposals-v1"], true)?.unwrap();
+    let dir = directory(root, &["yolo16", "proposals-v2"], true)?.unwrap();
     let total = fs::read_dir(&dir)
         .map_err(fail)?
         .try_fold(0u64, |sum, item| {
@@ -598,7 +609,7 @@ pub(crate) fn start_assistant(app: tauri::AppHandle) {
                         .join(format!("{sha}.txt"))
                         .exists()
                         || root
-                            .join("yolo16/proposals-v1")
+                            .join("yolo16/proposals-v2")
                             .join(format!("{sha}.json"))
                             .exists()
                     {

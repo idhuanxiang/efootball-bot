@@ -641,6 +641,7 @@ impl Default for GamePathsConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct AiLadderConfig {
+    pub auto_skip_division: bool,
     /// 达到该组别后自动停止（1~10；0 = 不启用）。
     pub stop_at_division: i32,
     /// 完成场次后自动停止（本次挂机累计）。0 = 无限跑。
@@ -655,6 +656,7 @@ pub struct AiLadderConfig {
 impl Default for AiLadderConfig {
     fn default() -> Self {
         Self {
+            auto_skip_division: false,
             stop_at_division: 0,
             stop_after_matches: 0,
             stop_at_rating: 0,

@@ -211,6 +211,16 @@
 }"#;
 
     #[test]
+    fn ladder_skip_is_opt_in_and_survives_save() {
+        let mut cfg: AppConfig = serde_json::from_str(r#"{"AiLadder":{"StopAtDivision":4}}"#).unwrap();
+        assert!(!cfg.ai_ladder.auto_skip_division);
+        cfg.ai_ladder.auto_skip_division = true;
+        let saved = serde_json::to_value(cfg).unwrap();
+        assert_eq!(saved["AiLadder"]["AutoSkipDivision"], true);
+        assert_eq!(saved["AiLadder"]["StopAtDivision"], 4);
+    }
+
+    #[test]
     fn key_difficulty_is_independent_and_optional() {
         let mut cfg = AppConfig::from_json(r#"{"MyLeague":{"Difficulty":"传奇"}}"#).unwrap();
         assert!(cfg.my_league.key_match_difficulty.is_empty());

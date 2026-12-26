@@ -230,6 +230,8 @@ enum NoticeKind {
     RatingUnchanged,
     LeaguePointsAward,
     ItemExpired,
+    ChallengeComplete,
+    InboxDelivery,
 }
 
 #[derive(Debug)]
@@ -759,6 +761,8 @@ impl PopupBrain {
         let notice = self.foreground_notice.as_ref()?;
         let title = match notice.kind {
             NoticeKind::LeaguePointsAward => "收到我的联赛积分",
+            NoticeKind::ChallengeComplete => "挑战已完成",
+            NoticeKind::InboxDelivery => "物品已送到收件箱",
             NoticeKind::ItemExpired => "物品已过期",
             NoticeKind::RatingUnchanged => "实力评分保持不变",
         };
@@ -789,7 +793,7 @@ impl PopupBrain {
         if self.foreground_notice.as_ref().is_none_or(|notice| notice.kind != kind) {
             self.foreground_notice = Some(ForegroundNotice::new(kind));
         }
-        // These three receipts only own one OK. Never reinterpret a purchase,
+        // These receipts only own one OK. Never reinterpret a purchase,
         // replacement or a partly read choice as a receipt.
         let state = self.foreground_notice.as_mut().expect("current notice");
         let [ok] = obs.popup_buttons.as_slice() else { return Some(wait); };
@@ -806,6 +810,8 @@ impl PopupBrain {
         if !state.can_submit(obs.probes.has_pixels) { return Some(wait); }
         let highlighted = ok.luma >= FOCUSED_BUTTON_LUMA && ok.accent >= FOCUSED_ACCENT_SHARE;
         let verified = match kind {
+            NoticeKind::ChallengeComplete | NoticeKind::InboxDelivery => obs.probes.has_pixels
+                && highlighted && (0.68..=0.84).contains(&ok.center_y),
             NoticeKind::RatingUnchanged => white_rating || highlighted,
             NoticeKind::LeaguePointsAward => (0.70..=0.89).contains(&ok.center_y)
                 && (ok.luma >= 220 || (obs.probes.has_pixels && highlighted)),
@@ -824,7 +830,12 @@ impl PopupBrain {
 
     fn current_known_notice(obs: &Observation, allow_league_points: bool, white_rating: bool) -> Option<(NoticeKind, f32)> {
         (if allow_league_points {
-            Self::centered_notice_title_y(obs, "物品已过期").map(|y| (NoticeKind::ItemExpired, y))
+            Self::centered_notice_title_y(obs, "挑战已完成")
+                .filter(|y| (0.47..=0.63).contains(y))
+                .map(|y| (NoticeKind::ChallengeComplete, y))
+                .or_else(|| Self::centered_notice_title_y(obs, "物品已送到收件箱")
+                    .map(|y| (NoticeKind::InboxDelivery, y)))
+                .or_else(|| Self::centered_notice_title_y(obs, "物品已过期").map(|y| (NoticeKind::ItemExpired, y)))
                 .or_else(|| Self::centered_notice_title_y(obs, LEAGUE_POINTS_AWARD_TITLE)
                     .map(|y| (NoticeKind::LeaguePointsAward, y)))
         } else { None }).or_else(|| Self::centered_notice_title_y(obs, "实力评分保持不变")

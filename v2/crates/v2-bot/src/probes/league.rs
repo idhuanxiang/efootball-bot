@@ -925,6 +925,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
     let back_only = back_only_footer(&v);
     ScreenProbes {
         has_pixels: true,
+        ladder_skip_focus: ladder_skip_focus(frame, words),
         weekly_settings_focus: weekly_settings_focus(&v, words),
         weekly_dropdown_focus: weekly_dropdown_focus(&v, words),
         top_right_has_content: corner >= 0.10,
@@ -986,3 +987,37 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
     }
 }
 
+
+/// Anchor the sampling band to the label so window chrome does not shift it.
+fn ladder_skip_focus(frame: &Frame, words: &[Word]) -> Option<LadderSkipFocus> {
+    use LadderSkipFocus::*;
+    let skip = |w: &&Word| w.text.trim() == "跳过";
+    let center = |w: &Word| (w.x + w.w * 0.5, w.y + w.h * 0.5);
+    let dialog = |w: &&Word| {
+        let (x,y) = center(w);
+        (0.45..0.55).contains(&x) && (0.49..0.59).contains(&y) && skip(w)
+    };
+    if let Some(top) = words.iter().find(dialog) {
+        let bottom = words.iter().find(|w| {
+            let (x,y) = center(w);
+            (0.45..0.55).contains(&x) && (0.60..0.72).contains(&y) && w.text.trim() == "取消"
+        })?;
+        return match (accent_share(frame, top), accent_share(frame, bottom)) {
+            (a,b) if a > 0.40 && b < 0.10 => Some(Approve),
+            (a,b) if b > 0.40 && a < 0.10 => Some(Cancel),
+            _ => None,
+        };
+    }
+    let label = words.iter().find(|w| {
+        let (x,y) = center(w);
+        (0.39..0.48).contains(&x) && (0.19..0.31).contains(&y) && skip(w)
+    })?;
+    let y = f64::from(center(label).1);
+    let white = |x| median_luma(frame, x, x + 0.012, y - 0.022, y + 0.022) >= 210;
+    match (white(0.205), white(0.278), white(0.475)) {
+        (true,false,false) => Some(Match),
+        (false,true,false) => Some(Info),
+        (false,false,true) => Some(Skip),
+        _ => None,
+    }
+}

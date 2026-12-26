@@ -52,7 +52,7 @@ pub enum AlScreen {
 #[must_use]
 pub fn classify_ai_ladder(obs: &Observation) -> AlScreen {
     // 组别主页：「前往比赛」+ 组别特征词组任一。
-    if obs.contains_joined("前往比赛")
+    if (obs.contains_joined("前往比赛") || obs.contains_joined("前往比賽"))
         && (obs.contains_joined("组别分布")
             || obs.contains_joined("比赛场次")
             || obs.contains_joined("当前积分")
@@ -208,6 +208,9 @@ pub struct AiLadderScenario {
     hub_ocr_pinned: Option<i32>,
     hub_next_slot: Option<i32>,
     home_round: i32,
+    promotion: Option<(i32, crate::probes::LadderSkipFocus, Instant)>,
+    promotion_since: Option<Instant>,
+    promotion_notice: Option<(bool, Instant)>,
     division_logged: i32,
     last_division: Option<i32>,
     last_rating: Option<i32>,
@@ -249,6 +252,9 @@ impl AiLadderScenario {
             hub_ocr_pinned: None,
             hub_next_slot: None,
             home_round: 0,
+            promotion: None,
+            promotion_since: None,
+            promotion_notice: None,
             division_logged: 0,
             last_division: None,
             last_rating: None,
@@ -570,6 +576,98 @@ impl Default for AiLadderScenario {
 }
 
 impl Scenario for AiLadderScenario {
+    fn priority_control(&mut self, obs: &Observation, cfg: &AppConfig) -> Option<BotAction> {
+        use crate::probes::LadderSkipFocus::*;
+        let settings = &cfg.ai_ladder;
+        if !settings.auto_skip_division || self.stop_requested {
+            self.promotion_since = None;
+            self.promotion_notice = None;
+            self.promotion = None;
+            return None;
+        }
+        let wait = Some(BotAction::Wait(220));
+        if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels {
+            return self.promotion.and(wait);
+        }
+        // Two different receipts may appear back-to-back. Only handle them
+        // after this scenario submitted the skip, never from a background title.
+        if let Some((_, Approve, sent)) = self.promotion {
+            let new_round = obs.contains_joined("新的一轮开始了");
+            if sent.elapsed() < Duration::from_secs(15)
+                && (new_round || obs.contains_joined("已升级至组别"))
+                && !obs.contains_any(&["取消", "支付", "购买", "覆盖", "消耗", "放弃", "删除"])
+                && obs.words.iter().filter(|w| w.text.trim().eq_ignore_ascii_case("ok")
+                    && (0.44..0.56).contains(&cx(w)) && (0.53..0.81).contains(&cy(w))).count() == 1
+                && !obs.probes.unlabelled_popup_button && obs.popup_buttons.len() <= 1
+            {
+                if self.promotion_notice.is_some_and(|(last, at)| last == new_round
+                    && at.elapsed() < Duration::from_millis(1500)) {
+                    return wait;
+                }
+                self.promotion_notice = Some((new_round, Instant::now()));
+                return Some(BotAction::Confirm.with_wait(350));
+            }
+        }
+        let dialog = obs.contains_joined("跳过剩余比赛") || obs.contains_joined("结束本轮前往下一轮");
+        let home = classify_ai_ladder(obs) == AlScreen::DivisionHome;
+        let button = obs.words.iter().any(|w| w.text.trim() == "跳过"
+            && (0.39..0.48).contains(&cx(w)) && (0.19..0.31).contains(&cy(w)));
+        if !dialog && (!home || !button || popup_on_top(obs)) {
+            self.promotion_since = None;
+            self.promotion = None;
+            return None;
+        }
+        if self.promotion_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(15) {
+            self.stop_requested = true;
+            self.stop_reason = Some("提前晋级未能核实组别、焦点或下一页，已保留当前画面".into());
+            return Some(BotAction::Nothing);
+        }
+        let Some(div) = parse_division(obs) else {
+            return if dialog || self.promotion.is_some() { wait } else { None };
+        };
+        if !(4..=10).contains(&div) || (1..=10).contains(&settings.stop_at_division) && div <= settings.stop_at_division {
+            self.promotion = None;
+            return if dialog { wait } else { None };
+        }
+        if obs.contains_any(&["购买", "支付", "消耗", "覆盖", "放弃", "退出比赛"]) {
+            return wait;
+        }
+        let Some(focus) = obs.probes.ladder_skip_focus else {
+            // An unrelated focus (e.g. history) needs normal home alignment.
+            return if dialog || self.promotion.is_some() { wait } else { None };
+        };
+        let action = match focus {
+            Cancel | Approve if dialog && obs.contains_joined("取消") => {
+                if focus == Cancel { BotAction::DpadUp } else { BotAction::Confirm }
+            }
+            Match | Info | Skip if !dialog && !obs.contains_joined("取消")
+                && Seq::current_menu(obs) && obs.contains_joined("当前积分") => {
+                if focus == Skip { BotAction::Confirm } else { BotAction::DpadRight }
+            }
+            _ => return wait,
+        };
+        if let Some((previous, last, at)) = self.promotion {
+            if previous == div && last == focus && at.elapsed() < Duration::from_millis(1300) {
+                return wait;
+            }
+        }
+        self.seq.clear();
+        self.set_phase(AlPhase::Home);
+        self.last_division = Some(div);
+        self.division_logged = div;
+        self.last_rating = None;
+        self.promotion_notice = None;
+        self.promotion = Some((div, focus, Instant::now()));
+        let message = match focus {
+            Match | Info => "向右定位跳过按钮",
+            Skip => "打开跳过剩余比赛提示",
+            Cancel => "向上选择跳过",
+            Approve => "确认跳过剩余比赛",
+        };
+        self.logs.push(format!("[AI排位] 组别 {div} 提前晋级 · {message}"));
+        Some(action.with_wait(350))
+    }
+
     fn menu_wait_reason(&self, obs: &Observation) -> Option<&'static str> {
         if !self.seq.is_empty() { return None; }
         match classify_ai_ladder(obs) {
@@ -634,7 +732,7 @@ impl Scenario for AiLadderScenario {
     // 单键确认弹窗一路静默按 A（用户实机 2026-12-05：停在周活动页启动天梯，20 秒
     // 一步没动，日志只有一条 WaitAfter(Confirm, 2000)），启动引导的 B 永远轮不到。
     fn wants_fresh_ocr(&self) -> bool {
-        self.seq.wants_launch_ocr() || self.seq.wants_main_menu_ocr()
+        self.promotion.is_some() || self.seq.wants_launch_ocr() || self.seq.wants_main_menu_ocr()
     }
 
     fn permits_unrelated_submenu_exit(&self) -> bool {
@@ -1014,6 +1112,51 @@ mod tests {
         assert!(matches!(scenario.step(&frame, &cfg), BotAction::Wait(_)));
         assert!(scenario.wants_fresh_ocr());
         assert!(scenario.step(&frame, &cfg).is_confirm());
+    }
+
+    #[test]
+    fn release_replay_ladder_skip_requires_current_division_and_button() {
+        use crate::probes::LadderSkipFocus::*;
+        let mut cfg = AppConfig::default();
+        let mut s = AiLadderScenario::new();
+        let mut o = obs(vec![w("组别7",0.1,0.1), w("前往比赛",0.1,0.2),
+            w("当前积分",0.6,0.2), w("跳过",0.38,0.24)], vec![]);
+        o.probes.has_pixels = true;
+        o.probes.ladder_skip_focus = Some(Match);
+        assert_eq!(s.priority_control(&o,&cfg), None);
+        cfg.ai_ladder.auto_skip_division = true;
+        cfg.ai_ladder.stop_at_division = 7;
+        assert_eq!(s.priority_control(&o,&cfg), None);
+        cfg.ai_ladder.stop_at_division = 3;
+        for div in 1..=10 {
+            o.replace_words(vec![w(&format!("组别{div}"),0.1,0.1), w("前往比赛",0.1,0.2),
+                w("当前积分",0.6,0.2), w("跳过",0.38,0.24)]);
+            let action = s.priority_control(&o,&cfg);
+            if div < 4 { assert_eq!(action,None); } else {
+                assert_eq!(action,Some(BotAction::DpadRight.with_wait(350)));
+                assert_eq!(s.priority_control(&o,&cfg),Some(BotAction::Wait(220)));
+            }
+        }
+        o.probes.ladder_skip_focus = Some(Skip);
+        o.evidence_stale = true;
+        assert_eq!(s.priority_control(&o,&cfg), Some(BotAction::Wait(220)));
+        o.evidence_stale = false;
+        o.replace_words(vec![w("组别7",0.1,0.1),w("前往比赛",0.1,0.2),w("当前积分",0.6,0.2),
+            w("你可以跳过剩余的比赛",0.6,0.3)]);
+        assert_eq!(s.priority_control(&o,&cfg),None);
+        cfg.ai_ladder.stop_at_division = 7;
+        s.streak = 2;
+        assert_eq!(s.handle_home(AlScreen::DivisionHome, MenuScreen::Unknown, &o, &cfg), Some(BotAction::Nothing));
+        assert!(s.stop_requested);
+        s.reset();
+        cfg.ai_ladder.stop_at_division = 3;
+        o.replace_words(vec![w("组别7",0.1,0.1),w("跳过剩余比赛",0.4,0.3),w("取消",0.45,0.62)]);
+        o.probes.ladder_skip_focus = Some(Cancel);
+        assert_eq!(s.priority_control(&o,&cfg),Some(BotAction::DpadUp.with_wait(350)));
+        o.probes.ladder_skip_focus = None;
+        assert_eq!(s.priority_control(&o,&cfg),Some(BotAction::Wait(220)));
+        o.probes.ladder_skip_focus = Some(Approve);
+        assert_eq!(s.priority_control(&o,&cfg),Some(BotAction::Confirm.with_wait(350)));
     }
 
     #[test]

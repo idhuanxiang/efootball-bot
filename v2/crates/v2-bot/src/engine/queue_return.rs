@@ -91,7 +91,7 @@ impl BotEngine {
             self.session.stopped = true;
             self.session.failure_dump_requested = true;
             let labels: Vec<&str> = obs.popup_buttons.iter().map(|b| b.label.as_str()).collect();
-            self.diag_logs.push(format!("[任务接力] 未核实交接入口，改用重启定位 · 目标={target:?} 最后页面={page:?} 已按键={presses} 新识别={fresh} 过期={} 黑屏={} 按钮数={} 按钮={labels:?}",
+            self.diag_logs.push(format!("[任务接力] 未核实交接入口，保留当前游戏并重新定位 · 目标={target:?} 最后页面={page:?} 已按键={presses} 新识别={fresh} 过期={} 黑屏={} 按钮数={} 按钮={labels:?}",
                 obs.evidence_stale, obs.mostly_black, obs.popup_buttons.len()));
             return BotAction::Nothing;
         }

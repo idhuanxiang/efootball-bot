@@ -2005,6 +2005,19 @@ fn match_wake_waits_if_replay_recognition_fails_or_a_tap_would_use_old_pixels() 
 }
 
 #[test]
+fn startup_pitch_without_hud_does_not_block_weekly_queue() {
+    let mut e = test_engine();
+    let mut pitch = Observation::default();
+    pitch.probes.has_pixels = true;
+    pitch.probes.pitch_like = true;
+    for _ in 0..2 {
+        let _ = e.tick(&pitch);
+        assert!(!e.match_active());
+        assert_eq!(e.matches_started(), 0);
+    }
+}
+
+#[test]
 fn steady_in_match_streak_activates_and_resets_on_non_pitch() {
     let mut engine = test_engine();
     let mut pitch_obs = Observation::default();
@@ -2925,4 +2938,51 @@ fn stud_buy_on_contract_list_misclassified_as_league_page_never_freezes() {
     let action = e.reviewed_decision(&page, true, &mut |_| None);
     assert!(!e.progress.hold_input());
     assert_ne!(action, BotAction::Nothing);
+}
+
+#[test]
+fn finish_current_worker_request_targets_match_and_handles_late_settlement() {
+    let mut cfg = AppConfig::default();
+    cfg.dry_run = false;
+    cfg.my_league.stop_after_matches = 1;
+    let mut e = BotEngine::new(cfg);
+    e.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+    assert!(e.set_active("intl"));
+    assert!(!e.request_finish_current_match_for("stale"));
+    e.observe_match_session(PageKind::InMatch, &Observation::default());
+    let id = e.current_match_id().unwrap().to_string();
+    assert!(!e.request_finish_current_match_for("other-match"));
+    e.observe_match_session(PageKind::FullTime, &words_obs(&["全场比赛结束"]));
+    assert_eq!(e.matches_done(), 1);
+    // Archive consumption must not discard the binding for a late click.
+    assert!(e.take_finished_match().is_some());
+    assert!(e.request_finish_current_match_for(&id));
+    assert!(!e.is_stopped(), "finish settling even if the match limit was reached");
+    let mut menu = words_obs(&["比赛", "签约", "我的球队"]);
+    menu.probes.unlabelled_popup_button = true;
+    e.observe_match_session(PageKind::MainMenu, &menu);
+    assert!(!e.is_stopped());
+    menu.probes.unlabelled_popup_button = false;
+    e.observe_match_session(PageKind::MainMenu, &menu);
+    assert!(e.finish_current_match_stopped() && e.is_stopped());
+    assert!(!e.task_completed());
+    assert_eq!(e.matches_done(), 1);
+    e.reset_session();
+    assert!(!e.request_finish_current_match_for(&id));
+}
+
+#[test]
+fn finish_current_worker_request_rejects_wrong_match_and_stops_after_clean_boundary() {
+    let mut e = BotEngine::new(AppConfig::default());
+    e.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+    assert!(e.set_active("intl"));
+    e.observe_match_session(PageKind::InMatch, &Observation::default());
+    let id = e.current_match_id().unwrap().to_string();
+    assert!(!e.request_finish_current_match_for("different-id"));
+    e.force_match_started_secs_ago(120);
+    e.observe_match_session(PageKind::MainMenu, &Observation::default());
+    assert_eq!(e.current_match_id(), None);
+    assert!(e.request_finish_current_match_for(&id));
+    assert!(e.is_stopped() && e.finish_current_match_stopped());
+    assert!(!e.task_completed());
 }

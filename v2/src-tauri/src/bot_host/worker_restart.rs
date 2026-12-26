@@ -126,9 +126,9 @@ pub(super) fn do_restart_game(
         return (false, tick.hwnd);
     }
     drop(tick.parker.take());
-    if let Err(e) = tick.window720.bind(new_hwnd) {
-        log(state, "warn", format!("重启后切换挂机窗口失败：{e}"));
-    }
+    tick.resize_pending = tick.resize_target.is_some();
+    tick.resize_sample = None;
+    tick.park_after_resize |= was_parked && tick.resize_pending;
     // ⑤ 重绑捕获/停靠（偏好文件落真实数据目录，与首选打开同口径）。
     let (opened, budget) = {
         let guard = lock(engine);
@@ -170,7 +170,7 @@ pub(super) fn do_restart_game(
             );
         }
     }
-    if was_parked && capture_rebound && matches!(tick.capturer.backend_name(), "wgc" | "gdi") {
+    if was_parked && !tick.resize_pending && capture_rebound && matches!(tick.capturer.backend_name(), "wgc" | "gdi") {
         match parker::Parker::start_with_target(new_hwnd, &tick.data_dir, tick.park_target) {
             Ok(p) => {
                 // P2-14：停靠记录落盘失败要记 error（崩溃后无法按记录还原窗口）。

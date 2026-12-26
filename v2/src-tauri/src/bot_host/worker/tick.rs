@@ -129,6 +129,8 @@ pub(super) fn worker_loop_windows_tick(
                     let message = format!("[手柄代理] 启动检查未收到近期回报（{detail}）");
                     if loaded == Some(false) {
                         lock(state).note_error(format!("{message}。请完全退出游戏后重启。{STEAM_INPUT_HELP}"));
+                    } else if reply.pid == pid && reply.state_calls > 0 {
+                        lock(state).push_log("info", format!("[手柄代理] 游戏已读取输入，等待下一次回报（{detail}）"));
                     } else {
                         lock(state).push_log(if loaded.is_some() { "info" } else { "warn" }, message);
                     }
@@ -151,6 +153,12 @@ pub(super) fn worker_loop_windows_tick(
                 &mut tracker, now, last_poll, tick.rebind_required, compat_mode, verifying_unpark,
             ))
             .unwrap_or_default();
+        if !tick.rebind_required && last_poll == (true, Some(false)) && tick.last_hwnd_gone.take().is_some() {
+            tick.capture_retry.recovered();
+            let mut st = lock(state);
+            st.task_status.finish_capture();
+            st.push_log("info", "原捕获会话已收到有效帧，清除窗口丢失计时");
+        }
         if persistent_black && !no_frames && !tick.rebind_required
             && matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough)
         {
@@ -327,6 +335,7 @@ pub(super) fn worker_loop_windows_tick(
                     e.last_page_label(),
                     task_status::TaskSample::read(e, samples.map(|sample| sample
                         .filter(|s| !s.failed).map_or(0, |s| s.elapsed.as_millis() as u64))),
+                    (e.observed_page_seq(), e.last_page_kind()),
                 );
                 ocr_miss = e.take_ocr_miss();
                 hard_case = e.take_hard_case();
@@ -353,6 +362,32 @@ pub(super) fn worker_loop_windows_tick(
                 )
             };
             let had_error = error_desc.is_some();
+            if tick.resize_pending && !had_error && !stopped && !stop.load(Ordering::Acquire) {
+                let (seq, page) = counters.12;
+                let size = client_size_of(tick.hwnd);
+                if ready_to_resize(&mut tick.resize_sample, seq, page, size) {
+                    tick.resize_pending = false;
+                    let target = tick.resize_target.expect("pending resize has a target");
+                    match tick.window720.bind(tick.hwnd) {
+                        Ok(()) => {
+                            lock(state).push_log("info", format!("游戏已加载，挂机窗口已核验 {}×{}", target.0, target.1));
+                            if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
+                        }
+                        Err(e) => lock(state).push_log("warn", format!("无法调整挂机窗口，保留当前画面：{e}")),
+                    }
+                    if std::mem::take(&mut tick.park_after_resize) && matches!(tick.capturer.backend_name(), "wgc" | "gdi") {
+                        match parker::Parker::start_with_options(tick.hwnd, &tick.data_dir, tick.park_target, tick.park_interval) {
+                            Ok(p) => {
+                                if let Some(err) = p.record_save_error() {
+                                    lock(state).push_log("error", format!("停靠记录保存失败：{err}"));
+                                }
+                                tick.parker = Some(p);
+                            }
+                            Err(e) => lock(state).push_log("warn", format!("停靠失败，继续前台挂机：{e}")),
+                        }
+                    }
+                }
+            }
             {
                 let mut st = lock(state);
                 st.yolo_inference_ms = vision.yolo.as_ref().map(|e| e.last_infer_ms).filter(|ms| *ms > 0.);
@@ -431,6 +466,9 @@ pub(super) fn worker_loop_windows_tick(
                     (&outcome.queue_task_completed, &outcome.handoff_switched)
                 {
                     if st.rotation_owner.is_some() {
+                        st.rotation_view.previous_task = Some(serde_json::json!({
+                            "task": completed, "next": next, "inputs": st.diagnostic_telemetry.recent_inputs,
+                        }));
                         let log_line = super::super::rotation::on_seamless_handoff(
                             &mut st.rotation_view,
                             completed,
@@ -622,4 +660,29 @@ pub(super) fn worker_loop_windows_tick(
         }
     };
     (engine_stopped, reason)
+}
+
+#[cfg(any(windows, test))]
+fn ready_to_resize(sample: &mut Option<(u64, (i32, i32))>, seq: u64, page: v2_bot::match_brain::PageKind, size: Option<(i32, i32)>) -> bool {
+    use v2_bot::match_brain::PageKind::*;
+    let Some(size) = size.filter(|&(w,h)| w > 100 && h > 100) else { *sample = None; return false; };
+    if seq == 0 || !matches!(page, TitleScreen | MainMenu | MatchHub | LeaguePage | PointsPage | DifficultyPage | ItemList | InMatch | FullTime) {
+        *sample = None;
+        return false;
+    }
+    let prior = sample.replace((seq, size));
+    prior.is_some_and(|(previous, old)| previous != seq && old == size)
+}
+
+#[test]
+fn loading_window_waits_for_distinct_recognized_frames_and_stable_dimensions() {
+    use v2_bot::match_brain::PageKind::*;
+    let mut s = None;
+    let mut ready = |seq, page, w| ready_to_resize(&mut s, seq, page, Some((w, 720)));
+    assert!(!ready(1, Unknown, 640));
+    assert!(!ready(2, Black, 640));
+    assert!(!ready(3, TitleScreen, 640));
+    assert!(!ready(4, MainMenu, 1920));
+    assert!(!ready(4, MainMenu, 1920));
+    assert!(ready(5, MainMenu, 1920));
 }

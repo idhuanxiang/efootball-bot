@@ -105,6 +105,7 @@ pub(super) enum StopReason {
     EngineStop,
     /// 游戏进程连续消失超过宽限（整屏捕获下避免对着桌面按键）。
     GameWindowGone,
+    WindowUnavailable,
     /// worker 线程 panic（已被 `catch_unwind` 捕获）。
     WorkerPanic,
     /// 装配失败降级后退出（降级循环因 stop 标志退出，但 `last_error` 非空）。
@@ -129,6 +130,7 @@ impl StopReason {
             Self::WorkerStartFailed => "后台线程启动失败",
             Self::EngineStop => "引擎自停",
             Self::GameWindowGone => "游戏进程已退出",
+            Self::WindowUnavailable => "游戏窗口不可用",
             Self::WorkerPanic => "后台线程 panic（已捕获）",
             Self::DegradedExit => "降级退出",
             Self::PadBindFailed => "手柄绑定失败",
@@ -144,7 +146,7 @@ impl StopReason {
             Self::WorkerStartFailed | Self::WorkerPanic | Self::PadBindFailed => "error",
             #[cfg(windows)]
             Self::SteamAccountChanged => "error",
-            Self::DegradedExit | Self::GameWindowGone => "warn",
+            Self::DegradedExit | Self::GameWindowGone | Self::WindowUnavailable => "warn",
             Self::EngineStop if st.last_error.as_deref().is_some_and(|e| e.contains("熔断")) => {
                 "warn"
             }

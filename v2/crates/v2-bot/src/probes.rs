@@ -98,12 +98,16 @@ pub enum WeeklyListFocus {
     PlayersCard,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LadderSkipFocus { Match, Info, Skip, Cancel, Approve }
+
 /// `classify` / `decide` 的像素探针输入。
 ///
 /// 由引擎在有帧像素时填；`has_pixels == false` 时全部字段为默认值，
 /// 各大脑退回词路行为。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ScreenProbes {
+    pub ladder_skip_focus: Option<LadderSkipFocus>,
     /// Unique bright selection on the weekly activity settings side panel.
     pub weekly_settings_focus: Option<WeeklySettingsRow>,
     /// Highlighted option in the expanded right-hand list, excluding the value above it.

@@ -3,6 +3,13 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
+## v4.4.1
+
+- 单号任务接力保留游戏进程，区分任务和换号日志。启动加载后再调整挂机窗口，捕获丢失时区分窗口不可用和进程退出。
+- 修复联赛挑战完成、收件箱通知和连续活动奖励推进，降低启动过场误报开赛的风险。
+- AI 排位可选提前晋级，默认关闭。修正查看其他任务时的运行标识。
+- 修正旧九类模型和标注草稿的类别映射，保留原有模型和人工标注。
+
 ## v4.4.0
 
 本版本正式切换为基于 R13 锁通道嫁接收敛的 11 类 YOLO26n 模型（R21c `r21c_skip_locked10_last`，SHA-256 `9768da6c...`），在保留全部 10 个核心类别与 R13 逐比特零退化表现（`testB12` 12/3/1 + 14/1/1、`B6` 8/0/0 + 4/0/0、`match397` 仅 1 个 `skip_prompt` 误检）的同时移除高噪声的 `coin_bar`、`skill_slot_empty`、`sort_arrow_up`、`sort_arrow_down`、`button_unfocused` 与 `checkmark_selected` 类别，并新增 `skip_prompt`（右下角跳过提示候选）与 `popup_panel`、`button_focused`、`event_card`、`reward_claimed`、`loading_indicator` 扩展信号。类别契约同步扩展至 `YOLO_CLASSES_11` 并对齐全库类别 ID 与 `model_integrity.rs` 校验摘要，避免偏移误判。

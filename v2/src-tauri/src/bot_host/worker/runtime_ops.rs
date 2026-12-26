@@ -43,7 +43,15 @@ pub(super) fn maybe_rebuild_capture(
     tick.capture_retry.begin(now);
     lock(state).task_status.begin_capture();
     let recover_black = persistent_black && !no_frames;
-    let rebuilt = match crate::tools::find_game_window() {
+    let window = crate::tools::find_game_window().or_else(|| {
+        if tick.rebind_required || !matches!(tick.capturer.backend_name(), "wgc" | "gdi") {
+            return None;
+        }
+        let original = crate::window720::verified_capture_window(tick.hwnd)?;
+        lock(state).push_log("info", "窗口枚举未命中，已核实原游戏窗口，尝试恢复捕获");
+        Some(original)
+    });
+    let rebuilt = match window {
         Some(h) => {
             let hwnd = h.0 as isize;
             tick.last_hwnd_gone = None;
@@ -71,10 +79,8 @@ pub(super) fn maybe_rebuild_capture(
                 tick.blind_unparked = true;
             }
             if hwnd != tick.hwnd {
-                drop(tick.parker.take());
-                if let Err(e) = tick.window720.bind(hwnd) {
-                    lock(state).push_log("warn", format!("重绑挂机窗口失败：{e}"));
-                }
+                let parked = tick.parker.take().is_some();
+                tick.park_after_resize |= parked && tick.resize_target.is_some();
             }
             let result = v2_vision::open_capturer_with_data_dir(backend, hwnd, tick.data_dir.clone())
                 .and_then(|session| {
@@ -94,7 +100,12 @@ pub(super) fn maybe_rebuild_capture(
             std::io::ErrorKind::NotFound,
             "重启后未找到可重绑的游戏窗口",
         ))),
+        None if probe_only => {
+            lock(state).task_status.finish_capture();
+            return None;
+        }
         None => {
+            pad.publish(&v2_input::PadState::neutral());
             if let Some(first) = tick.last_hwnd_gone {
                 if now.saturating_duration_since(first) >= restart::WINDOW_WAIT {
                     let reason = "捕获中断后 120 秒仍未找到游戏窗口，已停止并请求保存诊断";
@@ -102,11 +113,15 @@ pub(super) fn maybe_rebuild_capture(
                     lock(state).note_error(reason.into());
                     lock(state).note_stop_reason(reason.into());
                     tick.diagnostics.dump(&tick.ring, state);
-                    return Some(StopReason::GameWindowGone);
+                    return Some(StopReason::WindowUnavailable);
                 }
             } else {
                 tick.last_hwnd_gone = Some(now);
-                lock(state).push_log("warn", "捕获重建未找到游戏窗口，最多等待 120 秒");
+                if crate::window720::restore_minimized_game(tick.hwnd) {
+                    lock(state).push_log("info", "游戏窗口已最小化，已请求还原，等待捕获恢复");
+                } else {
+                    lock(state).push_log("warn", "捕获重建未找到游戏窗口，最多等待 120 秒");
+                }
             }
             None
         }
@@ -114,6 +129,8 @@ pub(super) fn maybe_rebuild_capture(
     let outcome = match rebuilt {
         Some(Ok((c, hwnd))) => {
             if tick.hwnd != hwnd {
+                tick.resize_pending = tick.resize_target.is_some();
+                tick.resize_sample = None;
                 tick.proxy_watch.restarted(Instant::now());
                 tick.pad_last_rebuild_attempt = None;
             }

@@ -773,7 +773,9 @@ export default function BotPage({
     status?.session_phase === "running" && !statusError ? recoveryText(status.task_status) : null;
   const task = running && status?.task_status && !status.active_scenario?.startsWith("intlstud")
     ? taskPresentation(status.task_status, paused) : null;
-  const stateLabel = statusError ? "连接异常" : status?.stop_pending ? "停止中" :
+  const viewingOtherTask = running && selectedModule && status?.active_scenario &&
+    status.active_scenario !== selectedModule.id;
+  const stateLabel = viewingOtherTask ? "查看设置" : statusError ? "连接异常" : status?.stop_pending ? "停止中" :
     pausePending ? "切换中" : paused ? "已暂停" : recovery ? "恢复中" :
     running ? "运行中" : status?.steam_rotation_active ? "队列切换中" : busy === "start" ? "启动中" : "待机";
   const statsBlock = (() => {
@@ -987,7 +989,7 @@ export default function BotPage({
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <h2 className="text-xl font-bold">{meta.title}</h2>
-                            <span className="run-state text-xs" data-tone={statusError || recovery || paused ? "warn" : running ? "live" : "idle"}>{stateLabel}</span>
+                            <span className="run-state text-xs" data-tone={viewingOtherTask ? "idle" : statusError || recovery || paused ? "warn" : running ? "live" : "idle"}>{stateLabel}</span>
                           </div>
                           <p
                             className="mt-0.5 text-sm"
@@ -998,7 +1000,7 @@ export default function BotPage({
                         </div>
                         {isIdle ? <div className="shrink-0 self-center">{primaryAction}</div> : null}
                       </div>
-                      {showRunStep ? (
+                      {showRunStep && !viewingOtherTask ? (
                         <RunStepIndicator
                           active={running && !paused && !pausePending && !status?.stop_pending && !recovery && !statusError}
                           label={statusError ?? recovery ?? (!running && !status?.steam_rotation_active && missingGoals.length > 0 && !transition

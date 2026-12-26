@@ -1185,7 +1185,15 @@ impl BotHost {
     }
 
     pub(crate) fn diagnostic_telemetry(&self) -> serde_json::Value {
-        lock(&self.state).diagnostic_telemetry.to_json()
+        let st = lock(&self.state);
+        let mut json = st.diagnostic_telemetry.to_json();
+        #[cfg(windows)]
+        if st.rotation_owner.is_some() || st.rotation_view.phase == "stopped" {
+            if let Some(previous) = &st.rotation_view.previous_task {
+                json["previous_task"] = previous.clone();
+            }
+        }
+        json
     }
 
     /// LAN 服务用的控制句柄（`LanControl` 只带 Arc，不带 `&BotHost`；
