@@ -27,11 +27,17 @@ fn check_fixture(name: &str, boxes: &[Detect]) -> Result<(), String> {
             || !(0.75..=1.0).contains(&overlap) {
             return Err(format!("{name}: incorrect confirm detection (class={}, score={}, IoU={overlap})", d.c, d.s));
         }
-    } else if FIXTURES[1..].contains(&name) {
-        // Two live/replay football frames and two out-of-game/cropped
-        // diagnostics: the existing benchmark expects no UI detections.
+    } else if FIXTURES[1..=2].contains(&name) {
+        // Two live/replay football frames: strictly expect zero UI detections.
         if !boxes.is_empty() {
             return Err(format!("{name}: unexpected UI boxes: {boxes:?}"));
+        }
+    } else if FIXTURES[3..].contains(&name) {
+        // Two UI screenshots: 11-class extended classes (5..=10: popup_panel,
+        // button_focused, etc.) are expected; core classes (0..=4) must stay clean.
+        let core: Vec<_> = boxes.iter().filter(|d| d.c <= 4).collect();
+        if !core.is_empty() {
+            return Err(format!("{name}: unexpected core UI boxes: {core:?}"));
         }
     } else {
         return Err(format!("no reviewed fixture expectation for {name}"));
