@@ -1939,6 +1939,7 @@ mod tests {
         o.popup_buttons.clear();
         o.replace_words(vec![crate::Word{text:"返回".into(),x:0.08,y:0.9,w:0.1,h:0.04,score:0.99}]);
         assert_eq!(run(&mut e,&o,PageKind::LeaguePage,true,2700),BotAction::Back);
+        assert_eq!(run(&mut e,&o,PageKind::LeaguePage,true,3700),BotAction::Wait(300));
         let (reward, track) = campaign_samples();
         assert!(run(&mut e,&reward,PageKind::HasConfirm,true,3900).is_confirm());
         assert!(run(&mut e,&track,PageKind::Unknown,true,5100).is_confirm());
@@ -2145,12 +2146,9 @@ mod tests {
             e.review_unknown_menu(obs, true, start + Duration::from_secs(secs)).unwrap()
         };
         assert!(run(&mut e, &exp_anim, 0).is_confirm());
-        // Same screen after animation completes (high word overlap): no reset, uses 2nd confirm.
         assert!(run(&mut e, &exp_done, 3).is_confirm());
         assert!(!run(&mut e, &exp_done, 6).is_confirm());
-        // Empty transition frame does not reset.
         assert!(!run(&mut e, &loading, 7).is_confirm());
-        // New post-match results table screen: resets budget and immediately presses A.
         assert!(run(&mut e, &matchday, 8).is_confirm());
         assert_eq!(e.dialog_review.unknown.as_ref().unwrap().page_transitions, 1);
     }
@@ -2182,7 +2180,6 @@ mod tests {
             t += 3;
         }
         assert_eq!(e.dialog_review.unknown.as_ref().unwrap().page_transitions, UNKNOWN_FOOTER_PAGE_TRANSITION_LIMIT);
-        // After hitting transition cap, alternating pages must NOT reset budget anymore.
         let extra_cur = if (UNKNOWN_FOOTER_PAGE_TRANSITION_LIMIT + 1) % 2 == 0 { &a } else { &b };
         assert!(e.review_unknown_menu(extra_cur, true, start + Duration::from_secs(t)).unwrap().is_confirm());
         assert!(!e.review_unknown_menu(extra_cur, true, start + Duration::from_secs(t + 3)).unwrap().is_confirm());
