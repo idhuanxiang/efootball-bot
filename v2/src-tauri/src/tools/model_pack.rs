@@ -369,8 +369,8 @@ fn check_yolo_repair_existing(model: &Path, classes: &Path) -> Result<(), String
     if classes.is_file() {
         let text = fs::read_to_string(classes).map_err(|e| format!("读取 YOLO 类别文件失败：{e}"))?;
         let names = text.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|s| !s.is_empty());
-        if !names.eq(v2_vision::YOLO_CLASSES) {
-            return Err("现有 YOLO 类别顺序并非正式九类，禁止混合恢复；请提供与之配套的模型".into());
+        if !names.eq(v2_vision::YOLO_CLASSES_11) {
+            return Err("现有 YOLO 类别顺序并非正式十一类，禁止混合恢复；请提供与之配套的模型".into());
         }
     }
     Ok(())
@@ -416,7 +416,7 @@ mod yolo_repair_tests {
         fs::remove_file(&model).unwrap();
         fs::write(&classes, "button_focused\n").unwrap();
         assert!(check_yolo_repair_existing(&model, &classes).is_err());
-        fs::write(&classes, v2_vision::YOLO_CLASSES.join("\r\n")).unwrap();
+        fs::write(&classes, v2_vision::YOLO_CLASSES_11.join("\r\n")).unwrap();
         assert!(check_yolo_repair_existing(&model, &classes).is_ok());
         fs::remove_file(&classes).unwrap();
         let stage = root.join("staged");

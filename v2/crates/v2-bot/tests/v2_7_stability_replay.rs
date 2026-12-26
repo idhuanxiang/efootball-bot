@@ -133,7 +133,7 @@ fn run_my_league_paths(metrics: &mut ReplayMetrics) {
 fn main_menu_obs() -> Observation {
     let mut o = words_obs(&[("比赛", 0.15, 0.12), ("合约", 0.35, 0.12), ("我的球队", 0.55, 0.12)]);
     o.detects.push(Detect {
-        c: 4,
+        c: 3,
         s: 0.92,
         x: 0.10,
         y: 0.10,

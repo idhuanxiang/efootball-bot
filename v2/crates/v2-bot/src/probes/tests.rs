@@ -636,3 +636,53 @@ use super::weekly::*;
         let p_home = compute_screen_probes(&home_frame, &[]);
         assert!(p_home.weekly_main_reward_green_check);
     }
+
+    #[test]
+    fn stud_empty_skill_slot_scales_and_rejects_solid_blue_band() {
+        // 720p normal blue "+" icon inside slot 0.
+        let mut f720 = solid_frame(1280, 720, 20, 20, 20);
+        paint_rect(&mut f720, 0.568, 0.580, 0.285, 0.315, 220, 150, 40);
+        assert!(stud_has_empty_skill_slot_pixels(&f720));
+
+        // 1080p equivalent blue "+" icon scales correctly to 720p reference.
+        let mut f1080 = solid_frame(1920, 1080, 20, 20, 20);
+        paint_rect(&mut f1080, 0.568, 0.580, 0.285, 0.315, 220, 150, 40);
+        assert!(stud_has_empty_skill_slot_pixels(&f1080));
+
+        // Solid blue banner filling the entire slot region must be rejected (> 2500 ref px).
+        let mut solid_blue = solid_frame(1280, 720, 220, 150, 40);
+        assert!(!stud_has_empty_skill_slot_pixels(&solid_blue));
+        // Dark screen with no blue "+".
+        paint_rect(&mut solid_blue, 0.0, 1.0, 0.0, 1.0, 20, 20, 20);
+        assert!(!stud_has_empty_skill_slot_pixels(&solid_blue));
+    }
+
+    #[test]
+    fn frame_luma_grid_and_motion_mad_detect_cutscene_movement() {
+        let a = solid_frame(1280, 720, 30, 30, 30);
+        let b = solid_frame(1280, 720, 30, 30, 30);
+        let c = solid_frame(1280, 720, 60, 60, 60);
+        let ga = frame_luma_grid(&a).expect("grid a");
+        let gb = frame_luma_grid(&b).expect("grid b");
+        let gc = frame_luma_grid(&c).expect("grid c");
+        assert_eq!(frame_motion_mad(&ga, &gb), 0.0);
+        assert!(frame_motion_mad(&ga, &gc) >= 8.0);
+    }
+
+    #[test]
+    fn corner_loading_spinner_detects_compact_bright_icon_only() {
+        // Pure black frame: no spinner.
+        let black = solid_frame(1280, 720, 5, 5, 5);
+        assert!(!corner_loading_spinner(&black, false, false));
+
+        // Compact bright icon in dark bottom-right corner: hit.
+        let mut spinner = solid_frame(1280, 720, 10, 10, 10);
+        paint_rect(&mut spinner, 0.92, 0.935, 0.89, 0.915, 220, 220, 220);
+        assert!(corner_loading_spinner(&spinner, false, false));
+        // Suppressed when blue advance button occupies the right corner.
+        assert!(!corner_loading_spinner(&spinner, true, false));
+
+        // Bright light menu frame: rejected.
+        let light = solid_frame(1280, 720, 200, 200, 200);
+        assert!(!corner_loading_spinner(&light, false, false));
+    }

@@ -148,7 +148,7 @@ fn ml_main_menu() -> Observation {
             w("我的联赛", 0.60, 0.50),
             w("我的球队", 0.80, 0.50),
         ],
-        vec![det(4, 0.90, 0.50, 0.50)],
+        vec![det(3, 0.90, 0.50, 0.50)],
     )
 }
 
@@ -701,7 +701,7 @@ fn wk_main_menu() -> Observation {
             w("比赛", 0.50, 0.50),
             w("我的联赛", 0.30, 0.50),
         ],
-        vec![det(4, 0.90, 0.50, 0.50)],
+        vec![det(3, 0.90, 0.50, 0.50)],
     )
 }
 
@@ -1067,14 +1067,13 @@ fn st_sort_popup() -> Observation {
 }
 
 fn st_sort_popup_down_arrow() -> Observation {
-    obs_d(
-        vec![
-            w("排序", 0.50, 0.10),
-            w("价格", 0.50, 0.30),
-            w("取消", 0.50, 0.90),
-        ],
-        vec![det(8, 0.90, 0.50, 0.30)],
-    )
+    let mut o = obs(vec![
+        w("排序", 0.50, 0.10),
+        w("价格", 0.50, 0.30),
+        w("取消", 0.50, 0.90),
+    ]);
+    o.probes.swap.sort_arrow_up = Some(false);
+    o
 }
 
 fn st_contract_detail() -> Observation {
@@ -1158,14 +1157,13 @@ fn st_player_actions() -> Observation {
 }
 
 fn st_skill_training() -> Observation {
-    obs_d(
-        vec![
-            w("技巧训练", 0.50, 0.10),
-            w("附加技巧", 0.50, 0.30),
-            w("技巧列表", 0.50, 0.50),
-        ],
-        vec![det(6, 0.90, 0.50, 0.40)],
-    )
+    let mut o = obs(vec![
+        w("技巧训练", 0.50, 0.10),
+        w("附加技巧", 0.50, 0.30),
+        w("技巧列表", 0.50, 0.50),
+    ]);
+    o.probes.stud_empty_skill_slot = true;
+    o
 }
 
 fn st_skill_item() -> Observation {
@@ -1537,6 +1535,14 @@ fn repo_root() -> PathBuf {
 }
 
 fn frame_observation(root: &Path, rel: &str) -> Observation {
+    frame_observation_inner(root, rel, false)
+}
+
+fn frame_observation_with_probes(root: &Path, rel: &str) -> Observation {
+    frame_observation_inner(root, rel, true)
+}
+
+fn frame_observation_inner(root: &Path, rel: &str, with_probes: bool) -> Observation {
     ensure_ort_dylib();
     let models = root.join("src/EfootballBot/models");
     let mut vision = v2_vision::Vision::from_models_dir(
@@ -1557,9 +1563,22 @@ fn frame_observation(root: &Path, rel: &str) -> Observation {
     };
     let words = vision.recognize(&img).expect("OCR 推理失败");
     let detects = vision.detect(&img, 0.45, 0.5).expect("YOLO 推理失败");
+    let probes = if with_probes {
+        let frame = v2_vision::Frame {
+            bgra,
+            w,
+            h,
+            stride: w * 4,
+            dbg: rel.to_owned(),
+        };
+        v2_bot::probes::compute_screen_probes(&frame, &words)
+    } else {
+        v2_bot::probes::ScreenProbes::default()
+    };
     Observation {
         words,
         detects,
+        probes,
         mostly_black: false,
         width: w,
         height: h,
@@ -1708,7 +1727,7 @@ fn real_frame_stud_sort_popup_navigates_up() {
     // 先用合成夹具走到 BuySortNavigate，再喂真实排序帧：上×9 归位首键。
     // 该帧 YOLO 检出 sort_arrow_up（类别 7，0.77），价格升序已就绪。
     let root = repo_root();
-    let sort = frame_observation(&root, "stud/stud_07_sort.png");
+    let sort = frame_observation_with_probes(&root, "stud/stud_07_sort.png");
     assert_eq!(
         classify_stud(&sort),
         v2_bot::scenarios::stud::StudScreen::SortPopup
@@ -1727,15 +1746,13 @@ fn real_frame_stud_sort_popup_navigates_up() {
 #[test]
 fn real_frame_sort_arrows_distinguish_up_and_down() {
     let root = repo_root();
-    for (file, expected_class, up) in [
-        ("swap/sort_arrow_up.png", 7, true),
-        ("swap/sort_arrow_down.png", 8, false),
+    for (file, up) in [
+        ("swap/sort_arrow_up.png", true),
+        ("swap/sort_arrow_down.png", false),
     ] {
-        let frame = frame_observation(&root, file);
-        assert!(frame.detects.iter().any(|d| d.c == expected_class
-            && d.x + d.w * 0.5 > 0.9 && d.y + d.h * 0.5 < 0.2),
-            "{file}: class {expected_class} must be on the top-right sort control: {:?}", frame.detects);
-        assert_eq!(sort_arrow_up(&frame), Some(up), "{file}");
+        let frame = frame_observation_with_probes(&root, file);
+        assert!(frame.probes.has_pixels, "{file}: probes must have pixels");
+        assert_eq!(sort_arrow_up(&frame), Some(up), "{file}: {:?}", frame.probes.swap.sort_arrow_diag);
     }
 }
 

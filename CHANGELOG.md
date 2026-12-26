@@ -3,10 +3,11 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
-## v4.3.9
+## v4.4.0
 
-- **同一 Steam 账号「任务顺序」支持会话内无缝串联**：排好的任务会在同一个运行中的工作线程内直接热切换，不再退出/重启 worker 或还原闪烁游戏窗口。比赛类任务（每周活动 / 我的联赛 / AI 天梯联赛）之间在核实的比赛大厅（`MatchHub`）直接衔接、不再绕回主菜单，仅在进出「技巧工坊」时退回主菜单交接（并将技巧工坊纳入会话内接力）。赛后结算中达标的任务会先走完结算回到菜单再交接，超时（35 秒）仍安全回退至重启定位；场次断点改按当前任务的 `task_status` 独立记录，避免跨任务计数串场。
-- **优化「挂机节奏 → 自定义」排版**：主行固定左对齐展示「智能（推荐）/ 自定义」分段开关与同行「恢复默认」，切换模式不再跳动；选中「自定义」后在下方展开统一的浅底圆角子框（`.tools-details`）放置最小/最大秒数输入框，与「作息调度 / 后台停靠」风格一致。
+本版本正式切换为基于 R13 锁通道嫁接收敛的 11 类 YOLO26n 模型（R21c `r21c_skip_locked10_last`，SHA-256 `9768da6c...`），在保留全部 10 个核心类别与 R13 逐比特零退化表现（`testB12` 12/3/1 + 14/1/1、`B6` 8/0/0 + 4/0/0、`match397` 仅 1 个 `skip_prompt` 误检）的同时移除高噪声的 `coin_bar`、`skill_slot_empty`、`sort_arrow_up`、`sort_arrow_down`、`button_unfocused` 与 `checkmark_selected` 类别，并新增 `skip_prompt`（右下角跳过提示候选）与 `popup_panel`、`button_focused`、`event_card`、`reward_claimed`、`loading_indicator` 扩展信号。类别契约同步扩展至 `YOLO_CLASSES_11` 并对齐全库类别 ID 与 `model_integrity.rs` 校验摘要，避免偏移误判。
+
+配套完成四项确定性像素探针升级与轻量页面融合器改造：种马技巧训练排序箭头与空技能槽全面切换为像素探针（空技能槽按 720p 基准缩放并过滤大块蓝底误判）；新增 4×4 中央亮度网格 `frame_luma_grid` / `frame_motion_mad` 零成本赛前过场运动探针及 `corner_loading_spinner` 暗角加载转圈探针，并在我的联赛与 AI 天梯赛前过场守卫中接入运动与 `skip_prompt` 可观测日志。`page_lite.rs` 补充 `PopupPanel`、`UnlabelledPopup`、`InboxOverlay` 与 `LoadingSpinner` 安全否决、像素与检测框融合加权，以及默认 2 帧防抖的 `PageStabilizer`（已接入主决策循环，硬否决立即清零）。此外，本版本同时包含 `v4.3.9` 的挂机节奏自定义排版优化与会话内任务队列无缝串联衔接。
 
 ## v4.3.8
 

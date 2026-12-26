@@ -18,6 +18,89 @@ pub struct Vote {
     pub margin: u8,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VetoReason {
+    None,
+    Stale,
+    Black,
+    NoWords,
+    PopupWord,
+    PopupPanel,
+    DialogPanel,
+    UnlabelledPopup,
+    InboxOverlay,
+    LoadingSpinner,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DetailedVote {
+    pub vote: Vote,
+    pub veto: VetoReason,
+}
+
+/// Multi-frame debounce helper preventing single-frame page flicker.
+/// Hard vetoes immediately clear the stable page back to `Page::Unknown`.
+#[derive(Clone, Copy, Debug)]
+pub struct PageStabilizer {
+    required_frames: u8,
+    stable: Page,
+    candidate: Page,
+    streak: u8,
+}
+
+impl Default for PageStabilizer {
+    fn default() -> Self {
+        Self::new(2)
+    }
+}
+
+impl PageStabilizer {
+    #[must_use]
+    pub const fn new(required_frames: u8) -> Self {
+        Self {
+            required_frames: if required_frames == 0 { 1 } else { required_frames },
+            stable: Page::Unknown,
+            candidate: Page::Unknown,
+            streak: 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn stable(&self) -> Page {
+        self.stable
+    }
+
+    pub fn reset(&mut self) {
+        self.stable = Page::Unknown;
+        self.candidate = Page::Unknown;
+        self.streak = 0;
+    }
+
+    pub fn observe(&mut self, detailed: DetailedVote) -> Page {
+        if detailed.veto != VetoReason::None {
+            self.reset();
+            return self.stable;
+        }
+        let next = detailed.vote.page;
+        if next == Page::Unknown {
+            self.candidate = Page::Unknown;
+            self.streak = 0;
+            return self.stable;
+        }
+        if next == self.candidate {
+            self.streak = self.streak.saturating_add(1);
+        } else {
+            self.candidate = next;
+            self.streak = 1;
+        }
+        if self.streak >= self.required_frames {
+            self.stable = next;
+        }
+        self.stable
+    }
+}
+
 const MIN_SCORE: u8 = 69;
 const MIN_MARGIN: u8 = 14;
 
@@ -179,6 +262,8 @@ pub(crate) fn refine_my_league_navigation(
         || obs.probes.pitch_like
         || obs.probes.dialog_panel_on_black
         || obs.probes.unlabelled_popup_button
+        || obs.probes.activity_inbox_overlay
+        || (obs.probes.corner_loading_spinner && obs.words.len() <= 3)
     {
         return original;
     }
@@ -239,6 +324,8 @@ fn score_core_four(o: &Observation, ev: &Evidence<'_>) -> [u8; 4] {
 
     let mut hub = 0;
     if !o.probes.pitch_like
+        && !o.probes.pre_match_roster_layout
+        && !o.probes.pre_match_stadium_layout
         && !home_cta
         && ev.has_hub_heading()
         && (hub_groups >= 2 || o.focused_hub_slot.is_some() && hub_groups >= 1)
@@ -266,6 +353,11 @@ fn score_core_four(o: &Observation, ev: &Evidence<'_>) -> [u8; 4] {
                 11
             } else {
                 0
+            }
+            + if o.probes.league_go_match_focused || o.probes.league_season_end_focused {
+                10
+            } else {
+                0
             };
     }
 
@@ -278,7 +370,12 @@ fn score_core_four(o: &Observation, ev: &Evidence<'_>) -> [u8; 4] {
     {
         points = 52
             + if ev.points_top { 20 } else { 0 }
-            + if redeem_groups { 22 } else { 0 };
+            + if redeem_groups { 22 } else { 0 }
+            + if o.probes.league_points_focus.is_some() {
+                10
+            } else {
+                0
+            };
     }
 
     let result_header = ev.any(&["全场结束", "比赛结束", "全场", "终场", "赛事结束", "满场"]);
@@ -315,26 +412,83 @@ fn score_core_four(o: &Observation, ev: &Evidence<'_>) -> [u8; 4] {
     {
         result = (49 + match_stat * 10 + 10).min(100);
     }
+    if result > 0 {
+        if o.probes.blue_advance_button
+            && !o.probes.pre_match_roster_layout
+            && !o.probes.pre_match_stadium_layout
+        {
+            result = result.saturating_add(8).min(100);
+        }
+        if o.detects.iter().any(|d| {
+            matches!(
+                d.c,
+                crate::match_brain::CLASS_BTN_CONFIRM | crate::match_brain::CLASS_SKIP_PROMPT
+            ) && d.s >= 0.45
+                && d.x >= 0.72
+                && d.y >= 0.84
+        }) {
+            result = result.saturating_add(4).min(100);
+        }
+    }
 
     [hub, home.min(100), points.min(100), result]
 }
 
+fn classify_detailed_with_evidence(o: &Observation, ev: &Evidence<'_>) -> DetailedVote {
+    let has_yolo_popup_panel = o
+        .detects
+        .iter()
+        .any(|d| d.c == crate::match_brain::CLASS_POPUP_PANEL && d.s >= 0.45);
+    let has_yolo_loading = o
+        .detects
+        .iter()
+        .any(|d| d.c == crate::match_brain::CLASS_LOADING_INDICATOR && d.s >= 0.45);
+    let veto = if o.evidence_stale {
+        VetoReason::Stale
+    } else if o.mostly_black {
+        VetoReason::Black
+    } else if o.words.is_empty() {
+        VetoReason::NoWords
+    } else if ev.veto_popup_word {
+        VetoReason::PopupWord
+    } else if has_yolo_popup_panel && (ev.dialog_popup_word || ev.popup_button_mid) {
+        VetoReason::PopupPanel
+    } else if o.probes.dialog_panel_on_black && ev.dialog_popup_word {
+        VetoReason::DialogPanel
+    } else if o.probes.unlabelled_popup_button {
+        VetoReason::UnlabelledPopup
+    } else if o.probes.activity_inbox_overlay {
+        VetoReason::InboxOverlay
+    } else if (o.probes.corner_loading_spinner || has_yolo_loading) && o.words.len() <= 3 {
+        VetoReason::LoadingSpinner
+    } else {
+        VetoReason::None
+    };
+    if veto != VetoReason::None {
+        return DetailedVote {
+            vote: choose([0; 4]),
+            veto,
+        };
+    }
+    DetailedVote {
+        vote: choose(score_core_four(o, ev)),
+        veto: VetoReason::None,
+    }
+}
+
 fn classify_with_evidence(o: &Observation, ev: &Evidence<'_>) -> Vote {
-    if o.evidence_stale || o.mostly_black || o.words.is_empty() || ev.veto_popup_word {
-        return choose([0; 4]);
-    }
-    // A centered popup can leave full background OCR visible. Leave normal
-    // popup/focus handling untouched if its pixel/word evidence is present.
-    if o.probes.dialog_panel_on_black && ev.dialog_popup_word {
-        return choose([0; 4]);
-    }
-    choose(score_core_four(o, ev))
+    classify_detailed_with_evidence(o, ev).vote
+}
+
+#[allow(dead_code)]
+pub fn classify_detailed(o: &Observation) -> DetailedVote {
+    let ev = extract_evidence(o);
+    classify_detailed_with_evidence(o, &ev)
 }
 
 #[allow(dead_code)]
 pub fn classify(o: &Observation) -> Vote {
-    let ev = extract_evidence(o);
-    classify_with_evidence(o, &ev)
+    classify_detailed(o).vote
 }
 
 #[cfg(test)]
@@ -951,5 +1105,68 @@ mod tests {
             // Zero misclassifications into wrong active class on protected frames.
             assert_eq!(misclass[OfflinePage::Unknown.idx()], 0);
         }
+    }
+
+    #[test]
+    fn multi_signal_fusion_vetoes_and_stabilizer() {
+        let mut home = obs(&[
+            ("前往比赛", 0.22),
+            ("赛程表", 0.40),
+            ("兑换积分", 0.55),
+        ]);
+        let base_score = classify(&home).score;
+        home.probes.league_go_match_focused = true;
+        let boosted_score = classify(&home).score;
+        assert!(boosted_score >= base_score.saturating_add(10).min(100));
+
+        // New safety vetoes.
+        let mut inbox = home.clone();
+        inbox.probes.activity_inbox_overlay = true;
+        assert_eq!(classify_detailed(&inbox).veto, VetoReason::InboxOverlay);
+        assert_eq!(classify(&inbox).page, Page::Unknown);
+
+        let mut unlabelled = home.clone();
+        unlabelled.probes.unlabelled_popup_button = true;
+        assert_eq!(classify_detailed(&unlabelled).veto, VetoReason::UnlabelledPopup);
+        assert_eq!(classify(&unlabelled).page, Page::Unknown);
+
+        let mut spinner = obs(&[("加载中", 0.50)]);
+        spinner.probes.corner_loading_spinner = true;
+        assert_eq!(classify_detailed(&spinner).veto, VetoReason::LoadingSpinner);
+        assert_eq!(classify(&spinner).page, Page::Unknown);
+
+        // Result fusion boost with blue advance + bottom-right btn_confirm detect.
+        let mut res = obs(&[("全场结束", 0.15), ("下一步", 0.80)]);
+        let res_base = classify(&res).score;
+        res.probes.blue_advance_button = true;
+        res.detects.push(v2_vision::Detect {
+            c: 2,
+            s: 0.80,
+            x: 0.80,
+            y: 0.90,
+            w: 0.16,
+            h: 0.06,
+        });
+        assert!(classify(&res).score >= res_base.saturating_add(12).min(100));
+
+        // Pre-match roster layout vetoes Hub.
+        let mut hub = obs(&[
+            ("比赛", 0.1),
+            ("我的联赛", 0.4),
+            ("活动", 0.5),
+            ("好友比赛", 0.6),
+        ]);
+        assert_eq!(classify(&hub).page, Page::Hub);
+        hub.probes.pre_match_roster_layout = true;
+        assert_eq!(classify(&hub).page, Page::Unknown);
+
+        // PageStabilizer: ignore single-frame flicker, commit on 2nd frame, clear immediately on veto.
+        let mut stab = PageStabilizer::new(2);
+        let ok_home = classify_detailed(&home);
+        assert_eq!(ok_home.vote.page, Page::Home);
+        assert_eq!(stab.observe(ok_home), Page::Unknown);
+        assert_eq!(stab.observe(ok_home), Page::Home);
+        assert_eq!(stab.observe(classify_detailed(&inbox)), Page::Unknown);
+        assert_eq!(stab.stable(), Page::Unknown);
     }
 }

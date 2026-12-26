@@ -34,12 +34,11 @@ pub use capture::{DxgiCapturer, GdiCapturer, WgcCapturer};
 #[cfg(windows)]
 pub use vision_core::capture_wgc::wgc_is_supported;
 
-/// YOLO26n 的 9 个类别，与 `models/yolo/classes.txt` 与
-/// `training/dataset/data.yaml` 的顺序一致。
-pub use vision_core::infer::{YOLO_CLASSES, YOLO_CLASSES_16};
+/// YOLO26n 的类别表（兼容 9 类、11 类与 16 类契约）。
+pub use vision_core::infer::{YOLO_CLASSES, YOLO_CLASSES_11, YOLO_CLASSES_16};
 
 fn compatible_yolo_classes(labels: &[String]) -> bool {
-    labels == YOLO_CLASSES
+    labels == YOLO_CLASSES_11 || labels == YOLO_CLASSES
 }
 
 /// 官方模型的标准边长。推理时校验模型实际声明的固定宽高。

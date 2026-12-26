@@ -698,6 +698,10 @@ pub struct BotEngine {
     /// 上次 OCR 的时间（按 `ocr_interval_ms` 节流）。
     last_ocr_at: Option<Instant>,
     last_ocr_frame: Option<u64>,
+    /// Previous frame's 4x4 central luma grid for zero-cost cutscene motion detection.
+    last_luma_grid: Option<[u8; 16]>,
+    /// Multi-frame debounce stabilizer for `page_lite` multi-signal classification.
+    page_stabilizer: crate::page_lite::PageStabilizer,
     /// Reuse the previous menu key and deterministic probes only after a
     /// byte-for-byte comparison of the same frame layout.
     static_ocr_pixels: Option<static_menu::Snapshot>,
@@ -750,8 +754,6 @@ pub struct BotEngine {
     match_last_end_at: Option<Instant>,
     /// G-match_id：当前对局 id（开赛时生成，关场时清掉；无对局为 `None`）。
     current_match_id: Option<String>,
-    // Retain the last closed identity after the archive drains its record.
-    last_closed_match: Option<(String, bool)>,
     /// G-match_id：当前对局开赛时刻（墙钟，归档用）。
     match_started_at_wall: Option<SystemTime>,
     /// G-match_id：刚可信关场的对局记录（宿主 `take_finished_match` 取走）。
@@ -913,6 +915,8 @@ impl BotEngine {
             navigation_events: Vec::new(),
             last_ocr_at: None,
             last_ocr_frame: None,
+            last_luma_grid: None,
+            page_stabilizer: crate::page_lite::PageStabilizer::new(2),
             static_ocr_pixels: None,
             pending_ui_refresh: false,
             hub_focus_waited: false,
@@ -942,7 +946,6 @@ impl BotEngine {
             pending_match_stop_since: None,
             match_last_end_at: None,
             current_match_id: None,
-            last_closed_match: None,
             match_started_at_wall: None,
             finished_match: None,
             match_seq: 0,

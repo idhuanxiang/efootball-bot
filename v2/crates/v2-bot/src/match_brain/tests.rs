@@ -1,5 +1,4 @@
 use super::*;
-use v2_vision::YOLO_CLASSES;
 
 #[test]
 fn prematch_footer_fragments_do_not_override_a_modal() {
@@ -110,11 +109,19 @@ fn matching_uses_csharp_style_normalized_text() {
 
 #[test]
 fn yolo_class_ids_match() {
-    assert_eq!(YOLO_CLASSES.len(), 9);
-    assert_eq!(YOLO_CLASSES[CLASS_BTN_BACK as usize], "btn_back");
-    assert_eq!(YOLO_CLASSES[CLASS_BTN_CONFIRM as usize], "btn_confirm");
-    assert_eq!(YOLO_CLASSES[CLASS_MAIN_MENU as usize], "main_menu");
-    assert_eq!(YOLO_CLASSES[CLASS_ITEM_ROW as usize], "item_row");
+    let classes = v2_vision::YOLO_CLASSES_11;
+    assert_eq!(classes.len(), 11);
+    assert_eq!(classes[CLASS_PLAYER_CARD as usize], "player_card");
+    assert_eq!(classes[CLASS_BTN_BACK as usize], "btn_back");
+    assert_eq!(classes[CLASS_BTN_CONFIRM as usize], "btn_confirm");
+    assert_eq!(classes[CLASS_MAIN_MENU as usize], "main_menu");
+    assert_eq!(classes[CLASS_ITEM_ROW as usize], "item_row");
+    assert_eq!(classes[CLASS_POPUP_PANEL as usize], "popup_panel");
+    assert_eq!(classes[CLASS_BUTTON_FOCUSED as usize], "button_focused");
+    assert_eq!(classes[CLASS_EVENT_CARD as usize], "event_card");
+    assert_eq!(classes[CLASS_REWARD_CLAIMED as usize], "reward_claimed");
+    assert_eq!(classes[CLASS_LOADING_INDICATOR as usize], "loading_indicator");
+    assert_eq!(classes[CLASS_SKIP_PROMPT as usize], "skip_prompt");
 }
 
 #[test]
@@ -409,7 +416,7 @@ fn settlement_chain_clears_on_menu_page() {
     assert_eq!(brain.classify(&full), PageKind::FullTime);
     let _ = brain.decide(&full);
     assert!(brain.in_settlement_chain());
-    let menu = obs_d(vec![], vec![det(4, 0.9, 0.50, 0.50)]);
+    let menu = obs_d(vec![], vec![det(CLASS_MAIN_MENU, 0.9, 0.50, 0.50)]);
     assert_eq!(brain.classify(&menu), PageKind::MainMenu);
     let _ = brain.decide(&menu);
     assert!(!brain.in_settlement_chain());

@@ -364,10 +364,7 @@ impl BotEngine {
         use super::detection::DetectionRead;
         // A failed OCR attempt cannot authorize input, even on an unchanged image.
         // Keep the old words for diagnostics, but never mix them with new boxes.
-        // Only a pending settle review consumes probes before detection.
-        // Otherwise compute once below after validating cached evidence.
-        let precomputed_probes = if !mostly_black && self.page_transition.menu_settle.is_some()
-            && !self.collection_guard && !self.session.step_once && !popup_or_transition {
+        let precomputed_probes = if !mostly_black {
             Some(
                 self.static_ocr_pixels
                     .as_ref()
@@ -438,7 +435,7 @@ impl BotEngine {
             DetectionRead::Disabled | DetectionRead::Skipped | DetectionRead::TimedOut => Vec::new(),
         };
         let evidence_stale = skipped || self.evidence_is_stale(frame_key, detect_enabled && !yolo_timed_out);
-        let probes = precomputed_probes
+        let mut probes = precomputed_probes
             .filter(|_| !evidence_stale || defer_menu_settle_yolo)
             .unwrap_or_else(|| {
                 self.static_ocr_pixels
@@ -446,6 +443,17 @@ impl BotEngine {
                     .filter(|_| exact.is_some() && !evidence_stale && !mostly_black && !ocr_changed)
                     .map_or_else(|| compute_screen_probes(frame, &words), |s| s.probes)
             });
+        if probes.has_pixels {
+            if let Some(grid) = crate::probes::frame_luma_grid(frame) {
+                let mad = self
+                    .last_luma_grid
+                    .map_or(0.0, |prev| crate::probes::frame_motion_mad(&prev, &grid));
+                probes.cutscene_motion_mad = mad;
+                probes.pre_match_cutscene_motion =
+                    mad >= 8.0 && !probes.mostly_light_page && !probes.dialog_panel_on_black;
+                self.last_luma_grid = Some(grid);
+            }
+        }
         // This probe depends only on pixels. A changed stride or a single
         // changed byte invalidates it, even under sustained OCR pressure.
         let cached_focus = exact.and_then(|_| {

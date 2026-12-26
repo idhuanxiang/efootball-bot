@@ -597,7 +597,7 @@ fn decide_in_match_timeout_escapes() {
 fn decide_main_menu_navigation_sequence() {
     // 主菜单复合导航：下×4、左×6、A，一拍一个动作。
     let mut brain = MatchBrain::new();
-    let o = obs_d(vec![], vec![det(4, 0.9, 0.5, 0.5)]);
+    let o = obs_d(vec![], vec![det(3, 0.9, 0.5, 0.5)]);
     assert_eq!(brain.classify(&o), PageKind::MainMenu);
     let actions = drive_all(&mut brain, &o, 4);
     assert_eq!(

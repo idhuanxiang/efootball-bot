@@ -679,7 +679,8 @@ pub fn stud_has_empty_skill_slot_pixels(frame: &Frame) -> bool {
                 }
             }
         }
-        if blue >= 25 {
+        let ref_blue = to_reference(blue, v.w as u32, v.h as u32);
+        if (25..=2500).contains(&ref_blue) {
             return true;
         }
     }

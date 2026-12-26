@@ -871,6 +871,35 @@ fn activity_inbox_overlay(v: &BgraView<'_>, words: &[Word]) -> (bool, bool) {
     (overlay,dim_points)
 }
 
+/// Detect a compact bright loading spinner sitting in a dark bottom corner.
+/// Skips the right corner when a blue advance button is visible and skips the
+/// left corner when a back-only footer button occupies it.
+#[must_use]
+pub fn corner_loading_spinner(frame: &Frame, blue_advance: bool, back_only: bool) -> bool {
+    let Some(v) = BgraView::from_frame(frame) else {
+        return false;
+    };
+    let check_corner = |x0: f64, x1: f64, y0: f64, y1: f64| -> bool {
+        if median_luma(frame, x0, x1, y0, y1) >= 45 {
+            return false;
+        }
+        let (xa, xb, ya, yb) = v.rect(x0, x1, y0, y1);
+        let mut bright = 0usize;
+        for y in ya..yb {
+            for x in xa..xb {
+                let (b, g, r) = v.px(x, y);
+                if b >= 170 || g >= 170 || r >= 170 {
+                    bright += 1;
+                }
+            }
+        }
+        let ref_bright = to_reference(bright, v.w as u32, v.h as u32);
+        (15..=900).contains(&ref_bright)
+    };
+    (!blue_advance && check_corner(0.88, 0.98, 0.84, 0.96))
+        || (!back_only && check_corner(0.02, 0.12, 0.84, 0.96))
+}
+
 /// 对一帧算出全部探针（引擎 `observe()` 每帧调用）。
 ///
 /// 判定阈值（内容角 0.10、草地绿 0.30、暗场兜底 0.60、亮色页 0.60、
@@ -892,6 +921,8 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         stud_player_actions_probes(frame, words);
     let weekly_focus = weekly_list_focus(&v, frame);
     let (activity_inbox_overlay,activity_inbox_dim_points)=activity_inbox_overlay(&v,words);
+    let blue_advance = blue >= 0.12;
+    let back_only = back_only_footer(&v);
     ScreenProbes {
         has_pixels: true,
         weekly_settings_focus: weekly_settings_focus(&v, words),
@@ -899,16 +930,19 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         top_right_has_content: corner >= 0.10,
         pitch_like: pitch >= 0.30 || dark >= 0.60,
         mostly_light_page: light >= 0.60,
-        blue_advance_button: blue >= 0.12,
-        pre_match_roster_layout: blue >= 0.12 && pre_match_roster_layout(&v, words),
-        pre_match_stadium_layout: blue >= 0.12 && pitch >= 0.12 && pre_match_stadium_layout(&v),
+        blue_advance_button: blue_advance,
+        pre_match_roster_layout: blue_advance && pre_match_roster_layout(&v, words),
+        pre_match_stadium_layout: blue_advance && pitch >= 0.12 && pre_match_stadium_layout(&v),
         skip_banner_green: skip_banner_has_check(frame, words),
         dialog_panel_on_black: is_dialog_panel_on_black(frame),
         unlabelled_popup_button: false,
         weekly_footer_unlabelled_button: false,
         activity_inbox_overlay,
         activity_inbox_dim_points,
-        back_only_footer: back_only_footer(&v),
+        back_only_footer: back_only,
+        corner_loading_spinner: corner_loading_spinner(frame, blue_advance, back_only),
+        cutscene_motion_mad: 0.0,
+        pre_match_cutscene_motion: false,
         corner_content_share: corner,
         light_share: light,
         pitch_share: pitch,

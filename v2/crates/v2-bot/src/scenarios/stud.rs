@@ -438,24 +438,17 @@ pub fn is_skill_result(obs: &Observation) -> bool {
         && !obs.contains_joined("付款确认")
 }
 
-/// 排序箭头方向（C# `IsSortArrowUp`：YOLO 优先，未检出回退像素探针）。
+/// 排序箭头方向（11 类 YOLO 已移除 7/8 箭头类别，完全使用确定性像素探针）。
 /// `Some(true)` = 朝上（升序），`Some(false)` = 朝下，`None` = 读不出。
 #[must_use]
 pub fn sort_arrow_up(obs: &Observation) -> Option<bool> {
-    let up = obs.detects.iter().any(|d| d.c == 7 && d.s >= 0.45);
-    let down = obs.detects.iter().any(|d| d.c == 8 && d.s >= 0.45);
-    match (up, down) {
-        (true, false) => Some(true),
-        (false, true) => Some(false),
-        // 两个方向同时命中时，用已有像素证据消歧，不再固定判为升序。
-        _ => obs.probes.swap.sort_arrow_up,
-    }
+    obs.probes.swap.sort_arrow_up
 }
 
-/// 技巧训练页是否有空槽（蓝色加号，C# `HasEmptySkillSlot`：YOLO 优先，未检出回退 5 格像素探针）。
+/// 技巧训练页是否有空槽（11 类 YOLO 已移除 6 空槽类别，完全使用已加固的 5 格像素探针）。
 #[must_use]
 pub fn has_empty_skill_slot(obs: &Observation) -> bool {
-    obs.detects.iter().any(|d| d.c == 6 && d.s >= 0.45) || obs.probes.stud_empty_skill_slot
+    obs.probes.stud_empty_skill_slot
 }
 
 /// 读训练结果大字技巧名（C# `ReadSkillResultName` 的词级近似：
@@ -2882,5 +2875,33 @@ mod is_at_menu_tests {
             super::describe_stud_screen("intlstudtrain", &squad_list),
             Some("技巧工坊·球员列表")
         );
+    }
+
+    #[test]
+    fn sort_arrow_uses_pixel_probe_and_ignores_reassigned_yolo_classes() {
+        let mut with_pixels = obs(&["排序"]);
+        with_pixels.probes.has_pixels = true;
+        with_pixels.probes.swap.sort_arrow_up = Some(false);
+        with_pixels.detects.push(v2_vision::Detect {
+            c: 7,
+            s: 0.90,
+            x: 0.92,
+            y: 0.06,
+            w: 0.04,
+            h: 0.06,
+        });
+        assert_eq!(super::sort_arrow_up(&with_pixels), Some(false));
+
+        let mut reassigned_only = obs(&["排序"]);
+        reassigned_only.probes.has_pixels = false;
+        reassigned_only.detects.push(v2_vision::Detect {
+            c: 7,
+            s: 0.90,
+            x: 0.92,
+            y: 0.06,
+            w: 0.04,
+            h: 0.06,
+        });
+        assert_eq!(super::sort_arrow_up(&reassigned_only), None);
     }
 }

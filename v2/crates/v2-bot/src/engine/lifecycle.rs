@@ -26,6 +26,8 @@ impl BotEngine {
     pub(super) fn clear_liveness(&mut self) {
         if self.session.paused { self.dialog_review.pause_reset(); }
         self.clear_black_transition_liveness();
+        self.last_luma_grid = None;
+        self.page_stabilizer.reset();
         self.outage_watch.reset();
         self.loop_watch = Default::default();
     }

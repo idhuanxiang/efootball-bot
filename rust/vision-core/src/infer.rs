@@ -22,7 +22,7 @@ pub struct Detect {
 }
 
 mod detector;
-pub use detector::{YoloEngine, YoloTimeoutError, YOLO_CLASSES, YOLO_CLASSES_16};
+pub use detector::{YoloEngine, YoloTimeoutError, YOLO_CLASSES, YOLO_CLASSES_11, YOLO_CLASSES_16};
 mod decoder;
 mod contract;
 #[cfg(test)]

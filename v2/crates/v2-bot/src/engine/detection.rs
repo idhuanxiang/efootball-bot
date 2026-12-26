@@ -144,7 +144,7 @@ fn four_consecutive_yolo_timeouts_escalate_and_success_resets_budget() {
     };
 
     engine.last_detect_frame = Some(99);
-    engine.last_detects.push(Detect { c: 4, s: 0.8, x: 0.1, y: 0.1, w: 0.5, h: 0.5 });
+    engine.last_detects.push(Detect { c: crate::match_brain::CLASS_MAIN_MENU, s: 0.8, x: 0.1, y: 0.1, w: 0.5, h: 0.5 });
     // Frame 100 has fresh OCR; first 3 YOLO timeouts return TimedOut without making OCR stale.
     engine.last_ocr_frame = Some(100);
     for _ in 0..3 {
@@ -175,9 +175,9 @@ fn four_consecutive_yolo_timeouts_escalate_and_success_resets_budget() {
 
 #[test]
 fn reject_invalid_detections_before_cache() {
-    let d = Detect { c: 8, s: 0.9, x: 0.1, y: 0.1, w: 0.1, h: 0.1 };
+    let d = Detect { c: 10, s: 0.9, x: 0.1, y: 0.1, w: 0.1, h: 0.1 };
     assert!(valid_box(&d));
-    for bad in [Detect { c: 9, ..d }, Detect { x: 1.1, ..d }, Detect { s: f32::NAN, ..d },
+    for bad in [Detect { c: 11, ..d }, Detect { x: 1.1, ..d }, Detect { s: f32::NAN, ..d },
                 Detect { w: 0.0, ..d }, Detect { y: -1.0, ..d }] {
         assert!(!valid_box(&bad));
     }

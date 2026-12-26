@@ -420,6 +420,11 @@ impl BotEngine {
             }
         }
 
+        if !obs.evidence_stale && !obs.mostly_black {
+            let _stable_page = self
+                .page_stabilizer
+                .observe(crate::page_lite::classify_detailed(obs));
+        }
         if !self.session.stopped && !self.cfg.dry_run {
             match self.outage_watch.observe(page, obs, fresh_ocr, Instant::now()) {
                 outage_watch::OutageStatus::Clear | outage_watch::OutageStatus::Watching => {}
@@ -947,7 +952,10 @@ impl BotEngine {
             "unknown-page"
         } else if matches!(page, PageKind::MatchHub | PageKind::ItemList | PageKind::LeaguePage)
             && !obs.words.is_empty()
-            && obs.detects.iter().any(|d| d.c == 4 && d.s >= self.cfg.yolo.classify_score as f32)
+            && obs.detects.iter().any(|d| {
+                d.c == crate::match_brain::CLASS_MAIN_MENU
+                    && d.s >= self.cfg.yolo.classify_score as f32
+            })
         {
             "main-menu-disagreement"
         } else {

@@ -138,6 +138,12 @@ pub struct ScreenProbes {
     pub activity_inbox_dim_points: bool,
     /// Blue back control on the left, no matching forward control on the right.
     pub back_only_footer: bool,
+    /// Compact bright loading spinner sitting in a dark bottom corner.
+    pub corner_loading_spinner: bool,
+    /// Central 4x4 luma-grid mean absolute difference from the previous frame (`0.0..=255.0`).
+    pub cutscene_motion_mad: f32,
+    /// Non-light, non-dialog frame showing meaningful motion relative to the prior frame.
+    pub pre_match_cutscene_motion: bool,
     /// 右上角非黑占比（0..1）。
     pub corner_content_share: f32,
     /// 中央亮色占比（0..1）。
@@ -275,9 +281,9 @@ mod league;
 mod weekly;
 mod swap;
 
-pub use bgra::{area_factor, to_reference, count_green, count_red, count_blue, median_luma, band_luma, accent_share, is_dialog_panel_on_black, HUB_SLOTS, bright_percent, count_white_ring, find_focused_slot, find_focused_slot_with_diag};
+pub use bgra::{area_factor, to_reference, count_green, count_red, count_blue, median_luma, band_luma, accent_share, is_dialog_panel_on_black, HUB_SLOTS, bright_percent, count_white_ring, find_focused_slot, find_focused_slot_with_diag, frame_luma_grid, frame_motion_mad};
 pub(crate) use bgra::{popup_has_unlabelled_button, weekly_footer_has_unlabelled_button, inspect_hub_focus, weekly_hub_focus};
-pub use league::{skip_banner_has_check, LeaguePurchaseFocus, WeeklySettingsRow, compute_screen_probes};
+pub use league::{skip_banner_has_check, LeaguePurchaseFocus, WeeklySettingsRow, corner_loading_spinner, compute_screen_probes};
 pub(crate) use league::{MatchWakeCue, MatchWakeProbe, probe_match_wake, league_season_end_button, league_home_button, go_focused, recover_league_exp_focus};
 pub use weekly::{weekly_card_green_checks, weekly_main_reward_green_check, count_gray, detect_not_logged_in_focus, weekly_challenge_locks, weekly_challenge_checks, detect_weekly_intro_focus, detect_weekly_plan_badge, detect_weekly_sidebar_focus, LeagueDifficultyFocus, LeagueDifficultyProbe, stud_has_empty_skill_slot_pixels, stud_is_uncompleted_training_selected};
 pub(crate) use weekly::{recompute_weekly_difficulty_focus, recompute_league_difficulty};

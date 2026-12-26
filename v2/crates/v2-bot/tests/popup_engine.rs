@@ -247,7 +247,7 @@ fn main_menu_clears_queued_text_only_popup_confirmation() {
     assert_eq!(engine.tick(&popup), BotAction::WaitAfter(Box::new(BotAction::DpadUp), 250));
     let menu = Observation {
         detects: vec![v2_bot::Detect {
-            c: 4, s: 0.9, x: 0.5, y: 0.5, w: 0.05, h: 0.05,
+            c: 3, s: 0.9, x: 0.5, y: 0.5, w: 0.05, h: 0.05,
         }],
         ..Observation::default()
     };

@@ -884,3 +884,53 @@ pub(crate) fn weekly_hub_focus(
     legacy
 }
 
+/// Sample a lightweight 4x4 central luma grid (`x in [0.15..0.85], y in [0.15..0.80]`)
+/// for zero-cost frame-to-frame motion detection on pre-match cutscenes.
+#[must_use]
+pub fn frame_luma_grid(frame: &Frame) -> Option<[u8; 16]> {
+    let v = BgraView::from_frame(frame)?;
+    let (xa, xb, ya, yb) = v.rect(0.15, 0.85, 0.15, 0.80);
+    let rw = xb.saturating_sub(xa);
+    let rh = yb.saturating_sub(ya);
+    if rw < 4 || rh < 4 {
+        return None;
+    }
+    let mut grid = [0u8; 16];
+    for gy in 0..4usize {
+        let y0 = ya + rh * gy / 4;
+        let y1 = ya + rh * (gy + 1) / 4;
+        let step_y = ((y1 - y0) / 3).max(1);
+        for gx in 0..4usize {
+            let x0 = xa + rw * gx / 4;
+            let x1 = xa + rw * (gx + 1) / 4;
+            let step_x = ((x1 - x0) / 3).max(1);
+            let mut sum = 0u32;
+            let mut n = 0u32;
+            let mut y = y0;
+            while y < y1 {
+                let mut x = x0;
+                while x < x1 {
+                    let (b, g, r) = v.px(x, y);
+                    sum += (u32::from(b) + u32::from(g) + u32::from(r)) / 3;
+                    n += 1;
+                    x += step_x;
+                }
+                y += step_y;
+            }
+            grid[gy * 4 + gx] = if n > 0 { (sum / n) as u8 } else { 0 };
+        }
+    }
+    Some(grid)
+}
+
+/// Mean absolute luminance difference across a 4x4 grid (`0.0..=255.0`).
+#[must_use]
+pub fn frame_motion_mad(prev: &[u8; 16], cur: &[u8; 16]) -> f32 {
+    let total: u32 = prev
+        .iter()
+        .zip(cur.iter())
+        .map(|(&a, &b)| u32::from(a.abs_diff(b)))
+        .sum();
+    total as f32 / 16.0
+}
+

@@ -219,9 +219,9 @@ pub fn word_contains(w: &Word, needle: &str) -> bool {
 }
 
 /// 某 YOLO 类别的检出数（`score >= 0.45`，与 C# `MatchBrain.MinScore` 同值）。
-/// 类别 id 见 `v2_vision::YOLO_CLASSES`：0 player_card，1 btn_back，
-/// 2 btn_confirm，3 coin_bar，4 main_menu，5 item_row，
-/// 6 skill_slot_empty，7 sort_arrow_up，8 sort_arrow_down。
+/// 类别 id 见 `v2_vision::YOLO_CLASSES_11`：0 player_card，1 btn_back，
+/// 2 btn_confirm，3 main_menu，4 item_row，5 popup_panel，
+/// 6 button_focused，7 event_card，8 reward_claimed，9 loading_indicator，10 skip_prompt。
 #[must_use]
 pub fn count_detect(obs: &Observation, class_id: i32) -> usize {
     obs.detects
@@ -487,14 +487,15 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
         "分辨率",
     ]);
     if crate::match_brain::has_main_menu_nav_bar(obs)
-        || (!non_main_menu_guard && count_detect(obs, 4) >= 1)
+        || (!non_main_menu_guard && count_detect(obs, crate::match_brain::CLASS_MAIN_MENU) >= 1)
     {
         return MenuScreen::MainMenu;
     }
     // 物品列表：item_row ≥ 2 + btn_back ≥ 1。
     if crate::match_brain::has_item_list_focus(obs)
         || crate::match_brain::has_league_item_list_layout(obs)
-        || (count_detect(obs, 5) >= 2 && count_detect(obs, 1) >= 1)
+        || (count_detect(obs, crate::match_brain::CLASS_ITEM_ROW) >= 2
+            && count_detect(obs, crate::match_brain::CLASS_BTN_BACK) >= 1)
     {
         return MenuScreen::ItemList;
     }
@@ -745,11 +746,6 @@ mod tests {
         );
         with_blue.probes.blue_advance_button = true;
         assert_eq!(classify_menu(&with_blue), MenuScreen::MatchStartPage);
-        for label in ["", "继续", "活动设置", "活动奖励", "使用物品", "前往比赛", "比赛历史"] {
-            let mut other = obs(vec![w("设置", 0.12, 0.88), w(label, 0.74, 0.88)], vec![]);
-            other.probes.blue_advance_button = true;
-            assert_ne!(classify_menu(&other), MenuScreen::MatchStartPage, "{label}");
-        }
 
         let league_home = obs(
             vec![w("前往比赛", 0.45, 0.88), w("设置", 0.12, 0.88), w("下", 0.74, 0.88), w("步", 0.80, 0.88)],

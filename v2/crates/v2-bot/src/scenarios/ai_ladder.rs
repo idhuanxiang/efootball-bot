@@ -801,6 +801,12 @@ impl Scenario for AiLadderScenario {
         // 标题画面除外——它本来就只有「eFootball」这类 ASCII 词，等下去会
         // 挡住引擎层的 TitleGrace（3 分钟内见过比赛流程要等 30s 宽限）。
         if cn_words == 0 && super::needs_nonblank_frame(ml, obs) {
+            let has_skip_detect = obs.detects.iter().any(|d| {
+                d.c == crate::match_brain::CLASS_SKIP_PROMPT
+                    && d.s >= 0.35
+                    && d.x >= 0.72
+                    && d.y >= 0.82
+            });
             let pre_kickoff_cutscene = ml == MenuScreen::Unknown
                 && self
                     .last_match_start_at
@@ -810,8 +816,14 @@ impl Scenario for AiLadderScenario {
                 && !obs.evidence_stale
                 && !obs.probes.dialog_panel_on_black
                 && !obs.probes.unlabelled_popup_button
+                && !obs.probes.corner_loading_spinner
                 && obs.popup_buttons.is_empty();
             if pre_kickoff_cutscene {
+                self.logs.push(format!(
+                    "[天梯] 赛前过场放行快跳（motion_mad={:.1} motion={} skip_detect={has_skip_detect}）",
+                    obs.probes.cutscene_motion_mad,
+                    obs.probes.pre_match_cutscene_motion
+                ));
                 return BotAction::Nothing;
             }
             return BotAction::Wait(600);

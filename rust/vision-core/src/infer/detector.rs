@@ -272,6 +272,20 @@ impl YoloEngine {
     }
 }
 
+pub const YOLO_CLASSES_11: [&str; 11] = [
+    "player_card",
+    "btn_back",
+    "btn_confirm",
+    "main_menu",
+    "item_row",
+    "popup_panel",
+    "button_focused",
+    "event_card",
+    "reward_claimed",
+    "loading_indicator",
+    "skip_prompt",
+];
+
 pub const YOLO_CLASSES_16: [&str; 16] = [
     YOLO_CLASSES[0],
     YOLO_CLASSES[1],
@@ -351,13 +365,13 @@ fn validate_model(
         let end2end = parse_end2end(metadata.custom("end2end").as_deref())?;
         return Ok(contract::validate(session, classes.len(), end2end)?);
     }
-    if classes != YOLO_CLASSES_16 {
-        return Err("YOLO 类别须按项目九类或十六类顺序排列".into());
+    if classes != YOLO_CLASSES_11 && classes != YOLO_CLASSES_16 {
+        return Err("YOLO 类别须按项目九类、十一类或十六类顺序排列".into());
     }
     let metadata = session.metadata()?;
     let names = metadata
         .custom("names")
-        .ok_or("十六类模型缺少 names 元数据")?;
+        .ok_or("扩展类别模型缺少 names 元数据")?;
     if !names_match(&names, classes) {
         return Err("YOLO names 与类别文件不匹配".into());
     }

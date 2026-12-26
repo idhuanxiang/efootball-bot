@@ -106,7 +106,7 @@ fn ml_main_menu() -> Observation {
             w("我的联赛", 0.60, 0.50),
             w("我的球队", 0.80, 0.50),
         ],
-        vec![det(4, 0.90, 0.50, 0.50)],
+        vec![det(3, 0.90, 0.50, 0.50)],
     )
 }
 
@@ -439,7 +439,7 @@ fn wk_main_menu() -> Observation {
             w("比赛", 0.50, 0.50),
             w("我的联赛", 0.30, 0.50),
         ],
-        vec![det(4, 0.90, 0.50, 0.50)],
+        vec![det(3, 0.90, 0.50, 0.50)],
     )
 }
 
@@ -802,14 +802,13 @@ fn st_player_actions() -> Observation {
 }
 
 fn st_skill_training() -> Observation {
-    obs_d(
-        vec![
-            w("技巧训练", 0.50, 0.10),
-            w("附加技巧", 0.50, 0.30),
-            w("技巧列表", 0.50, 0.50),
-        ],
-        vec![det(6, 0.90, 0.50, 0.40)],
-    )
+    let mut o = obs(vec![
+        w("技巧训练", 0.50, 0.10),
+        w("附加技巧", 0.50, 0.30),
+        w("技巧列表", 0.50, 0.50),
+    ]);
+    o.probes.stud_empty_skill_slot = true;
+    o
 }
 
 fn st_skill_item() -> Observation {

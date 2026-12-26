@@ -143,11 +143,22 @@ pub(super) const WATERMARK_FRAGMENTS: [&str; 9] = [
     "版本",
 ];
 
-/// YOLO 类别 id（`v2_vision::YOLO_CLASSES` 的下标；见 `yolo_class_ids_match` 测试）。
+/// YOLO 类别 id（`v2_vision::YOLO_CLASSES_11` 的下标；见 `yolo_class_ids_match` 测试）。
+#[allow(dead_code)]
+pub(super) const CLASS_PLAYER_CARD: i32 = 0;
 pub(super) const CLASS_BTN_BACK: i32 = 1;
 pub(super) const CLASS_BTN_CONFIRM: i32 = 2;
-pub(super) const CLASS_MAIN_MENU: i32 = 4;
-pub(super) const CLASS_ITEM_ROW: i32 = 5;
+pub(super) const CLASS_MAIN_MENU: i32 = 3;
+pub(super) const CLASS_ITEM_ROW: i32 = 4;
+pub(super) const CLASS_POPUP_PANEL: i32 = 5;
+#[allow(dead_code)]
+pub(super) const CLASS_BUTTON_FOCUSED: i32 = 6;
+#[allow(dead_code)]
+pub(super) const CLASS_EVENT_CARD: i32 = 7;
+#[allow(dead_code)]
+pub(super) const CLASS_REWARD_CLAIMED: i32 = 8;
+pub(super) const CLASS_LOADING_INDICATOR: i32 = 9;
+pub(super) const CLASS_SKIP_PROMPT: i32 = 10;
 
 /// 界面类型（C# `MatchScreen` + 两个 Rust 侧细分：`Watermark` / `Black`）。
 ///

@@ -605,7 +605,7 @@ fn e_four_scenarios_zero_input_shadow_parity_with_expectations() {
         w_at("我的球队", 0.55, 0.12),
     ]);
     stud_main.detects.push(v2_vision::Detect {
-        c: 4,
+        c: 3,
         s: 0.92,
         x: 0.10,
         y: 0.10,

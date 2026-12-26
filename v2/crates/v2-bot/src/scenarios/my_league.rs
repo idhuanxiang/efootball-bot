@@ -1408,6 +1408,12 @@ impl Scenario for MyLeagueScenario {
         // 游戏按到不可预期的地方。等一拍，等真实画面回来再决策。
         // 标题画面除外：它只有 ASCII 品牌词，等下去会挡住引擎层 TitleGrace。
         if cn_words == 0 && super::needs_nonblank_frame(screen, obs) {
+            let has_skip_detect = obs.detects.iter().any(|d| {
+                d.c == crate::match_brain::CLASS_SKIP_PROMPT
+                    && d.s >= 0.35
+                    && d.x >= 0.72
+                    && d.y >= 0.82
+            });
             let pre_kickoff_cutscene = screen == MenuScreen::Unknown
                 && self
                     .last_match_start_at
@@ -1417,8 +1423,14 @@ impl Scenario for MyLeagueScenario {
                 && !obs.evidence_stale
                 && !obs.probes.dialog_panel_on_black
                 && !obs.probes.unlabelled_popup_button
+                && !obs.probes.corner_loading_spinner
                 && obs.popup_buttons.is_empty();
             if pre_kickoff_cutscene {
+                self.logs.push(format!(
+                    "[我的联赛] 赛前过场放行快跳（motion_mad={:.1} motion={} skip_detect={has_skip_detect}）",
+                    obs.probes.cutscene_motion_mad,
+                    obs.probes.pre_match_cutscene_motion
+                ));
                 return BotAction::Nothing;
             }
             return BotAction::Wait(600);
