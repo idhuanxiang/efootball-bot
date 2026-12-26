@@ -754,6 +754,8 @@ pub struct BotEngine {
     match_last_end_at: Option<Instant>,
     /// G-match_id：当前对局 id（开赛时生成，关场时清掉；无对局为 `None`）。
     current_match_id: Option<String>,
+    // Retain the last closed identity after the archive drains its record.
+    last_closed_match: Option<(String, bool)>,
     /// G-match_id：当前对局开赛时刻（墙钟，归档用）。
     match_started_at_wall: Option<SystemTime>,
     /// G-match_id：刚可信关场的对局记录（宿主 `take_finished_match` 取走）。
@@ -946,6 +948,7 @@ impl BotEngine {
             pending_match_stop_since: None,
             match_last_end_at: None,
             current_match_id: None,
+            last_closed_match: None,
             match_started_at_wall: None,
             finished_match: None,
             match_seq: 0,

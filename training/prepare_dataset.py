@@ -61,24 +61,23 @@ def read_class_order() -> list[str]:
     if sorted(yaml_names) != list(range(9)):
         fail("data.yaml 必须使用连续的 0..8 类别编号")
     yaml_order = [yaml_names[i] for i in sorted(yaml_names)]
+    label_order = from_lines(LABEL_FILE)
+    classes_order = from_lines(CLASSES_FILE)
 
-    orders = {
-        "data.yaml": yaml_order,
-        "label.txt": from_lines(LABEL_FILE),
-        "classes.txt": from_lines(CLASSES_FILE),
-    }
     for p in (DATA_YAML, LABEL_FILE, CLASSES_FILE):
         if not p.is_file():
             fail(f"缺少 {p}")
-    first = orders["classes.txt"]
-    for name, order in orders.items():
-        if order != first:
-            fail(f"类别顺序不一致：{name}={order}，classes.txt={first}。"
-                 "类别 id 必须与训练时一致，否则运行时分类会全错。")
-    if first != "player_card btn_back btn_confirm coin_bar main_menu item_row skill_slot_empty sort_arrow_up sort_arrow_down".split():
+    expected9 = "player_card btn_back btn_confirm coin_bar main_menu item_row skill_slot_empty sort_arrow_up sort_arrow_down".split()
+    expected11 = "player_card btn_back btn_confirm main_menu item_row popup_panel button_focused event_card reward_claimed loading_indicator skip_prompt".split()
+    if yaml_order != label_order:
+        fail(f"类别顺序不一致：data.yaml={yaml_order}，label.txt={label_order}。"
+             "类别 id 必须与训练时一致，否则运行时分类会全错。")
+    if yaml_order != expected9:
         fail("类别与 V2 固定的九类顺序不一致")
-    print(f"[OK] 类别顺序一致（{len(first)} 类）：{' / '.join(first)}")
-    return first
+    if classes_order not in (expected9, expected11):
+        fail(f"models/yolo/classes.txt 既不是正式九类也不是正式十一类：{classes_order}")
+    print(f"[OK] 数据集类别顺序一致（{len(yaml_order)} 类），部署模型类别={len(classes_order)} 类：{' / '.join(classes_order)}")
+    return yaml_order
 
 
 def validate_label(p: Path, nc: int) -> list[int]:

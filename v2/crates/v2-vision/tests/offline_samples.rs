@@ -51,9 +51,20 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use v2_vision::{
-    box_iou, default_ep, load_image_bgra, Bgra, Vision, Word, YOLO_CLASSES,
+    box_iou, default_ep, load_image_bgra, Bgra, Vision, Word, YOLO_CLASSES_11,
     YOLO_DEFAULT_IOU_THRESH, YOLO_DEFAULT_SCORE_THRESH,
 };
+
+fn map_legacy_9_to_11(c: i32) -> Option<i32> {
+    match c {
+        0 => Some(0),
+        1 => Some(1),
+        2 => Some(2),
+        4 => Some(3),
+        5 => Some(4),
+        _ => None, // removed coin_bar / skill_slot_empty / sort_arrow_up / sort_arrow_down
+    }
+}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -260,7 +271,7 @@ fn offline_samples_contrast() {
         },
     )
     .expect("模型加载失败");
-    assert_eq!(vision.classes, YOLO_CLASSES);
+    assert_eq!(vision.classes, YOLO_CLASSES_11);
     assert_eq!(
         vision.ocr_engine(),
         v2_core::config::OcrEngineKind::RustOcr,
@@ -321,15 +332,14 @@ fn offline_samples_contrast() {
         // C# YoloRealImageValTests / MyLeagueRealFrameTests 的 4 张锚点图
         match stem.as_str() {
             "225603_680" => {
-                let (r, b, c) = (
+                let (r, b) = (
                     count_class(&dets, "item_row", &vision),
                     count_class(&dets, "btn_back", &vision),
-                    count_class(&dets, "coin_bar", &vision),
                 );
                 check(
-                    "val/225603_680 item_row>=2,btn_back>=1,coin_bar>=1",
-                    r >= 2 && b >= 1 && c >= 1,
-                    format!("item_row={r} btn_back={b} coin_bar={c} [{det_sum}]"),
+                    "val/225603_680 item_row>=2,btn_back>=1",
+                    r >= 2 && b >= 1,
+                    format!("item_row={r} btn_back={b} [{det_sum}]"),
                     &mut checks,
                 );
             }
@@ -365,10 +375,13 @@ fn offline_samples_contrast() {
             _ => {}
         }
 
-        // IoU 对照：逐个 GT 框找同类最佳预测
+        // IoU 对照：逐个 GT 框找同类最佳预测（旧 9 类标签按 9→11 映射，跳过已下线类别）
         if let Some(gt) = labels.get(&stem) {
             let mut used = vec![false; dets.len()];
-            for &(c, cx, cy, w, h) in gt {
+            for &(raw_c, cx, cy, w, h) in gt {
+                let Some(c) = map_legacy_9_to_11(raw_c) else {
+                    continue;
+                };
                 val_gt += 1;
                 let gt_box = (cx - w / 2.0, cy - h / 2.0, w, h);
                 let mut best = (0.0f32, None);
@@ -387,7 +400,7 @@ fn offline_samples_contrast() {
                 } else {
                     val_missed.push(format!(
                         "{stem}: {} IoU={:.2} (gt cx={cx:.2} cy={cy:.2} {w:.2}x{h:.2})",
-                        YOLO_CLASSES.get(c as usize).copied().unwrap_or("?"),
+                        YOLO_CLASSES_11.get(c as usize).copied().unwrap_or("?"),
                         best.0
                     ));
                 }
@@ -471,21 +484,13 @@ fn offline_samples_contrast() {
                 &mut checks,
             );
         }
-        if base == "sort_arrow_up.png" {
-            let n = count_class(&dets, "sort_arrow_up", &vision);
+        // 11 类 YOLO 已移除 sort_arrow_up/down，箭头方向由 v2-bot 像素探针验证。
+        if base == "sort_arrow_up.png" || base == "sort_arrow_down.png" {
+            let n = count_class(&dets, "popup_panel", &vision);
             check(
-                "swap/sort_arrow_up.png 检出 sort_arrow_up",
+                &format!("swap/{base} 检出 popup_panel"),
                 n >= 1,
-                format!("sort_arrow_up={n} [{det_sum}]"),
-                &mut checks,
-            );
-        }
-        if base == "sort_arrow_down.png" {
-            let n = count_class(&dets, "sort_arrow_down", &vision);
-            check(
-                "swap/sort_arrow_down.png 检出 sort_arrow_down",
-                n >= 1,
-                format!("sort_arrow_down={n} [{det_sum}]"),
+                format!("popup_panel={n} [{det_sum}]"),
                 &mut checks,
             );
         }

@@ -650,7 +650,6 @@ impl Vision {
         if !(1..=8).contains(&threads) { return Err("expected 1..8 threads".into()); }
         let dir = dir.as_ref().to_path_buf();
         let paths = ModelPaths::from_dir(dir.to_str().ok_or("模型目录路径不是合法 UTF-8")?);
-        let classes = YOLO_CLASSES.iter().map(|s| (*s).to_string()).collect();
         let det_limit_for = |tier| {
             if options.det_limit > 0 {
                 options.det_limit.max(320)
@@ -669,7 +668,7 @@ impl Vision {
             Some(model) => match YoloEngine::new_on_adapter(model, paths.classes.as_deref(), threads, ep, options.yolo_device) {
                 Ok(engine) if compatible_yolo_classes(&engine.classes) => Some(engine.without_output_diagnostics()),
                 Ok(_) => {
-                    eprintln!("[v2-vision] YOLO classes.txt 九类顺序不匹配，仅使用 OCR");
+                    eprintln!("[v2-vision] YOLO classes.txt 顺序不匹配（须为正式十一类或九类），仅使用 OCR");
                     None
                 }
                 Err(e) => {
@@ -727,6 +726,10 @@ impl Vision {
             diagnostic.push_str(" smooth=true");
         }
         eprintln!("{diagnostic}");
+        let classes: Vec<String> = yolo
+            .as_ref()
+            .map(|e| e.classes.clone())
+            .unwrap_or_else(|| YOLO_CLASSES_11.iter().map(|s| (*s).to_string()).collect());
         let vision = Self {
             yolo,
             ocr,
@@ -1165,17 +1168,18 @@ mod tests {
     #[test]
     fn yolo_classes_match_classes_txt_order() {
         let shipped = include_str!("../../../../src/EfootballBot/models/yolo/classes.txt");
-        assert_eq!(shipped.lines().collect::<Vec<_>>(), YOLO_CLASSES);
-        let mut swapped = YOLO_CLASSES.map(str::to_owned);
+        assert_eq!(shipped.lines().collect::<Vec<_>>(), YOLO_CLASSES_11);
+        let mut swapped = YOLO_CLASSES_11.map(str::to_owned);
         swapped.swap(6, 7);
         assert!(!compatible_yolo_classes(&swapped));
         assert!(!compatible_yolo_classes(&swapped[..6]));
+        assert!(compatible_yolo_classes(&YOLO_CLASSES_11.map(str::to_owned)));
         assert!(compatible_yolo_classes(&YOLO_CLASSES.map(str::to_owned)));
         assert!(!compatible_yolo_classes(&YOLO_CLASSES_16.map(str::to_owned)), "candidate classes must never enter live bot decisions");
-        assert_eq!(YOLO_CLASSES.len(), 9);
-        assert_eq!(YOLO_CLASSES[0], "player_card");
-        assert_eq!(YOLO_CLASSES[4], "main_menu");
-        assert_eq!(YOLO_CLASSES[8], "sort_arrow_down");
+        assert_eq!(YOLO_CLASSES_11.len(), 11);
+        assert_eq!(YOLO_CLASSES_11[0], "player_card");
+        assert_eq!(YOLO_CLASSES_11[3], "main_menu");
+        assert_eq!(YOLO_CLASSES_11[10], "skip_prompt");
     }
 
     #[test]
