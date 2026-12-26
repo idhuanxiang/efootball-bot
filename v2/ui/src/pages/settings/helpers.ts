@@ -137,6 +137,7 @@ export const SCHEMA_DEFAULTS: AppConfig = {
     TapGapMs: 220,
     OcrIntervalMs: 900,
     HumanJitterMs: 90,
+    IdleTapMode: "Smart",
     IdleTapMinMs: 1000,
     IdleTapMaxMs: 4000,
     HumanPacingEnabled: true,

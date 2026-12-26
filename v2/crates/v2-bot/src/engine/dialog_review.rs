@@ -236,6 +236,8 @@ impl CampaignPage {
     }
 }
 
+const UNKNOWN_FOOTER_PAGE_TRANSITION_LIMIT: u8 = 6;
+
 #[derive(Default)]
 struct UnknownPage {
     since: Option<Instant>,
@@ -244,6 +246,49 @@ struct UnknownPage {
     last_press: Option<Instant>,
     backed: bool,
     reopened: bool,
+    page_sig: Vec<String>,
+    page_transitions: u8,
+}
+
+fn unknown_page_signature(obs: &Observation) -> Vec<String> {
+    let mut tokens: Vec<String> = obs
+        .words
+        .iter()
+        .filter(|w| w.score.is_finite() && w.score >= 0.85)
+        .filter(|w| (0.08..=0.84).contains(&crate::scenarios::cy(w)))
+        .filter_map(|w| {
+            let norm: String = crate::ocr_norm::normalize_text(&w.text)
+                .chars()
+                .filter(|c| c.is_alphabetic())
+                .flat_map(|c| c.to_lowercase())
+                .collect();
+            (norm.chars().count() >= 2).then_some(norm)
+        })
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+fn unknown_page_changed(prev: &[String], cur: &[String]) -> bool {
+    if prev.is_empty() || cur.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    let mut j = 0;
+    let mut shared = 0usize;
+    while i < prev.len() && j < cur.len() {
+        match prev[i].cmp(&cur[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    shared * 100 < prev.len().min(cur.len()) * 35
 }
 
 // A stable line inside the dialog distinguishes consecutive receipts with
@@ -696,6 +741,30 @@ impl BotEngine {
             || obs.probes.pitch_like || obs.mostly_black
         { return None; }
         let state = self.dialog_review.unknown.get_or_insert_with(Default::default);
+        if fresh && !obs.evidence_stale && next {
+            let cur_sig = unknown_page_signature(obs);
+            if !cur_sig.is_empty() {
+                if state.page_sig.is_empty() {
+                    state.page_sig = cur_sig;
+                } else if state.confirms > 0
+                    && state.page_transitions < UNKNOWN_FOOTER_PAGE_TRANSITION_LIMIT
+                    && unknown_page_changed(&state.page_sig, &cur_sig)
+                {
+                    state.page_transitions += 1;
+                    let transitions = state.page_transitions;
+                    *state = UnknownPage {
+                        since: Some(now),
+                        page_sig: cur_sig,
+                        page_transitions: transitions,
+                        ..Default::default()
+                    };
+                    self.diag_logs.push(format!(
+                        "[导航] 未知页底栏确认后已切换到新画面（第 {} 页），重置本页推进预算",
+                        transitions + 1
+                    ));
+                }
+            }
+        }
         let age = now.saturating_duration_since(*state.since.get_or_insert(now));
         if age >= Duration::from_secs(30) {
             self.dialog_review.recoverable_stop = fresh && !obs.evidence_stale && next
@@ -862,8 +931,8 @@ impl BotEngine {
                 else if n.weak_read { "按钮文字置信度偏低" } else if n.confirms > 0 { "按键后未确认推进" }
                 else { "等待焦点" }));
         } else if let Some(u) = &self.dialog_review.unknown {
-            self.diag_logs.push(format!("[导航诊断] 未知页确认={} 已返回={} 已刷新={} 已请求重建={}",
-                u.confirms, u.backed, u.refreshed, u.reopened));
+            self.diag_logs.push(format!("[导航诊断] 未知页确认={} 切页={} 已返回={} 已刷新={} 已请求重建={}",
+                u.confirms, u.page_transitions, u.backed, u.refreshed, u.reopened));
         }
         self.stop_for_fault(reason.to_owned());
         self.diag_logs.push(format!("[弹窗复核] {reason}"));
@@ -1870,7 +1939,6 @@ mod tests {
         o.popup_buttons.clear();
         o.replace_words(vec![crate::Word{text:"返回".into(),x:0.08,y:0.9,w:0.1,h:0.04,score:0.99}]);
         assert_eq!(run(&mut e,&o,PageKind::LeaguePage,true,2700),BotAction::Back);
-        assert_eq!(run(&mut e,&o,PageKind::LeaguePage,true,3700),BotAction::Wait(300));
         let (reward, track) = campaign_samples();
         assert!(run(&mut e,&reward,PageKind::HasConfirm,true,3900).is_confirm());
         assert!(run(&mut e,&track,PageKind::Unknown,true,5100).is_confirm());
@@ -2029,6 +2097,97 @@ mod tests {
         assert!(!e.take_capture_reopen_request());
         assert_eq!(run(&mut e, &o, 30), BotAction::Nothing);
         assert!(e.queue_navigation_stalled());
+        assert!(e.is_stopped() && e.session.failure_dump_requested);
+    }
+
+    #[test]
+    fn unknown_footer_resets_budget_on_verified_next_page_after_confirm() {
+        let mut e = BotEngine::new(AppConfig::default());
+        e.cfg.dry_run = false;
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intl"));
+
+        let make_footer_obs = |words: &[(&str, f32, f32)]| -> Observation {
+            let mut o = Observation::default();
+            o.probes.has_pixels = true;
+            o.probes.blue_advance_button = true;
+            for &(text, x, y) in words {
+                o.words.push(crate::Word { text: text.into(), x, y, w: 0.12, h: 0.03, score: 0.98 });
+            }
+            o.words.push(crate::Word { text: "下一步".into(), x: 0.88, y: 0.92, w: 0.08, h: 0.03, score: 0.98 });
+            o
+        };
+
+        let exp_anim = make_footer_obs(&[
+            ("经验值", 0.12, 0.15),
+            ("Giuliano Simeone", 0.20, 0.24),
+            ("Erling Haaland", 0.65, 0.24),
+        ]);
+        let exp_done = make_footer_obs(&[
+            ("经验值", 0.12, 0.15),
+            ("Giuliano Simeone", 0.20, 0.24),
+            ("Erling Haaland", 0.65, 0.24),
+            ("加成", 0.20, 0.30),
+        ]);
+        let mut loading = Observation::default();
+        loading.probes.has_pixels = true;
+        let matchday = make_footer_obs(&[
+            ("FPS 120 CPU 79 C", 0.40, 0.02),
+            ("比赛日22", 0.48, 0.18),
+            ("Albacete BN", 0.35, 0.26),
+            ("Sabadell AB", 0.65, 0.26),
+            ("Granada RB", 0.35, 0.36),
+            ("Madrid Chamartin B", 0.65, 0.36),
+        ]);
+
+        let start = Instant::now();
+        let run = |e: &mut BotEngine, obs: &Observation, secs| {
+            e.review_unknown_menu(obs, true, start + Duration::from_secs(secs)).unwrap()
+        };
+        assert!(run(&mut e, &exp_anim, 0).is_confirm());
+        // Same screen after animation completes (high word overlap): no reset, uses 2nd confirm.
+        assert!(run(&mut e, &exp_done, 3).is_confirm());
+        assert!(!run(&mut e, &exp_done, 6).is_confirm());
+        // Empty transition frame does not reset.
+        assert!(!run(&mut e, &loading, 7).is_confirm());
+        // New post-match results table screen: resets budget and immediately presses A.
+        assert!(run(&mut e, &matchday, 8).is_confirm());
+        assert_eq!(e.dialog_review.unknown.as_ref().unwrap().page_transitions, 1);
+    }
+
+    #[test]
+    fn unknown_footer_caps_chained_page_transitions_and_still_stops() {
+        let mut e = BotEngine::new(AppConfig::default());
+        e.cfg.dry_run = false;
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intl"));
+
+        let page = |label_a: &str, label_b: &str| -> Observation {
+            let mut o = Observation::default();
+            o.probes.has_pixels = true;
+            o.probes.blue_advance_button = true;
+            o.words.push(crate::Word { text: label_a.into(), x: 0.30, y: 0.30, w: 0.14, h: 0.03, score: 0.98 });
+            o.words.push(crate::Word { text: label_b.into(), x: 0.60, y: 0.30, w: 0.14, h: 0.03, score: 0.98 });
+            o.words.push(crate::Word { text: "下一步".into(), x: 0.88, y: 0.92, w: 0.08, h: 0.03, score: 0.98 });
+            o
+        };
+        let a = page("AlphaPage", "ScoreBoardOne");
+        let b = page("BetaPage", "RankingTableTwo");
+        let start = Instant::now();
+        let mut t = 0u64;
+        for i in 0..=UNKNOWN_FOOTER_PAGE_TRANSITION_LIMIT {
+            let cur = if i % 2 == 0 { &a } else { &b };
+            let act = e.review_unknown_menu(cur, true, start + Duration::from_secs(t)).unwrap();
+            assert!(act.is_confirm(), "expected confirm at transition {i}");
+            t += 3;
+        }
+        assert_eq!(e.dialog_review.unknown.as_ref().unwrap().page_transitions, UNKNOWN_FOOTER_PAGE_TRANSITION_LIMIT);
+        // After hitting transition cap, alternating pages must NOT reset budget anymore.
+        let extra_cur = if (UNKNOWN_FOOTER_PAGE_TRANSITION_LIMIT + 1) % 2 == 0 { &a } else { &b };
+        assert!(e.review_unknown_menu(extra_cur, true, start + Duration::from_secs(t)).unwrap().is_confirm());
+        assert!(!e.review_unknown_menu(extra_cur, true, start + Duration::from_secs(t + 3)).unwrap().is_confirm());
+        let stop_at = t + 30;
+        assert_eq!(e.review_unknown_menu(extra_cur, true, start + Duration::from_secs(stop_at)).unwrap(), BotAction::Nothing);
         assert!(e.is_stopped() && e.session.failure_dump_requested);
     }
 

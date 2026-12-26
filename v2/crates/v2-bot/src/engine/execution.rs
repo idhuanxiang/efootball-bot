@@ -111,8 +111,9 @@ impl BotEngine {
     }
 
     pub(super) fn idle_tap_due(&self) -> bool {
+        let effective = self.idle_tap_next_interval_ms.min(self.idle_tap_bounds_ms().1);
         self.last_idle_tap_at
-            .is_none_or(|t| t.elapsed().as_millis() >= u128::from(self.idle_tap_next_interval_ms))
+            .is_none_or(|t| t.elapsed().as_millis() >= u128::from(effective))
     }
 
     pub(super) fn press_and_release(

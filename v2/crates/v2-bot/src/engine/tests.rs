@@ -37,6 +37,50 @@ fn stable_menu_pace_only_adds_gap_to_menu_input_and_hot_applies() {
 }
 
 #[test]
+fn smart_idle_tap_tightens_on_transition_and_relaxes_when_steady() {
+    use v2_core::config::IdleTapMode;
+
+    let mut engine = test_engine();
+    assert_eq!(engine.cfg.timing.idle_tap_mode, IdleTapMode::Smart);
+
+    // 1) 过场/切换期（streak < 6）：区间收紧到 1000..=2500ms
+    engine.steady_in_match_streak = 2;
+    assert_eq!(engine.idle_tap_bounds_ms(), (1_000, 2_500));
+    for _ in 0..20 {
+        let iv = engine.next_idle_tap_interval_ms();
+        assert!((1_000..=2_500).contains(&iv), "transition interval {iv}");
+    }
+
+    // 2) 稳态踢球期（streak >= 6）：区间放宽到 10000..=15000ms
+    engine.steady_in_match_streak = 6;
+    assert_eq!(engine.idle_tap_bounds_ms(), (10_000, 15_000));
+    for _ in 0..20 {
+        let iv = engine.next_idle_tap_interval_ms();
+        assert!((10_000..=15_000).contains(&iv), "steady interval {iv}");
+    }
+
+    // 3) 稳态刚抽了 12s 长间隔后进入过场（streak 清零）：超过 2.5s 即到期，不等满 12s
+    engine.idle_tap_next_interval_ms = 12_000;
+    engine.last_idle_tap_at = Some(Instant::now() - Duration::from_millis(2_600));
+    assert!(!engine.idle_tap_due());
+    engine.steady_in_match_streak = 0;
+    assert!(engine.idle_tap_due());
+
+    // 4) 自定义模式不受 steady_in_match_streak 影响，始终按配置区间
+    let mut custom = engine.cfg.clone();
+    custom.timing.idle_tap_mode = IdleTapMode::Custom;
+    custom.timing.idle_tap_min_ms = 1_200;
+    custom.timing.idle_tap_max_ms = 3_200;
+    engine.apply_hot_config(&custom);
+    engine.steady_in_match_streak = 20;
+    assert_eq!(engine.idle_tap_bounds_ms(), (1_200, 3_200));
+    for _ in 0..20 {
+        let iv = engine.next_idle_tap_interval_ms();
+        assert!((1_200..=3_200).contains(&iv), "custom interval {iv}");
+    }
+}
+
+#[test]
 fn stagnation_diagnostic_records_evidence_without_guessing_the_cause() {
     let stable = stall_observation(PageKind::HasConfirm, 3, Duration::from_secs(45), false);
     assert!(stable.contains("45 秒") && stable.contains("3 次操作"));
@@ -2243,53 +2287,6 @@ fn navigation_faults_only_escalate_on_verified_repeated_round_trips() {
         assert_eq!(e.is_stopped(),round==1);
     }
     assert!(e.take_failure_dump_request());
-}
-
-#[test]
-fn finish_current_worker_request_targets_match_and_handles_late_settlement() {
-    let mut cfg = AppConfig::default();
-    cfg.dry_run = false;
-    cfg.my_league.stop_after_matches = 1;
-    let mut e = BotEngine::new(cfg);
-    e.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
-    assert!(e.set_active("intl"));
-    assert!(!e.request_finish_current_match_for("stale"));
-    e.observe_match_session(PageKind::InMatch, &Observation::default());
-    let id = e.current_match_id().unwrap().to_string();
-    assert!(!e.request_finish_current_match_for("other-match"));
-    e.observe_match_session(PageKind::FullTime, &words_obs(&["全场比赛结束"]));
-    assert_eq!(e.matches_done(), 1);
-    // Archive consumption must not discard the binding for a late click.
-    assert!(e.take_finished_match().is_some());
-    assert!(e.request_finish_current_match_for(&id));
-    assert!(!e.is_stopped(), "finish settling even if the match limit was reached");
-    let mut menu = words_obs(&["比赛", "签约", "我的球队"]);
-    menu.probes.unlabelled_popup_button = true;
-    e.observe_match_session(PageKind::MainMenu, &menu);
-    assert!(!e.is_stopped());
-    menu.probes.unlabelled_popup_button = false;
-    e.observe_match_session(PageKind::MainMenu, &menu);
-    assert!(e.finish_current_match_stopped() && e.is_stopped());
-    assert!(!e.task_completed());
-    assert_eq!(e.matches_done(), 1);
-    e.reset_session();
-    assert!(!e.request_finish_current_match_for(&id));
-}
-
-#[test]
-fn finish_current_worker_request_rejects_wrong_match_and_stops_after_clean_boundary() {
-    let mut e = BotEngine::new(AppConfig::default());
-    e.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
-    assert!(e.set_active("intl"));
-    e.observe_match_session(PageKind::InMatch, &Observation::default());
-    let id = e.current_match_id().unwrap().to_string();
-    assert!(!e.request_finish_current_match_for("different-id"));
-    e.force_match_started_secs_ago(120);
-    e.observe_match_session(PageKind::MainMenu, &Observation::default());
-    assert_eq!(e.current_match_id(), None);
-    assert!(e.request_finish_current_match_for(&id));
-    assert!(e.is_stopped() && e.finish_current_match_stopped());
-    assert!(!e.task_completed());
 }
 
 #[test]

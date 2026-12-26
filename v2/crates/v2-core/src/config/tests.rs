@@ -280,6 +280,22 @@
     }
 
     #[test]
+    fn idle_tap_mode_defaults_smart_and_roundtrips_custom() {
+        let legacy = AppConfig::from_json(r#"{"Timing":{"TapGapMs":175}}"#).unwrap();
+        assert_eq!(legacy.timing.idle_tap_mode, IdleTapMode::Smart);
+        let custom = AppConfig::from_json(
+            r#"{"Timing":{"IdleTapMode":"Custom","IdleTapMinMs":1500,"IdleTapMaxMs":3500}}"#,
+        )
+        .unwrap();
+        assert_eq!(custom.timing.idle_tap_mode, IdleTapMode::Custom);
+        let saved = serde_json::to_string(&custom).unwrap();
+        let reloaded = AppConfig::from_json(&saved).unwrap();
+        assert_eq!(reloaded.timing.idle_tap_mode, IdleTapMode::Custom);
+        assert_eq!(reloaded.timing.idle_tap_min_ms, 1500);
+        assert_eq!(reloaded.timing.idle_tap_max_ms, 3500);
+    }
+
+    #[test]
     fn partial_json_fills_defaults_and_null_sections() {
         let cfg = AppConfig::from_json(
             r#"{"Theme": "Sky", "Timing": null, "Yolo": {"ScoreThreshold": 0.5},

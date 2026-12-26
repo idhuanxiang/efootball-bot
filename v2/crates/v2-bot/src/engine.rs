@@ -748,8 +748,6 @@ pub struct BotEngine {
     match_last_end_at: Option<Instant>,
     /// G-match_id：当前对局 id（开赛时生成，关场时清掉；无对局为 `None`）。
     current_match_id: Option<String>,
-    // Retain the last closed identity after the archive drains its record.
-    last_closed_match: Option<(String, bool)>,
     /// G-match_id：当前对局开赛时刻（墙钟，归档用）。
     match_started_at_wall: Option<SystemTime>,
     /// G-match_id：刚可信关场的对局记录（宿主 `take_finished_match` 取走）。
@@ -938,7 +936,6 @@ impl BotEngine {
             pending_match_stop_since: None,
             match_last_end_at: None,
             current_match_id: None,
-            last_closed_match: None,
             match_started_at_wall: None,
             finished_match: None,
             match_seq: 0,
@@ -1112,8 +1109,21 @@ impl BotEngine {
     }
 
     /// 在配置区间内抽下一个 IdleTap 间隔（xorshift64，种子取纳秒时间戳；
-    /// 区间非法时钳制，间隔下限 200ms 防同拍连按）。
-    fn next_idle_tap_interval_ms(&mut self) -> u64 {
+    /// 智能模式下根据稳态比赛持续帧数自动在「过场/切换快速区间」与「稳态低频区间」间切换；
+    /// 自定义模式下沿用配置区间并钳制，间隔下限 200ms 防同拍连按）。
+    pub(super) fn idle_tap_bounds_ms(&self) -> (u64, u64) {
+        const SMART_IDLE_STEADY_STREAK: u32 = 6;
+        const SMART_IDLE_TRANSITION_MIN_MS: u64 = 1_000;
+        const SMART_IDLE_TRANSITION_MAX_MS: u64 = 2_500;
+        const SMART_IDLE_STEADY_MIN_MS: u64 = 10_000;
+        const SMART_IDLE_STEADY_MAX_MS: u64 = 15_000;
+        if self.cfg.timing.idle_tap_mode == v2_core::config::IdleTapMode::Smart {
+            return if self.steady_in_match_streak >= SMART_IDLE_STEADY_STREAK {
+                (SMART_IDLE_STEADY_MIN_MS, SMART_IDLE_STEADY_MAX_MS)
+            } else {
+                (SMART_IDLE_TRANSITION_MIN_MS, SMART_IDLE_TRANSITION_MAX_MS)
+            };
+        }
         let min = self.cfg.timing.idle_tap_min_ms.max(0) as u64;
         let max = self.cfg.timing.idle_tap_max_ms.max(0) as u64;
         let (mut lo, mut hi) = if min == 0 && max == 0 {
@@ -1125,6 +1135,11 @@ impl BotEngine {
         };
         lo = lo.max(200);
         hi = hi.max(lo);
+        (lo, hi)
+    }
+
+    pub(super) fn next_idle_tap_interval_ms(&mut self) -> u64 {
+        let (lo, hi) = self.idle_tap_bounds_ms();
         if lo == hi {
             return lo;
         }

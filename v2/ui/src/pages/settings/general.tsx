@@ -324,40 +324,61 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
   {
     id: "idle-tap",
     section: "挂机节奏",
-    title: "比赛中点按间隔",
-    desc: "间隔越短，点按越频繁。需要立即响应的操作不受影响。",
-    keywords: "点按 间隔 比赛 idle tap",
-    paths: ["Timing.IdleTapMinMs", "Timing.IdleTapMaxMs"],
-    render: (d, p) => (
-      <span className="flex items-center gap-2 text-sm">
-        <span style={{ color: "var(--text-muted)" }}>最小</span>
-        <NumberField
-          value={Math.round((d.Timing?.IdleTapMinMs ?? 1000) / 1000)}
-          ariaLabel="比赛中点按间隔下限秒"
-          min={0}
-          max={30}
-          suffix="秒"
-          onChange={(v) =>
-            p((c) => {
-              c.Timing = { ...(c.Timing ?? {}), IdleTapMinMs: v * 1000 };
-            })
-          }
-        />
-        <span style={{ color: "var(--text-muted)" }}>最大</span>
-        <NumberField
-          value={Math.round((d.Timing?.IdleTapMaxMs ?? 4000) / 1000)}
-          ariaLabel="比赛中点按间隔上限秒"
-          min={0}
-          max={30}
-          suffix="秒"
-          onChange={(v) =>
-            p((c) => {
-              c.Timing = { ...(c.Timing ?? {}), IdleTapMaxMs: v * 1000 };
-            })
-          }
-        />
-      </span>
-    ),
+    title: "比赛中点按节奏",
+    desc: "智能模式在稳态踢球时降低无效点按，过场动画与画面切换后自动快跳；需要立即响应的操作不受影响。",
+    keywords: "点按 间隔 比赛 节奏 智能 过场 动画 idle tap smart",
+    paths: ["Timing.IdleTapMode", "Timing.IdleTapMinMs", "Timing.IdleTapMaxMs"],
+    render: (d, p) => {
+      const mode = d.Timing?.IdleTapMode === "Custom" ? "Custom" : "Smart";
+      return (
+        <div className="flex flex-col items-end gap-2">
+          <SegmentedControl<"Smart" | "Custom">
+            layoutId="gen-idle-tap-mode-seg"
+            ariaLabel="比赛中点按节奏"
+            value={mode}
+            options={[
+              { value: "Smart", label: "智能（推荐）" },
+              { value: "Custom", label: "自定义" },
+            ]}
+            onChange={(value) =>
+              p((c) => {
+                c.Timing = { ...(c.Timing ?? {}), IdleTapMode: value };
+              })
+            }
+          />
+          {mode === "Custom" && (
+            <span className="flex items-center gap-2 text-sm">
+              <span style={{ color: "var(--text-muted)" }}>最小</span>
+              <NumberField
+                value={Math.round((d.Timing?.IdleTapMinMs ?? 1000) / 1000)}
+                ariaLabel="比赛中点按间隔下限秒"
+                min={0}
+                max={30}
+                suffix="秒"
+                onChange={(v) =>
+                  p((c) => {
+                    c.Timing = { ...(c.Timing ?? {}), IdleTapMinMs: v * 1000 };
+                  })
+                }
+              />
+              <span style={{ color: "var(--text-muted)" }}>最大</span>
+              <NumberField
+                value={Math.round((d.Timing?.IdleTapMaxMs ?? 4000) / 1000)}
+                ariaLabel="比赛中点按间隔上限秒"
+                min={0}
+                max={30}
+                suffix="秒"
+                onChange={(v) =>
+                  p((c) => {
+                    c.Timing = { ...(c.Timing ?? {}), IdleTapMaxMs: v * 1000 };
+                  })
+                }
+              />
+            </span>
+          )}
+        </div>
+      );
+    },
   },
   ...recognitionRows,
   // ---- 按键时序（已有） ----

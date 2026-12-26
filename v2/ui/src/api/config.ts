@@ -12,6 +12,7 @@ export interface TimingConfig {
   DpadHoldMs?: number;
   OcrIntervalMs?: number;
   HumanJitterMs?: number;
+  IdleTapMode?: "Smart" | "Custom";
   IdleTapMinMs?: number;
   IdleTapMaxMs?: number;
   HumanPacingEnabled?: boolean;
@@ -164,7 +165,6 @@ export interface LearningConfig {
 }
 
 export interface DmlAdapter { index: number; name: string; kind: string }
-export function rerunInferenceCalibration() { return call<void>("rerun_inference_calibration"); }
 export function inferenceAdapters() { return call<DmlAdapter[]>("inference_adapters"); }
 
 export interface VisionRuntimeConfig {

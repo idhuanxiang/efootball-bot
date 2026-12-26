@@ -20,11 +20,22 @@ pub enum MenuInputPace {
     Stable,
 }
 
+/// 比赛中空闲点按节奏模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdleTapMode {
+    /// 智能（默认）：稳态比赛中减少无效点按，过场动画/画面切换后自动收紧响应间隔。
+    #[default]
+    Smart,
+    /// 自定义：按 `idle_tap_min_ms` ~ `idle_tap_max_ms` 区间随机点按。
+    Custom,
+}
+
 /// 按键/识别时序，对应 C# `TimingConfig`。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct TimingConfig {
     pub menu_input_pace: MenuInputPace,
+    pub idle_tap_mode: IdleTapMode,
     /// 单键保持时长。
     pub tap_hold_ms: i32,
     /// 按键间隔。
@@ -52,6 +63,7 @@ impl Default for TimingConfig {
     fn default() -> Self {
         Self {
             menu_input_pace: MenuInputPace::default(),
+            idle_tap_mode: IdleTapMode::default(),
             tap_hold_ms: 130,
             tap_gap_ms: 220,
             dpad_hold_ms: 140,
