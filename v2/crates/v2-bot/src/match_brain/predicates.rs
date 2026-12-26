@@ -632,6 +632,15 @@ pub(super) fn match_start_from_text(
     {
         return true;
     }
+    // Kit selection screen right before the pre-kickoff cutscene.
+    let kit_select = contains_text("主场球衣") && contains_text("客场球衣");
+    if kit_select
+        && (bottom_word("下一步")
+            || find_bottom_push_word(obs, 0.80).is_some()
+            || obs.probes.blue_advance_button)
+    {
+        return true;
+    }
     // Tiny OCR may drop "球场" and split bottom-right "下一步" into "下" + "步"
     // on certain stadium backgrounds (e.g. diag-20261226-115025 frame #15157).
     let non_stadium_menu = [

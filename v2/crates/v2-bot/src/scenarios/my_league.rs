@@ -265,6 +265,8 @@ pub struct MyLeagueScenario {
     logged_screen: Option<MenuScreen>,
     /// 上次界面日志的时间（同界面每 15s 补一条，长时间挂机也能看出卡在哪）。
     screen_log_at: Instant,
+    /// 最近一次见到赛前页（`MatchStartPage`）的时刻，用于放行开赛前无文字过场跳过。
+    last_match_start_at: Option<Instant>,
 }
 
 /// 本次运行最多跳过几场普通比赛后自动停用该功能（C# `MaxSkipRetriesPerRun = 30`）。
@@ -354,6 +356,7 @@ impl MyLeagueScenario {
             logs: Vec::new(),
             logged_screen: None,
             screen_log_at: Instant::now(),
+            last_match_start_at: None,
         }
     }
 
@@ -1388,11 +1391,36 @@ impl Scenario for MyLeagueScenario {
                 return action;
             }
         }
+        if screen == MenuScreen::MatchStartPage {
+            self.last_match_start_at = Some(Instant::now());
+        } else if matches!(
+            screen,
+            MenuScreen::InMatch
+                | MenuScreen::FullTime
+                | MenuScreen::LeaguePage
+                | MenuScreen::MainMenu
+                | MenuScreen::MatchHub
+        ) {
+            self.last_match_start_at = None;
+        }
         // 画面读不到任何中文（加载黑屏 / 过场 / 游戏窗口没在渲染，只剩性能浮层
         // 「FPS 142 CPU 88C GPU 86℃」这种 ASCII）：任何分类都不可信，按 A 只会把
         // 游戏按到不可预期的地方。等一拍，等真实画面回来再决策。
         // 标题画面除外：它只有 ASCII 品牌词，等下去会挡住引擎层 TitleGrace。
         if cn_words == 0 && super::needs_nonblank_frame(screen, obs) {
+            let pre_kickoff_cutscene = screen == MenuScreen::Unknown
+                && self
+                    .last_match_start_at
+                    .is_some_and(|t| t.elapsed() <= Duration::from_secs(60))
+                && obs.probes.has_pixels
+                && !obs.mostly_black
+                && !obs.evidence_stale
+                && !obs.probes.dialog_panel_on_black
+                && !obs.probes.unlabelled_popup_button
+                && obs.popup_buttons.is_empty();
+            if pre_kickoff_cutscene {
+                return BotAction::Nothing;
+            }
             return BotAction::Wait(600);
         }
         // C# treats the verified key-match modal as its own page. Do not

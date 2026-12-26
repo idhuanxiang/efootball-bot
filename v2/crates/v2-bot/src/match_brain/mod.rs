@@ -358,7 +358,7 @@ impl MatchBrain {
         self.allow_match_skip = allow;
     }
 
-/// 最近 90s 内是否见过比赛画面或起始页（C# `MatchShared::MatchContext`）。
+    /// 最近 90s 内是否见过比赛画面或起始页（C# `MatchShared::MatchContext`）。
     #[must_use]
     pub fn in_match_recently(&self) -> bool {
         let now = Instant::now();
@@ -367,6 +367,17 @@ impl MatchBrain {
             || self
                 .last_match_start_at
                 .is_some_and(|t| now.duration_since(t) <= MATCH_CONTEXT_WINDOW)
+    }
+
+    /// 刚确认完赛前页（球场/阵容/球衣）且尚未看到比赛中画面（≤60s）：
+    /// 此时出现的无 HUD 3D 过场（下大巴/更衣室/通道）可在「跳过 A >」出现前直接按 A。
+    #[must_use]
+    pub(crate) fn in_pre_kickoff_window(&self) -> bool {
+        let now = Instant::now();
+        self.last_match_start_at.is_some_and(|start| {
+            now.duration_since(start) <= Duration::from_secs(60)
+                && self.last_in_match_at.is_none_or(|m| start >= m)
+        })
     }
 
     /// 最近 100s 内是否见过标题页或未登录页（C# `MatchShared::LoginRecovery`）。
@@ -920,6 +931,33 @@ impl MatchBrain {
 
         let text = DecisionText::new(obs);
         let in_match = self.in_match_recently();
+        // 开赛前 3D 过场（下大巴 / 更衣室 / 通道）：确认过 MatchStartPage 后、
+        // 正式开踢前，即便画面 0 词或只有英文环境字且「跳过 A >」尚未浮现，
+        // 只要画面非黑屏、无弹窗/确认保护词，就直接 500ms 轻按 A 尝试跳过。
+        let pre_kickoff_cutscene = self.in_pre_kickoff_window()
+            && !self.in_settlement_chain
+            && probes.has_pixels
+            && !obs.mostly_black
+            && !obs.evidence_stale
+            && page == PageKind::Unknown
+            && !probes.pitch_like
+            && !has_live_match_hud(obs)
+            && !probes.dialog_panel_on_black
+            && !probes.unlabelled_popup_button
+            && !probes.weekly_footer_unlabelled_button
+            && obs.popup_buttons.is_empty()
+            && !is_settlement_evidence(obs)
+            && !is_watermark_page(obs)
+            && !has_cancel_words(obs)
+            && !has_ok_button(obs)
+            && !is_difficulty_choice(obs)
+            && !is_game_settings_dialog(obs)
+            && !obs.contains_any(&[
+                "付款", "购买", "兑换", "消耗", "使用物品", "删除", "覆盖", "放弃",
+            ]);
+        if pre_kickoff_cutscene {
+            return BotAction::Confirm.with_wait(500);
+        }
         // ★比赛中过场快跳（C# `Decide` 开头的 `cutsceneWaiting`，2026-12-05 新规则）：
         // 比赛上下文里、无推进词、非结算页、非水印页、（无草地绿 或 无比赛 HUD）
         // 的帧——进球庆祝 / 回放 / 中场过渡，哪怕 OCR 词数很多（比分板 + 球员姓名条

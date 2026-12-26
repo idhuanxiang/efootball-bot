@@ -239,3 +239,24 @@
         assert_eq!(scenario.handle_difficulty(&obs, &config), BotAction::Confirm);
         assert!(scenario.seq.is_empty());
     }
+
+    #[test]
+    fn pre_kickoff_zero_word_cutscene_hands_off_to_match_brain() {
+        let mut s = MyLeagueScenario::new();
+        let cfg = AppConfig::default();
+        let start = clipped_stadium_footer();
+        assert_eq!(classify_menu(&start), MenuScreen::MatchStartPage);
+        assert_eq!(s.step(&start, &cfg), BotAction::Confirm);
+        assert!(s.last_match_start_at.is_some());
+
+        // Non-black 0-word 3D cutscene should yield Nothing (to MatchBrain), not Wait(600).
+        let mut cutscene = Observation::default();
+        cutscene.probes.has_pixels = true;
+        cutscene.mostly_black = false;
+        assert_eq!(classify_menu(&cutscene), MenuScreen::Unknown);
+        assert_eq!(s.step(&cutscene, &cfg), BotAction::Nothing);
+
+        // Black frame must still wait safely.
+        cutscene.mostly_black = true;
+        assert_eq!(s.step(&cutscene, &cfg), BotAction::Wait(600));
+    }

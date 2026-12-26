@@ -229,6 +229,8 @@ pub struct AiLadderScenario {
     logged_screen: Option<(AlScreen, MenuScreen, bool)>,
     /// 上次界面日志时间（同界面每 3s 补一条，卡住时能看出停在哪）。
     screen_log_at: Instant,
+    /// 最近一次见到赛前页（`MatchStartPage`）的时刻，用于放行开赛前无文字过场跳过。
+    last_match_start_at: Option<Instant>,
 }
 
 impl AiLadderScenario {
@@ -261,6 +263,7 @@ impl AiLadderScenario {
             logs: Vec::new(),
             logged_screen: None,
             screen_log_at: Instant::now(),
+            last_match_start_at: None,
         }
     }
 
@@ -781,10 +784,36 @@ impl Scenario for AiLadderScenario {
                 return action;
             }
         }
+        if ml == MenuScreen::MatchStartPage {
+            self.last_match_start_at = Some(Instant::now());
+        } else if matches!(
+            ml,
+            MenuScreen::InMatch
+                | MenuScreen::FullTime
+                | MenuScreen::LeaguePage
+                | MenuScreen::MainMenu
+                | MenuScreen::MatchHub
+        ) || matches!(al, AlScreen::DivisionHome | AlScreen::CategorySelect)
+        {
+            self.last_match_start_at = None;
+        }
         // 一个中文都读不到（加载黑屏/过场/只剩性能浮层）：分类不可信，等一拍。
         // 标题画面除外——它本来就只有「eFootball」这类 ASCII 词，等下去会
         // 挡住引擎层的 TitleGrace（3 分钟内见过比赛流程要等 30s 宽限）。
         if cn_words == 0 && super::needs_nonblank_frame(ml, obs) {
+            let pre_kickoff_cutscene = ml == MenuScreen::Unknown
+                && self
+                    .last_match_start_at
+                    .is_some_and(|t| t.elapsed() <= Duration::from_secs(60))
+                && obs.probes.has_pixels
+                && !obs.mostly_black
+                && !obs.evidence_stale
+                && !obs.probes.dialog_panel_on_black
+                && !obs.probes.unlabelled_popup_button
+                && obs.popup_buttons.is_empty();
+            if pre_kickoff_cutscene {
+                return BotAction::Nothing;
+            }
             return BotAction::Wait(600);
         }
         // G06：赛后活动任务页优先拦截（与 C# `RunOnce` 开头同位置）。

@@ -570,3 +570,74 @@ fn league_item_list_is_known_without_yolo_or_focus_but_rejects_overlay() {
     obs.replace_words(words);
     assert!(!has_league_item_list_layout(&obs));
 }
+
+#[test]
+fn pre_kickoff_cutscene_presses_confirm_even_without_skip_or_chinese() {
+    let mut brain = MatchBrain::new();
+    let start_obs = obs(vec![w("球场", 0.50, 0.90), w("下一步", 0.86, 0.92)]);
+    assert_eq!(brain.classify_with_probes(&start_obs, &pixels()), PageKind::MatchStartPage);
+    let _ = brain.decide_with_probes(&start_obs, &pixels());
+    assert!(brain.in_pre_kickoff_window());
+
+    // 0-word non-black bus / tunnel cutscene before "跳过 A >" appears
+    let zero_word = Observation {
+        probes: pixels(),
+        mostly_black: false,
+        ..Observation::default()
+    };
+    assert_eq!(brain.classify_with_probes(&zero_word, &zero_word.probes), PageKind::Unknown);
+    assert_eq!(
+        brain.decide_with_probes(&zero_word, &zero_word.probes),
+        BotAction::Confirm.with_wait(500)
+    );
+
+    // ASCII-only dressing-room cutscene ("Home Team Dressingroom", "FPS 120")
+    let ascii_room = Observation {
+        words: vec![w("Home Team Dressingroom", 0.80, 0.12), w("FPS 120", 0.10, 0.05)],
+        probes: pixels(),
+        mostly_black: false,
+        ..Observation::default()
+    };
+    assert_eq!(
+        brain.decide_with_probes(&ascii_room, &ascii_room.probes),
+        BotAction::Confirm.with_wait(500)
+    );
+
+    // Safety guard: black frame must Wait, not press Confirm
+    let black = Observation {
+        probes: pixels(),
+        mostly_black: true,
+        ..Observation::default()
+    };
+    assert_eq!(brain.decide_with_probes(&black, &black.probes), BotAction::Wait(4000));
+
+    // Safety guard: unlabelled popup button or stale evidence must NOT press Confirm
+    let mut popup_like = zero_word.clone();
+    popup_like.probes.unlabelled_popup_button = true;
+    assert_ne!(
+        brain.decide_with_probes(&popup_like, &popup_like.probes),
+        BotAction::Confirm.with_wait(500)
+    );
+    let mut stale = zero_word.clone();
+    stale.evidence_stale = true;
+    assert_ne!(
+        brain.decide_with_probes(&stale, &stale.probes),
+        BotAction::Confirm.with_wait(500)
+    );
+
+    // Kit selection refreshes the pre-kickoff window too.
+    let kit = obs(vec![
+        w("主场球衣", 0.30, 0.90),
+        w("客场球衣", 0.55, 0.90),
+        w("下一步", 0.86, 0.92),
+    ]);
+    assert_eq!(brain.classify_with_probes(&kit, &pixels()), PageKind::MatchStartPage);
+
+    // Once InMatch is observed, 0-word Unknown must NOT press Confirm under pre-kickoff rule.
+    let _ = brain.decide_with_probes(&clock_obs(), &pixels());
+    assert!(!brain.in_pre_kickoff_window());
+    assert_ne!(
+        brain.decide_with_probes(&zero_word, &zero_word.probes),
+        BotAction::Confirm.with_wait(500)
+    );
+}
