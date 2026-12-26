@@ -860,21 +860,18 @@ mod runner {
                         self.start_impl(task, None, Some(cancel), false)?;
                         loop {
                             // Keep disk writes and Steam queries outside the state lock.
-                            let (seamless, matches, finished, completed_ok) = {
+                            let (seamless, sampled_status, finished, completed_ok) = {
                                 let mut st = lock(&self.state);
                                 let drained: Vec<String> =
                                     st.rotation_view.seamless_completed.drain(..).collect();
                                 let terminal = !st.worker_live() && !st.starting && !st.stopping;
-                                let current_matches = if st.active_scenario.as_deref()
-                                    == tasks.get(task_idx).map(String::as_str)
-                                {
-                                    Some((st.task_status.completed, st.task_status.key_completed))
-                                } else {
-                                    None
-                                };
+                                // Preserve the sample's task identity until after
+                                // the completion events from this same poll are applied.
+                                let sampled_status = st.task_status.counts_for(st.active_scenario.as_deref())
+                                    .map(|_| st.task_status);
                                 (
                                     drained,
-                                    current_matches,
+                                    sampled_status,
                                     terminal,
                                     terminal && st.rotation_completed && st.last_error.is_none(),
                                 )
@@ -892,6 +889,7 @@ mod runner {
                                     .record(&self.data_dir, ids, target, task_idx, false)
                                     .map_err(|e| format!("写入队列进度失败，已停止，{e}"))?;
                                 if let Some(next_task) = tasks.get(task_idx) {
+                                    retries = 0; // Retry budget belongs to the newly active task.
                                     started = std::time::Instant::now();
                                     limits = super::super::find_module(next_task)
                                         .and_then(|m| m.resume_limits(cfg));
@@ -905,6 +903,8 @@ mod runner {
                                     );
                                 }
                             }
+                            let matches = sampled_status.and_then(|sample|
+                                sample.counts_for(tasks.get(task_idx).map(String::as_str)));
                             if let (Some((games, key)), Some(matches)) = (limits, matches) {
                                 let reached = (games > 0 && matches.0 >= games as u32)
                                     || (key > 0 && matches.1 >= key as u32);

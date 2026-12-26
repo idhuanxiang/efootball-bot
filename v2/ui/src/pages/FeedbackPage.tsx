@@ -100,7 +100,7 @@ export default function FeedbackPage({
           }}
         />
         <div className="mt-3">
-          <Muted>带图反馈会附上最近的游戏画面。开启多帧故障回放后最多附 3 张，无缓存时只生成文字报告。分享前请检查截图中的账号信息。</Muted>
+          <Muted>带图反馈会附上最近的游戏窗口画面，最多 8 张并按包体积筛选。无可用缓存时只生成文字报告。分享前请检查截图中的账号信息。</Muted>
         </div>
         <div className="mt-3 flex flex-wrap gap-2">
           <AccentButton onClick={() => void onGenerate(true)} disabled={busy}>

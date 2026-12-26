@@ -1061,7 +1061,14 @@ impl BotEngine {
                 );
                 ("游戏已读取代理输入，但页面与焦点未推进。", detail)
             }
-            None => ("未核验到有效推进，进度保护停止；未确认游戏是否收到输入。", evidence.to_string()),
+            None => {
+                let detail = match self.diag.last_proxy_heartbeat_fresh {
+                    Some(true) => evidence.replace(UNKNOWN_TAIL, "代理近期有心跳，但无法据此确认游戏是否收到输入。"),
+                    Some(false) => evidence.replace(UNKNOWN_TAIL, "最近一次代理心跳检查异常；无法据此确认游戏是否收到输入。"),
+                    None => evidence.to_string(),
+                };
+                ("未核验到有效推进，进度保护停止；未确认游戏是否收到输入。", detail)
+            },
         }
     }
 

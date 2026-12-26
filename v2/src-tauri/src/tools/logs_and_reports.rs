@@ -17,11 +17,15 @@ pub(super) fn report_dir(host: &BotHost, stem: &str) -> Result<PathBuf, String> 
     Ok(dir)
 }
 
-/// 反馈/诊断 ZIP 总体积上限（12 MB）：优先保留文本与 JSON 证据，超限时跳过多余旧截图/旧日志。
+/// 反馈/诊断 ZIP 原始成员总字节上限（12 MiB）：核心成员一致，超限仅跳过额外旧日志。
 pub(super) const MAX_FEEDBACK_ZIP_BYTES: u64 = 12 * 1024 * 1024;
 
 /// 将报告文件流式写入 ZIP，返回归档的文件数。
 pub(super) fn zip_files(files: &[PathBuf], out: &Path) -> Result<usize, String> {
+    zip_files_with_limit(files, out, MAX_FEEDBACK_ZIP_BYTES)
+}
+
+fn zip_files_with_limit(files: &[PathBuf], out: &Path, max_raw_bytes: u64) -> Result<usize, String> {
     if files.is_empty() {
         return Err("没有可打包的文件".to_string());
     }
@@ -30,24 +34,30 @@ pub(super) fn zip_files(files: &[PathBuf], out: &Path) -> Result<usize, String> 
         let mut archive = zip::ZipWriter::new(output);
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
-        // 优先打包小文件（文字/JSON），再打包截图，确保核心证据不因体积上限被裁剪。
+        // The report's core files (including screenshot names referenced by
+        // evidence.json and timeline.json) are a consistent set. Only the
+        // separately exported file-log tails are optional; never silently
+        // produce a success report whose referenced files are missing.
+        let optional_log = |p: &Path| p.file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("logs_"));
         let mut ordered: Vec<&PathBuf> = files.iter().collect();
-        ordered.sort_by_key(|p| {
-            let is_png = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
-            (is_png, p.metadata().map(|m| m.len()).unwrap_or(0))
-        });
+        ordered.sort_by_key(|p| (optional_log(p), p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))));
         let mut added = 0usize;
         let mut total_raw = 0u64;
         for path in ordered {
             let name = path.file_name().ok_or("诊断文件缺少文件名")?.to_string_lossy();
-            let size = path.metadata().map(|m| m.len()).unwrap_or(0);
-            if added > 0 && total_raw.saturating_add(size) > MAX_FEEDBACK_ZIP_BYTES {
-                continue;
+            let size = path.metadata().map_err(|e| format!("读取 {name} 大小失败：{e}"))?.len();
+            if total_raw.saturating_add(size) > max_raw_bytes {
+                if optional_log(path) { continue; }
+                return Err("诊断核心文件超出体积上限，未生成不完整反馈包。可尝试仅生成文字报告。".into());
             }
             let mut file = fs::File::open(path).map_err(|e| format!("读取 {name} 失败：{e}"))?;
             archive.start_file(name.as_ref(), options).map_err(|e| e.to_string())?;
-            let copied = std::io::copy(&mut file, &mut archive).map_err(|e| e.to_string())?;
-            total_raw = total_raw.saturating_add(copied);
+            // Bound the read even if a staging file changes after metadata.
+            let copied = std::io::copy(&mut std::io::Read::take(&mut file, size), &mut archive)
+                .map_err(|e| e.to_string())?;
+            if copied != size { return Err(format!("诊断文件 {name} 在打包时发生变化")); }
+            total_raw += copied;
             added += 1;
         }
         archive.finish().map_err(|e| e.to_string())?;
@@ -57,6 +67,40 @@ pub(super) fn zip_files(files: &[PathBuf], out: &Path) -> Result<usize, String> 
         let _ = fs::remove_file(out);
     }
     result
+}
+
+#[cfg(test)]
+mod archive_budget_tests {
+    use super::*;
+
+    #[test]
+    fn archive_does_not_silently_discard_advertised_evidence() {
+        let dir = std::env::temp_dir().join(format!("feedback-budget-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let evidence = dir.join("evidence.json");
+        let image = dir.join("screenshot.png");
+        let extra = dir.join("logs_runtime.log");
+        let archive = dir.join("report.zip");
+        fs::write(&evidence, b"meta").unwrap();
+        fs::write(&image, b"image").unwrap();
+        fs::write(&extra, b"log").unwrap();
+        let files = [extra, image, evidence];
+        // One optional log tail cannot displace the image named in evidence.
+        assert_eq!(zip_files_with_limit(&files, &archive, 9).unwrap(), 2);
+        let mut zipped = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+        assert!(zipped.by_name("evidence.json").is_ok());
+        assert!(zipped.by_name("screenshot.png").is_ok());
+        assert!(zipped.by_name("logs_runtime.log").is_err());
+        drop(zipped);
+        let exact = fs::read(&archive).unwrap();
+        assert!(zip_files_with_limit(&files, &archive, 8).is_err());
+        assert_eq!(fs::read(&archive).unwrap(), exact); // existing ZIP is untouched
+        let rejected = dir.join("rejected.zip");
+        assert!(zip_files_with_limit(&files, &rejected, 8).is_err());
+        assert!(!rejected.exists()); // no dangling partial archive
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// 写一份文本报告文件（失败返回 Err）。
@@ -214,33 +258,63 @@ pub(super) fn read_tail_lines(path: &Path, limit: usize) -> std::io::Result<Vec<
     use std::io::{Read as _, Seek as _, SeekFrom};
 
     let mut f = fs::File::open(path)?;
+    if limit == 0 { return Ok(Vec::new()); }
     let mut pos = f.metadata()?.len();
-    let mut buf: Vec<u8> = Vec::new();
+    let mut chunks = Vec::new();
+    let mut buffered = 0usize;
+    let mut newlines = 0usize;
     // 多读一行：判断是否从中间截断时要用到行数。
-    let want_newlines = limit + 1;
+    let want_newlines = limit.saturating_add(1);
     const CHUNK: u64 = 64 * 1024;
     // 单行超长（日志里有超长 JSON 行）时的兜底：最多读 8MB 尾部。
     const MAX_TAIL: usize = 8 * 1024 * 1024;
-    while pos > 0 && buf.len() < MAX_TAIL {
-        if buf.iter().filter(|b| **b == b'\n').count() >= want_newlines {
-            break;
-        }
-        let read = CHUNK.min(pos);
+    while pos > 0 && buffered < MAX_TAIL && newlines < want_newlines {
+        let read = CHUNK.min(pos).min((MAX_TAIL - buffered) as u64);
         pos -= read;
         f.seek(SeekFrom::Start(pos))?;
         let mut tmp = vec![0u8; read as usize];
         f.read_exact(&mut tmp)?;
-        tmp.extend_from_slice(&buf);
-        buf = tmp;
+        newlines += tmp.iter().filter(|b| **b == b'\n').count();
+        buffered += tmp.len();
+        // Count only newly read bytes; avoid copying and rescanning the
+        // accumulated tail for every 64 KiB block when a line is very long.
+        chunks.push(tmp);
     }
+    let buf = if chunks.len() <= 1 {
+        chunks.pop().unwrap_or_default()
+    } else {
+        let mut tail = Vec::with_capacity(buffered);
+        for chunk in chunks.into_iter().rev() { tail.extend_from_slice(&chunk); }
+        tail
+    };
     let text = String::from_utf8_lossy(&buf);
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut lines = text.lines();
     // 没读到文件头：首行可能是半行（含半个 UTF-8 字符），直接丢掉。
-    if pos > 0 && !lines.is_empty() {
-        lines.remove(0);
-    }
-    let n = lines.len();
-    let start = n.saturating_sub(limit);
-    Ok(lines[start..].to_vec())
+    if pos > 0 { lines.next(); }
+    let mut result: Vec<_> = lines.rev().take(limit).map(str::to_string).collect();
+    result.reverse();
+    Ok(result)
 }
 
+#[cfg(test)]
+mod tail_budget_tests {
+    use super::*;
+
+    #[test]
+    fn tail_read_keeps_utf8_and_discards_truncated_oversized_first_line() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("feedback-tail-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut file = fs::File::create(&path).unwrap();
+        // A long first line larger than the bounded tail; do not construct a
+        // giant returned String just to discard it as a partial first line.
+        let block = "缺".repeat(32 * 1024);
+        for _ in 0..100 { file.write_all(block.as_bytes()).unwrap(); }
+        file.write_all("\n上一行\r\n末行".as_bytes()).unwrap();
+        drop(file);
+        assert_eq!(read_tail_lines(&path, 5).unwrap(), ["上一行", "末行"]);
+        assert_eq!(read_tail_lines(&path, 1).unwrap(), ["末行"]);
+        assert!(read_tail_lines(&path, 0).unwrap().is_empty());
+        fs::remove_file(path).unwrap();
+    }
+}

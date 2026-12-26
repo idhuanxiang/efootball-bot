@@ -15,6 +15,8 @@ pub use vision_core::ocr::Word;
 pub use vision_core::preproc::Bgra;
 
 pub mod inference_selection;
+mod inference_evidence;
+mod frame_layout;
 mod rust_ocr;
 pub use rust_ocr::{OcrCacheStats, OcrTimings};
 mod weekly_text;
@@ -864,6 +866,14 @@ impl Vision {
         score_thresh: f32,
         iou_thresh: f32,
     ) -> Result<Vec<Detect>, Box<dyn Error>> {
+        if self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("YOLO 已停止".into());
+        }
+        // The lower-layer preprocessor can fill an invalid input with padding.
+        // Do not run inference on that synthetic image or publish detections.
+        if !frame_layout::valid_bgra(img) {
+            return Err("Invalid BGRA frame for YOLO".into());
+        }
         let Some(yolo) = self.yolo.as_mut() else {
             return Err("YOLO 模型未加载（models/yolo/yolo26n.onnx 缺失）".into());
         };

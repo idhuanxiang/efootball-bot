@@ -39,13 +39,13 @@ pub const FUSE_WINDOW: Duration = Duration::from_secs(180);
 pub const FUSE_MAX_REBUILDS: usize = 3;
 /// 熔断：连续重建失败次数上限。
 pub const FUSE_MAX_FAILURES: u32 = 3;
-/// 预览帧最长边（宽）上限：640（实时预览用，省编码与磁盘）。
+/// 预览帧最长边上限：640（实时预览用，省编码与磁盘）。
 pub const PREVIEW_MAX_WIDTH: u32 = 640;
 
-/// 关键故障与动作前后反馈帧的高清最长边（宽）上限：1280（仅限 WGC 窗口帧，懒编码 PNG）。
+/// 关键故障与动作前后反馈帧的高清最长边上限：1280（仅限 WGC 窗口帧，懒编码 PNG）。
 pub const FEEDBACK_HD_MAX_WIDTH: u32 = 1280;
 
-/// 手动采样与全流程采集原图最长边（宽）上限：2560（保留 720p/1080p/2K 原始分辨率）。
+/// 手动采样与全流程采集原图最长边上限：2560（保留 720p/1080p/2K 原始分辨率）。
 pub const SAMPLE_MAX_WIDTH: u32 = 2560;
 /// 保存预览快照的最短间隔。
 pub const ENCODE_MIN_INTERVAL: Duration = Duration::from_millis(500);
@@ -103,7 +103,7 @@ impl LatestFrame {
 
     // Only the window source can contribute action or fault details.
     fn feedback_detail(frame: &v2_vision::Frame, window: bool, critical: bool, black: bool) -> Option<Self> {
-        if !window || !critical || black || frame.w <= PREVIEW_MAX_WIDTH {
+        if !window || !critical || black || frame.w.max(frame.h) <= PREVIEW_MAX_WIDTH {
             return None;
         }
         let (rgb, w, h) = downsample_rgb(&frame.bgra, frame.w, frame.h, frame.stride, FEEDBACK_HD_MAX_WIDTH)?;
@@ -272,7 +272,7 @@ pub fn new_frame_ring() -> FrameRing {
     Arc::new(Mutex::new(FrameBuffer::default()))
 }
 
-/// 把一帧 BGRA 下采样到 `max_width` 宽并编码为 PNG（RGB 8-bit）。
+/// 把一帧 BGRA 下采样到最长边不超过 `max_edge` 并编码为 PNG（RGB 8-bit）。
 /// 最近邻下采样：预览/诊断够用，且比双线性快一个量级。
 /// 返回 `(png 字节, 宽, 高)`；编码失败返回空（调用方不得因此停机）。
 pub fn encode_frame_png(
@@ -280,9 +280,9 @@ pub fn encode_frame_png(
     w: u32,
     h: u32,
     stride: u32,
-    max_width: u32,
+    max_edge: u32,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    let (rgb, width, height) = downsample_rgb(bgra, w, h, stride, max_width)?;
+    let (rgb, width, height) = downsample_rgb(bgra, w, h, stride, max_edge)?;
     Some((encode_rgb_png(&rgb, width, height)?, width, height))
 }
 
@@ -291,9 +291,9 @@ fn downsample_rgb(
     w: u32,
     h: u32,
     stride: u32,
-    max_width: u32,
+    max_edge: u32,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    if w == 0 || h == 0 || bgra.is_empty() || max_width == 0 {
+    if w == 0 || h == 0 || bgra.is_empty() || max_edge == 0 {
         return None;
     }
     let row_bytes = w.checked_mul(4)? as usize;
@@ -301,15 +301,17 @@ fn downsample_rgb(
     if pitch < row_bytes || ((h - 1) as usize).checked_mul(pitch)?.checked_add(row_bytes)? > bgra.len() {
         return None;
     }
-    let scale = if w > max_width {
-        f64::from(max_width) / f64::from(w)
+    // A portrait/temporarily distorted window must not bypass the pixel budget.
+    let longest = w.max(h);
+    let scale = if longest > max_edge {
+        f64::from(max_edge) / f64::from(longest)
     } else {
         1.0
     };
     let out_w = ((f64::from(w) * scale).round() as u32).max(1);
     let out_h = ((f64::from(h) * scale).round() as u32).max(1);
     let mut rgb = Vec::with_capacity((out_w as usize).checked_mul(out_h as usize)?.checked_mul(3)?);
-    if out_w == w {
+    if (out_w, out_h) == (w, h) {
         for y in 0..h as usize {
             for pixel in bgra[y*pitch..y*pitch+row_bytes].chunks_exact(4) {
                 rgb.extend_from_slice(&[pixel[2],pixel[1],pixel[0]]);
@@ -319,7 +321,7 @@ fn downsample_rgb(
     }
     let stride = stride as usize;
     // Native 720p / 1440p preview: exact power-of-two nearest-neighbour sampling.
-    if matches!(w / out_w, 2 | 4) && w % out_w == 0 {
+    if longest == w && matches!(w / out_w, 2 | 4) && w % out_w == 0 {
         let step = (w / out_w) as usize;
         rgb.resize(out_w as usize * out_h as usize * 3, 0);
         for (y, dest) in rgb.chunks_exact_mut(out_w as usize * 3).enumerate() {
@@ -871,6 +873,28 @@ mod tests {
                 }
             }
             assert_eq!(rgb, expected);
+        }
+    }
+
+    #[test]
+    fn tall_and_single_column_frames_respect_preview_pixel_budget() {
+        for (width, height, limit) in [(3u32, 30u32, 10u32), (1, 20, 5), (4, 8, 4)] {
+            let pitch = width * 4 + 8;
+            let mut bytes = vec![0; (pitch * height) as usize];
+            for y in 0..height {
+                for x in 0..width {
+                    let at = (pitch * y + 4 * x) as usize;
+                    bytes[at..at + 4].copy_from_slice(&[x as u8, y as u8, 128, 255]);
+                }
+            }
+            let (rgb, w, h) = downsample_rgb(&bytes, width, height, pitch, limit).unwrap();
+            assert_eq!(h, limit);
+            assert!(w <= limit && rgb.len() <= (limit * limit * 3) as usize);
+            assert_eq!(rgb.len(), (w * h * 3) as usize);
+            let factor = f64::from(height) / f64::from(limit);
+            let expected_last = [(128u8), ((h - 1) as f64 * factor) as u8,
+                (((w - 1) as f64 * factor) as u8).min((width - 1) as u8)];
+            assert_eq!(&rgb[rgb.len() - 3..], &expected_last);
         }
     }
 

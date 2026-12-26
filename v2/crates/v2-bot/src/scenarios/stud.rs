@@ -117,6 +117,15 @@ fn verified_post_acquire_footer(obs: &Observation) -> bool {
     split_next || confirm_box
 }
 
+/// The public acquisition fixture explicitly directs the player to the owned
+/// squad. A generic "获得" notification with OK is not a signing receipt.
+fn verified_player_receipt(obs: &Observation) -> bool {
+    !obs.evidence_stale && !obs.mostly_black && obs.probes.has_pixels
+        && obs.contains_joined("获得") && obs.contains_joined("OK")
+        && obs.contains_joined("我的球队") && obs.contains_joined("查看新球员")
+        && !obs.contains_joined("获得的活动积分")
+}
+
 /// Actual failure dialog on the skill-item chooser. Never confuse the
 /// dimmed chooser behind this foreground notice with a successful result.
 fn skill_card_shortage(obs: &Observation) -> bool {
@@ -430,12 +439,19 @@ pub fn is_rating_filter(obs: &Observation) -> bool {
 pub fn is_skill_result(obs: &Observation) -> bool {
     obs.contains_joined("OK")
         && !obs.contains_joined("获得")
+        && !obs.contains_any(&["无法执行动作", "物品不足", "发生错误", "连接失败"])
         && (obs.contains_joined("技巧列表")
             || obs.contains_joined("技巧训练")
             || obs.contains_joined("使"))
         && !obs.contains_joined("选择要使用的物品")
         && !obs.contains_joined("执行训练课")
         && !obs.contains_joined("付款确认")
+}
+
+fn verified_skill_receipt(obs: &Observation) -> bool {
+    !obs.evidence_stale && !obs.mostly_black && obs.probes.has_pixels
+        && is_skill_result(obs) && obs.contains_any(&["技巧训练", "技巧列表"])
+        && read_skill_result_name(obs).is_some()
 }
 
 /// 排序箭头方向（11 类 YOLO 已移除 7/8 箭头类别，完全使用确定性像素探针）。
@@ -593,6 +609,9 @@ pub struct StudScenario {
     outfield_left: i32,
     buying_gk: bool,
     acquired_counted: bool,
+    /// One authorized submission awaits positive receipt; never re-submit on an unchanged modal.
+    transaction_sent_at: Option<Instant>,
+    transaction_review_since: Option<Instant>,
     sort_flips: i32,
     filter_reset: bool,
     training_entry_retries: u8,
@@ -668,6 +687,8 @@ impl StudScenario {
             outfield_left: 0,
             buying_gk: false,
             acquired_counted: false,
+            transaction_sent_at: None,
+            transaction_review_since: None,
             sort_flips: 0,
             filter_reset: false,
             training_entry_retries: 0,
@@ -792,6 +813,12 @@ impl StudScenario {
         if let Some(t) = self.screen_since {
             self.screen_since = Some(t.checked_sub(duration).unwrap_or(t));
         }
+        if let Some(t) = self.transaction_review_since {
+            self.transaction_review_since = Some(t.checked_sub(duration).unwrap_or(t));
+        }
+        if let Some(t) = self.transaction_sent_at {
+            self.transaction_sent_at = Some(t.checked_sub(duration).unwrap_or(t));
+        }
         if let Some(t) = self.last_progress_at {
             self.last_progress_at = Some(t.checked_sub(duration).unwrap_or(t));
         }
@@ -866,11 +893,42 @@ impl StudScenario {
         BotAction::Wait(900)
     }
 
+    /// No queued A for a sensitive operation: each movement needs new pixels
+    /// proving the exact intended transaction and current focus. Allow a slow
+    /// game to render, then stop with an actionable error rather than guess.
+    fn verify_transaction(&mut self, obs: &Observation, next: Phase) -> BotAction {
+        if self.transaction_review_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(12) {
+            return self.abort("未能确认技巧工坊付款或随机技能卡焦点，已停止以避免误操作");
+        }
+        if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels {
+            return BotAction::Wait(350);
+        }
+        match obs.probes.stud_transaction_focus {
+            Some(true) => {
+                self.phase = next;
+                self.transaction_review_since = None;
+                self.transaction_sent_at = Some(Instant::now());
+                BotAction::Confirm
+            }
+            Some(false) => BotAction::DpadUp.with_wait(500),
+            None => BotAction::Wait(350),
+        }
+    }
+
+    fn await_transaction_receipt(&mut self) -> BotAction {
+        if self.transaction_sent_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(12)) {
+            self.abort("技巧工坊已提交操作但未确认结果，请核对球员或技能卡数量后再启动")
+        } else {
+            BotAction::Wait(500)
+        }
+    }
+
     // ---- 购买分支（每函数返回本轮动作；阶段切换由调用方在 step 里完成） ----
 
     fn buy_go_contract(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
-            // Exit an already acquired detail on restart without counting it.
+            // Exit a verified prior receipt/detail on restart without counting it.
+            StudScreen::AcquiredPopup if verified_player_receipt(obs) => BotAction::Confirm,
             StudScreen::PostAcquireDetail => BotAction::Confirm,
             StudScreen::TrainingPlayerDetail | StudScreen::PlayerActions
             | StudScreen::SquadList | StudScreen::MyTeamHome
@@ -1045,6 +1103,7 @@ impl StudScenario {
                 }
                 self.seq.push(BotAction::Confirm);
                 self.acquired_counted = false;
+                self.transaction_review_since = None;
                 self.phase = Phase::BuyDetail;
                 self.seq.next().unwrap_or(BotAction::Nothing)
             }
@@ -1074,7 +1133,7 @@ impl StudScenario {
         }
     }
 
-    fn buy_payment(&mut self, screen: StudScreen) -> BotAction {
+    fn buy_payment(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::AcquiredPopup => {
                 self.phase = Phase::BuyAcquired;
@@ -1085,24 +1144,33 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::PaymentConfirm => {
-                // 付款确认：上移焦点（取消 → 0GP 确认）→ A。
-                self.seq.push(BotAction::DpadUp);
-                self.seq.push(BotAction::Confirm);
-                self.phase = Phase::BuyAcquired;
-                self.seq.next().unwrap_or(BotAction::Nothing)
+                self.verify_transaction(obs, Phase::BuyAcquired)
             }
             _ => self.wait(),
         }
     }
 
-    fn buy_acquired(&mut self, screen: StudScreen) -> BotAction {
+    fn buy_acquired(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
-            StudScreen::PaymentConfirm => BotAction::Confirm,
+            StudScreen::PaymentConfirm => self.await_transaction_receipt(),
+            // A frame showing the old list/detail after a debit does not prove
+            // that signing failed. Never automatically start another purchase.
+            StudScreen::ContractDetail | StudScreen::ContractPlayerList
+                if self.transaction_sent_at.is_some() => self.await_transaction_receipt(),
             StudScreen::ContractDetail => {
                 self.phase = Phase::BuyDetail;
                 BotAction::Wait(300)
             }
             StudScreen::PostAcquireDetail => {
+                if self.transaction_sent_at.is_some() {
+                    // The distinctive signed-player next footer can confirm a
+                    // missed receipt, but a partially read detail cannot.
+                    if !verified_post_acquire_footer(obs) {
+                        return self.await_transaction_receipt();
+                    }
+                    self.transaction_sent_at = None;
+                    self.count_acquired_once();
+                }
                 self.phase = Phase::BuyPostAcquire;
                 BotAction::Wait(300)
             }
@@ -1111,18 +1179,25 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::AcquiredPopup => {
-                if !self.acquired_counted {
-                    self.acquired_counted = true;
-                    if self.buying_gk {
-                        self.gk_left -= 1;
-                    } else {
-                        self.outfield_left -= 1;
-                    }
+                if !verified_player_receipt(obs) {
+                    return self.await_transaction_receipt();
                 }
+                if self.transaction_sent_at.take().is_some() {
+                    self.count_acquired_once();
+                }
+                self.transaction_review_since = None;
                 self.phase = Phase::BuyPostAcquire;
                 BotAction::Confirm
             }
+            _ if self.transaction_sent_at.is_some() => self.await_transaction_receipt(),
             _ => self.wait(),
+        }
+    }
+
+    fn count_acquired_once(&mut self) {
+        if !self.acquired_counted {
+            self.acquired_counted = true;
+            if self.buying_gk { self.gk_left -= 1; } else { self.outfield_left -= 1; }
         }
     }
 
@@ -1173,6 +1248,8 @@ impl StudScenario {
 
     fn train_go_my_team(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
+            StudScreen::AcquiredPopup if verified_player_receipt(obs) => BotAction::Confirm,
+            StudScreen::SkillResult if verified_skill_receipt(obs) => BotAction::Confirm,
             StudScreen::PostAcquireDetail => BotAction::Confirm,
             StudScreen::TrainingPlayerDetail | StudScreen::PlayerActions
             | StudScreen::ContractHome | StudScreen::ContractPlayerList
@@ -1574,6 +1651,7 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::SquadList => {
+                self.transaction_review_since = None;
                 self.skill_result_recorded = false;
                 self.skill_slot_empty = false;
                 self.skill_completed = false;
@@ -1691,7 +1769,7 @@ impl StudScenario {
         }
     }
 
-    fn train_skill_confirm(&mut self, screen: StudScreen) -> BotAction {
+    fn train_skill_confirm(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::SkillResult => {
                 self.phase = Phase::TrainSkillResult;
@@ -1702,17 +1780,16 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::SkillConfirm => {
-                // 执行训练课：上移焦点 → A 确认。
-                self.seq.push(BotAction::DpadUp);
-                self.seq.push(BotAction::Confirm);
-                self.phase = Phase::TrainSkillResult;
-                self.seq.next().unwrap_or(BotAction::Nothing)
+                self.verify_transaction(obs, Phase::TrainSkillResult)
             }
             _ => self.wait(),
         }
     }
 
     fn train_skill_result(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
+        if self.transaction_sent_at.is_some() && screen != StudScreen::SkillResult {
+            return self.await_transaction_receipt();
+        }
         match screen {
             StudScreen::SkillTraining => {
                 self.phase = Phase::TrainSkillBackPage;
@@ -1727,7 +1804,11 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::SkillResult => {
-                if !self.skill_result_recorded {
+                if !verified_skill_receipt(obs) {
+                    return self.await_transaction_receipt();
+                }
+                self.transaction_review_since = None;
+                if self.transaction_sent_at.take().is_some() && !self.skill_result_recorded {
                     self.skill_result_recorded = true;
                     self.skill_completed = true;
                     let name =
@@ -1905,14 +1986,16 @@ impl Scenario for StudScenario {
 
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
         let screen = classify_stud(obs);
-        matches!(screen, StudScreen::AcquiredPopup | StudScreen::PaymentConfirm
+        self.transaction_sent_at.is_some() || self.transaction_review_since.is_some()
+            || matches!(screen, StudScreen::AcquiredPopup | StudScreen::PaymentConfirm
                 | StudScreen::SkillResult | StudScreen::SkillConfirm)
             || (!self.training && screen == StudScreen::PostAcquireDetail)
             || (self.training && owns_training_menu(obs))
     }
 
     fn wants_fresh_ocr(&self) -> bool {
-        self.seq.is_empty() && (self.submenu_homing.is_some() || (self.training
+        self.seq.is_empty() && (matches!(self.phase, Phase::BuyPayment | Phase::BuyAcquired
+            | Phase::TrainSkillConfirm | Phase::TrainSkillResult) || self.submenu_homing.is_some() || (self.training
             && matches!(self.phase, Phase::TrainOpenAction | Phase::TrainOpenFilter
                 | Phase::TrainFilterComplete | Phase::TrainApplied | Phase::TrainPickPlayer
                 | Phase::TrainPlayerDetail | Phase::TrainPlayerActions)))
@@ -1920,12 +2003,28 @@ impl Scenario for StudScenario {
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         self.ensure_cfg(cfg);
+        if self.transaction_sent_at.is_none() && self.transaction_review_since
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(12)) {
+            self.clear_dialog_navigation();
+            return self.abort("未能确认技巧工坊付款或随机技能卡焦点，已停止以避免误操作");
+        }
+        if (obs.evidence_stale || obs.mostly_black)
+            && matches!(self.phase, Phase::BuyPayment | Phase::BuyAcquired
+                | Phase::TrainSkillConfirm | Phase::TrainSkillResult) {
+            return if self.transaction_sent_at.is_some() { self.await_transaction_receipt() }
+                else { BotAction::Wait(350) };
+        }
         let mut screen = if self.training { classify_training_stud(obs) } else { classify_stud(obs) };
         if self.training && !self.stop_requested && training_inventory_exhausted(obs) {
             // No input, no alternate token and no success count. Also works
             // when the user restarts while the shortage modal is still open.
             self.clear_dialog_navigation();
             return self.finish_training(TrainingEnd::InsufficientSkillCards);
+        }
+        if self.transaction_sent_at.is_some() {
+            if self.stop_requested { return BotAction::Nothing; }
+            return if self.training { self.train_skill_result(screen, obs) }
+                else { self.buy_acquired(screen, obs) };
         }
         if screen == StudScreen::Unknown {
             use crate::match_brain::{MatchBrain, PageKind};
@@ -2045,8 +2144,8 @@ impl Scenario for StudScenario {
             Phase::BuySortClose => self.buy_sort_close(screen),
             Phase::BuyPick => self.buy_pick(screen),
             Phase::BuyDetail => self.buy_detail(screen),
-            Phase::BuyPayment => self.buy_payment(screen),
-            Phase::BuyAcquired => self.buy_acquired(screen),
+            Phase::BuyPayment => self.buy_payment(screen, obs),
+            Phase::BuyAcquired => self.buy_acquired(screen, obs),
             Phase::BuyPostAcquire => self.buy_post_acquire(screen),
             Phase::BuyAfterList => self.buy_after_list(screen),
             Phase::BuyDone => BotAction::Nothing,
@@ -2071,7 +2170,7 @@ impl Scenario for StudScenario {
             Phase::TrainPlayerActions => self.train_player_actions(screen, obs),
             Phase::TrainSkillPage => self.train_skill_page(screen, obs),
             Phase::TrainSkillItem => self.train_skill_item(screen),
-            Phase::TrainSkillConfirm => self.train_skill_confirm(screen),
+            Phase::TrainSkillConfirm => self.train_skill_confirm(screen, obs),
             Phase::TrainSkillResult => self.train_skill_result(screen, obs),
             Phase::TrainSkillBackPage => self.train_skill_back_page(screen),
             Phase::TrainSkillBackDetail => self.train_skill_back_detail(screen),
@@ -2372,7 +2471,9 @@ mod is_at_menu_tests {
         s.ensure_cfg(&cfg);
         s.buying_gk = false;
         s.phase = super::Phase::BuyAcquired;
-        let receipt = obs(&["获得", "OK"]);
+        s.transaction_sent_at = Some(std::time::Instant::now());
+        let mut receipt = obs(&["获得", "OK", "在我的球队球员查看新球员"]);
+        receipt.probes.has_pixels = true;
         assert_eq!(s.step(&receipt, &cfg), BotAction::Confirm);
         assert_eq!(s.outfield_left, 0);
         s.step(&receipt, &cfg);
@@ -2396,6 +2497,120 @@ mod is_at_menu_tests {
         let mut random = w(right); random.x = 0.72; random.y = 0.055; random.w = 0.02;
         o.words.extend([left, random]);
         o
+    }
+
+    fn transaction_words(training: bool) -> Vec<Word> {
+        let at = |text, x, y, w, h| Word { text: String::from(text), x, y, w, h, score: 0.96 };
+        vec![
+            at(if training { "执行训练课" } else { "付款确认" }, 0.43, 0.326, 0.14, 0.042),
+            at(if training { "将使用随机技巧代币" } else { "使用GP签下这名球员" },
+                0.39, 0.434, 0.24, 0.021),
+            at(if training { "×1" } else { "0" }, 0.50, 0.537, 0.025, 0.027),
+            at("取消", 0.485, 0.636, 0.035, 0.030),
+        ]
+    }
+
+    #[test]
+    fn release_replay_stud_public_transactions_require_intent_and_current_focus() {
+        use crate::probes::compute_screen_probes;
+        use v2_vision::{load_image_bgra, Frame};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/EfootballBot.Tests/TestData/stud");
+        for (training, name) in [(false, "stud_09_payment.png"), (true, "stud_32_skill_confirm.png")] {
+            let (bgra, w, h) = load_image_bgra(&root.join(name)).unwrap();
+            let mut frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+            // OCR boxes are annotated to the actual public fixture. Its
+            // native pixels prove the initial blue cancel state.
+            let words = transaction_words(training);
+            assert_eq!(compute_screen_probes(&frame, &words).stud_transaction_focus,
+                Some(false), "{name}");
+            let mut wrong = words.clone();
+            wrong[1].text = if training { "将使用选择技巧代币" } else { "消耗我的联赛积分" }.into();
+            assert_eq!(compute_screen_probes(&frame, &wrong).stud_transaction_focus, None);
+            wrong = words.clone();
+            wrong[2].text = "100".into();
+            assert_eq!(compute_screen_probes(&frame, &wrong).stud_transaction_focus, None);
+            wrong = words.clone();
+            wrong.push(wrong[2].clone());
+            assert_eq!(compute_screen_probes(&frame, &wrong).stud_transaction_focus, None);
+            assert_eq!(compute_screen_probes(&frame, &words[..3]).stud_transaction_focus, None);
+            // Simulated post-direction focus on the same public layout. Change
+            // only the two button fills; no claim of a second live screenshot.
+            for (ya, yb, color) in [(0.51, 0.585, [243,150,33,255]),
+                (0.61, 0.69, [245,245,245,255])] {
+                for y in (ya * h as f32) as usize..(yb * h as f32) as usize {
+                    for x in (w as usize * 34 / 100)..(w as usize * 66 / 100) {
+                        let i = (y * w as usize + x) * 4;
+                        frame.bgra[i..i+4].copy_from_slice(&color);
+                    }
+                }
+            }
+            assert_eq!(compute_screen_probes(&frame, &words).stud_transaction_focus, Some(true), "{name}");
+            assert_eq!(compute_screen_probes(&frame, &wrong).stud_transaction_focus, None);
+        }
+    }
+
+    #[test]
+    fn release_replay_stud_transactions_do_not_retry_consume_or_count_ambiguous_results() {
+        use crate::BotAction;
+        let cfg = v2_core::AppConfig::default();
+        for training in [false, true] {
+            let mut s = if training { StudScenario::train() } else { StudScenario::buy() };
+            s.ensure_cfg(&cfg);
+            s.phase = if training { super::Phase::TrainSkillConfirm } else { super::Phase::BuyPayment };
+            let mut o = Observation { words: transaction_words(training), ..Default::default() };
+            o.probes.has_pixels = true;
+            o.probes.stud_transaction_focus = Some(false);
+            let before = (s.remaining(), s.trained_runs());
+            assert_eq!(s.step(&o, &cfg), BotAction::DpadUp.with_wait(500));
+            assert!(s.wants_fresh_ocr());
+            assert!(s.seq.is_empty());
+            assert_eq!(s.step(&o, &cfg), BotAction::DpadUp.with_wait(500));
+            o.probes.stud_transaction_focus = None;
+            assert_eq!(s.step(&o, &cfg), BotAction::Wait(350));
+            o.probes.stud_transaction_focus = Some(true);
+            o.evidence_stale = true;
+            assert!(!s.step(&o, &cfg).is_confirm());
+            o.evidence_stale = false;
+            assert_eq!(s.step(&o, &cfg), BotAction::Confirm);
+            assert_eq!(s.step(&o, &cfg), BotAction::Wait(500));
+            let wrong = if training { obs(&["技巧训练", "物品不足", "无法执行动作", "OK"]) }
+                else { obs(&["获得奖励", "OK"]) };
+            assert!(!s.step(&wrong, &cfg).is_confirm());
+            assert_eq!((s.remaining(), s.trained_runs()), before);
+            s.fast_forward_clock(std::time::Duration::from_secs(13));
+            assert_eq!(s.step(&o, &cfg), BotAction::Nothing);
+            assert!(s.should_stop() && !s.goal_completed());
+            assert_eq!((s.remaining(), s.trained_runs()), before);
+        }
+    }
+
+    #[test]
+    fn release_replay_stud_prior_receipts_and_oscillating_focus_do_not_count() {
+        use crate::BotAction;
+        let cfg = v2_core::AppConfig::default();
+        let mut s = StudScenario::buy();
+        s.ensure_cfg(&cfg);
+        s.phase = super::Phase::BuyAcquired;
+        let before = s.remaining();
+        let mut generic = obs(&["获得奖励", "OK"]);
+        generic.probes.has_pixels = true;
+        assert!(!s.step(&generic, &cfg).is_confirm());
+        let mut prior = obs(&["获得球员", "OK", "在我的球队球员查看新球员"]);
+        prior.probes.has_pixels = true;
+        assert_eq!(s.step(&prior, &cfg), BotAction::Confirm);
+        assert_eq!(s.remaining(), before);
+        let mut s = StudScenario::buy();
+        s.ensure_cfg(&cfg);
+        s.phase = super::Phase::BuyPayment;
+        let mut o = Observation { words: transaction_words(false), ..Default::default() };
+        o.probes.has_pixels = true;
+        assert_eq!(s.step(&o, &cfg), BotAction::Wait(350));
+        assert!(s.suppress_popup_brain(&obs(&[])));
+        assert!(!s.step(&obs(&[]), &cfg).is_confirm());
+        s.fast_forward_clock(std::time::Duration::from_secs(13));
+        assert_eq!(s.step(&o, &cfg), BotAction::Nothing);
+        assert!(s.should_stop() && !s.goal_completed());
     }
 
     #[test]
@@ -2703,10 +2918,12 @@ mod is_at_menu_tests {
         cfg.stud_training.buy_outfield_count = 1;
         let mut scenario = StudScenario::buy();
         scenario.phase = super::Phase::BuyAcquired;
+        scenario.transaction_sent_at = Some(std::time::Instant::now());
         scenario.buying_gk = false;
         let mut engine = crate::engine::BotEngine::new(cfg);
         engine.register(Box::new(scenario));
-        let mut popup = obs(&["获得", "OK"]);
+        let mut popup = obs(&["获得", "OK", "在我的球队球员查看新球员"]);
+        popup.probes.has_pixels = true;
         popup.words[1].x = 0.45;
         popup.words[1].y = 0.60;
 
@@ -2724,9 +2941,12 @@ mod is_at_menu_tests {
         cfg.stud_training.skill_card_count = 1;
         let mut scenario = StudScenario::train();
         scenario.phase = super::Phase::TrainSkillResult;
+        scenario.transaction_sent_at = Some(std::time::Instant::now());
         let mut engine = crate::engine::BotEngine::new(cfg);
         engine.register(Box::new(scenario));
-        let mut popup = obs(&["技巧训练", "OK"]);
+        let mut popup = obs(&["技巧训练", "OK", "守门员低弹道凌空球"]);
+        popup.probes.has_pixels = true;
+        popup.words[2].y = 0.54;
         popup.words[1].x = 0.45;
         popup.words[1].y = 0.60;
 

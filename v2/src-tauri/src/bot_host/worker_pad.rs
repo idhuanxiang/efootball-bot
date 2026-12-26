@@ -206,6 +206,13 @@ fn proxy_publish_does_not_imply_a_game_read() {
     probe.publish(&PadState::neutral());
     assert!(probe.at.is_some() && !probe.failed);
     assert_eq!(probe.read, None);
+    // A receipt from an earlier active submission cannot be inherited by a
+    // later one in the same engine step. Neutral release keeps the receipt.
+    probe.read = Some(true);
+    probe.publish(&PadState::neutral());
+    assert_eq!(probe.read, Some(true));
+    probe.publish(&PadState::neutral().with_button(2));
+    assert_eq!(probe.read, None);
 }
 
 #[cfg(windows)]
@@ -219,6 +226,7 @@ impl PadSink for InputProbe<'_, '_> {
         match &mut *self.pad {
             WorkerPad::Proxy(w) => {
                 let seq = w.publish(state);
+                if active { self.read = None; } // A new key needs its own receipt.
                 self.pressed = active.then_some(seq as u32);
             }
             WorkerPad::Viiper(v) => {
@@ -505,7 +513,7 @@ pub(super) fn handle_pad_rebuild(
                 ph.record_proxy_reply(reply, now_ms, fresh, loaded);
             }
             if let Some(e) = lock(engine).as_mut() {
-                e.note_pad_delivery(failures == 0, Some(fresh));
+                e.note_proxy_heartbeat(fresh);
             }
             let verdict = v2_bot::pad_rebuild::classify_proxy_seen(fresh, loaded, deployed_after_start);
             // 游戏启动早于代理投放：运行中的进程永远不会加载新 DLL，

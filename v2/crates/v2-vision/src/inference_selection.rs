@@ -113,7 +113,37 @@ fn measure<T: Eq>(
     if !active() { return None; }
     Some((expected, Timing::from_costs(costs, warmup_peak)))
 }
+/// The settings which affect actual model output and shared classification.
+/// Include them in the host's calibration request identity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct YoloCalibrationThresholds {
+    pub detection: f32,
+    pub iou: f32,
+    pub classify: f32,
+}
+
+impl From<&v2_core::config::YoloConfig> for YoloCalibrationThresholds {
+    fn from(cfg: &v2_core::config::YoloConfig) -> Self {
+        Self {
+            // Match BotEngine's live detection fallback exactly.
+            detection: if cfg.score_threshold > 0.0 { cfg.score_threshold as f32 }
+                else { super::YOLO_DEFAULT_SCORE_THRESH },
+            iou: if cfg.nms_iou > 0.0 { cfg.nms_iou as f32 }
+                else { super::YOLO_DEFAULT_IOU_THRESH },
+            classify: cfg.classify_score as f32,
+        }
+    }
+}
+
 pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o: bool, stop: &AtomicBool)
+    -> (Option<i32>, Option<i32>, String)
+{
+    calibrate_with_thresholds(dir, options, frame, y, o, stop,
+        YoloCalibrationThresholds::from(&v2_core::config::YoloConfig::default()))
+}
+
+pub fn calibrate_with_thresholds(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o: bool,
+    stop: &AtomicBool, thresholds: YoloCalibrationThresholds)
     -> (Option<i32>, Option<i32>, String)
 {
     if !(y || o) || stop.load(Ordering::Relaxed) { return (None, None, "[视觉] 已取消测速".into()); }
@@ -146,13 +176,12 @@ pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o:
     let cpu_init_ms = init.elapsed().as_secs_f64() * 1000.;
     let ocr_tier = cpu.ocr_tier();
     let yolo = |v: &mut Vision, scene: usize| {
-        let mut classes: Vec<_> = v.detect(&yolo_samples[scene], 0.25, 0.45).ok()?.iter().map(|d| (d.c, (d.x * 32.).round() as i32, (d.y * 32.).round() as i32, (d.w * 32.).round() as i32, (d.h * 32.).round() as i32)).collect();
-        classes.sort_unstable(); (!classes.is_empty()).then_some(classes)
+        super::inference_evidence::yolo_signature(
+            v.detect(&yolo_samples[scene], thresholds.detection, thresholds.iou).ok()?,
+            thresholds.classify)
     };
     let ocr = |v: &mut Vision, scene: usize| {
-        let mut words: Vec<_> = v.recognize_frame(&ocr_samples[scene], false).ok()?.into_iter().map(|w| (w.text, (w.x * 32.).round() as i32, (w.y * 32.).round() as i32,
-            (w.w * 32.).round() as i32, (w.h * 32.).round() as i32)).collect();
-        words.sort(); (!words.is_empty()).then_some(words)
+        super::inference_evidence::ocr_signature(v.recognize_frame(&ocr_samples[scene], false).ok()?)
     };
     let y_base = y.then(|| measure(stop, until, yolo_samples.len(), |i| yolo(&mut cpu, i))).flatten();
     let o_base = o.then(|| measure(stop, until, ocr_samples.len(), |i| ocr(&mut cpu, i))).flatten();
@@ -204,6 +233,22 @@ pub fn calibrate(dir: &Path, options: &VisionOptions, frame: &Frame, y: bool, o:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn calibration_uses_the_live_yolo_settings_and_fallbacks() {
+        let mut cfg = v2_core::config::YoloConfig::default();
+        assert_eq!(YoloCalibrationThresholds::from(&cfg),
+            YoloCalibrationThresholds { detection: 0.25, iou: 0.45, classify: 0.45 });
+        cfg.score_threshold = 0.4;
+        cfg.nms_iou = 0.6;
+        cfg.classify_score = 0.61;
+        assert_eq!(YoloCalibrationThresholds::from(&cfg),
+            YoloCalibrationThresholds { detection: 0.4, iou: 0.6, classify: 0.61 });
+        cfg.score_threshold = 0.0;
+        cfg.nms_iou = -1.0;
+        assert_eq!(YoloCalibrationThresholds::from(&cfg),
+            YoloCalibrationThresholds { detection: 0.25, iou: 0.45, classify: 0.61 });
+    }
+
     #[test]
     fn lower_median_cannot_hide_a_gpu_stall() {
         let cpu = Timing { median: 40., p95: 50., worst: 50., warmup_peak: 0. };

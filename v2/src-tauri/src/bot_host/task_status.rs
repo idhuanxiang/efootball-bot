@@ -49,6 +49,13 @@ impl TaskSample {
 
 #[cfg(any(windows, test))]
 impl TaskStatus {
+    /// A queue snapshot must carry the task identity from the same engine
+    /// sample. It may be consumed after one or more handoff events are drained.
+    pub(super) fn counts_for(&self, scenario: Option<&str>) -> Option<(u32, u32)> {
+        (scenario.is_some() && self.scenario == scenario)
+            .then_some((self.completed, self.key_completed))
+    }
+
     pub(super) fn begin_capture(&mut self) {
         self.capture_attempts = self.capture_attempts.saturating_add(1);
     }
@@ -99,6 +106,26 @@ impl TaskStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_counts_are_bound_to_the_sampled_task_across_handoff() {
+        let mut status = TaskStatus::default();
+        assert_eq!(status.counts_for(None), None);
+        assert_eq!(status.counts_for(Some("intl")), None);
+        let sample = |scenario: &'static str, counts| TaskSample {
+            pre_match: None, inference_ms: [0; 2], scenario: Some(scenario),
+            counts, limits: (10, 0), recovery: None,
+        };
+        status.update(sample("intlweekly", (5, 0)), false);
+        let old = status;
+        status.update(sample("intl", (1, 0)), false);
+        // A poll can see both completion of the old task and progress of the new task.
+        assert_eq!(status.counts_for(Some("intlweekly")), None);
+        assert_eq!(status.counts_for(Some("intl")), Some((1, 0)));
+        assert_eq!(old.counts_for(Some("intl")), None);
+        assert_eq!(old.counts_for(Some("intlweekly")), Some((5, 0)));
+        assert_eq!(status.counts_for(None), None);
+    }
 
     #[test]
     fn handoff_does_not_bill_resumed_matches_or_keep_old_review() {

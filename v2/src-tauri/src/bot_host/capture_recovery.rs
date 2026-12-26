@@ -24,16 +24,25 @@ pub(super) fn capture_health(
     (stale, !stale && tracker.has_persistent_black(timeout), timeout)
 }
 
-// Startup and rebind share the same readiness rule.
-pub(super) fn ready_to_resize(sample: &mut Option<(u64, (i32, i32))>, seq: u64, page: v2_bot::match_brain::PageKind, size: Option<(i32, i32)>) -> bool {
+// Startup and rebind share the same readiness rule. A rejected observation
+// still owns its sequence, so that a later poll of the same OCR result cannot
+// recreate the stability baseline using a different live window size.
+pub(super) type ResizeSample = Option<(u64, Option<(i32, i32)>)>;
+
+pub(super) fn ready_to_resize(sample: &mut ResizeSample, seq: u64, page: v2_bot::match_brain::PageKind, size: Option<(i32, i32)>) -> bool {
     use v2_bot::match_brain::PageKind::*;
-    let Some(size) = size.filter(|&(w,h)| w > 100 && h > 100) else { *sample = None; return false; };
-    if seq == 0 || !matches!(page, TitleScreen | MainMenu | MatchHub | LeaguePage | PointsPage | DifficultyPage | ItemList | InMatch | FullTime) {
-        *sample = None;
+    let size = size.filter(|&(w,h)| w > 100 && h > 100);
+    let valid = seq != 0 && matches!(page, TitleScreen | MainMenu | MatchHub | LeaguePage | PointsPage | DifficultyPage | ItemList | InMatch | FullTime);
+    if !valid || size.is_none() {
+        *sample = Some((seq, None));
         return false;
     }
-    // The same observation sampled during a resize cannot establish a new baseline.
-    if sample.is_some_and(|(previous, _)| previous == seq) { return false; }
+    if let Some((previous, old)) = *sample {
+        if previous == seq {
+            if old != size { *sample = Some((seq, None)); }
+            return false;
+        }
+    }
     let prior = sample.replace((seq, size));
     prior.is_some_and(|(previous, old)| previous != seq && old == size)
 }
@@ -52,6 +61,23 @@ fn loading_window_waits_for_distinct_recognized_frames_and_stable_dimensions() {
     assert!(!ready(5, MainMenu, 1280));
     assert!(!ready(6, MainMenu, 1280));
     assert!(ready(7, MainMenu, 1280));
+}
+
+#[test]
+fn same_frame_size_change_or_failed_observation_invalidates_resize_stability() {
+    use v2_bot::match_brain::PageKind::*;
+    let mut s = None;
+    let a = Some((1920, 1080));
+    let b = Some((1280, 720));
+    assert!(!ready_to_resize(&mut s, 1, MainMenu, a));
+    assert!(!ready_to_resize(&mut s, 1, MainMenu, b));
+    assert!(!ready_to_resize(&mut s, 1, MainMenu, a));
+    assert!(!ready_to_resize(&mut s, 2, MainMenu, a));
+    assert!(ready_to_resize(&mut s, 3, MainMenu, a));
+    assert!(!ready_to_resize(&mut s, 3, MainMenu, None));
+    assert!(!ready_to_resize(&mut s, 3, MainMenu, a));
+    assert!(!ready_to_resize(&mut s, 4, MainMenu, a));
+    assert!(ready_to_resize(&mut s, 5, MainMenu, a));
 }
 
 /// Keep throttling and backend rotation independent of the worker's I/O.

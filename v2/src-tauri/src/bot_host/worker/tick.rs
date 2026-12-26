@@ -281,12 +281,11 @@ pub(super) fn worker_loop_windows_tick(
                 let probe_failed = probe.failed;
                 let probe_read = probe.read;
                 drop(probe);
-                let proxy_fresh = probe_read.or_else(|| {
-                    pad.timed_proxy_reply()
-                        .map(|(reply, now_ms)| reply.fresh(now_ms, 5_000))
-                });
                 input = probe_at.map(|at| {
-                    e.note_pad_delivery(!probe_failed, proxy_fresh);
+                    e.note_pad_delivery(!probe_failed, probe_read);
+                    if let Some((reply, now_ms)) = pad.timed_proxy_reply() {
+                        e.note_proxy_heartbeat(reply.fresh(now_ms, 5_000));
+                    }
                     (at, !probe_failed, probe_read)
                 });
                 observed = seq != e.observed_page_seq();
@@ -369,9 +368,11 @@ pub(super) fn worker_loop_windows_tick(
                 )
             };
             let had_error = error_desc.is_some();
-            if tick.resize_pending && !had_error && !stopped && !stop.load(Ordering::Acquire) {
+            if tick.resize_pending && !stopped && !stop.load(Ordering::Acquire) {
                 let (seq, page) = counters.12;
-                let size = client_size_of(tick.hwnd);
+                // A failed inference or pause cannot lend old OCR evidence to
+                // a later size poll. Keep the pending resize, not its baseline.
+                let size = if had_error || counters.4 { None } else { client_size_of(tick.hwnd) };
                 if capture_recovery::ready_to_resize(&mut tick.resize_sample, seq, page, size) {
                     tick.resize_pending = false;
                     let target = tick.resize_target.expect("pending resize has a target");

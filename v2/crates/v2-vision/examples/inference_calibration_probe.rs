@@ -37,20 +37,40 @@ fn main() -> Result<(), Box<dyn Error>> {
     options.ocr_ep = ep;
     options.ocr_device = adapter;
     options.yolo_device = adapter;
-    let files = ["weekly/weekly_event_home.png", "weekly/weekly_events_list.png",
-                 "weekly/weekly_reward_done.png", "myleague_items_user_1.png"];
+    let mut representative = false;
+    let mut rounds = 5usize;
+    for arg in args.iter().skip(3) {
+        if arg == "--representative" { representative = true; }
+        else if let Some(n) = arg.strip_prefix("--rounds=") {
+            rounds = n.parse()?;
+            if !(2..=12).contains(&rounds) { return Err("rounds must be 2..=12".into()); }
+        } else { return Err(format!("unknown argument {arg}").into()); }
+    }
+    // Identical explicit fixture order for two builds. The longer sample
+    // covers menus, focus, purchases, gameplay and settlement, not a single UI.
+    let full = ["weekly/weekly_event_home.png", "weekly/weekly_events_list.png",
+        "weekly/weekly_reward_done.png", "myleague_items_user_1.png", "user_focus_go.png",
+        "difficulty_2.png", "match_start_page.png", "inmatch_user_1.png", "postmatch_popup_2.png",
+        "fulltime_user_1.png", "stud/stud_09_payment.png", "stud/stud_32_skill_confirm.png"];
+    let files = if representative { &full[..] } else { &full[..4] };
     let frames = files.iter().map(|file| load_image_bgra(&root.join("tests/EfootballBot.Tests/TestData").join(file)))
         .collect::<Result<Vec<_>, _>>()?;
     let start = Instant::now();
-    let mut vision = Vision::from_models_dir(&models, ep, options)?;
+    // The comparison pins the worker count; ordinary calibration above keeps
+    // its production auto-selection path unchanged.
+    let mut vision = if representative { Vision::from_models_dir_with_threads(&models, ep, options, 4)? }
+        else { Vision::from_models_dir(&models, ep, options)? };
     eprintln!("init_ms={} actual={} tier={:?}", start.elapsed().as_millis(), vision.device_summary(), vision.ocr_tier());
     if vision.ocr_ep != Some(ep) || vision.yolo_ep != Some(ep) || vision.ocr_tier() != tier {
         return Err("actual provider/tier changed".into());
     }
-    println!("tier,provider,cycle,fixture,yolo_us,ocr_us,total_us,success,same");
+    println!("tier,provider,cycle,fixture,yolo_us,ocr_us,total_us,success,same,result_hash");
     let mut expected = vec![None; frames.len()];
-    for cycle in 0..=5 {
-        for (i, (pixels, w, h)) in frames.iter().enumerate() {
+    use std::hash::{Hash, Hasher};
+    for cycle in 0..=rounds {
+        for n in 0..frames.len() {
+            let i = if representative { (n + cycle) % frames.len() } else { n };
+            let (pixels, w, h) = &frames[i];
             let frame = Bgra { data: pixels, w: *w, h: *h, stride: *w * 4 };
             let clock = Instant::now();
             let y = vision.detect(&frame, 0.25, 0.45);
@@ -63,7 +83,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             let got = format!("{y:?}{o:?}");
             if cycle == 0 && success { expected[i] = Some(got.clone()); }
             let same = expected[i].as_ref().is_some_and(|exp| *exp == got);
-            println!("{tier:?},{backend},{cycle},{i},{y_us},{o_us},{cost},{success},{same}");
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            got.hash(&mut hash);
+            println!("{tier:?},{backend},{cycle},{i},{y_us},{o_us},{cost},{success},{same},{:016x}", hash.finish());
         }
     }
     Ok(())

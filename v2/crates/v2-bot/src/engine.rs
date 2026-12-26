@@ -871,6 +871,7 @@ struct ParkWatch {
 struct DiagState {
     last_pad_submit_failed_at: Option<Instant>,
     last_proxy_read_advanced: Option<bool>,
+    last_proxy_heartbeat_fresh: Option<bool>,
     last_fault_cause: Option<fault_diag::FaultCause>,
     last_popup_basis: Option<fault_diag::PopupDecisionInfo>,
 }

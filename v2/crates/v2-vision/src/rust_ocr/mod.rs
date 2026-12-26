@@ -873,11 +873,9 @@ fn tensor_reuse_exposes_only_the_required_shape() {
 }
 
 fn validate_frame(frame: &Bgra<'_>, image: Region) -> Result<(), Box<dyn Error>> {
-    let stride = frame.stride as usize;
-    if image.w == 0 || image.h == 0 || stride < image.w * 4
-        || (image.h - 1).checked_mul(stride).and_then(|n| n.checked_add(image.w * 4))
-            .is_none_or(|n| n > frame.data.len())
-    {
+    debug_assert_eq!((image.x, image.y, image.w, image.h),
+        (0, 0, frame.w as usize, frame.h as usize));
+    if !crate::frame_layout::valid_bgra(frame) {
         return Err("Invalid BGRA frame for OCR".into());
     }
     Ok(())

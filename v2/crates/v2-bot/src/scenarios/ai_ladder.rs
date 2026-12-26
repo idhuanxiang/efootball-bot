@@ -215,6 +215,8 @@ pub struct AiLadderScenario {
     last_division: Option<i32>,
     last_rating: Option<i32>,
     stop_requested: bool,
+    /// Only observed match/division/rating targets permit queue handoff.
+    goal_reached: bool,
     /// 请求停机的原因（人话，引擎停机瞬间取走写日志/前端）。
     stop_reason: Option<String>,
     last_screen: MenuScreen,
@@ -259,6 +261,7 @@ impl AiLadderScenario {
             last_division: None,
             last_rating: None,
             stop_requested: false,
+            goal_reached: false,
             stop_reason: None,
             last_screen: MenuScreen::Unknown,
             last_al: AlScreen::None,
@@ -311,9 +314,13 @@ impl AiLadderScenario {
 
     /// 场次停止判定（纯判定，记账在引擎）：`StopAfterMatches` 达标即请求停止。
     pub fn check_match_stop(&mut self, matches_done: i32, cfg: &AppConfig) -> bool {
+        // A late side-channel count must not relabel an already-failed
+        // promotion as successful task completion.
+        if self.stop_requested { return true; }
         if cfg.ai_ladder.stop_after_matches > 0 && matches_done >= cfg.ai_ladder.stop_after_matches
         {
             self.stop_requested = true;
+            self.goal_reached = true;
             self.stop_reason = Some(format!(
                 "已完成 {matches_done} 场，达到设定的 {} 场上限，自动停止挂机",
                 cfg.ai_ladder.stop_after_matches
@@ -519,6 +526,7 @@ impl AiLadderScenario {
                 let stop_rating = cfg.ai_ladder.stop_at_rating;
                 if stop_rating > 0 && rating >= stop_rating {
                     self.stop_requested = true;
+                    self.goal_reached = true;
                     self.stop_reason = Some(format!(
                         "当前实力评分 {rating}，已达到设定的 {stop_rating}，自动停止挂机"
                     ));
@@ -535,6 +543,7 @@ impl AiLadderScenario {
             let stop_at = cfg.ai_ladder.stop_at_division;
             if (1..=10).contains(&stop_at) && div <= stop_at {
                 self.stop_requested = true;
+                self.goal_reached = true;
                 self.stop_reason =
                     Some(format!("当前已到组别 {div}，达到设定的组别 {stop_at}，自动停止挂机"));
                 return Some(BotAction::Nothing);
@@ -587,11 +596,17 @@ impl Scenario for AiLadderScenario {
         }
         let wait = Some(BotAction::Wait(220));
         if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels {
+            if self.promotion.is_some_and(|(_, focus, sent)| focus == Approve
+                && sent.elapsed() >= Duration::from_secs(15)) {
+                self.stop_requested = true;
+                self.stop_reason = Some("提前晋级已提交但未核实结果，已保留当前画面".into());
+                return Some(BotAction::Nothing);
+            }
             return self.promotion.and(wait);
         }
         // Two different receipts may appear back-to-back. Only handle them
         // after this scenario submitted the skip, never from a background title.
-        if let Some((_, Approve, sent)) = self.promotion {
+        if let Some((approved_division, Approve, sent)) = self.promotion {
             let new_round = obs.contains_joined("新的一轮开始了");
             if sent.elapsed() < Duration::from_secs(15)
                 && (new_round || obs.contains_joined("已升级至组别"))
@@ -607,6 +622,25 @@ impl Scenario for AiLadderScenario {
                 self.promotion_notice = Some((new_round, Instant::now()));
                 return Some(BotAction::Confirm.with_wait(350));
             }
+            // Approval is a one-shot submission. Wait through unchanged or
+            // partially-read dialogs; a fresh home with a new division (or an
+            // observed promotion receipt) is required before navigating again.
+            if classify_ai_ladder(obs) == AlScreen::DivisionHome && Seq::current_menu(obs)
+                && !popup_on_top(obs) && !obs.contains_joined("跳过剩余比赛")
+                && !obs.contains_joined("结束本轮前往下一轮")
+                && parse_division(obs).is_some_and(|div| div < approved_division
+                    || self.promotion_notice.is_some()) {
+                self.promotion = None;
+                self.promotion_since = None;
+                self.promotion_notice = None;
+                return None;
+            }
+            if sent.elapsed() >= Duration::from_secs(15) {
+                self.stop_requested = true;
+                self.stop_reason = Some("提前晋级已提交但未核实结果，已保留当前画面".into());
+                return Some(BotAction::Nothing);
+            }
+            return wait;
         }
         let dialog = obs.contains_joined("跳过剩余比赛") || obs.contains_joined("结束本轮前往下一轮");
         let home = classify_ai_ladder(obs) == AlScreen::DivisionHome;
@@ -776,8 +810,7 @@ impl Scenario for AiLadderScenario {
     }
 
     fn goal_completed(&self) -> bool {
-        // This scenario sets stop_requested only for verified division, rating or match goals.
-        self.stop_requested
+        self.stop_requested && self.goal_reached
     }
 
     fn check_match_stop(
@@ -1160,6 +1193,43 @@ mod tests {
     }
 
     #[test]
+    fn release_replay_ladder_promotion_failure_is_not_a_goal_or_repeated_approval() {
+        use crate::probes::LadderSkipFocus::*;
+        let mut cfg = AppConfig::default();
+        cfg.ai_ladder.auto_skip_division = true;
+        cfg.ai_ladder.stop_at_division = 3;
+        let mut s = AiLadderScenario::new();
+        let mut o = obs(vec![w("组别7",0.1,0.1),w("跳过剩余比赛",0.4,0.3),w("取消",0.45,0.62)], vec![]);
+        o.probes.has_pixels = true;
+        o.probes.ladder_skip_focus = Some(Approve);
+        assert_eq!(s.priority_control(&o,&cfg),Some(BotAction::Confirm.with_wait(350)));
+        s.promotion = Some((7, Approve, Instant::now() - Duration::from_secs(2)));
+        assert_eq!(s.priority_control(&o,&cfg),Some(BotAction::Wait(220)));
+        let mut unknown = obs(vec![], vec![]);
+        unknown.probes.has_pixels = true;
+        assert_eq!(s.priority_control(&unknown,&cfg),Some(BotAction::Wait(220)));
+        s.promotion = Some((7, Approve, Instant::now() - Duration::from_secs(16)));
+        assert_eq!(s.priority_control(&o,&cfg),Some(BotAction::Nothing));
+        assert!(s.should_stop());
+        assert!(!s.goal_completed(), "verification failure must not advance the task queue");
+        cfg.ai_ladder.stop_after_matches = 2;
+        assert!(s.check_match_stop(2,&cfg) && !s.goal_completed(), "late match count cannot relabel failure");
+        s.reset();
+        s.promotion_since = Some(Instant::now() - Duration::from_secs(16));
+        assert_eq!(s.priority_control(&o,&cfg),Some(BotAction::Nothing));
+        assert!(s.should_stop() && !s.goal_completed());
+        s.reset();
+        cfg.ai_ladder.stop_after_matches = 2;
+        assert!(s.check_match_stop(2,&cfg) && s.goal_completed());
+        s.reset();
+        s.streak = 2;
+        let home = obs(vec![w("组别3",0.10,0.10), w("前往比赛",0.1,0.2),
+            w("当前积分",0.6,0.2)],vec![]);
+        assert_eq!(s.handle_home(AlScreen::DivisionHome, MenuScreen::Unknown, &home, &cfg), Some(BotAction::Nothing));
+        assert!(s.goal_completed());
+    }
+
+    #[test]
     fn generic_league_page_does_not_stop_on_division_like_text() {
         let mut scenario = AiLadderScenario::new();
         scenario.streak = 1;
@@ -1213,6 +1283,7 @@ mod tests {
             scenario.handle_home(screen, MenuScreen::LeaguePage, &frame, &cfg);
             assert_eq!(scenario.last_rating(), expected_rating);
             assert_eq!(scenario.stop_requested, expected_rating == Some(1869));
+            assert_eq!(scenario.goal_completed(), expected_rating == Some(1869));
         }
     }
 

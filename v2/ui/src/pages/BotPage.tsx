@@ -1458,7 +1458,7 @@ export default function BotPage({
           extra={
             <label className="mt-2 flex items-start gap-2 text-sm">
               <input type="checkbox" checked={includeScreenshot} onChange={(e) => setIncludeScreenshot(e.target.checked)} />
-              附上最近的游戏预览（多帧故障回放开启时最多 3 张，可能含账号信息）
+              附上最近的游戏窗口画面（最多 8 张，按包体积筛选，可能含账号信息）
             </label>
           }
           placeholder="例如：画面卡在选队界面不动…"

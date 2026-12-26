@@ -2895,20 +2895,52 @@ fn progress_stop_detail_uses_proxy_receipt_state() {
     assert!(unknown.contains("无法据此确认游戏是否收到输入。"));
 
     e.note_pad_delivery(true, Some(false));
-    e.note_pad_delivery(true, None); // None must not wipe known receipt state
     let (s_stale, d_stale) = e.progress_stop_detail(base);
     assert!(s_stale.contains("未读取手柄代理输入"));
     assert!(d_stale.contains("禁用 Steam 输入"));
 
+    // A fresh heartbeat cannot confirm a newly submitted key; an older
+    // negative receipt is also not evidence about that new submission.
+    e.note_pad_delivery(true, None);
+    e.note_proxy_heartbeat(true);
+    let (s_unknown, d_unknown) = e.progress_stop_detail(base);
+    assert!(s_unknown.contains("未确认游戏是否收到输入"));
+    assert!(d_unknown.contains("代理近期有心跳"));
+    assert!(!d_unknown.contains("游戏已读取代理输入"));
+    e.note_proxy_heartbeat(false);
+    assert!(e.progress_stop_detail(base).1.contains("心跳检查异常"));
+
     e.note_pad_delivery(true, Some(true));
+    e.note_proxy_heartbeat(false); // Watchdog must not erase the exact receipt.
     let (s_ok, d_ok) = e.progress_stop_detail(base);
     assert!(s_ok.contains("已读取代理输入"));
     assert!(d_ok.contains("焦点偏移"));
 
     e.note_pad_delivery(false, Some(true));
+    e.note_proxy_heartbeat(true); // A heartbeat cannot clear a submit failure.
     let (s_fail, d_fail) = e.progress_stop_detail(base);
     assert!(s_fail.contains("提交失败"));
     assert!(d_fail.contains("手柄输入提交失败"));
+}
+
+#[test]
+fn release_replay_stud_unmodified_public_transaction_frames_use_real_ocr() {
+    use v2_core::config::OcrModelTier;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(
+            &root.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
+            v2_vision::VisionOptions { tier, ..Default::default() },
+        ).unwrap();
+        for name in ["stud_09_payment.png", "stud_32_skill_confirm.png"] {
+            let frame = match_wake_fixture(&format!("stud/{name}"));
+            let mut e = test_engine();
+            let read = e.observe_with_quality(&frame, &mut vision, true, Some(false)).unwrap();
+            assert!(read.fresh_ocr && read.observation.probes.has_pixels);
+            assert_eq!(read.observation.probes.stud_transaction_focus, Some(false),
+                "{tier:?}/{name}: {:?}", read.observation.words);
+        }
+    }
 }
 
 #[test]

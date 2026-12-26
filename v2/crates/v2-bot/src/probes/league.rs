@@ -900,6 +900,65 @@ pub fn corner_loading_spinner(frame: &Frame, blue_advance: bool, back_only: bool
         || (!back_only && check_corner(0.02, 0.12, 0.84, 0.96))
 }
 
+/// Numeric stud transaction controls are not ordinary text buttons. Require
+/// the exact 0GP / random-x1 transaction intent and a unique current fill,
+/// never infer confirmation from a previous directional press.
+fn stud_transaction_focus(frame: &Frame, words: &[Word]) -> Option<bool> {
+    let band = |w: &Word, x0: f32, x1: f32, y0: f32, y1: f32| {
+        let x = w.x + w.w * 0.5;
+        let y = w.y + w.h * 0.5;
+        (x0..=x1).contains(&x) && (y0..=y1).contains(&y)
+    };
+    let text = |y0, y1| words.iter().filter(|w| band(w, 0.25, 0.75, y0, y1))
+        .map(|w| crate::ocr_norm::normalize_text(&w.text)).collect::<String>();
+    // Avoid any extra per-frame string allocations outside these two dialogs.
+    if !words.iter().any(|w| band(w, 0.25, 0.75, 0.29, 0.41)
+        && (w.text.contains("付款") || w.text.contains("训练") || w.text.contains("訓練"))) {
+        return None;
+    }
+    let heading = text(0.29, 0.41);
+    if !heading.contains("付款确认") && !heading.contains("执行训练课") { return None; }
+    let body = text(0.41, 0.49);
+    let payment = heading.contains("付款确认") && body.contains("使用GP签下")
+        && body.contains("球员");
+    let training = heading.contains("执行训练课") && body.contains("随机技巧代币")
+        && !body.contains("选择技巧代币");
+    if payment == training || heading.contains("无法执行动作") || body.contains("物品不足") {
+        return None;
+    }
+    // Exactly one numeric label in the amount-button band. Any ambiguous or
+    // paid amount stays blocked, including selected-skill x100.
+    let mut amounts = words.iter().filter(|w| band(w, 0.43, 0.58, 0.51, 0.60)
+        && w.text.chars().any(|c| c.is_ascii_digit()));
+    let amount = amounts.next()?;
+    if amounts.next().is_some() { return None; }
+    let label = crate::ocr_norm::normalize_text(&amount.text).to_ascii_lowercase();
+    // Preserve the multiplication symbol here: normalize_text strips it.
+    // Tiny reads the public random-token pictogram as 王. Accept that exact
+    // icon prefix only with explicit ×1/x1, not arbitrary text or digits.
+    let raw_amount: String = amount.text.chars().filter(|c| !c.is_whitespace())
+        .map(crate::ocr_norm::normalize_char).collect();
+    if !(payment && matches!(label.as_str(), "0" | "g0" | "gp0")
+        || training && (matches!(label.as_str(), "1" | "x1")
+            || matches!(raw_amount.to_ascii_lowercase().as_str(), "王×1" | "王x1"))) { return None; }
+    let mut cancels = words.iter().filter(|w| band(w, 0.42, 0.58, 0.60, 0.72)
+        && crate::ocr_norm::normalize_text(&w.text) == "取消");
+    let cancel = cancels.next()?;
+    if cancels.next().is_some() { return None; }
+    let gap = (cancel.y + cancel.h * 0.5) - (amount.y + amount.h * 0.5);
+    if !(0.045..=0.18).contains(&gap) { return None; }
+    let a = accent_share(frame, amount);
+    let b = accent_share(frame, cancel);
+    let al = band_luma(frame, amount);
+    let bl = band_luma(frame, cancel);
+    match (a >= 0.35 && b < 0.175 && bl >= 200,
+           b >= 0.35 && a < 0.175 && al >= 200) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
 /// 对一帧算出全部探针（引擎 `observe()` 每帧调用）。
 ///
 /// 判定阈值（内容角 0.10、草地绿 0.30、暗场兜底 0.60、亮色页 0.60、
@@ -980,6 +1039,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         league_item_reread_row: None,
         league_item_directional_row: None,
         stud_empty_skill_slot: stud_has_empty_skill_slot_pixels(frame),
+        stud_transaction_focus: stud_transaction_focus(frame, words),
         stud_player_actions_panel,
         stud_player_actions_first_focused,
         stud_filter_focus_y: stud_filter_focus_y(&v, words),

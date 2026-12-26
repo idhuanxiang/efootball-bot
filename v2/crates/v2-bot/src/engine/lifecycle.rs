@@ -90,9 +90,15 @@ impl BotEngine {
         } else {
             self.diag.last_pad_submit_failed_at = None;
         }
-        if proxy_read_advanced.is_some() {
-            self.diag.last_proxy_read_advanced = proxy_read_advanced;
-        }
+        // This call represents a real non-neutral submission. A receipt for
+        // an earlier input must not be inherited by a newer unverified input.
+        self.diag.last_proxy_read_advanced = proxy_read_advanced;
+    }
+
+    /// Proxy heartbeat proves liveness, not that the latest key was consumed.
+    /// A watchdog poll cannot overwrite the actual per-input receipt or error.
+    pub fn note_proxy_heartbeat(&mut self, fresh: bool) {
+        self.diag.last_proxy_heartbeat_fresh = Some(fresh);
     }
 
     #[must_use]

@@ -272,7 +272,14 @@ impl Adaptive {
         let mut next = self.cpu;
         let mut reasons = String::new();
         for (i, w) in self.windows.iter_mut().enumerate() {
-            if !enabled[i] || w.disabled { continue; }
+            if !enabled[i] {
+                // A backend not under auto control cannot provide fresh
+                // measurements for a later auto decision. Keep retry policy,
+                // but discard its stale timings and pending switch.
+                w.clear_samples();
+                continue;
+            }
+            if w.disabled { continue; }
             w.record(now, samples[i]);
             // Never let a pending sample observed before the retry deadline
             // or during load pressure trigger a GPU retry at a later safe gap.
@@ -465,6 +472,40 @@ mod tests {
                 enabled[1].then_some([false, true]));
         }
     }
+    #[test]
+    fn returning_to_auto_requires_fresh_measurements_for_each_engine() {
+        let now = Instant::now();
+        let failed = Some(InferenceSample { elapsed: Duration::from_secs(2), failed: true });
+        let mut a = Adaptive::default();
+        // While busy, a qualified switch remains pending.
+        for _ in 0..3 {
+            assert!(a.observe(now, [failed, failed], [true; 2], false).is_none());
+        }
+        // YOLO temporarily leaves automatic control; OCR remains eligible.
+        let target = a.observe(now, [None; 2], [false, true], true).unwrap().0;
+        assert_eq!(target, [false, true]);
+        // Before applying the candidate, model the independent control returning.
+        // The YOLO's old failures must not count when auto becomes eligible again.
+        assert_eq!(a.windows[0].failures, 0);
+        assert!(!a.windows[0].pending);
+        for i in 0..3 {
+            let next = a.observe(now, [failed, None], [true, false], true);
+            assert_eq!(next.map(|entry| entry.0), (i == 2).then_some([true, false]));
+        }
+    }
+
+    #[test]
+    fn temporarily_disabled_engine_keeps_backend_and_retry_budget() {
+        let now = Instant::now();
+        let mut a = Adaptive::default();
+        a.finish(now, [true, false], true);
+        a.windows[0].retried = true;
+        let deadline = a.windows[0].retry;
+        a.observe(now, [None; 2], [false, true], true);
+        assert!(a.cpu[0] && a.windows[0].retried);
+        assert_eq!(a.windows[0].retry, deadline);
+    }
+
     #[test]
     fn separated_errors_and_manual_choices_never_force_a_switch() {
         let mut a = Adaptive::default();

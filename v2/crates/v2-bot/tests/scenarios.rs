@@ -1081,19 +1081,24 @@ fn st_contract_detail() -> Observation {
 }
 
 fn st_payment() -> Observation {
-    obs(vec![
+    let mut o = obs(vec![
         w("付款确认", 0.50, 0.10),
         w("取消", 0.30, 0.70),
         w("确认", 0.60, 0.70),
-    ])
+    ]);
+    o.probes.has_pixels = true;
+    o.probes.stud_transaction_focus = Some(false);
+    o
 }
 
 fn st_acquired() -> Observation {
-    obs(vec![
-        w("获得", 0.50, 0.50),
+    let mut o = obs(vec![
+        w("获得", 0.50, 0.40),
         w("OK", 0.50, 0.60),
-        w("球员", 0.50, 0.30),
-    ])
+        w("在我的球队球员查看新球员", 0.50, 0.49),
+    ]);
+    o.probes.has_pixels = true;
+    o
 }
 
 fn st_post_acquire() -> Observation {
@@ -1174,15 +1179,30 @@ fn st_skill_item() -> Observation {
 }
 
 fn st_skill_confirm() -> Observation {
-    obs(vec![w("执行训练课", 0.50, 0.10), w("确认", 0.50, 0.70)])
+    let mut o = obs(vec![w("执行训练课", 0.50, 0.10), w("确认", 0.50, 0.70)]);
+    o.probes.has_pixels = true;
+    o.probes.stud_transaction_focus = Some(false);
+    o
+}
+
+fn assert_stud_transaction(s: &mut StudScenario, mut prompt: Observation, c: &AppConfig) {
+    assert_eq!(s.step(&prompt, c), BotAction::DpadUp.with_wait(500));
+    // The same unchanged cancel focus is not permission to press A.
+    assert_eq!(s.step(&prompt, c), BotAction::DpadUp.with_wait(500));
+    prompt.probes.stud_transaction_focus = Some(true);
+    assert_eq!(s.step(&prompt, c), BotAction::Confirm);
+    // A submitted transaction must never be automatically sent again.
+    assert_eq!(s.step(&prompt, c), BotAction::Wait(500));
 }
 
 fn st_skill_result() -> Observation {
-    obs(vec![
+    let mut o = obs(vec![
         w("OK", 0.50, 0.85),
         w("技巧列表", 0.50, 0.30),
         w2("守门员低弹道凌空球", 0.30, 0.55, 0.30, 0.05),
-    ])
+    ]);
+    o.probes.has_pixels = true;
+    o
 }
 
 #[test]
@@ -1297,7 +1317,7 @@ fn stud_buy_full_chain_one_outfield() {
         BotAction::Confirm
     );
     assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
-    assert_eq!(pump(&mut s, &st_payment(), &c, 2), BotAction::Confirm);
+    assert_stud_transaction(&mut s, st_payment(), &c);
     assert_eq!(s.step(&st_acquired(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_post_acquire(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Nothing);
@@ -1326,7 +1346,7 @@ fn stud_buy_goalkeeper_first_then_outfield() {
         BotAction::Confirm
     );
     assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
-    assert_eq!(pump(&mut s, &st_payment(), &c, 2), BotAction::Confirm);
+    assert_stud_transaction(&mut s, st_payment(), &c);
     assert_eq!(s.step(&st_acquired(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_post_acquire(), &c), BotAction::Confirm);
     assert_eq!(s.remaining(), (0, 1));
@@ -1337,7 +1357,7 @@ fn stud_buy_goalkeeper_first_then_outfield() {
         BotAction::Confirm
     );
     assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
-    assert_eq!(pump(&mut s, &st_payment(), &c, 2), BotAction::Confirm);
+    assert_stud_transaction(&mut s, st_payment(), &c);
     assert_eq!(s.step(&st_acquired(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_post_acquire(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Nothing);
@@ -1448,7 +1468,7 @@ fn stud_train_full_chain_one_skill_card() {
     // 选物品：上 右 A（3 键）。
     assert_eq!(pump(&mut s, &st_skill_item(), &c, 3), BotAction::Confirm);
     // 执行训练课：上 A（2 键）。
-    assert_eq!(pump(&mut s, &st_skill_confirm(), &c, 2), BotAction::Confirm);
+    assert_stud_transaction(&mut s, st_skill_confirm(), &c);
     // 结果页：A 确认并记录技巧名。
     assert_eq!(s.step(&st_skill_result(), &c), BotAction::Confirm);
     assert_eq!(s.skill_results().get("守门员低弹道凌空球"), Some(&1));
@@ -1480,7 +1500,7 @@ fn stud_buy_and_train_transitions_from_buy_to_train_and_stops_on_empty_list() {
     assert_eq!(s.step(&st_sort_popup(), &c), BotAction::Back);
     assert_eq!(pump(&mut s, &st_contract_list(), &c, 4), BotAction::Confirm);
     assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
-    assert_eq!(pump(&mut s, &st_payment(), &c, 2), BotAction::Confirm);
+    assert_stud_transaction(&mut s, st_payment(), &c);
     assert_eq!(s.step(&st_acquired(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_post_acquire(), &c), BotAction::Confirm);
     // 买完不直接停机，而是自动切入培训阶段并返回主菜单。

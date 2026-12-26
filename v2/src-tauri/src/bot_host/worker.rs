@@ -126,7 +126,7 @@ pub(super) struct WindowsTickState {
     pub(super) window720: crate::window720::Window720,
     pub(super) resize_target: Option<(i32, i32)>,
     pub(super) resize_pending: bool,
-    pub(super) resize_sample: Option<(u64, (i32, i32))>,
+    pub(super) resize_sample: capture_recovery::ResizeSample,
     pub(super) park_after_resize: bool,
     park_interval: Duration,
     /// G-虚拟显示器：本次会话的停靠目标（重停靠时沿用；默认屏外）。

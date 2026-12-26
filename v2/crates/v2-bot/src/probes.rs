@@ -215,6 +215,9 @@ pub struct ScreenProbes {
     pub league_item_directional_row: Option<i32>,
     /// 种马技巧训练页是否有空附加技巧槽（5 格蓝 `+` 像素兜底）。
     pub stud_empty_skill_slot: bool,
+    /// Unique current focus of a verified 0GP purchase or random x1 skill confirmation.
+    /// true = intended transaction, false = cancel, None = insufficient evidence.
+    pub stud_transaction_focus: Option<bool>,
     /// Verified OCR header and geometry of the right-hand player-action menu.
     pub stud_player_actions_panel: bool,
     /// Right-hand player-action menu with a unique bright selected row.

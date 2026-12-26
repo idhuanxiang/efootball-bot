@@ -14,6 +14,7 @@ struct Request {
     files: Vec<(PathBuf, u64, Option<std::time::SystemTime>)>,
     adapters: Vec<(i32, String)>,
     options: VisionOptions,
+    yolo_thresholds: inference_selection::YoloCalibrationThresholds,
     auto: [bool; 2],
 }
 
@@ -68,8 +69,8 @@ impl Benchmark {
             Err(e) => return ([None; 2], format!("[视觉] 测速样本读取失败，使用 CPU：{e}")),
         };
         let r = &self.request;
-        let (y, o, message) = inference_selection::calibrate(
-            &r.models, &r.options, &frame, r.auto[0], r.auto[1], &self.cancel,
+        let (y, o, message) = inference_selection::calibrate_with_thresholds(
+            &r.models, &r.options, &frame, r.auto[0], r.auto[1], &self.cancel, r.yolo_thresholds,
         );
         ([y, o], message)
     }
@@ -103,7 +104,8 @@ impl Plan {
         } else { (Vec::new(), Vec::new()) };
         Self {
             request: Request {
-                models, files, adapters, options, auto,
+                models, files, adapters, options,
+                yolo_thresholds: (&cfg.yolo).into(), auto,
             },
             manual: choices.map(inference_selection::parse),
             pending: None,
@@ -324,6 +326,23 @@ mod tests {
             assert_eq!((ep, opts.yolo_device), inference_selection::parse(y));
             assert_eq!((opts.ocr_ep, opts.ocr_device), inference_selection::parse(o));
         }
+    }
+
+    #[test]
+    fn changed_yolo_cutoffs_do_not_reuse_a_previous_calibration() {
+        let old = plan("auto", "auto");
+        let state = prime(&old, Some([Some(1), None]));
+        let mut cfg = AppConfig::default();
+        cfg.vision_runtime.ep = "auto".into();
+        cfg.vision_runtime.ocr_ep = "auto".into();
+        cfg.yolo.classify_score = 0.61;
+        let mut changed = Plan::new(&cfg, Path::new("."));
+        assert_ne!(changed.request.yolo_thresholds, old.request.yolo_thresholds);
+        assert_eq!(changed.request.yolo_thresholds.classify, 0.61);
+        changed.prepare(&state, false);
+        assert!(!changed.pending());
+        assert!(!changed.poll());
+        assert_eq!(changed.providers([false; 2]).0, Ep::Cpu);
     }
 
     #[test]

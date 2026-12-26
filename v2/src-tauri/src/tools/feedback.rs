@@ -121,6 +121,29 @@ pub(crate) fn process_memory_mb() -> Option<(f64, f64)> {
     None
 }
 
+// Reserve half of the raw archive budget for text, navigation, and metadata.
+// Decide what to include before writing evidence.json so every advertised
+// screenshot actually belongs to the ZIP. This does not acquire new pixels.
+const MAX_FEEDBACK_IMAGE_BYTES: u64 = super::logs_and_reports::MAX_FEEDBACK_ZIP_BYTES / 2;
+
+fn spend_image_budget(used: &mut u64, bytes: u64, max_bytes: u64) -> bool {
+    let Some(total) = used.checked_add(bytes).filter(|n| *n <= max_bytes) else {
+        return false;
+    };
+    *used = total;
+    true
+}
+
+#[test]
+fn image_budget_preserves_room_for_text_and_rejects_overflow() {
+    let mut used = 0;
+    assert!(spend_image_budget(&mut used, MAX_FEEDBACK_IMAGE_BYTES - 2, MAX_FEEDBACK_IMAGE_BYTES));
+    assert!(!spend_image_budget(&mut used, 3, MAX_FEEDBACK_IMAGE_BYTES));
+    assert!(!spend_image_budget(&mut used, u64::MAX, MAX_FEEDBACK_IMAGE_BYTES));
+    assert!(spend_image_budget(&mut used, 2, MAX_FEEDBACK_IMAGE_BYTES));
+    assert!(!spend_image_budget(&mut used, 1, MAX_FEEDBACK_IMAGE_BYTES));
+}
+
 pub(super) struct Snapshot {
     at: DateTime<Utc>,
     status: BotStatus,
@@ -237,6 +260,19 @@ impl Snapshot {
         files: &mut Vec<PathBuf>,
         requested: bool,
     ) -> Result<usize, String> {
+        self.attach_images_with_budget(dir, redactor, files, requested, MAX_FEEDBACK_IMAGE_BYTES)
+    }
+
+    fn attach_images_with_budget(
+        &mut self,
+        dir: &Path,
+        redactor: &Redactor,
+        files: &mut Vec<PathBuf>,
+        requested: bool,
+        max_image_bytes: u64,
+    ) -> Result<usize, String> {
+        let mut image_bytes = 0;
+        let mut omitted_by_size = 0;
         if requested {
             let mut frames: Vec<_> = self.history.iter()
                 .filter(|frame| frame.feedback_role.is_some()).collect();
@@ -245,7 +281,6 @@ impl Snapshot {
             let members = ["screenshot.png", "before-1.png", "before-2.png", "before-3.png", "before-4.png", "before-5.png", "before-6.png", "before-7.png"];
             for frame in frames {
                 let Some(&member) = members.get(self.images.len()) else { break; };
-                let Some(bytes) = frame.png().filter(|b| !b.is_empty()) else { continue; };
                 let decision = frame.decision.get()
                     .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
                 let frame_no = decision.as_ref().and_then(|d| d["frame"].as_u64());
@@ -255,6 +290,11 @@ impl Snapshot {
                     if let (Some(role), Some(roles)) = (frame.feedback_role, existing["roles"].as_array_mut()) {
                         if !roles.iter().any(|r| r == role) { roles.push(json!(role)); }
                     }
+                    continue;
+                }
+                let Some(bytes) = frame.png().filter(|b| !b.is_empty()) else { continue; };
+                if !spend_image_budget(&mut image_bytes, bytes.len() as u64, max_image_bytes) {
+                    omitted_by_size += 1;
                     continue;
                 }
                 let path = dir.join(member);
@@ -278,7 +318,8 @@ impl Snapshot {
         }
         let evidence = json!({
             "screenshot":self.images.first(), "screenshots":self.images,
-            "screenshot_requested":requested, "logs_read_at":self.logs_read_at.to_rfc3339(),
+            "screenshot_requested":requested, "screenshots_omitted_by_size":omitted_by_size,
+            "logs_read_at":self.logs_read_at.to_rfc3339(),
             "exported_at":Utc::now().to_rfc3339(), "screenshot_log_pairing_verified":false
         });
         let path = dir.join("evidence.json");
@@ -808,6 +849,30 @@ mod tests {
         assert!(!fs::read_to_string(base.join("evidence.json")).unwrap().contains("hidden-value"));
         let guide = snap.replay_guide();
         assert!(guide.contains("#42") && guide.contains("不代表游戏收到") && guide.contains("未观察到变化"));
+        // Tight budget: retain the newest two captures; every advertised
+        // image member exists and no discarded member enters the timeline.
+        let limited_dir = base.join("limited");
+        fs::create_dir(&limited_dir).unwrap();
+        let mut limited = Snapshot::capture(&host);
+        limited.history = snap.history.clone();
+        let two_pngs = 2 * limited.history[0].png().unwrap().len() as u64;
+        let mut limited_files = vec![];
+        assert_eq!(limited.attach_images_with_budget(&limited_dir, &mask, &mut limited_files, true, two_pngs).unwrap(), 2);
+        let evidence: serde_json::Value = serde_json::from_slice(&fs::read(limited_dir.join("evidence.json")).unwrap()).unwrap();
+        assert_eq!(evidence["screenshots_omitted_by_size"], 2);
+        let images = evidence["screenshots"].as_array().unwrap();
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0]["frame"], 45);
+        assert_eq!(images[1]["frame"], 44);
+        for image in images { assert!(limited_dir.join(image["member"].as_str().unwrap()).is_file()); }
+        assert!(!limited_dir.join("before-2.png").exists());
+        assert_eq!(limited_files.len(), 3);
+        limited.write(&limited_dir, &mask, &mut limited_files, "测试", true, None).unwrap();
+        let timeline: serde_json::Value = serde_json::from_slice(&fs::read(limited_dir.join("timeline.json")).unwrap()).unwrap();
+        let event_images: Vec<_> = timeline["events"].as_array().unwrap().iter()
+            .filter(|event| event["type"] == "preview_image").collect();
+        assert_eq!(event_images.len(), 2);
+        for event in event_images { assert!(limited_dir.join(event["member"].as_str().unwrap()).is_file()); }
         let mut no_images = Snapshot::capture(&host);
         no_images.preview = Some(frame(6, None));
         no_images.decisions = vec![snap.history[0].decision.get().unwrap().clone()];
