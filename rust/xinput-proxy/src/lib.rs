@@ -8,7 +8,6 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::cell::Cell;
 use std::sync::atomic::{fence, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 mod pad_abi;
@@ -200,17 +199,6 @@ static WATCHDOG_THREAD: AtomicIsize = AtomicIsize::new(0);
 static SHM_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static READ_SLOT: AtomicU32 = AtomicU32::new(0);
 static SHM_PTR: AtomicPtr<PadSharedV1> = AtomicPtr::new(null_mut());
-
-#[derive(Clone, Copy)]
-struct ScopeCache {
-    until_ms: u64,
-    verdict: bool,
-}
-thread_local! {
-    static SCOPE_CACHE: Cell<ScopeCache> =
-        const { Cell::new(ScopeCache { until_ms: 0, verdict: false }) };
-}
-const SCOPE_CACHE_MS: u64 = 250;
 
 static SELF_MODULE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static mut CAPTURE_FN: Option<PfnRtlCapture> = None;
@@ -694,7 +682,10 @@ unsafe fn init_slow() {
     INIT_STATE.store(2, Ordering::Release);
 }
 
-unsafe fn caller_is_game_module_uncached() -> bool {
+// A thread can call from both the game and the overlay. A cached verdict
+// based only on thread and time leaks or suppresses input for the other caller.
+// Keep the v4.5.0 per-call scope check until a caller-keyed optimization is proven.
+unsafe fn caller_is_game_module() -> bool {
     if !CALLER_SCOPE {
         return true;
     }
@@ -740,25 +731,6 @@ unsafe fn caller_is_game_module_uncached() -> bool {
         return inside;
     }
     false
-}
-
-unsafe fn caller_is_game_module() -> bool {
-    if !CALLER_SCOPE {
-        return true;
-    }
-    let now = GetTickCount64();
-    let cached = SCOPE_CACHE.with(|cache| cache.get());
-    if now <= cached.until_ms {
-        return cached.verdict;
-    }
-    let verdict = caller_is_game_module_uncached();
-    SCOPE_CACHE.with(|cache| {
-        cache.set(ScopeCache {
-            until_ms: now.saturating_add(SCOPE_CACHE_MS),
-            verdict,
-        })
-    });
-    verdict
 }
 
 fn normalize_timeout(raw: i32) -> u64 {
@@ -909,7 +881,7 @@ unsafe fn note_proxy_use(kind: ProxyCall, seq: i64) {
     }
 }
 
-#[inline(always)]
+#[inline]
 unsafe fn filter_get_state(idx: u32, st: *mut XINPUT_STATE, is_ex: bool) -> u32 {
     let mut snap = std::mem::zeroed::<PadSharedV1>();
     if !st.is_null() && bot_owns(idx, &mut snap) {

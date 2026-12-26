@@ -231,6 +231,7 @@ enum NoticeKind {
     LeaguePointsAward,
     ItemExpired,
     ChallengeComplete,
+    ChallengeFailed,
     InboxDelivery,
 }
 
@@ -330,6 +331,8 @@ impl ForegroundNotice {
                 let (x, y) = center(w);
                 (0.28..=0.72).contains(&x) && y + 0.05 < ok.center_y
                     && w.text.chars().count() >= 4 && !w.text.contains("获取新物品")
+                    && !(matches!(self.kind, NoticeKind::ChallengeComplete | NoticeKind::ChallengeFailed)
+                        && core(&w.text) == "新的挑战出炉")
             })
     }
 
@@ -823,6 +826,7 @@ impl PopupBrain {
         let title = match notice.kind {
             NoticeKind::LeaguePointsAward => "收到我的联赛积分",
             NoticeKind::ChallengeComplete => "挑战已完成",
+            NoticeKind::ChallengeFailed => "挑战失败",
             NoticeKind::InboxDelivery => "物品已送到收件箱",
             NoticeKind::ItemExpired => "物品已过期",
             NoticeKind::RatingUnchanged => "实力评分保持不变",
@@ -838,13 +842,26 @@ impl PopupBrain {
         allow_league_points: bool,
         allow_white_rating: bool,
     ) -> Option<BotAction> {
+        self.arbitrate_notice_scoped(obs, fresh_ocr, allow_league_points, allow_white_rating, false)
+    }
+
+    // Stud navigation may dismiss only the two exact league challenge receipts.
+    pub(crate) fn arbitrate_challenge_notice(&mut self, obs: &Observation, fresh_ocr: bool) -> Option<BotAction> {
+        self.arbitrate_notice_scoped(obs, fresh_ocr, true, false, true)
+    }
+
+    fn arbitrate_notice_scoped(&mut self, obs: &Observation, fresh_ocr: bool,
+        allow_league_points: bool, allow_white_rating: bool, challenge_only: bool,
+    ) -> Option<BotAction> {
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
         if obs.evidence_stale || obs.mostly_black || !fresh_ocr {
             if let Some(n) = self.foreground_notice.as_mut() { n.candidate = None; }
             return self.foreground_notice_pending().then_some(wait);
         }
         let white_rating = allow_white_rating && Self::has_white_rating_ok(obs);
-        let Some((kind, title_y)) = Self::current_known_notice(obs, allow_league_points, white_rating) else {
+        let current = if challenge_only { Self::challenge_notice(obs) }
+            else { Self::current_known_notice(obs, allow_league_points, white_rating) };
+        let Some((kind, title_y)) = current else {
             if let Some(n) = self.foreground_notice.as_mut() { n.candidate = None; }
             if self.foreground_notice.as_ref().is_some_and(|n| n.missing_title(obs)) {
                 return Some(wait);
@@ -876,6 +893,10 @@ impl PopupBrain {
         let verified = match kind {
             NoticeKind::ChallengeComplete | NoticeKind::InboxDelivery => obs.probes.has_pixels
                 && highlighted && (0.68..=0.84).contains(&ok.center_y),
+            NoticeKind::ChallengeFailed => obs.probes.has_pixels && highlighted
+                && (0.68..=0.84).contains(&ok.center_y)
+                && Self::centered_notice_title_y(obs, "新的挑战出炉")
+                    .is_some_and(|body| title_y < body && body < ok.center_y),
             NoticeKind::RatingUnchanged => white_rating || highlighted,
             NoticeKind::LeaguePointsAward => (0.70..=0.89).contains(&ok.center_y)
                 && (ok.luma >= 220 || (obs.probes.has_pixels && highlighted)),
@@ -905,9 +926,7 @@ impl PopupBrain {
 
     fn current_known_notice(obs: &Observation, allow_league_points: bool, white_rating: bool) -> Option<(NoticeKind, f32)> {
         (if allow_league_points {
-            Self::centered_notice_title_y(obs, "挑战已完成")
-                .filter(|y| (0.47..=0.63).contains(y))
-                .map(|y| (NoticeKind::ChallengeComplete, y))
+            Self::challenge_notice(obs)
                 .or_else(|| Self::centered_notice_title_y(obs, "物品已送到收件箱")
                     .map(|y| (NoticeKind::InboxDelivery, y)))
                 .or_else(|| Self::centered_notice_title_y(obs, "物品已过期").map(|y| (NoticeKind::ItemExpired, y)))
@@ -924,6 +943,27 @@ impl PopupBrain {
                 })
             })
             .map(|y| (NoticeKind::RatingUnchanged, y)))
+    }
+
+    fn challenge_notice(obs: &Observation) -> Option<(NoticeKind, f32)> {
+        let done = Self::centered_notice_title_y(obs, "挑战已完成")
+            .filter(|y| (0.47..=0.63).contains(y));
+        let failed = Self::centered_notice_title_y(obs, "挑战失败")
+            .filter(|y| (0.47..=0.63).contains(y));
+        match (done, failed) {
+            (Some(y), None) => Some((NoticeKind::ChallengeComplete, y)),
+            (None, Some(y)) => Some((NoticeKind::ChallengeFailed, y)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_challenge_notice(obs: &Observation) -> bool {
+        Self::challenge_notice(obs).is_some()
+    }
+
+    pub(crate) fn challenge_notice_pending(&self) -> bool {
+        self.foreground_notice.as_ref().is_some_and(|n|
+            matches!(n.kind, NoticeKind::ChallengeComplete | NoticeKind::ChallengeFailed))
     }
 
     // The AI ladder rating receipt has a white OK, not a blue-filled choice.
@@ -1335,6 +1375,42 @@ mod tests {
         assert!(distinct_receipt(&first, &read("挑战奖励","获得1500积分","上一场比赛")));
         assert!(distinct_receipt(&first, &read("挑战奖励","物品已送达","上一场比赛")));
         assert!(!distinct_receipt(&first, &read("挑战奖励","","上一场比赛")));
+    }
+
+    #[test]
+    fn release_replay_challenge_failure_owns_single_ok_over_background() {
+        let mut failed = verified_item_expiry();
+        failed.popup_buttons[0].center_y = 0.78;
+        failed.probes.has_pixels = true;
+        failed.replace_words(vec![word("挑战失败",0.46,0.50),word("新的挑战出炉。",0.46,0.62),
+            word("OK",0.46,0.76),word("前往比赛",0.09,0.16)]);
+        let confirm = Some(BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
+        let wait = Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+        let mut brain = PopupBrain::new();
+        let run = |b: &mut PopupBrain, o: &Observation, fresh| b.arbitrate_foreground_notice(o, fresh, true, false);
+        assert_eq!(run(&mut brain, &failed, true), confirm);
+        assert_eq!(brain.notice_status(), Some(("挑战失败", 1, 3, false)));
+        assert_eq!(run(&mut brain, &failed, true), wait);
+        let mut residual = failed.clone();
+        residual.replace_words(failed.words.iter().filter(|w| w.text != "挑战失败").cloned().collect());
+        assert_eq!(run(&mut brain, &residual, false), wait);
+        assert_eq!(run(&mut brain, &residual, true), wait);
+        let mut done = failed.clone();
+        done.replace_words(vec![word("挑战已完成",0.46,0.50),word("新的挑战出炉。",0.46,0.62),word("OK",0.46,0.76)]);
+        assert_eq!(run(&mut brain, &done, true), confirm);
+        assert_eq!(brain.notice_status(), Some(("挑战已完成",1,3,false)));
+        assert_eq!(run(&mut brain, &done, true), wait);
+        assert_eq!(run(&mut brain,&Observation::default(),true), None);
+        for invalid in ["", "扣除100GP", "取消", "付款确认"] {
+            let mut o = failed.clone();
+            o.replace_words(vec![word("挑战失败",0.46,0.50),word(invalid,0.46,0.62),word("OK",0.46,0.76)]);
+            assert_eq!(run(&mut PopupBrain::new(), &o, true), wait, "{invalid}");
+        }
+        let mut dim = failed.clone(); dim.popup_buttons[0].accent = 0.0;
+        assert_eq!(run(&mut PopupBrain::new(),&dim,true),wait);
+        let mut two = failed.clone(); two.popup_buttons.push(PopupButton { label: "取消".into(),
+            is_confirm: false, ..failed.popup_buttons[0].clone() });
+        assert_eq!(run(&mut PopupBrain::new(),&two,true),wait);
     }
 
     #[test]

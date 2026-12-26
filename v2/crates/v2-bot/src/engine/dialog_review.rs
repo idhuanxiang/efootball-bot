@@ -1017,10 +1017,21 @@ impl BotEngine {
         &mut self, obs: &Observation, page: PageKind, fresh: bool,
     ) -> Option<BotAction> {
         let active = self.active_scenario_id()?;
-        if !matches!(active, "intl" | "intlladder") || self.collection_guard { return None; }
-        let action = self.popup.arbitrate_foreground_notice(
-            obs, fresh, active == "intl", active == "intlladder" && page == PageKind::HasConfirm,
-        )?;
+        if self.collection_guard { return None; }
+        let action = if matches!(active, "intlstudbuy" | "intlstudtrain" | "intlstud") {
+            if !matches!(page, PageKind::LeaguePage | PageKind::HasConfirm | PageKind::Unknown
+                | PageKind::MatchHub | PageKind::MainMenu)
+                || (!PopupBrain::is_challenge_notice(obs) && !self.popup.challenge_notice_pending())
+                || protected(obs) || self.scenarios[self.active?].suppress_popup_brain(obs)
+                || !self.scenarios[self.active?].prepare_activity_reward()
+            { return None; }
+            self.popup.arbitrate_challenge_notice(obs, fresh)?
+        } else {
+            if !matches!(active, "intl" | "intlladder") { return None; }
+            self.popup.arbitrate_foreground_notice(
+                obs, fresh, active == "intl", active == "intlladder" && page == PageKind::HasConfirm,
+            )?
+        };
         let (title, attempts, limit, expired) = self.popup.notice_status()?;
         if fresh && !obs.evidence_stale && !obs.mostly_black {
             self.dialog_review.current = None;
@@ -1902,7 +1913,8 @@ mod tests {
     #[test]
     fn release_replay_handoff_handles_late_league_notice_without_spending() {
         for (label, sensitive, confirm) in [
-            ("挑战已完成", "", true), ("物品已送到收件箱", "", true),
+            ("挑战已完成", "", true), ("挑战失败", "", true), ("物品已送到收件箱", "", true),
+            ("挑战失败", "付款", false), ("挑战失败", "取消", false),
             ("挑战已完成", "消耗", false), ("挑战已完成", "覆盖目前的物品", false),
             ("挑战已完成", "扣除", false), ("挑战已完成", "签约", false),
         ] {
@@ -1916,11 +1928,13 @@ mod tests {
             let _ = e.poll_side_channels();
             assert!(e.queue_return.is_some());
             let mut o = league_residual_frame(&[(label,0.48,0.54), ("OK",0.48,0.75), (sensitive,0.4,0.65)]);
+            if label == "挑战失败" {
+                let mut words = o.words.clone(); words.push(crate::Word { text: "新的挑战出炉".into(), x: 0.43, y: 0.63, w: 0.14, h: 0.02, score: 0.98 }); o.replace_words(words);
+            }
             o.probes.back_only_footer = false;
             o.popup_buttons = PopupBrain::find_buttons(&o);
-            assert_eq!(o.popup_buttons.len(),1);
-            o.popup_buttons[0].luma = 170;
-            o.popup_buttons[0].accent = 0.9;
+            assert_eq!(o.popup_buttons.len(), if sensitive == "取消" { 2 } else { 1 });
+            for button in &mut o.popup_buttons { button.luma = 170; button.accent = 0.9; }
             let now = Instant::now();
             let page = PageKind::LeaguePage;
             assert!(!e.review_queue_return(&o,page,false,now).is_confirm());
@@ -2442,6 +2456,28 @@ mod tests {
             assert!(e.review_campaign(&results, PageKind::HasConfirm, true, Instant::now()).is_none());
             assert!(e.review_campaign(&track, PageKind::DifficultyPage, true, Instant::now()).is_none());
             assert!(e.dialog_review.campaign_kind.is_none());
+        }
+    }
+
+    #[test]
+    fn release_replay_stud_league_challenge_receipts_are_navigation_only() {
+        for id in ["intlstudbuy", "intlstudtrain", "intlstud"] {
+            let mut e = BotEngine::new(AppConfig::default());
+            for s in crate::scenarios::all_scenarios() { e.register(s); }
+            assert!(e.set_active(id));
+            let mut o = league_residual_frame(&[
+                ("挑战失败",0.48,0.54), ("新的挑战出炉",0.44,0.64), ("OK",0.48,0.75)
+            ]);
+            o.probes.back_only_footer = false;
+            o.popup_buttons = PopupBrain::find_buttons(&o);
+            assert_eq!(o.popup_buttons.len(),1);
+            o.popup_buttons[0].luma=170;
+            o.popup_buttons[0].accent=0.9;
+            let safe = e.review_foreground_notice(&o, PageKind::LeaguePage, true);
+            assert!(safe.is_some_and(|a| a.is_confirm()), "{id}");
+            assert!(!e.review_foreground_notice(&o, PageKind::LeaguePage, true).unwrap().is_confirm());
+            // A payment screen cannot be taken by the league receipt branch.
+            assert!(e.review_foreground_notice(&o, PageKind::PaymentConfirmDialog, true).is_none());
         }
     }
 

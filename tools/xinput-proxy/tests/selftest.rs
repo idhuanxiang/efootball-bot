@@ -285,6 +285,30 @@ unsafe fn run(h: Handle, p: *mut PadSharedV1, slot: Option<usize>, pass: bool) -
             check((*p).reserved[i] == (*p).seq as u32, "DLL sequence");
             check((*p).reserved[11 - i] == 0, "other DLL untouched");
         }
+        if let Some(path) = env::var_os("EFB_SCOPE_HELPER") {
+            let path: Vec<_> = path.encode_wide().chain(Some(0)).collect();
+            let helper = LoadLibraryW(path.as_ptr());
+            assert!(!helper.is_null());
+            let addr = GetProcAddress(helper, b"scope_bridge\0".as_ptr());
+            assert!(!addr.is_null());
+            let bridge: unsafe extern "system" fn(Get,*mut State)->u32 = std::mem::transmute(addr);
+            let expected = |out:&State,rc| rc==0 && out.buttons==0x1000 && out.lx==12345;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            publish(p,0x1000,12345,-12345);
+            let rc=get(0,&mut s); check(expected(&s,rc),"same-thread direct caller allowed");
+            let before=(*p).proxy_calls;
+            let mut out=State::default();
+            let rc=bridge(get,&mut out);
+            check(!expected(&out,rc) && (*p).proxy_calls==before,"same-thread foreign caller must not inherit allowed cache");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            publish(p,0x1000,12345,-12345);
+            let before=(*p).proxy_calls;
+            let rc=bridge(get,&mut out);
+            check(!expected(&out,rc) && (*p).proxy_calls==before,"same-thread foreign caller denied");
+            let rc=get(0,&mut s);
+            check(expected(&s,rc) && (*p).proxy_calls==before+1,"same-thread local caller must not inherit denied cache");
+            FreeLibrary(helper);
+        }
         if env::var_os("EFB_AB_TIMING").is_some() {
             let mut errors = 0;
             for k in 0..12 {

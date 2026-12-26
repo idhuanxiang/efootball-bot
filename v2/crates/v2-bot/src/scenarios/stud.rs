@@ -2528,6 +2528,52 @@ mod is_at_menu_tests {
                 let recover = |text: &str| crate::probes::recover_free_gp_focus(&frame, &incomplete,
                     |_| Some(Word { text: text.into(), ..zero.clone() }));
                 assert_eq!(recover("0"), Some(false));
+                // Exercise the complete free purchase with actual public pixels
+                // for Cancel, then a synthetic focus-only change preserving the
+                // GP icon and amount ink. No real consumption or game input.
+                let mut selected = Frame { bgra: frame.bgra.clone(), w, h, stride: w*4, dbg: String::new() };
+                for y in h*51/100..h*585/1000 {
+                    for x in w*34/100..w*66/100 {
+                        let i=((y*w+x)*4) as usize;
+                        let px=&mut selected.bgra[i..i+4];
+                        if px[0]>180 && px[1]>180 && px[2]>180 && px[0].abs_diff(px[2])<30 {
+                            px.copy_from_slice(&[243,150,33,255]);
+                        } else if px[0]<110 && px[1]<110 && px[2]<110 {
+                            px.copy_from_slice(&[245,245,245,255]);
+                        }
+                    }
+                }
+                for y in h*61/100..h*69/100 {
+                    for x in w*34/100..w*66/100 {
+                        let i=((y*w+x)*4) as usize;
+                        selected.bgra[i..i+4].copy_from_slice(&[245,245,245,255]);
+                    }
+                }
+                let mut first=Observation { words: incomplete.clone(), probes: compute_screen_probes(&frame, &incomplete), ..Default::default() };
+                first.probes.stud_transaction_focus = recover("0");
+                let mut after=Observation { words: incomplete.clone(), probes: compute_screen_probes(&selected, &incomplete), ..Default::default() };
+                after.probes.stud_transaction_focus = crate::probes::recover_free_gp_focus(&selected,&incomplete,
+                    |_| Some(Word { text: "0".into(), ..zero.clone() }));
+                assert_eq!(after.probes.stud_transaction_focus, Some(true));
+                let mut cfg=v2_core::AppConfig::default();
+                cfg.stud_training.buy_goalkeeper_count=0; cfg.stud_training.buy_outfield_count=1;
+                let mut s=StudScenario::buy(); s.ensure_cfg(&cfg); s.buying_gk=false;
+                s.phase=super::Phase::BuyPayment;
+                let initial=s.remaining();
+                assert_eq!(s.step(&first,&cfg),crate::BotAction::DpadUp.with_wait(500));
+                assert_eq!(s.step(&first,&cfg),crate::BotAction::DpadUp.with_wait(500));
+                after.evidence_stale=true;
+                assert!(!s.step(&after,&cfg).is_confirm());
+                after.evidence_stale=false;
+                assert_eq!(s.step(&after,&cfg),crate::BotAction::Confirm);
+                assert!(!s.step(&after,&cfg).is_confirm());
+                assert_eq!(s.remaining(),initial);
+                let mut receipt=obs(&["获得球员", "OK", "在我的球队球员查看新球员"]);
+                receipt.probes.has_pixels=true;
+                assert_eq!(s.step(&receipt,&cfg),crate::BotAction::Confirm);
+                assert_eq!(s.outfield_left,0);
+                let _=s.step(&receipt,&cfg);
+                assert_eq!(s.outfield_left,0);
                 let mut paid_pixels = Frame { bgra: frame.bgra.clone(), w, h, stride: w * 4, dbg: String::new() };
                 for y in h*54/100..h*55/100 {
                     let offset = (y * w + w*53/100) as usize * 4;

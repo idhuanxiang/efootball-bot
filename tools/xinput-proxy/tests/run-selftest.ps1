@@ -16,8 +16,11 @@ $dllName = "xinput$Variant.dll"
 $proxy = Join-Path $ProxyDir $dllName
 if (-not (Test-Path -LiteralPath $proxy -PathType Leaf)) { throw "DLL missing: $proxy" }
 # Never use a game's directory or reuse a previous test directory.
-$run = Join-Path ([IO.Path]::GetTempPath()) ("efb-proxy-selftest-" + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $run | Out-Null
+$tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$testRoot = Join-Path $tempRoot ("efb-proxy-selftest-" + [guid]::NewGuid().ToString('N'))
+$run = Join-Path $testRoot 'game'
+New-Item -ItemType Directory -Path $run -Force | Out-Null
+$oldScopeHelper = $env:EFB_SCOPE_HELPER
 try {
 
 if ($HarnessExe) {
@@ -44,8 +47,12 @@ HeartbeatTimeoutMs=1500
 "@
 
 # 模拟 Steam overlay：DLL 放在"游戏目录"，调用方 exe 在别的目录
-$foreignDir = Join-Path $run 'foreign-proxy'
+$foreignDir = Join-Path $testRoot 'foreign-proxy'
 New-Item -ItemType Directory -Force -Path $foreignDir | Out-Null
+# The helper must be in a sibling directory, outside the allowed game path.
+$env:EFB_SCOPE_HELPER = Join-Path $foreignDir 'scope_bridge.dll'
+& $Rustc --edition=2021 -O --crate-type cdylib (Join-Path $here 'scope_bridge.rs') -o $env:EFB_SCOPE_HELPER
+if ($LASTEXITCODE) { throw 'Scope bridge build failed' }
 Copy-Item -LiteralPath $proxy -Destination (Join-Path $foreignDir $dllName)
 $foreignIni = $ini
 [IO.File]::WriteAllText((Join-Path $foreignDir 'xinput_proxy.ini'), $foreignIni, (New-Object Text.UTF8Encoding($false)))
@@ -90,7 +97,14 @@ $log = Join-Path $run 'xinput_proxy.log'
 if (Test-Path $log) { Write-Host "== 代理日志 ==" -ForegroundColor Cyan; Get-Content $log -Encoding utf8 | Select-Object -Last 6 }
 Write-Host ("exit=" + $code)
 } finally {
-    # $run is a unique directory created immediately above.
-    if (Test-Path -LiteralPath $run) { Remove-Item -LiteralPath $run -Recurse -Force }
+    $env:EFB_SCOPE_HELPER = $oldScopeHelper
+    if (Test-Path -LiteralPath $testRoot) {
+        $resolved = (Resolve-Path -LiteralPath $testRoot).Path
+        if ($resolved -eq [IO.Path]::GetFullPath($testRoot) -and
+            $resolved.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase) -and
+            (Split-Path -Leaf $resolved) -match '^efb-proxy-selftest-[0-9a-f]{32}$') {
+            Remove-Item -LiteralPath $resolved -Recurse -Force
+        } else { throw 'Refusing to clean unexpected test directory' }
+    }
 }
 exit $code

@@ -2926,6 +2926,52 @@ fn progress_stop_detail_uses_proxy_receipt_state() {
 }
 
 #[test]
+#[ignore = "requires local EFB_CHALLENGE_FRAMES and OCR models"]
+fn local_challenge_receipts_confirm_once_over_league_home() {
+    use v2_core::config::OcrModelTier;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let samples = std::env::var_os("EFB_CHALLENGE_FRAMES").unwrap();
+    let mut errors = 0;
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(
+            &root.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
+            v2_vision::VisionOptions { tier, ..Default::default() },
+        ).unwrap();
+        for file in std::env::split_paths(&samples) {
+            let (bgra,w,h) = v2_vision::load_image_bgra(&file).unwrap();
+            let mut frames = Vec::new();
+            if w == 1280 && h == 759 {
+                // Remove the 38px window title bar and bottom border.
+                frames.push(Frame { bgra: bgra[(38*w*4) as usize..(758*w*4) as usize].to_vec(),
+                    w, h: 720, stride: w*4, dbg: "client-area crop".into() });
+            }
+            frames.push(Frame { bgra, w, h, stride: w * 4, dbg: String::new() });
+            for frame in frames {
+                let mut e = BotEngine::new(AppConfig::default());
+                for s in crate::scenarios::all_scenarios() { e.register(s); }
+                assert!(e.set_active("intl"));
+                let obs = e.observe_with_quality(&frame, &mut vision, true, Some(false)).unwrap().observation;
+                let expected = if obs.contains_joined("挑战失败") { "挑战失败" }
+                    else { assert!(obs.contains_joined("挑战已完成")); "挑战已完成" };
+                let action = e.tick(&obs);
+                println!("{tier:?} {}x{} {:?} {:?} {action:?}", frame.w, frame.h, e.last_page, e.popup.notice_status());
+                errors += usize::from(!action.is_confirm() || e.popup.notice_status().map(|n| n.0) != Some(expected)
+                    || e.tick(&obs).is_confirm());
+                // Reproduce the background LeaguePage from the runtime log.
+                let mut e = BotEngine::new(AppConfig::default());
+                for s in crate::scenarios::all_scenarios() { e.register(s); }
+                assert!(e.set_active("intl"));
+                errors += usize::from(!e.review_foreground_notice(&obs, PageKind::LeaguePage, true)
+                    .is_some_and(|a| a.is_confirm()));
+                errors += usize::from(e.review_foreground_notice(&obs, PageKind::LeaguePage, true)
+                    .is_some_and(|a| a.is_confirm()));
+            }
+        }
+    }
+    assert_eq!(errors, 0);
+}
+
+#[test]
 fn release_replay_stud_unmodified_public_transaction_frames_use_real_ocr() {
     use v2_core::config::OcrModelTier;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");

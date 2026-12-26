@@ -562,7 +562,9 @@ impl BotEngine {
             ReconnectVerdict::Act | ReconnectVerdict::Pending
                 if !text_evidence && ((league_debit_owned && spend_prompt) || obs.probes.unlabelled_popup_button
                     || PopupBrain::is_current_known_notice(obs, self.active_scenario_id() == Some("intl"),
-                        self.active_scenario_id() == Some("intlladder") && page == PageKind::HasConfirm)) =>
+                        self.active_scenario_id() == Some("intlladder") && page == PageKind::HasConfirm)
+                    || (matches!(self.active_scenario_id(), Some("intlstudbuy" | "intlstudtrain" | "intlstud"))
+                        && PopupBrain::is_challenge_notice(obs) && !dialog_review::protected(obs))) =>
             {
                 // Geometry alone must not steal a currently identified dialog.
                 self.reconnect_watch.reset();
@@ -668,6 +670,13 @@ impl BotEngine {
             | PageKind::LeaguePage | PageKind::MatchHub | PageKind::MainMenu)
             && dialog_review::DialogReview::has_next_footer(obs);
         if fresh_ocr && page != PageKind::Unknown && !next_footer { self.dialog_review.clear_unknown(); }
+        // These exact foreground league receipts own the input even before
+        // background menu/submenu classification catches up.
+        if PopupBrain::is_challenge_notice(obs) || self.popup.challenge_notice_pending() {
+            if let Some(action) = self.review_foreground_notice(obs, page, fresh_ocr) {
+                return action;
+            }
+        }
         if let Some(action) = self.leave_wrong_submenu(obs, page, fresh_ocr, now) {
             self.diagnostic_reason("wrong_submenu", "非目标子菜单，返回后重新定位。");
             return action;
