@@ -36,6 +36,10 @@ struct Snapshot {
     normal: [i32; 4],
     min: [i32; 2],
     max: [i32; 2],
+    #[serde(default)]
+    outer: Option<[i32; 4]>,
+    #[serde(default)]
+    client: Option<[i32; 2]>,
 }
 fn placement() -> WINDOWPLACEMENT {
     WINDOWPLACEMENT {
@@ -155,21 +159,98 @@ pub fn recover(dir: &Path) -> Result<(), String> {
                 [p.ptMinPosition.x, p.ptMinPosition.y] = s.min;
                 [p.ptMaxPosition.x, p.ptMaxPosition.y] = s.max;
                 let mask = (WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_MINIMIZEBOX).0 as i32;
-                let style = (GetWindowLongW(h, GWL_STYLE) & !mask) | (s.style & mask);
-                SetWindowLongW(h, GWL_STYLE, style);
-                SetWindowPos(
-                    h,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
-                )
-                .map_err(|e| e.to_string())?;
-                SetWindowPlacement(h, &p).map_err(|e| e.to_string())?;
-                if GetWindowLongW(h, GWL_STYLE) & mask != s.style & mask {
+                let is_min_or_hidden =
+                    s.show == SW_SHOWMINIMIZED.0 as u32 || s.show == SW_HIDE.0 as u32;
+                let is_max = s.show == SW_SHOWMAXIMIZED.0 as u32;
+                let mut style_ok = false;
+                let mut size_ok = false;
+                let mut last_size = None;
+                for attempt in 0..5 {
+                    if !is_min_or_hidden && IsIconic(h).as_bool() {
+                        let _ = ShowWindow(h, SW_RESTORE);
+                    }
+                    let style = (GetWindowLongW(h, GWL_STYLE) & !mask) | (s.style & mask);
+                    SetWindowLongW(h, GWL_STYLE, style);
+                    SetWindowPlacement(h, &p).map_err(|e| e.to_string())?;
+                    if !is_min_or_hidden && !is_max {
+                        if let Some([l, t, r, b]) = s.outer {
+                            if r > l && b > t {
+                                SetWindowPos(
+                                    h,
+                                    None,
+                                    l,
+                                    t,
+                                    r - l,
+                                    b - t,
+                                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            } else {
+                                SetWindowPos(
+                                    h,
+                                    None,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            }
+                        } else {
+                            SetWindowPos(
+                                h,
+                                None,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                    } else {
+                        SetWindowPos(
+                            h,
+                            None,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    style_ok = (GetWindowLongW(h, GWL_STYLE) & mask) == (s.style & mask);
+                    size_ok = if is_min_or_hidden {
+                        true
+                    } else if let Some([cw, ch]) = s.client {
+                        match size(h) {
+                            Ok((aw, ah)) => {
+                                last_size = Some((aw, ah));
+                                (aw - cw).abs() <= 2 && (ah - ch).abs() <= 2
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        true
+                    };
+                    if style_ok && size_ok {
+                        break;
+                    }
+                    if attempt < 4 {
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                if !style_ok {
                     return Err("窗口样式恢复失败".into());
+                }
+                if !size_ok {
+                    let [cw, ch] = s.client.unwrap_or([0, 0]);
+                    let (aw, ah) = last_size.unwrap_or((0, 0));
+                    return Err(format!(
+                        "窗口尺寸恢复未生效（期望 {cw}×{ch}，实际 {aw}×{ah}）"
+                    ));
                 }
                 RemovePropW(h, MARK).map_err(|e| e.to_string())?;
             }
@@ -247,11 +328,17 @@ impl Window720 {
         ) {
             return Err("可能处于独占全屏，已保留原窗口，请先切换到窗口模式".into());
         }
-        if size(h)? == self.target
+        let (cw, ch) = size(h)?;
+        if (cw, ch) == self.target
             && style as u32 & (WS_CAPTION | WS_POPUP | WS_MINIMIZE | WS_MAXIMIZE).0 == WS_CAPTION.0
         {
             return Ok(());
         }
+        let mut wr = RECT::default();
+        let outer = unsafe { GetWindowRect(h, &mut wr) }
+            .ok()
+            .filter(|_| wr.right > wr.left && wr.bottom > wr.top)
+            .map(|_| [wr.left, wr.top, wr.right, wr.bottom]);
         let r = p.rcNormalPosition;
         let s = Snapshot {
             hwnd,
@@ -266,6 +353,8 @@ impl Window720 {
             normal: [r.left, r.top, r.right, r.bottom],
             min: [p.ptMinPosition.x, p.ptMinPosition.y],
             max: [p.ptMaxPosition.x, p.ptMaxPosition.y],
+            outer,
+            client: Some([cw, ch]),
         };
         let dest = path(&self.dir);
         let tmp = dest.with_extension("tmp");
@@ -380,8 +469,11 @@ mod tests {
         }
         assert!(corrected((100, 100), (0, 0), (1280, 720)).is_err());
     }
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn real_window_normal_stop_and_crash_recovery() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
         // Model a resizable game and a game with a hard size cap. Default
         // tracking limits depend on the virtual desktop of the CI runner.
@@ -458,5 +550,80 @@ mod tests {
             }
         }
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_snapshot_deserializes_without_outer_or_client() {
+        let json = r#"{"hwnd":123,"pid":456,"style":1,"show":1,"flags":0,"normal":[0,0,800,600],"min":[0,0],"max":[0,0]}"#;
+        let s: Snapshot = serde_json::from_str(json).unwrap();
+        assert_eq!(s.outer, None);
+        assert_eq!(s.client, None);
+    }
+
+    #[test]
+    fn borderless_popup_window_restores_style_and_rect() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        unsafe extern "system" fn test_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_GETMINMAXINFO {
+                let limits = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
+                limits.ptMaxTrackSize.x = 4096;
+                limits.ptMaxTrackSize.y = 4096;
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(h, msg, wp, lp) }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "efb-popup-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe {
+            let h = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Window720 popup restore"),
+                WS_POPUP | WS_VISIBLE,
+                20,
+                30,
+                960,
+                540,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let original_proc =
+                SetWindowLongPtrW(h, GWLP_WNDPROC, test_proc as *const () as isize);
+            let mut orig_rect = RECT::default();
+            GetWindowRect(h, &mut orig_rect).unwrap();
+            let orig_size = size(h).unwrap();
+            let orig_style = GetWindowLongW(h, GWL_STYLE);
+
+            let mut guard = Window720::new(&dir);
+            guard.configure(true, (640, 360), true);
+            guard.bind(h.0 as isize).unwrap();
+            assert_eq!(size(h).unwrap(), (640, 360));
+            drop(guard);
+
+            let mut restored_rect = RECT::default();
+            GetWindowRect(h, &mut restored_rect).unwrap();
+            assert_eq!(size(h).unwrap(), orig_size);
+            assert_eq!(GetWindowLongW(h, GWL_STYLE) & WS_POPUP.0 as i32, orig_style & WS_POPUP.0 as i32);
+            assert_eq!(
+                (restored_rect.left, restored_rect.top, restored_rect.right, restored_rect.bottom),
+                (orig_rect.left, orig_rect.top, orig_rect.right, orig_rect.bottom)
+            );
+            assert!(!path(&dir).exists());
+
+            SetWindowLongPtrW(h, GWLP_WNDPROC, original_proc);
+            DestroyWindow(h).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

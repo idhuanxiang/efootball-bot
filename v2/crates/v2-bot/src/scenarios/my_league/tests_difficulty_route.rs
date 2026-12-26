@@ -54,7 +54,7 @@
         let mut s = MyLeagueScenario::new();
         s.difficulty_launch_deadline = Some(Instant::now());
         let obs = clipped_stadium_footer();
-        assert_eq!(classify_menu(&obs), MenuScreen::Unknown);
+        assert_eq!(classify_menu(&obs), MenuScreen::MatchStartPage);
         assert_eq!(s.step(&obs, &AppConfig::default()), BotAction::Confirm);
         assert!(s.difficulty_launch_deadline.is_none());
         assert!(!s.stop_requested);

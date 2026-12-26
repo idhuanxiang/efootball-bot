@@ -317,6 +317,8 @@ fn worker_loop_windows(deps: LoopDeps) {
             ),
             Err(e) => lock(&state).push_log("warn", format!("无法切换挂机窗口，沿用当前画面：{e}")),
         }
+    } else if let Err(e) = crate::window720::recover(&data_dir) {
+        lock(&state).push_log("warn", format!("尝试恢复上次残留窗口记录失败：{e}"));
     }
     // 开跑前窗口异常自动扶正：若游戏窗口被最小化或客户区异常过小，自动还原一次。
     {

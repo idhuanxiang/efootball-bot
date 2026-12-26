@@ -632,6 +632,30 @@ pub(super) fn match_start_from_text(
     {
         return true;
     }
+    // Tiny OCR may drop "球场" and split bottom-right "下一步" into "下" + "步"
+    // on certain stadium backgrounds (e.g. diag-20261226-115025 frame #15157).
+    let non_stadium_menu = [
+        "前往比赛", "下个赛季", "整体实力", "赛程表", "活动设置",
+        "比赛历史", "兑换积分", "我的联赛积分", "特殊球员名单", "组合包",
+        "合同", "我的球队",
+    ].into_iter().any(&contains_text);
+    let bottom_settings = obs.words.iter().any(|w| {
+        word_cy(w) > 0.78 && w.x < 0.45 && crate::ocr_norm::normalize_text(&w.text).contains("设置")
+    });
+    let bottom_right_next_frag = obs.words.iter().any(|w| {
+        word_cy(w) > 0.78 && w.x + w.w * 0.5 > 0.60 && crate::ocr_norm::normalize_text(&w.text).contains('下')
+    }) && obs.words.iter().any(|w| {
+        word_cy(w) > 0.78 && w.x + w.w * 0.5 > 0.60 && crate::ocr_norm::normalize_text(&w.text).contains('步')
+    });
+    if bottom_settings
+        && !non_stadium_menu
+        && (bottom_word("下一步")
+            || find_bottom_push_word(obs, 0.80).is_some()
+            || bottom_right_next_frag
+            || obs.probes.blue_advance_button)
+    {
+        return true;
+    }
     !["整体实力", "赛程表", "活动设置"].into_iter().any(&contains_text)
         && ((["替补球员", "首发球员", "首发阵容"].into_iter().any(&contains_text)
             && contains_text("前往比赛"))

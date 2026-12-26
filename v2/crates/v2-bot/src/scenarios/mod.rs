@@ -719,4 +719,37 @@ mod tests {
         let tiles = ["锦标赛", "我的联赛", "活动", "eFootball联赛", "友谊赛"];
         assert_eq!(find_tile_offset(&o, "我的联赛", &tiles), Some(2));
     }
+
+    #[test]
+    fn stadium_pre_match_missing_stadium_word_is_not_league_page() {
+        // Regression from diag-20261226-115025 frame #15157: Tiny OCR dropped
+        // "球场" and split "下一步" into "下" + "步", while YOLO mis-tagged the
+        // bottom-right blue advance button as class 1 (btn_back).
+        let o = obs(
+            vec![
+                w("Sabaclell AB", 0.12, 0.36),
+                w("-", 0.48, 0.36),
+                w("Madrid Chamartin B", 0.65, 0.36),
+                w("Coliseo de los Deportes", 0.38, 0.62),
+                w("设置", 0.12, 0.88),
+                w("下", 0.74, 0.88),
+                w("步", 0.80, 0.88),
+            ],
+            vec![Detect { c: 1, s: 0.46, x: 0.775, y: 0.900, w: 0.193, h: 0.066 }],
+        );
+        assert_eq!(classify_menu(&o), MenuScreen::MatchStartPage);
+
+        let mut with_blue = obs(
+            vec![w("设置", 0.12, 0.88), w("下", 0.74, 0.88)],
+            vec![Detect { c: 1, s: 0.46, x: 0.775, y: 0.900, w: 0.193, h: 0.066 }],
+        );
+        with_blue.probes.blue_advance_button = true;
+        assert_eq!(classify_menu(&with_blue), MenuScreen::MatchStartPage);
+
+        let league_home = obs(
+            vec![w("前往比赛", 0.45, 0.88), w("设置", 0.12, 0.88), w("下", 0.74, 0.88), w("步", 0.80, 0.88)],
+            vec![],
+        );
+        assert_eq!(classify_menu(&league_home), MenuScreen::LeaguePage);
+    }
 }
