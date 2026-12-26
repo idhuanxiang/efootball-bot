@@ -64,6 +64,13 @@ pub(super) fn worker_loop_windows_tick(
         let elapsed = sampling_origin.elapsed().as_secs();
         if elapsed >= next_memory_sample {
             next_memory_sample = elapsed + 300;
+            if let Some((threads, handles)) = crate::tools::process_counts() {
+                let mut st = lock(state);
+                if st.resource_samples.len() >= 289 {
+                    st.resource_samples.pop_front();
+                }
+                st.resource_samples.push_back((elapsed, threads, handles));
+            }
             if let Some((mb, _)) = crate::tools::process_memory_mb() {
                 let mut st = lock(state);
                 if st.memory_samples.len() >= 289 {

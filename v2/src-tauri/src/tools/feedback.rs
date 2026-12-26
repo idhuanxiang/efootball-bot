@@ -14,6 +14,37 @@ use std::{
 };
 use v2_bot::engine::NavigationEvent;
 
+#[cfg(windows)]
+pub(crate) fn process_counts() -> Option<(u32, u32)> {
+    use windows::Win32::System::{
+        Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32, TH32CS_SNAPPROCESS},
+        Threading::{GetCurrentProcess, GetProcessHandleCount},
+    };
+    let mut handles = 0;
+    // The process pseudo-handle is borrowed. Only the snapshot needs closing.
+    unsafe {
+        GetProcessHandleCount(GetCurrentProcess(), &mut handles).ok()?;
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32 { dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32, ..Default::default() };
+        let mut ok = Process32First(snap, &mut entry).is_ok();
+        while ok && entry.th32ProcessID != std::process::id() {
+            ok = Process32Next(snap, &mut entry).is_ok();
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snap);
+        ok.then_some((entry.cntThreads, handles))
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn process_counts() -> Option<(u32, u32)> { None }
+
+#[cfg(windows)]
+#[test]
+fn self_process_counts_are_nonzero() {
+    let (threads, handles) = process_counts().unwrap();
+    assert!(threads > 0 && handles > 0);
+}
+
 // Smooth short-lived allocations with disjoint three-sample windows.
 // Working set is not a leak diagnosis. Do not extrapolate across a restart.
 fn working_set_delta(samples: &[(u64, u64)]) -> Option<i128> {
@@ -98,6 +129,7 @@ pub(super) struct Snapshot {
     decisions: Vec<String>,
     images: Vec<serde_json::Value>,
     navigation: Vec<NavigationEvent>,
+    resource_samples: Vec<(u64, u32, u32)>,
     memory_samples: Vec<(u64, u64)>,
     logs: Vec<LogEntry>,
     pub logs_read_at: DateTime<Utc>,
@@ -184,6 +216,7 @@ impl Snapshot {
             status: host.status(),
             preview, history, decisions, images: Vec::new(),
             navigation: host.navigation_history(),
+            resource_samples: host.resource_samples(),
             memory_samples: host.memory_samples(),
             logs: host.logs(500),
             logs_read_at: Utc::now(),
@@ -606,6 +639,13 @@ impl Snapshot {
             || "未采到".to_string(),
             |(cur, peak)| format!("当前 {cur:.1} MB / 峰值 {peak:.1} MB"),
         );
+        let count_delta = |threads: bool| working_set_delta(&self.resource_samples.iter()
+            .map(|&(t, n, h)| (t, u64::from(if threads { n } else { h }))).collect::<Vec<_>>());
+        let (thread_delta, handle_delta) = (count_delta(true), count_delta(false));
+        let mem_label = match (thread_delta, handle_delta) {
+            (Some(n), Some(h)) => format!("{mem_label}，线程变化 {n:+}，句柄变化 {h:+}（首尾各三次中位数）"),
+            _ => mem_label,
+        };
         let delta = working_set_delta(&self.memory_samples);
         let mem_label = match delta {
             Some(mb) => format!("{mem_label}，首尾各三次工作集中位数变化 {mb:+} MB"),
@@ -657,6 +697,9 @@ impl Snapshot {
             "yolo_file_sha256_at_report": model_sha,
             "schema":1, "group_id":group, "last_change_frame":progress.map(|n| n.frame),
             "working_set_median_delta_mb": delta,
+            "worker_elapsed_sec_threads_handles": &self.resource_samples,
+            "thread_median_delta": thread_delta,
+            "handle_median_delta": handle_delta,
             "worker_elapsed_sec_working_set_mb": &self.memory_samples,
             "recovery_events": recovery,
             "navigation_summary": {
@@ -797,6 +840,7 @@ mod tests {
         snap.status.running = true;
         snap.status.session_phase = "running";
         snap.status.last_error = Some("private-error fake-monitor-key".into());
+        snap.resource_samples = vec![(0,5,100),(300,6,120),(600,5,110),(900,8,125),(1200,9,123),(1500,8,128)];
         snap.memory_samples = vec![(0, 124), (300, 126)];
         snap.logs = [
             "2026-12-12T22:00:03+08:00",
@@ -839,6 +883,8 @@ mod tests {
         }
         let timeline: serde_json::Value =
             serde_json::from_slice(&fs::read(base.join("timeline.json")).unwrap()).unwrap();
+        assert_eq!(timeline["thread_median_delta"], 3);
+        assert_eq!(timeline["handle_median_delta"], 15);
         assert_eq!(timeline["worker_elapsed_sec_working_set_mb"], json!([[0,124],[300,126]]));
         assert_eq!(timeline["recovery_events"], json!([[1000, "capture_ready"]]));
         let events = &timeline["events"];

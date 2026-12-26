@@ -1556,6 +1556,10 @@ impl BotHost {
         logs_inner(&self.state, limit)
     }
 
+    pub(crate) fn resource_samples(&self) -> Vec<(u64, u32, u32)> {
+        lock(&self.state).resource_samples.iter().copied().collect()
+    }
+
     pub(crate) fn memory_samples(&self) -> Vec<(u64, u64)> {
         lock(&self.state).memory_samples.iter().copied().collect()
     }

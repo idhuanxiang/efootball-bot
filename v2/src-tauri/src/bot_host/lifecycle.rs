@@ -326,6 +326,7 @@ impl BotHost {
             #[cfg(windows)]
             { st.rotation_completed = false; }
             st.memory_samples.clear();
+            st.resource_samples.clear();
             st.active_scenario = Some(scenario_id.to_string());
             st.resume_account = saved.as_ref().map(checkpoint::Checkpoint::account_id);
             st.resume_checkpoint = None;

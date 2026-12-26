@@ -36,7 +36,7 @@ use v2_core::AppConfig;
 mod diagnostics;
 mod stall_summary;
 mod feedback;
-pub(crate) use feedback::process_memory_mb;
+pub(crate) use feedback::{process_counts, process_memory_mb};
 mod readiness_probe;
 pub mod updates;
 
