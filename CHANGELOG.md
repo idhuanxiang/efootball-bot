@@ -3,6 +3,12 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
+## v4.9.2
+
+本版本一次性完成判页真源进一步收敛、前后端结构化状态契约升级、死代码清理与测试模块拆分，以及卡顿自解释与队列防呆体验打磨。判页层继续将首发站位页、暂停菜单、标题画面、比赛历史页与终场页头规则下沉至共享真源 `screen_predicates.rs`，消除 `match_brain::classify_page` 与 `scenarios::classify_menu` 之间的重复实现，并将 `page_lite.rs` 中的 683 行离线评估测试拆入 `page_lite/tests.rs`。同时清理了零生产调用的 `pipeline.rs`、`shadow.rs` 与 `v3_0_shadow_parity.rs`，移除已停用的 `UnlimitedOcrConfig`、`YOLO_CLASSES_16` 重导出以及 `worker_restart.rs` 中的未使用函数警告。
+
+前后端状态契约方面，引擎新增稳定的 `PageKind::code()` 页面类型码与 `BotAction::kind_code()` 动作类型码，在 `BotStatus` 中补充可选的 `page_kind` 与 `last_action_info` 结构化字段（保留原有 `current_screen` 与 `last_action` 完全向后兼容），前端 `actionLabels.ts` 与 `botStatusEquality.ts` 优先基于类型化字段渲染与去重，降低对中文文案和 Rust `Debug` 字符串正则的耦合。诊断与交互层面，`stall_summary.rs` 与 `triageSummary.ts` 接入 `decision_code`（精确区分比赛大厅焦点未核验拦截、敏感弹窗安全返回、识别证据同步等待），`TaskQueuePanel` 新增未保存技巧工坊草稿提示条；此外修复 `is_skill_result` 在 OCR 标题识别出错时漏判训练结果页的问题（补充「使」+「能够」效果描述兜底，同时保留对「使用物品」「经验值」等页面的排除）。
+
 ## v4.9.1
 
 本版本完成判页与日志系统的全量排查修复、其余业务与宿主模块的 10 项运行时缺陷修复，以及低维护成本的精简与模块拆分。判页层新增共享谓词真源 `screen_predicates.rs`，统一 `match_brain::classify_page` 与 `scenarios::classify_menu` 的前景弹窗、物品列表、主菜单、比赛历史、购买弹窗与 `DIFFICULTIES` 常量，避免两套分类器持续漂移；修复 `hub_tiles` 子串误命中（排除「奖励 / 简介 / 介绍 / 赛季 / 历史」并支持繁体归一）、`stud` 误把「使用物品 / OK」判为技能结果或获得球员、`weekly` 挑战清单与活动积分回执遮挡、以及 `ai_ladder` 组别主页被弹窗穿透的问题。同时补齐全场景中文界面标签（每周活动 / AI 排位 / 满级换人 / 技巧工坊），修正黑帧与提前返回时的旧界面残留、静默按键拦截无诊断原因、`NavigationEvent` 前后标签不一致、`[MatchSession]` 日志未入宿主日志以及 `format_action_log` / `runtimeLogFilter.ts` 的显示缺口。

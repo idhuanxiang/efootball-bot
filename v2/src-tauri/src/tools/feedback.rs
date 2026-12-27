@@ -510,6 +510,8 @@ impl Snapshot {
             phase: status.session_phase,
             screen: status.current_screen.as_deref(),
             action: status.last_action.as_deref(),
+            decision_code: status.decision.as_ref().and_then(|d| d.code.as_deref()),
+            decision_detail: status.decision.as_ref().and_then(|d| d.detail.as_deref()),
             navigation: status
                 .navigation
                 .as_ref()

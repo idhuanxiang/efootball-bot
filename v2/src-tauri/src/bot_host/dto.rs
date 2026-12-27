@@ -13,6 +13,12 @@ pub struct MatchRecord {
     pub key_match: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ActionInfoDto {
+    pub kind: &'static str,
+    pub wait_ms: Option<u64>,
+}
+
 /// 挂机状态（`bot_status` / `bot_start` / `bot_stop` 等的返回值）。
 #[derive(Debug, Clone, Serialize)]
 pub struct BotStatus {
@@ -49,7 +55,9 @@ pub struct BotStatus {
     pub key_matches: u32,
     pub skipped_matches: u32,
     pub last_action: Option<String>,
+    pub last_action_info: Option<ActionInfoDto>,
     pub current_screen: Option<String>,
+    pub page_kind: Option<&'static str>,
     pub recent_issue: Option<LogEntry>,
     pub navigation: Option<NavigationEvent>,
     pub last_error: Option<String>,

@@ -71,6 +71,7 @@ pub(crate) struct HostState {
     pub(super) logs: VecDeque<LogEntry>,
     pub(super) navigation: VecDeque<NavigationEvent>,
     pub(super) last_action: Option<String>,
+    pub(super) last_action_info: Option<super::dto::ActionInfoDto>,
     /// 上次「动作」日志的时间（动作类型变化时记一条，1.2s 内不重复）。
     pub(super) last_action_log_at: Option<Instant>,
     pub(super) last_error: Option<String>,
@@ -90,6 +91,7 @@ pub(crate) struct HostState {
     pub(super) active_scenario: Option<String>,
     /// H5：引擎最近一次分类出的游戏画面中文名（worker 每拍写回）。
     pub(super) last_screen: Option<String>,
+    pub(super) last_page_kind: Option<&'static str>,
     pub(super) paused: bool,
     pub(super) pending_pause: Option<bool>,
     pub(super) pause_signal: Arc<AtomicBool>,
@@ -609,6 +611,7 @@ impl Default for HostState {
             logs: VecDeque::new(),
             navigation: VecDeque::new(),
             last_action: None,
+            last_action_info: None,
             last_action_log_at: None,
             last_error: None,
             stop_reason: None,
@@ -619,6 +622,7 @@ impl Default for HostState {
             skipped_matches: 0,
             active_scenario: None,
             last_screen: None,
+            last_page_kind: None,
             paused: false,
             pending_pause: None,
             pause_signal: Arc::new(AtomicBool::new(false)),
@@ -764,7 +768,9 @@ impl HostState {
         self.key_matches = 0;
         self.skipped_matches = 0;
         self.last_action = None;
+        self.last_action_info = None;
         self.last_screen = None;
+        self.last_page_kind = None;
         self.current_match_id = None;
         self.navigation.clear();
         self.push_log_full(

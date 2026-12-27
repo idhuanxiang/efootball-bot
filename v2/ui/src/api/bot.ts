@@ -20,6 +20,11 @@ export interface MatchRecord {
   key_match: boolean;
 }
 
+export interface ActionInfoDto {
+  kind: string;
+  wait_ms?: number | null;
+}
+
 export interface BotStatus {
   resume_offer?: { scenario: string; completed: number; key: number; limits: [number, number] } | null;
   steam_rotation_active?: boolean;
@@ -73,7 +78,9 @@ export interface BotStatus {
   decision?: { code?: string | null; consecutive?: number; frame: number; task: string | null; fresh: boolean; notice: string | null; detail: string | null } | null;
   recent_input?: { frame: number; action: string; submitted: boolean; game_read: boolean | null; page_before: string; page_after: string; observed_frame: number | null; delayed_frame?: number | null; delayed_page?: string | null } | null;
   last_action: string | null;
+  last_action_info?: ActionInfoDto | null;
   current_screen?: string | null;
+  page_kind?: string | null;
   recent_issue?: LogEntry | null;
   navigation?: {
     scenario?: string;

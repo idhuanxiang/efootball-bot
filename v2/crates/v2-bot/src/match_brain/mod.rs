@@ -214,6 +214,39 @@ pub enum PageKind {
 }
 
 impl PageKind {
+    /// 稳定页面类型码（供前端与诊断工具类型化消费，不依赖中文显示文案）。
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::MainMenu => "main_menu",
+            Self::MatchHub => "match_hub",
+            Self::ItemList => "item_list",
+            Self::HasConfirm => "has_confirm",
+            Self::LeaguePage => "league_page",
+            Self::InMatch => "in_match",
+            Self::FullTime => "full_time",
+            Self::PointsPage => "points_page",
+            Self::PurchaseDialog => "purchase_dialog",
+            Self::DifficultyPage => "difficulty_page",
+            Self::LeagueSquadPage => "league_squad",
+            Self::KeyMatchDialog => "key_match_dialog",
+            Self::MatchStartPage => "match_start",
+            Self::TitleScreen => "title_screen",
+            Self::LeagueInfoPage => "league_info",
+            Self::MatchPause => "match_pause",
+            Self::BootSplash => "boot_splash",
+            Self::GachaPage => "gacha",
+            Self::PaymentConfirmDialog => "payment_confirm",
+            Self::NotLoggedIn => "not_logged_in",
+            Self::AnnouncementPage => "announcement",
+            Self::MatchHistory => "match_history",
+            Self::CampaignGridPage => "campaign_grid",
+            Self::Watermark => "watermark",
+            Self::Black => "black",
+        }
+    }
+
     /// 界面中文名（C# `MatchScreenNames::Describe`）。
     #[must_use]
     pub fn describe(self) -> &'static str {
@@ -536,15 +569,7 @@ impl MatchBrain {
             return PageKind::PurchaseDialog;
         }
         // 我的联赛·首发站位页：先于 btn_confirm / LeaguePage 兜底。
-        if !probes.dialog_panel_on_black
-            && !probes.unlabelled_popup_button
-            && !has_ok_button(obs)
-            && obs.popup_buttons.is_empty()
-            && !contains_text("前往比赛")
-            && !contains_text("下个赛季")
-            && (contains_text("替补球员") || contains_text("自动配置球员"))
-            && contains_text("整体实力")
-        {
+        if crate::screen_predicates::is_league_squad_page_text(obs) {
             return PageKind::LeagueSquadPage;
         }
         if match_start_from_text(obs, contains_text, |label| {
@@ -606,14 +631,7 @@ impl MatchBrain {
             return PageKind::HasConfirm;
         }
         // 标题画面：几乎只有 eFootball 标志 + X 提示（纯 ASCII，无中文）。
-        if obs.word_count() > 0
-            && obs.word_count() <= 5
-            && obs
-                .words
-                .iter()
-                .all(|w| !w.text.chars().any(|ch| ch >= '\u{2E80}'))
-            && contains_text("footbal")
-        {
+        if crate::screen_predicates::is_title_screen_text(obs) {
             return PageKind::TitleScreen;
         }
         let non_main_menu_guard = crate::screen_predicates::is_non_main_menu_guard(obs);
@@ -636,23 +654,11 @@ impl MatchBrain {
             return PageKind::ItemList;
         }
         // 全场结束：优先于一切比赛判定。
-        if !contains_text("比赛历史")
-            && lines.iter().any(|l| {
-                (l.center_y < 0.35 && l.text.contains("全场"))
-                    || (l.center_y < 0.45
-                        && (l.text.contains("比赛结束")
-                            || l.text.contains("终场")
-                            || l.text.contains("赛事结束")
-                            || strip_spaces(&l.text).to_lowercase().contains("matchend")
-                            || strip_spaces(&l.text).to_lowercase().contains("fulltime")))
-            })
-        {
+        if crate::screen_predicates::is_full_time_header(obs) {
             return PageKind::FullTime;
         }
         // 比赛暂停菜单：先于“比赛回放”→ HasConfirm 弹窗判定。
-        if contains_text("跳过比赛")
-            && (contains_text("比赛回放") || contains_text("重新开始") || contains_text("放弃"))
-        {
+        if crate::screen_predicates::is_match_pause_text(obs) {
             return PageKind::MatchPause;
         }
         // 难度选择页兜底：标题漏读时用确认按钮 + 纵向难度名列表识别。
@@ -660,13 +666,7 @@ impl MatchBrain {
             return PageKind::DifficultyPage;
         }
         // 比赛历史页：先于通用 btn_confirm 兜底。
-        if !contains_text("前往比赛")
-            && contains_text("返回")
-            && obs
-                .words
-                .iter()
-                .any(|w| word_cy(w) < 0.22 && strip_spaces(&w.text).contains("比赛历史"))
-        {
+        if crate::screen_predicates::is_match_history_page(obs) {
             return PageKind::MatchHistory;
         }
         // 购买后的「使用物品 / OK」纯告知回执：绝不可落入 DivisionHome / LeaguePage / MatchHub 兜底。

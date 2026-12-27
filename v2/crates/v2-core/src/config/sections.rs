@@ -167,35 +167,6 @@ impl Default for InferenceConfig {
     }
 }
 
-/// Unlimited-OCR（百度 2026 文档解析 VLM）客户端配置，对应 C# `UnlimitedOcrConfig`。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
-pub struct UnlimitedOcrConfig {
-    /// OpenAI 兼容 chat/completions 地址（vLLM/SGLang 官方默认端口 10000）。
-    pub endpoint: String,
-    /// 服务端模型名（--served-model-name）。
-    pub model: String,
-    /// 解析提示词（官方 gundam 单图模式为 document parsing.）。
-    pub prompt: String,
-    /// 单帧请求超时（秒）。
-    pub timeout_seconds: i32,
-    /// 未知字段，往返保留。
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
-}
-
-impl Default for UnlimitedOcrConfig {
-    fn default() -> Self {
-        Self {
-            endpoint: "http://127.0.0.1:10000/v1/chat/completions".to_string(),
-            model: "Unlimited-OCR".to_string(),
-            prompt: "document parsing.".to_string(),
-            timeout_seconds: 120,
-            extra: Map::new(),
-        }
-    }
-}
-
 /// YOLO 目标检测配置，对应 C# `YoloConfig`。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]

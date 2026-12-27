@@ -215,14 +215,3 @@ pub(super) fn client_size_of(hwnd: isize) -> Option<(i32, i32)> {
     unsafe { GetClientRect(h, &mut rect) }.ok()?;
     Some((rect.right - rect.left, rect.bottom - rect.top))
 }
-
-/// G-教学：游戏窗口是否前台（教学录制门：C# 只在游戏窗口前台时录制；
-/// `hwnd == 0` = 未定位到游戏窗口，算非前台）。
-pub(super) fn is_game_foreground(hwnd: isize) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    if hwnd == 0 {
-        return false;
-    }
-    let fg = unsafe { GetForegroundWindow() };
-    fg.0 as isize == hwnd
-}

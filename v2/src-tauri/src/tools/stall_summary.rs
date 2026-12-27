@@ -12,6 +12,8 @@ pub(super) struct Snapshot<'a> {
     pub phase: &'a str,
     pub screen: Option<&'a str>,
     pub action: Option<&'a str>,
+    pub decision_code: Option<&'a str>,
+    pub decision_detail: Option<&'a str>,
     pub navigation: Option<Navigation<'a>>,
     pub frame: &'a str,
     pub issue: Option<&'a str>,
@@ -52,6 +54,12 @@ pub(super) fn render(snapshot: Snapshot<'_>) -> String {
         "需要介入（存在异常或降级）"
     } else if matches!(snapshot.phase, "restarting" | "waiting_for_game" | "updating" | "stopping") {
         "正在恢复或等待就绪"
+    } else if snapshot.decision_code == Some("hub_confirm_without_focus") {
+        "焦点未核验（已安全拦截确认）"
+    } else if snapshot.decision_code == Some("dangerous_popup_guard") {
+        "命中敏感弹窗（已安全拦截并返回）"
+    } else if matches!(snapshot.decision_code, Some("stale_evidence" | "black_frame")) {
+        "等待画面与识别同步"
     } else if nav.is_some_and(|n| n.observed.is_none()) {
         "等待新帧"
     } else if snapshot.phase == "idle" {
@@ -59,8 +67,14 @@ pub(super) fn render(snapshot: Snapshot<'_>) -> String {
     } else {
         "正常运行中"
     };
+    let decision_line = match (snapshot.decision_detail, snapshot.decision_code) {
+        (Some(detail), Some(code)) if !detail.is_empty() => format!("最近决策：{detail}（{code}）\n"),
+        (Some(detail), None) if !detail.is_empty() => format!("最近决策：{detail}\n"),
+        (None, Some(code)) => format!("最近决策：{code}\n"),
+        _ => String::new(),
+    };
     format!(
-        "卡点摘要（生成报告时的缓存状态）\n状态分级：{triage}\n当前页面：{}\n上次动作：{}\n当前等待：{waiting}\n最近导航：{progress}\n最近预览帧：{}\n最近异常：{}\n",
+        "卡点摘要（生成报告时的缓存状态）\n状态分级：{triage}\n当前页面：{}\n上次动作：{}\n{decision_line}当前等待：{waiting}\n最近导航：{progress}\n最近预览帧：{}\n最近异常：{}\n",
         snapshot.screen.unwrap_or("尚未识别"),
         snapshot.action.unwrap_or("暂无"),
         snapshot.frame,
@@ -77,6 +91,8 @@ mod tests {
             phase: "running",
             screen: Some("比赛页"),
             action: Some("方向右"),
+            decision_code: None,
+            decision_detail: None,
             navigation: Some(Navigation {
                 expected: "目标焦点",
                 observed,
@@ -122,5 +138,12 @@ mod tests {
         let mut issue = with_navigation(Some("比赛页"), Some(0));
         issue.issue = Some("捕获超时");
         assert!(render(issue).contains("状态分级：需要介入"));
+
+        let mut focus_blocked = with_navigation(Some("比赛页"), Some(0));
+        focus_blocked.decision_code = Some("hub_confirm_without_focus");
+        focus_blocked.decision_detail = Some("比赛页未核验到高亮焦点，本次确认已拦截。");
+        let rendered = render(focus_blocked);
+        assert!(rendered.contains("焦点未核验（已安全拦截确认）"));
+        assert!(rendered.contains("最近决策：比赛页未核验到高亮焦点，本次确认已拦截。（hub_confirm_without_focus）"));
     }
 }

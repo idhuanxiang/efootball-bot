@@ -80,12 +80,6 @@
   "SchemaVersion": 3,
   "Theme": "Obsidian",
   "OcrEngine": 2,
-  "UnlimitedOcr": {
-    "Endpoint": "http://127.0.0.1:10000/v1/chat/completions",
-    "Model": "Unlimited-OCR",
-    "Prompt": "document parsing.",
-    "TimeoutSeconds": 120
-  },
   "AutoLaunchGame": false,
   "CaptureMode": 1,
   "Timing": {

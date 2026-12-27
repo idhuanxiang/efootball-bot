@@ -426,52 +426,18 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
         return MenuScreen::PurchaseDialog;
     }
     // 首发站位页：侧栏 + 右侧「整体实力」，无「前往比赛」。
-    if !obs.probes.dialog_panel_on_black
-        && !obs.probes.unlabelled_popup_button
-        && !crate::match_brain::has_ok_button(obs)
-        && obs.popup_buttons.is_empty()
-        && !obs.contains_joined("前往比赛")
-        && !obs.contains_joined("下个赛季")
-        && (obs.contains_joined("替补球员") || obs.contains_joined("自动配置球员"))
-        && obs.contains_joined("整体实力")
-    {
+    if crate::screen_predicates::is_league_squad_page_text(obs) {
         return MenuScreen::LeagueSquadPage;
     }
     if crate::match_brain::has_match_start_text(obs) {
         return MenuScreen::MatchStartPage;
     }
     // 全场结束：顶部「全场」或终场标题词；「比赛历史」页里的终场比分不算。
-    if !obs.contains_joined("比赛历史")
-        && (obs.words.iter().any(|w| {
-            let y = cy(w);
-            if y >= 0.45 {
-                return false;
-            }
-            let wn = crate::ocr_norm::normalize_text(&w.text);
-            (y < 0.35 && wn.contains("全场"))
-                || wn.contains("比赛结束")
-                || wn.contains("终场")
-                || wn.contains("赛事结束")
-                || {
-                    let up = wn.to_ascii_uppercase();
-                    up.contains("MATCHEND") || up.contains("FULLTIME")
-                }
-        }) || crate::match_brain::text_lines(obs).iter().any(|l| {
-            (l.center_y < 0.35 && l.text.contains("全场"))
-                || (l.center_y < 0.45
-                    && (l.text.contains("比赛结束")
-                        || l.text.contains("终场")
-                        || l.text.contains("赛事结束")))
-        }))
-    {
+    if crate::screen_predicates::is_full_time_header(obs) {
         return MenuScreen::FullTime;
     }
     // 比赛暂停菜单：「跳过比赛」+ 左列词。
-    if obs.contains_joined("跳过比赛")
-        && (obs.contains_joined("比赛回放")
-            || obs.contains_joined("重新开始")
-            || obs.contains_joined("放弃"))
-    {
+    if crate::screen_predicates::is_match_pause_text(obs) {
         return MenuScreen::MatchPause;
     }
     // 购买后的「使用物品 / OK」与 AI 排位「跳过剩余比赛」优先于 MainMenu / ItemList / MatchHub。
@@ -528,14 +494,7 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     // 旧门槛（≤8 词 + 含 efootball）太松：水印页（eFootball + 实况足球）
     // 也被判标题页，而 MatchBrain 判水印页，两边对同一帧决策打架（B1 修完后
     // 场景回 Nothing、MatchBrain 接管，门槛不一会让同一帧在两边走不同分支）。
-    if obs.word_count() > 0
-        && obs.word_count() <= 5
-        && obs
-            .words
-            .iter()
-            .all(|w| !w.text.chars().any(|ch| ch >= '\u{2E80}'))
-        && obs.joined_text().to_lowercase().contains("footbal")
-    {
+    if crate::screen_predicates::is_title_screen_text(obs) {
         return MenuScreen::TitleScreen;
     }
     // 比赛中：左上比分板时钟，或半场词。
@@ -564,13 +523,7 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
         return MenuScreen::LeaguePage;
     }
     // 比赛历史页：与 classify_page 对齐，绝不落入 MatchHub / LeaguePage。
-    if !obs.contains_joined("前往比赛")
-        && obs.contains_joined("返回")
-        && obs
-            .words
-            .iter()
-            .any(|w| cy(w) < 0.22 && word_contains(w, "比赛历史"))
-    {
+    if crate::screen_predicates::is_match_history_page(obs) {
         return MenuScreen::Unknown;
     }
     // 比赛页磁贴行：顶部含「比赛」的标题行 + 磁贴词，且无「前往比赛」且非球场绿地。

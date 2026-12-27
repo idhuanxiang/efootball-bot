@@ -48,7 +48,7 @@ fn yolo_classes_match_classes_txt_order() {
     assert!(!compatible_yolo_classes(&YOLO_CLASSES_11.map(str::to_owned)[..10]));
     assert!(compatible_yolo_classes(&YOLO_CLASSES_11.map(str::to_owned)));
     assert!(compatible_yolo_classes(&YOLO_CLASSES.map(str::to_owned)));
-    assert!(!compatible_yolo_classes(&YOLO_CLASSES_16.map(str::to_owned)), "candidate classes must never enter live bot decisions");
+    assert!(!compatible_yolo_classes(&vision_core::infer::YOLO_CLASSES_16.map(str::to_owned)), "candidate classes must never enter live bot decisions");
     assert_eq!(YOLO_CLASSES_11.len(), 11);
     assert_eq!(YOLO_CLASSES_11[0], "player_card");
     assert_eq!(YOLO_CLASSES_11[3], "main_menu");

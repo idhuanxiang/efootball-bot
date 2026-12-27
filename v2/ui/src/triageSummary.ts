@@ -53,6 +53,30 @@ const RULES: { match: RegExp; hint: TriageHint }[] = [
     },
   },
   {
+    match: /hub_confirm_without_focus|未核验到高亮焦点/i,
+    hint: {
+      title: "比赛页焦点未核验（已安全拦截确认）",
+      advice:
+        "助手在未确认目标卡片高亮时主动拦截了 A 键以防误操作。请确认游戏窗口为 1280×720 且无悬浮窗/通知遮挡比赛大厅。",
+    },
+  },
+  {
+    match: /dangerous_popup_guard|命中敏感词/i,
+    hint: {
+      title: "命中敏感操作弹窗（已安全拦截）",
+      advice:
+        "检测到购买、消耗、解约或退出等敏感操作提示，助手已拒绝自动确认并尝试安全返回；请人工核对当前弹窗。",
+    },
+  },
+  {
+    match: /stale_evidence|stale_or_black_suppressed|识别证据未与当前画面对应/i,
+    hint: {
+      title: "等待当前画面与识别结果同步",
+      advice:
+        "上一帧的识别结果已过期或画面正在切换，助手暂缓按键等待新识别完成；若持续出现请降低 OCR 负荷或切换捕获后端。",
+    },
+  },
+  {
     match: /OCR.*失败|模型缺失|VisionMissing|模型.*损坏/i,
     hint: {
       title: "OCR 识别或视觉模型异常",

@@ -239,9 +239,6 @@ pub struct AppConfig {
     /// PP-OCRv6 模型档位：Small（默认，精度优先）/ Tiny（更快）。
     /// 下次开始挂机生效；Tiny 模型缺失时回退 Small（见 `Vision::from_models_dir`）。
     pub ocr_tier: OcrModelTier,
-    /// 旧版 Unlimited-OCR 设置仅保留读写兼容；V2 不调用此服务。
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub unlimited_ocr: UnlimitedOcrConfig,
     pub auto_launch_game: bool,
     /// 画面捕获后端：WGC（默认）或 DXGI。
     pub capture_mode: CaptureMode,
@@ -385,7 +382,6 @@ impl Default for AppConfig {
             theme: "Obsidian".to_string(),
             ocr_engine: OcrEngineKind::RustOcr,
             ocr_tier: OcrModelTier::Tiny,
-            unlimited_ocr: UnlimitedOcrConfig::default(),
             auto_launch_game: false,
             capture_mode: CaptureMode::Wgc,
             timing: TimingConfig::default(),

@@ -51,3 +51,14 @@ test("transparent parking advice uses actual black-frame evidence, not just a se
   assert.equal(extractTriageHint('{"TransparentClickThrough":true}'), null);
   assert.doesNotMatch(extractTriageHint("透明穿透停靠后持续黑屏，未能确认窗口已还原").advice, /已自动恢复/);
 });
+
+test("extractTriageHint classifies hub focus suppression, sensitive popup, and stale evidence", () => {
+  const focus = extractTriageHint("最近决策：比赛页未核验到高亮焦点，本次确认已拦截。（hub_confirm_without_focus）");
+  assert.ok(focus?.title.includes("焦点未核验"));
+
+  const sensitive = extractTriageHint("dangerous_popup_guard: 命中敏感词，拒绝确认并返回");
+  assert.ok(sensitive?.title.includes("敏感操作弹窗"));
+
+  const stale = extractTriageHint("stale_evidence: 识别证据未与当前画面对应");
+  assert.ok(stale?.title.includes("同步"));
+});

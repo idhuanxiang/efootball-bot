@@ -21,7 +21,7 @@ use v2_bot::{
 use v2_core::config::OcrModelTier;
 use v2_vision::{
     load_image_bgra, Ep, Frame, Vision, VisionOptions, YoloEngine, YOLO_CLASSES, YOLO_CLASSES_11,
-    YOLO_CLASSES_16, YOLO_DEFAULT_IOU_THRESH, YOLO_DEFAULT_SCORE_THRESH,
+    YOLO_DEFAULT_IOU_THRESH, YOLO_DEFAULT_SCORE_THRESH,
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -60,7 +60,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let a = baseline.model_spec();
     let b = shadow.model_spec();
     if !(baseline.classes == YOLO_CLASSES_11 || baseline.classes == YOLO_CLASSES)
-        || !(shadow.classes == YOLO_CLASSES_16 || shadow.classes == YOLO_CLASSES_11 || shadow.classes == YOLO_CLASSES)
+        || !(shadow.classes == YOLO_CLASSES_11 || shadow.classes == YOLO_CLASSES)
         || (a.input_w, a.input_h, a.classes) != (640, 640, baseline.classes.len())
         || (b.input_w, b.input_h, b.classes) != (640, 640, shadow.classes.len())
     {

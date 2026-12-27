@@ -137,3 +137,63 @@ pub(crate) fn is_other_module_btn_back_excluded(obs: &Observation) -> bool {
     obs.contains_any(OTHER_MODULE_BTN_BACK_EXCLUDED)
         || crate::match_brain::has_weekly_evidence(obs)
 }
+
+#[inline]
+pub(crate) fn is_league_squad_page_text(obs: &Observation) -> bool {
+    !obs.probes.dialog_panel_on_black
+        && !obs.probes.unlabelled_popup_button
+        && !crate::match_brain::has_ok_button(obs)
+        && obs.popup_buttons.is_empty()
+        && !obs.contains_joined("前往比赛")
+        && !obs.contains_joined("下个赛季")
+        && (obs.contains_joined("替补球员") || obs.contains_joined("自动配置球员"))
+        && obs.contains_joined("整体实力")
+}
+
+#[inline]
+pub(crate) fn is_match_pause_text(obs: &Observation) -> bool {
+    obs.contains_joined("跳过比赛")
+        && (obs.contains_joined("比赛回放")
+            || obs.contains_joined("重新开始")
+            || obs.contains_joined("放弃"))
+}
+
+#[inline]
+pub(crate) fn is_title_screen_text(obs: &Observation) -> bool {
+    obs.word_count() > 0
+        && obs.word_count() <= 5
+        && obs
+            .words
+            .iter()
+            .all(|w| !w.text.chars().any(|ch| ch >= '\u{2E80}'))
+        && obs.joined_text().to_lowercase().contains("footbal")
+}
+
+#[inline]
+pub(crate) fn is_match_history_page(obs: &Observation) -> bool {
+    !obs.contains_joined("前往比赛")
+        && obs.contains_joined("返回")
+        && obs.words.iter().any(|w| {
+            let cy = w.y + w.h * 0.5;
+            cy < 0.22 && crate::ocr_norm::normalize_text(&w.text).contains("比赛历史")
+        })
+}
+
+#[inline]
+pub(crate) fn is_full_time_header(obs: &Observation) -> bool {
+    if obs.contains_joined("比赛历史") {
+        return false;
+    }
+    crate::match_brain::text_lines(obs).iter().any(|l| {
+        (l.center_y < 0.35 && l.text.contains("全场"))
+            || (l.center_y < 0.45 && {
+                let compact: String = l.text.chars().filter(|c| !c.is_whitespace()).collect();
+                let lower = compact.to_ascii_lowercase();
+                compact.contains("比赛结束")
+                    || compact.contains("终场")
+                    || compact.contains("赛事结束")
+                    || lower.contains("matchend")
+                    || lower.contains("fulltime")
+            })
+    })
+}

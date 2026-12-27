@@ -70,7 +70,10 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.key_matches === b.key_matches &&
     a.skipped_matches === b.skipped_matches &&
     a.last_action === b.last_action &&
+    a.last_action_info?.kind === b.last_action_info?.kind &&
+    a.last_action_info?.wait_ms === b.last_action_info?.wait_ms &&
     a.current_screen === b.current_screen &&
+    a.page_kind === b.page_kind &&
     a.decision?.code === b.decision?.code &&
     a.decision?.consecutive === b.decision?.consecutive &&
     a.decision?.frame === b.decision?.frame &&

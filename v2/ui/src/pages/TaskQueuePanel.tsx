@@ -11,11 +11,13 @@ const initialOrder = CORE_TASKS.map(({ key }) => key);
 const panelBorder = "1px solid var(--border)";
 const taskDisplayOrderKey = "task-queue-display-order";
 
-export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpenTask }: {
+export default function TaskQueuePanel({ running, botBusy, onPlan, draft, unsavedStudHint, onSaveDraft, onOpenTask }: {
   running: boolean;
   botBusy: boolean;
   onPlan?: (enabled: boolean, tasks: string[]) => void;
   draft?: AppConfig | null;
+  unsavedStudHint?: boolean;
+  onSaveDraft?: () => Promise<void> | void;
   onOpenTask: (id: QueueTask) => void;
 }) {
   const { status } = useBotStatus();
@@ -40,6 +42,7 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
   // unsaved draft in BotPage never persists a mismatched SteamRotationTasks list.
   const persistedStud = inferStudTask(cfg);
   const inferredStud = inferStudTask(goals);
+  const showUnsavedStudBanner = unsavedStudHint ?? (!!draft && !!cfg && inferredStud !== persistedStud);
   const effectiveStud: StudTask = persistedStud ?? stud;
   const savedStudTask: StudTask = effectiveStud;
   const orderedTasks = order.filter((key) => selected.includes(key));
@@ -219,6 +222,23 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
             <Muted>{active ? "停止队列后可调整顺序和目标。" : orderedTasks.length ? "拖动或用箭头排序，点击「设置」调整任务目标。" : "先勾选任务，再开启自动切换。"}</Muted>
           </div>
           <div ref={list} className="mt-3 flex flex-col gap-2">
+            {showUnsavedStudBanner ? (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
+                style={{
+                  border: "1px solid var(--warn)",
+                  background: "color-mix(in srgb, var(--warn) 10%, transparent)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <span>你在「技巧工坊」修改了执行模式但尚未保存，任务顺序仍按已保存配置执行。</span>
+                {onSaveDraft ? (
+                  <GhostButton onClick={() => void onSaveDraft()} disabled={locked}>
+                    保存并同步
+                  </GhostButton>
+                ) : null}
+              </div>
+            ) : null}
             {order.map((key, idx) => {
               const meta = CORE_TASKS.find((task) => task.key === key)!;
               const position = orderedTasks.indexOf(key);

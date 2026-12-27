@@ -231,7 +231,7 @@ pub(super) fn worker_loop_windows_tick(
             let (input, observed, popup, fault, live, decision_code);
             let ocr_miss;
             let hard_case;
-            let (action_desc, error_desc, outcome, stopped, counters, park_restore, dump, stop_note, manual_ticket) = {
+            let (action_desc, action_info, error_desc, outcome, stopped, counters, park_restore, dump, stop_note, manual_ticket) = {
                 let mut guard = lock(engine);
                 let e = guard.as_mut()?;
                 apply_pending_controls(e, state);
@@ -319,9 +319,23 @@ pub(super) fn worker_loop_windows_tick(
                         change = adaptive.observe(now, samples, enabled, idle || failed);
                     }
                 }
-                let (action_desc, error_desc) = match step {
-                    Ok(action) => (Some(format!("{action:?}")), None),
-                    Err(err) => (None, Some(err.to_string())),
+                let (action_desc, action_info, error_desc) = match step {
+                    Ok(action) => {
+                        let wait_ms = match &action {
+                            v2_bot::BotAction::Wait(ms) => Some(*ms),
+                            v2_bot::BotAction::WaitAfter(_, ms) => Some(*ms),
+                            _ => None,
+                        };
+                        (
+                            Some(format!("{action:?}")),
+                            Some(super::super::dto::ActionInfoDto {
+                                kind: action.kind_code(),
+                                wait_ms,
+                            }),
+                            None,
+                        )
+                    }
+                    Err(err) => (None, None, Some(err.to_string())),
                 };
                 // A click during capture/inference must be seen before terminal publication.
                 apply_pending_finish_current(e, state);
@@ -360,6 +374,7 @@ pub(super) fn worker_loop_windows_tick(
                 let stop_note = if stopped { e.take_stop_note() } else { None };
                 (
                     action_desc,
+                    action_info,
                     error_desc,
                     outcome,
                     stopped,
@@ -450,6 +465,7 @@ pub(super) fn worker_loop_windows_tick(
                         st.push_log("info", format_action_log(&action));
                     }
                     st.last_action = Some(action);
+                    st.last_action_info = action_info;
                     if last_step_errored {
                         st.last_error = None;
                     }
@@ -475,6 +491,7 @@ pub(super) fn worker_loop_windows_tick(
                 st.rating = counters.7 as i32;
                 st.current_match_id = counters.8;
                 st.last_screen = Some(counters.10.to_string());
+                st.last_page_kind = Some(counters.12.1.code());
                 st.task_status.update(counters.11, counters.4);
                 st.task_status.pressure_sources = sources.filter(|_| !counters.4);
                 capture_pending = st.task_status.capture_attempts > 0;

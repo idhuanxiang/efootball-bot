@@ -79,23 +79,35 @@ export function describeRunStep(
   if (!status.running) return status.stopped ? "已停止" : "就绪";
   if (status.last_error) return "运行遇到异常";
 
+  const kind = status.page_kind;
   const page = status.current_screen;
-  if (page === "比赛暂停菜单") return "比赛已暂停";
-  if (page === "全场结束") return "正在处理比赛结果";
-  if (page === "比赛中" || status.match_id) return "比赛进行中";
+  if (kind === "match_pause" || page === "比赛暂停菜单") return "比赛已暂停";
+  if (kind === "full_time" || page === "全场结束") return "正在处理比赛结果";
+  if (kind === "in_match" || page === "比赛中" || status.match_id) return "比赛进行中";
   if (status.navigation && status.navigation.observed_frame === null) {
     return status.navigation.expected === "模块入口" && moduleName
       ? `正在核对${moduleName}入口`
       : `正在核对${status.navigation.expected}`;
   }
-  if (page === "主菜单" || page === "比赛页") {
+  if (kind === "main_menu" || kind === "match_hub" || page === "主菜单" || page === "比赛页") {
     return moduleName ? `正在定位${moduleName}` : "正在定位游戏入口";
   }
-  if (page === "开赛确认页") return "正在准备开赛";
-  if (page === "启动标题页" || page === "登录标题页") return "正在等待游戏登录";
-  if (page === "黑屏" || page === "水印加载页" || /^Wait(?:After)?\(/.test(status.last_action ?? "")) {
+  if (kind === "match_start" || page === "开赛确认页") return "正在准备开赛";
+  if (kind === "boot_splash" || kind === "title_screen" || page === "启动标题页" || page === "登录标题页") {
+    return "正在等待游戏登录";
+  }
+  if (
+    kind === "black" ||
+    kind === "watermark" ||
+    status.last_action_info?.kind === "Wait" ||
+    (status.last_action_info?.wait_ms ?? 0) > 0 ||
+    page === "黑屏" ||
+    page === "水印加载页" ||
+    /^Wait(?:After)?\(/.test(status.last_action ?? "")
+  ) {
     return "等待游戏响应";
   }
+  if (kind && kind !== "unknown" && page) return `正在处理${page}`;
   if (page && page !== "识别中") return `正在处理${page}`;
   return "正在识别游戏画面";
 }

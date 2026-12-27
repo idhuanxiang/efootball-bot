@@ -75,6 +75,31 @@ impl BotAction {
         }
     }
 
+    /// 稳定的动作类型码（剥离外层 `WaitAfter`，供前端结构化渲染使用）。
+    #[must_use]
+    pub fn kind_code(&self) -> &'static str {
+        match self.inner() {
+            Self::Confirm => "Confirm",
+            Self::Back => "Back",
+            Self::DpadUp => "DpadUp",
+            Self::DpadDown => "DpadDown",
+            Self::DpadLeft => "DpadLeft",
+            Self::DpadRight => "DpadRight",
+            Self::PressX => "PressX",
+            Self::PressY => "PressY",
+            Self::Start => "Start",
+            Self::PressLb => "PressLb",
+            Self::PressRb => "PressRb",
+            Self::PressRt => "PressRt",
+            Self::Wait(_) => "Wait",
+            Self::IdleTap => "IdleTap",
+            Self::Nothing => "Nothing",
+            Self::WaitAfter(inner, _) => inner.kind_code(),
+            Self::RsFlickLeft => "RsFlickLeft",
+            Self::RsFlickRight => "RsFlickRight",
+        }
+    }
+
     /// 给一个按键动作附加“按完等待”毫秒（G03）。
     ///
     /// `Nothing` / `Wait` / `IdleTap` 不附加（原样返回）；
