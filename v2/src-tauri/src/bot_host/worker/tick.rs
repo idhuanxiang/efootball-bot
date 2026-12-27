@@ -424,7 +424,7 @@ pub(super) fn worker_loop_windows_tick(
                 } else if had_error { telemetry.decision = None; }
                 if let Some((at_ms, submitted, game_read)) = input {
                     telemetry.record_input(super::super::host_state::InputTimelineEntry {
-                        frame: live.3, task: counters.5.clone(), observed_frame: None,
+                        frame: live.3, task: counters.5.clone(), observed_frame: None, delayed_page: None, delayed_frame: None,
                         at_ms, submitted, game_read,
                         action: action_desc.as_deref().unwrap_or("input_error").chars().take(96).collect(),
                         page_before: counters.10.into(), page_after: String::new(),

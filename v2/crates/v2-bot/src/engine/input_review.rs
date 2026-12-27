@@ -594,7 +594,9 @@ impl MenuSettleReview {
             || !(matches!(self.from, Some(MenuIdentity::Main | MenuIdentity::Hub))
                 || (matches!(self.key, MenuKey::Back) && matches!(self.from,
                     Some(MenuIdentity::LeagueHome | MenuIdentity::LeagueInfo | MenuIdentity::LeagueSquad
-                        | MenuIdentity::Weekly(crate::scenarios::weekly::WkScreen::EventsList)
+                        | MenuIdentity::Weekly(crate::scenarios::weekly::WkScreen::EventsList
+                            | crate::scenarios::weekly::WkScreen::MatchHistory
+                            | crate::scenarios::weekly::WkScreen::AdvicePanel)
                         | MenuIdentity::Ladder(crate::scenarios::ai_ladder::AlScreen::CategorySelect)))))
             || self.label.is_some() || now.saturating_duration_since(self.started) >= Duration::from_millis(600)
         { return normal; }
@@ -833,6 +835,10 @@ fn menu_settle_popup_interrupt_backoff_stud_edges_and_timing() {
     };
     assert_eq!(back.adaptive_poll_ms(now, Duration::from_millis(20), true), 75);
     assert_eq!(back.adaptive_poll_ms(now, Duration::from_millis(20), false), 120);
+    back.mode = "intlweekly";
+    back.from = Some(Weekly(crate::scenarios::weekly::WkScreen::MatchHistory));
+    assert_eq!(back.adaptive_poll_ms(now, Duration::from_millis(35), true), 95);
+    assert_eq!(back.adaptive_poll_ms(now, Duration::from_millis(60), true), 120);
     back.key = MenuKey::Confirm;
     assert_eq!(back.adaptive_poll_ms(now, Duration::from_millis(20), true), 120);
     let mut notice = popup.clone();

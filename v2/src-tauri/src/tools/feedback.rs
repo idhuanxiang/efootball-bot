@@ -211,6 +211,8 @@ fn input_counts(telemetry: &serde_json::Value) -> String {
     };
     let submitted = entries.iter().filter(|e| e["submitted"] == true).count();
     let read = entries.iter().filter(|e| e["submitted"] == true && e["game_read"] == true).count();
+    let delayed = entries.iter().filter(|e| e["submitted"] == true
+        && e["delayed_frame"].is_u64() && e["delayed_page"].as_str().is_some_and(|s| !s.is_empty())).count();
     let changed = entries.iter().filter(|e| {
         matches!((e["page_before"].as_str(), e["page_after"].as_str()),
             (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() && a != b)
@@ -219,7 +221,7 @@ fn input_counts(telemetry: &serde_json::Value) -> String {
     let failed = entries.iter().filter(|e| e["submitted"] == false).count();
     let same = entries.iter().filter(|e| e["submitted"] == true && e["game_read"] == true
         && e["page_before"].as_str().is_some_and(|s| !s.is_empty()) && e["page_before"] == e["page_after"]).count();
-    format!("最近 {} 次输入，提交成功 {submitted} 次，确认代理读取 {read} 次，后续页面变化 {changed} 次。未提交 {failed} 次，读取状态未知 {pending} 次，已读且首帧同页 {same} 次。焦点移动可能保持同页，缺少回报不能判定按键失败。", entries.len())
+    format!("最近 {} 次输入，提交成功 {submitted} 次，确认代理读取 {read} 次，后续页面变化 {changed} 次。另有 {delayed} 次首帧同页后切页。未提交 {failed} 次，读取状态未知 {pending} 次，已读且首帧同页 {same} 次。焦点移动可能保持同页，缺少回报不能判定按键失败。", entries.len())
 }
 
 #[test]

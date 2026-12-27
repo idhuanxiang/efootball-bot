@@ -2912,6 +2912,18 @@ mod is_at_menu_tests {
                         scenario.step(&obs, &cfg),
                         crate::BotAction::DpadUp.with_wait(500)
                     );
+                    // A background player card can cross the 0.25 cutoff on DirectML.
+                    // Neither the card nor its confidence can authorize payment.
+                    for score in [0.251221, 0.95] {
+                        let mut noisy = obs.clone();
+                        noisy.detects.push(crate::Detect { c: crate::match_brain::CLASS_PLAYER_CARD,
+                            s: score, x: 0.044, y: 0.064, w: 0.122, h: 0.317 });
+                        let mut buy = StudScenario::buy();
+                        buy.ensure_cfg(&cfg);
+                        buy.phase = super::Phase::BuyPayment;
+                        assert_eq!(super::classify_stud(&noisy), super::StudScreen::PaymentConfirm);
+                        assert_eq!(buy.step(&noisy,&cfg), crate::BotAction::DpadUp.with_wait(500));
+                    }
                     let mut missing = obs.words.clone();
                     missing.retain(|w| {
                         !(0.51..0.60).contains(&(w.y + w.h * 0.5))

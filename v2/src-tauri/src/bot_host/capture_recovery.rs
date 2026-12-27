@@ -193,7 +193,11 @@ pub(super) fn require_usable_frame(
             };
             return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
         }
-        match poll(remaining.as_millis().clamp(1, 120) as u32)? {
+        let sample = match poll(remaining.as_millis().clamp(1, 120) as u32) {
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => None,
+            result => result?,
+        };
+        match sample {
             Some(true) => {
                 if cancelled() {
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "抓屏恢复已取消"));
@@ -321,6 +325,24 @@ mod tests {
         assert!(!valid_layout(&f));
         f.w = u32::MAX;
         assert!(!valid_layout(&f));
+    }
+
+    #[test]
+    fn transient_poll_errors_share_the_original_first_frame_deadline() {
+        let mut polls = 0;
+        require_usable_frame(Duration::from_secs(1), || false, |_| {
+            polls += 1;
+            match polls {
+                1 => Err(io::ErrorKind::TimedOut.into()),
+                2 => Err(io::ErrorKind::WouldBlock.into()),
+                3 => Ok(Some(false)),
+                _ => Ok(Some(true)),
+            }
+        }).unwrap();
+        assert_eq!(polls, 4);
+        let err = require_usable_frame(Duration::from_millis(25), || false,
+            |_| Err(io::ErrorKind::WouldBlock.into())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

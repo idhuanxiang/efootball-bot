@@ -493,7 +493,10 @@ impl WeeklyScenario {
             {
                 self.done_slots.insert(slot);
                 self.slot_index += 1;
-                self.logs.push(format!("[周活动] 活动列表：第 {} 张卡有绿勾，跳过", slot + 1));
+                let (cards, badges) = crate::visual_signals::weekly(obs);
+                let basis = if badges & (1 << slot) != 0 { " · 卡片与奖励标记均吻合" }
+                    else if cards & (1 << slot) != 0 { " · 卡片位置吻合" } else { "" };
+                self.logs.push(format!("[周活动] 活动列表：第 {} 张卡有绿勾，跳过{basis}", slot + 1));
             } else {
                 break;
             }

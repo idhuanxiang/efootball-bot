@@ -178,6 +178,8 @@ pub fn merge_line_words(words: &[Word]) -> Vec<Word> {
 /// 一帧的感知结果。
 #[derive(Debug, Clone, Default)]
 pub struct Observation {
+    /// Same-frame footer evidence only. Never appended to page OCR or used as a command.
+    pub footer_caption: Option<&'static str>,
     /// OCR 词块（归一化坐标）。
     pub words: Vec<Word>,
     /// YOLO 检测（归一化坐标）。

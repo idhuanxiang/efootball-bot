@@ -18,6 +18,7 @@ pub mod own_window_guard;
 mod page_lite;
 pub mod pad_rebuild;
 pub mod perception;
+mod visual_signals;
 pub mod post_match;
 pub mod probes;
 pub mod scenario;

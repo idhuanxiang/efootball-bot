@@ -278,6 +278,8 @@ pub(crate) struct InputTimelineEntry {
     pub(crate) game_read: Option<bool>,
     pub(crate) page_before: String,
     pub(crate) page_after: String,
+    pub(crate) delayed_frame: Option<u64>,
+    pub(crate) delayed_page: Option<String>,
     pub(crate) fault_cause: Option<String>,
 }
 
@@ -317,11 +319,20 @@ impl DiagnosticTelemetry {
     // observation must not make an earlier missed action look successful.
     pub(crate) fn observe_current_input(&mut self, page: &str, frame: u64, task: Option<&str>) {
         if let Some(entry) = self.recent_inputs.back_mut() {
-            if entry.submitted && entry.frame < frame && entry.observed_frame.is_none()
-                && entry.task.as_deref() == task && entry.page_after.is_empty()
-            {
+            if !entry.submitted || entry.frame >= frame || entry.task.as_deref() != task {
+                return;
+            }
+            if entry.observed_frame.is_none() && entry.page_after.is_empty() {
                 entry.observed_frame = Some(frame);
                 entry.page_after = page.to_string();
+            } else if entry.observed_frame.is_some_and(|first| frame > first)
+                && frame - entry.frame <= 3 && entry.delayed_frame.is_none()
+                && !entry.page_before.is_empty() && entry.page_before == entry.page_after
+                && page != entry.page_after && !matches!(page, "" | "识别中" | "未知" | "未知页")
+            {
+                // Correlation only. Never use a later transition as an input ACK.
+                entry.delayed_frame = Some(frame);
+                entry.delayed_page = Some(page.to_string());
             }
         }
     }
@@ -357,6 +368,28 @@ impl DiagnosticTelemetry {
     pub(crate) fn to_json(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn late_transition_is_bounded_and_does_not_change_first_observation_or_ack() {
+    let mut t = DiagnosticTelemetry::default();
+    t.record_input(InputTimelineEntry { frame: 8, submitted: true, task: Some("intl".into()),
+        page_before: "主菜单".into(), ..Default::default() });
+    t.observe_current_input("主菜单",9,Some("intl"));
+    t.observe_current_input("识别中",10,Some("intl"));
+    t.observe_current_input("活动列表",10,Some("intlweekly"));
+    assert_eq!(t.recent_inputs[0].delayed_frame,None);
+    t.observe_current_input("联赛主页",11,Some("intl"));
+    t.observe_current_input("比赛页",12,Some("intl"));
+    let e = &t.recent_inputs[0];
+    assert_eq!(e.delayed_page.as_deref(),Some("联赛主页"));
+    assert_eq!((e.observed_frame,e.delayed_frame,e.game_read),(Some(9),Some(11),None));
+    assert_eq!(e.page_after,"主菜单");
+    t.record_input(InputTimelineEntry {frame: 20, submitted:true,page_before:"主菜单".into(),..Default::default()});
+    t.observe_current_input("主菜单",21,None);
+    t.observe_current_input("比赛页",24,None);
+    assert!(t.recent_inputs[1].delayed_page.is_none());
 }
 
 #[cfg(test)]

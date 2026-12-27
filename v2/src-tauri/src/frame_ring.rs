@@ -182,10 +182,16 @@ impl FrameBuffer {
         // Reuse only immutable pixels. Each capture keeps its own time and quality.
         if self.history_enabled || self.preview_requested {
             if let (Some(previous), Some(next)) = (&self.latest, Arc::get_mut(&mut frame)) {
-                if (next.width, next.height) == (previous.width, previous.height)
-                    && next.pixels.rgb == previous.pixels.rgb
-                {
+                // A blinking focus ring alternates between two frames. Check at
+                // most one extra buffer and always require full pixel equality.
+                let same = |p: &LatestFrame| (next.width, next.height) == (p.width, p.height)
+                    && next.pixels.rgb == p.pixels.rgb;
+                if same(previous) {
                     next.pixels = Arc::clone(&previous.pixels);
+                } else if let Some(older) = self.history.iter().rev().nth(1) {
+                    if !Arc::ptr_eq(&older.pixels, &previous.pixels) && same(older) {
+                        next.pixels = Arc::clone(&older.pixels);
+                    }
                 }
             }
         }
@@ -329,8 +335,8 @@ fn downsample_rgb(
         return Some((rgb, w, h));
     }
     let stride = stride as usize;
-    // Native 720p / 1440p preview: exact power-of-two nearest-neighbour sampling.
-    if longest == w && matches!(w / out_w, 2 | 4) && w % out_w == 0 {
+    // Exact integer steps also cover 1080p and 4K without a column lookup allocation.
+    if longest == w && matches!(w / out_w, 2 | 3 | 4 | 6) && w % out_w == 0 {
         let step = (w / out_w) as usize;
         rgb.resize(out_w as usize * out_h as usize * 3, 0);
         for (y, dest) in rgb.chunks_exact_mut(out_w as usize * 3).enumerate() {
@@ -868,6 +874,9 @@ mod tests {
         assert!(history.iter().all(|f| Arc::ptr_eq(&history[0].pixels, &f.pixels)));
         ring.record(capture(2, 10));
         assert_ne!(history[7].png(), ring.latest.as_ref().unwrap().png());
+        ring.record(capture(1, 11));
+        assert!(Arc::ptr_eq(&history[7].pixels, &ring.latest.as_ref().unwrap().pixels));
+        assert_ne!(history[7].at, ring.latest.as_ref().unwrap().at);
         ring.begin_session(2, true);
         ring.record(capture(1, 11));
         assert_eq!(ring.history().len(), 1);
@@ -912,6 +921,25 @@ mod tests {
                 }
             }
             assert_eq!(rgb, expected);
+        }
+    }
+
+    #[test]
+    fn integer_steps_preserve_all_preview_pixels_and_stride_padding() {
+        for step in [3,6] {
+            let w = 640 * step;
+            let h = 360 * step;
+            let stride = w * 4 + 16;
+            let bytes: Vec<_> = (0..stride*h).map(|i| (i%251) as u8).collect();
+            let (rgb,cols,rows) = downsample_rgb(&bytes,w,h,stride,640).unwrap();
+            assert_eq!((cols,rows), (640,360));
+            for y in 0..rows {
+                for x in 0..cols {
+                    let p = ((y*stride + x*4)*step) as usize;
+                    let q = ((y*cols+x)*3) as usize;
+                    assert_eq!(rgb[q..q+3],[bytes[p+2], bytes[p+1], bytes[p]]);
+                }
+            }
         }
     }
 

@@ -672,7 +672,9 @@ impl BotEngine {
         if fresh_ocr && page != PageKind::Unknown && !next_footer { self.dialog_review.clear_unknown(); }
         // These exact foreground league receipts own the input even before
         // background menu/submenu classification catches up.
-        if PopupBrain::is_challenge_notice(obs) || self.popup.challenge_notice_pending() {
+        if PopupBrain::is_challenge_notice(obs) || self.popup.challenge_notice_pending()
+            || (self.active_scenario_id() == Some("intl") && PopupBrain::season_end_title(obs).is_some())
+        {
             if let Some(action) = self.review_foreground_notice(obs, page, fresh_ocr) {
                 return action;
             }

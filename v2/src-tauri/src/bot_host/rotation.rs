@@ -938,7 +938,7 @@ mod runner {
                                     if reached {
                                         lock(&self.state).push_log("info", "[任务接力] 场次已达标，等待结算并保存断点");
                                     }
-                                    if let Err(e) = saved.save_matches(&self.data_dir, ids, target, matches) {
+                                    if let Err(e) = saved.save_matches(&self.data_dir, ids, target, task_idx, matches) {
                                         self.stop();
                                         return Err(format!("写入场次断点失败：{e}"));
                                     }

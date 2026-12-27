@@ -64,6 +64,8 @@ impl Progress {
     // resume consume this boundary without replaying the last match or its inputs.
     pub(super) fn validate_resume(&mut self, cfg: &AppConfig, ids: &[u32], tasks: &[String]) -> Result<Preview, String> {
         if !self.same_accounts(ids) || self.details.len() != ids.len()
+            || self.counts.len() != ids.len() || tasks.is_empty()
+            || self.details.iter().zip(&self.counts).any(|(d,&done)| !d.valid(done, self.task_count))
             || tasks.len() != self.task_count || self.plan != Self::new(cfg, ids, tasks).plan {
             return Err("账号列表无效或重复，请重新核对队列。".into());
         }
@@ -169,9 +171,10 @@ impl Progress {
         Ok(ids.iter().filter(|&&id| id < target).count())
     }
 
-    pub(super) fn save_matches(&mut self, dir: &Path, ids: &[u32], target: u32, matches: (u32,u32)) -> io::Result<()> {
+    pub(super) fn save_matches(&mut self, dir: &Path, ids: &[u32], target: u32, task_idx: usize, matches: (u32,u32)) -> io::Result<()> {
         let i = self.write_index(ids, target)?;
         if self.counts[i] >= self.task_count { return Err(io::Error::other("队列已完成，拒绝迟到的场次记录")); }
+        if self.counts[i] != task_idx { return Err(io::Error::other("任务已切换，拒绝迟到的场次记录")); }
         let prev = self.details[i].matches;
         if matches == prev { return Ok(()); }
         if matches.0 <= prev.0 || matches.1 < prev.1 || matches.1 > matches.0 || matches.0 > 10000
@@ -223,13 +226,29 @@ impl Progress {
 mod tests {
     use super::*;
     #[test]
+    fn stale_task_and_corrupt_terminal_state_cannot_replace_resume() {
+        let cfg = AppConfig::default();
+        let tasks = ["intl".into(), "intlweekly".into()];
+        let mut p = Progress::new(&cfg, &[7], &tasks);
+        p.counts[0] = 1;
+        let error = p.save_matches(Path::new(file!()), &[7], 7, 0, (5, 0)).unwrap_err();
+        assert!(error.to_string().contains("任务已切换"));
+        assert_eq!(p.partial(&[7], 7), (0, 0));
+        p.counts[0] = 2;
+        p.details[0].matches = (1, 0);
+        assert!(p.validate_resume(&cfg, &[7], &tasks).is_err());
+        p.counts.clear();
+        assert!(p.validate_resume(&cfg, &[7], &tasks).is_err());
+    }
+
+    #[test]
     fn finished_queue_rejects_late_events_and_changed_tasks() {
         let cfg = AppConfig::default();
         let mut p = Progress::new(&cfg, &[7], &["intl".into()]);
         assert!(p.validate_resume(&cfg, &[7], &["intlweekly".into()]).is_err());
         p.counts[0] = 1;
         let path = Path::new(file!());
-        assert!(p.save_matches(path, &[7], 7, (1,0)).unwrap_err().to_string().contains("队列已完成"));
+        assert!(p.save_matches(path, &[7], 7, 0, (1,0)).unwrap_err().to_string().contains("队列已完成"));
         assert!(p.record(path, &[7], 7, 2, false).unwrap_err().to_string().contains("越界"));
         assert_eq!(p.completed(&[7], 7), 1);
     }
@@ -242,7 +261,7 @@ mod tests {
         let ids = &[7, 9];
         let mut p = Progress::new(&cfg, ids, &tasks);
         let missing = Path::new(file!()).join("not-a-directory");
-        assert!(p.save_matches(&missing, ids, 7, (1, 0)).is_err());
+        assert!(p.save_matches(&missing, ids, 7, 0, (1, 0)).is_err());
         assert_eq!(p.partial(ids, 7), (0, 0));
         assert!(p.record(&missing, ids, 7, 1, true).is_err());
         assert_eq!((p.completed(ids, 7), p.skipped(ids, 7)), (0, 0));
@@ -258,7 +277,7 @@ mod tests {
     fn invalid_writer_cannot_overwrite_another_account() {
         let mut p = Progress::new(&AppConfig::default(), &[4, 17], &["intl".into()]);
         p.details[0].matches = (5, 1);
-        assert!(p.save_matches(Path::new("."), &[4, 17], 4, (6, 3)).is_err());
+        assert!(p.save_matches(Path::new("."), &[4, 17], 4, 0, (6, 3)).is_err());
         assert_eq!(p.details[0].matches, (5, 1));
         assert!(p.write_index(&[4, 17], 9).is_err());
         assert!(p.write_index(&[4, 9], 9).is_err());
@@ -309,7 +328,7 @@ mod tests {
         cfg.my_league.stop_after_matches = 3;
         let tasks = vec!["intl".into()];
         let mut p = Progress::new(&cfg, &[17, 4], &tasks);
-        p.save_matches(&dir, &[17, 4], 17, (3, 1)).unwrap();
+        p.save_matches(&dir, &[17, 4], 17, 0, (3, 1)).unwrap();
         let mut loaded = Progress::new(&cfg, &[4, 17], &tasks);
         loaded.restore(&dir, 1).unwrap();
         let first = loaded.validate_resume(&cfg, &[4, 17], &tasks).unwrap();
@@ -330,7 +349,7 @@ mod tests {
         cfg.my_league.stop_after_matches = 10;
         let tasks = vec!["intl".into(), "intlweekly".into()];
         let mut p = Progress::new(&cfg, &[42], &tasks);
-        p.save_matches(&dir, &[42], 42, (6, 1)).unwrap();
+        p.save_matches(&dir, &[42], 42, 0, (6, 1)).unwrap();
         assert_eq!(Progress::offered(&dir), 1);
         let mut resumed = Progress::new(&cfg, &[42], &tasks);
         resumed.restore(&dir, 2).unwrap();
@@ -357,7 +376,7 @@ mod tests {
         let mut p = Progress::new(&cfg, &[41, 21], &tasks);
         p.record(&dir, &[41, 21], 41, 1, false).unwrap();
         assert_eq!(Progress::offered(&dir), 1);
-        p.save_matches(&dir, &[41, 21], 21, (6, 2)).unwrap();
+        p.save_matches(&dir, &[41, 21], 21, 0, (6, 2)).unwrap();
         assert_eq!(Progress::offered(&dir), 2);
         let mut q = Progress::new(&cfg, &[21, 41], &tasks);
         q.restore(&dir, 2).unwrap();
@@ -365,7 +384,7 @@ mod tests {
         assert_eq!(q.completed(&[21, 41], 21), 0);
         assert_eq!(q.partial(&[21, 41], 21), (6, 2));
         assert_eq!(q.partial(&[21, 41], 41), (0, 0));
-        assert!(q.save_matches(&dir, &[21, 41], 21, (5, 2)).is_err());
+        assert!(q.save_matches(&dir, &[21, 41], 21, 0, (5, 2)).is_err());
         q.record(&dir, &[21, 41], 21, 1, true).unwrap();
         q.restore(&dir, 2).unwrap();
         assert_eq!(q.skipped(&[21, 41], 21), 1);

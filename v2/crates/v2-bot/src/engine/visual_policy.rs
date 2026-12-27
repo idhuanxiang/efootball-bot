@@ -32,6 +32,7 @@ impl FramePolicy {
             PageKind::MainMenu
                 | PageKind::MatchHub
                 | PageKind::LeaguePage
+                | PageKind::LeagueInfoPage
                 | PageKind::PointsPage
                 | PageKind::ItemList
                 | PageKind::DifficultyPage
@@ -74,6 +75,7 @@ mod tests {
             PageKind::MainMenu,
             PageKind::MatchHub,
             PageKind::LeaguePage,
+            PageKind::LeagueInfoPage,
             PageKind::PointsPage,
             PageKind::ItemList,
             PageKind::DifficultyPage,

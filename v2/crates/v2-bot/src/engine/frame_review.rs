@@ -183,6 +183,23 @@ impl BotEngine {
                 }
             }
         }
+        if fresh_ocr && matches!(self.active_scenario_id(), Some("intl" | "intlweekly" | "intlladder"))
+            && !self.collection_guard && !looks_like_own_gui(&obs)
+        {
+            let mut duration = None;
+            obs.footer_caption = crate::visual_signals::read_footer(&obs, |region| {
+                if self.inference_pressure > 0 { return None; }
+                let crop = region.crop_line(frame)?;
+                let start = Instant::now();
+                let result = vision.recognize_text_line(&crop).ok().flatten();
+                let result = if result.as_ref().is_none_or(|w| w.score < 0.90) {
+                    vision.review_tiny_line(&crop)
+                } else { result };
+                duration = Some(start.elapsed());
+                result
+            });
+            if let Some(cost) = duration { self.add_roi_ocr_cost(cost); }
+        }
         if let Some(i) = review {
             let start = Instant::now();
             self.scenarios[i].review_frame(&obs, fresh_ocr, &mut |[x0, y0, x1, y1]| {

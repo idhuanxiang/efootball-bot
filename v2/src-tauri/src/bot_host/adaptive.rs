@@ -18,6 +18,10 @@ pub(super) struct Load {
 // one fast call is not enough to oscillate back to normal scheduling.
 #[derive(Default)]
 struct GpuPressure {
+    // Mild but sustained queueing matters even if it stays below the hard
+    // stall threshold. Never combine slow calls across YOLO and OCR.
+    moderate_since: Option<Instant>,
+    moderate_reads: u8,
     slow: [Option<Instant>; 2],
     cooling: bool,
 }
@@ -29,8 +33,20 @@ impl GpuPressure {
         if self.slow[0].is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(12)) {
             *self = Self::default();
         }
-        if elapsed >= threshold {
+        if elapsed >= threshold.mul_f32(0.75) && elapsed < threshold {
+            if self.moderate_since.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(4)) {
+                self.moderate_since = Some(now);
+                self.moderate_reads = 0;
+            }
+            self.moderate_reads = self.moderate_reads.saturating_add(1);
+        } else {
+            self.moderate_since = None;
+            self.moderate_reads = 0;
+        }
+        if elapsed >= threshold || self.moderate_reads >= 4 {
             self.slow = [Some(now), self.slow[0]];
+            self.cooling = false;
+        } else if self.moderate_reads > 0 {
             self.cooling = false;
         } else if self.cooling {
             *self = Self::default();
@@ -42,6 +58,19 @@ impl GpuPressure {
     fn hot(&self, now: Instant) -> bool {
         self.slow[1].is_some() && self.slow[0].is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(12))
     }
+}
+
+#[test]
+fn sustained_dml_delay_is_bounded_and_separate_from_isolated_peaks() {
+    let mut load = Load::default();
+    let now = Instant::now();
+    for n in 1..=5 {
+        load.record_gpu(now, 0, Duration::from_millis(82), false);
+        assert_eq!(load.sources(now), [false, n == 5, false]);
+    }
+    for _ in 0..2 { load.record_gpu(now, 0, Duration::from_millis(4), false); }
+    for n in 0..6 { load.record_gpu(now + Duration::from_secs(n*5), 0, Duration::from_millis(80), false); }
+    assert_eq!(load.pressure_level(now + Duration::from_secs(26)), 0);
 }
 
 #[test]

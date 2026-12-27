@@ -365,8 +365,10 @@ fn validate_model(
         let end2end = parse_end2end(metadata.custom("end2end").as_deref())?;
         return Ok(contract::validate(session, classes.len(), end2end)?);
     }
-    if classes != YOLO_CLASSES_11 && classes != YOLO_CLASSES_16 {
-        return Err("YOLO 类别须按项目九类、十一类或十六类顺序排列".into());
+    // Ten is an offline R21c ablation. The application has a separate,
+    // tighter allowlist and never interprets this candidate as a deployed model.
+    if classes != YOLO_CLASSES_11 && classes != YOLO_CLASSES_16 && classes != &YOLO_CLASSES_11[..10] {
+        return Err("YOLO 类别须按项目九类、实验十类、十一类或十六类顺序排列".into());
     }
     let metadata = session.metadata()?;
     let names = metadata

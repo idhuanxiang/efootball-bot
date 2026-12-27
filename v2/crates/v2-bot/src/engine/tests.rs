@@ -2972,6 +2972,35 @@ fn local_challenge_receipts_confirm_once_over_league_home() {
 }
 
 #[test]
+#[ignore = "requires local EFB_SEASON_FRAMES screenshots and OCR models"]
+fn local_season_end_over_league_home() {
+    use v2_core::config::OcrModelTier;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let paths = std::env::var_os("EFB_SEASON_FRAMES").unwrap();
+    let mut checked = 0;
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
+            v2_vision::VisionOptions { tier, ..Default::default() }).unwrap();
+        for file in std::env::split_paths(&paths) {
+            let (bgra,w,h) = v2_vision::load_image_bgra(&file).unwrap();
+            let frame = Frame {bgra,w,h,stride:w*4,dbg:String::new()};
+            let mut e = BotEngine::new(AppConfig {ocr_tier:tier, ..Default::default()});
+            for s in crate::scenarios::all_scenarios() { e.register(s); }
+            assert!(e.set_active("intl"));
+            let mut obs = e.observe_with_quality(&frame, &mut vision, true, Some(false)).unwrap().observation;
+            obs.detects.clear();
+            let action = e.tick(&obs);
+            println!("{tier:?} {w}x{h} {action:?} {:?} {:?}",e.popup.notice_status(),obs.popup_buttons);
+            assert!(action.is_confirm(), "{:?} {:?}",e.popup.notice_wait(),obs.words);
+            assert_eq!(e.popup.notice_status().map(|n|n.0),Some("赛季结束"));
+            assert!(!e.tick(&obs).is_confirm());
+            checked += 1;
+        }
+    }
+    assert!(checked >= 2);
+}
+
+#[test]
 fn release_replay_stud_unmodified_public_transaction_frames_use_real_ocr() {
     use v2_core::config::OcrModelTier;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");

@@ -232,6 +232,7 @@ enum NoticeKind {
     ItemExpired,
     ChallengeComplete,
     ChallengeFailed,
+    SeasonEnd,
     InboxDelivery,
 }
 
@@ -264,7 +265,16 @@ pub(crate) fn receipt_text(obs: &Observation, title_y: f32, ok_y: f32) -> Option
                 _ => c,
             }).collect();
         }
-        let text = crate::ocr_norm::normalize_text(&raw).to_lowercase();
+        let mut text = crate::ocr_norm::normalize_text(&raw).to_lowercase();
+        // A pure suffix amount ("5 GP") is also a receipt. Canonicalize both
+        // word orders so moving the same label cannot shorten the retry timer.
+        if text.strip_suffix("gp").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            let row = raw.trim();
+            let Some(number) = row.get(..row.len().saturating_sub(2)).map(str::trim) else { continue; };
+            if !valid_quantity(number) { continue; }
+            text = format!("gp{}", &text[..text.len()-2]);
+            raw = format!("GP {number}");
+        }
         if text.contains("倒计时") || text.contains("剩余时间") { continue; }
         let amount = ["积分", "经验值", "gp", "代币", "奖励数量"].iter().any(|unit| text.contains(unit))
             && !text.contains("还差") && !text.contains("剩余");
@@ -346,6 +356,8 @@ impl ForegroundNotice {
                 let (x, y) = center(w);
                 (0.28..=0.72).contains(&x) && y + 0.05 < ok.center_y
                     && w.text.chars().count() >= 4 && !w.text.contains("获取新物品")
+                    && !(self.kind == NoticeKind::SeasonEnd
+                        && (core(&w.text) == "赛季结束" || PopupBrain::season_body_line(w, ok.center_y)))
                     && !(self.kind == NoticeKind::ChallengeComplete && core(&w.text) == "新的挑战出炉")
                     && !(self.kind == NoticeKind::ChallengeFailed && PopupBrain::in_challenge_body(w, 0.47, ok.center_y))
             })
@@ -859,6 +871,7 @@ impl PopupBrain {
             NoticeKind::LeaguePointsAward => "收到我的联赛积分",
             NoticeKind::ChallengeComplete => "挑战已完成",
             NoticeKind::ChallengeFailed => "挑战失败",
+            NoticeKind::SeasonEnd => "赛季结束",
             NoticeKind::InboxDelivery => "物品已送到收件箱",
             NoticeKind::ItemExpired => "物品已过期",
             NoticeKind::RatingUnchanged => "实力评分保持不变",
@@ -929,6 +942,12 @@ impl PopupBrain {
         if state.expired() || state.confirms >= state.limit() { return Some(wait); }
         let highlighted = ok.luma >= FOCUSED_BUTTON_LUMA && ok.accent >= FOCUSED_ACCENT_SHARE;
         let verified = match kind {
+            NoticeKind::SeasonEnd => obs.probes.has_pixels && highlighted
+                && (0.68..=0.84).contains(&ok.center_y)
+                && Self::has_challenge_message(obs, title_y, ok.center_y)
+                && !obs.contains_any(&["花费", "扣除", "签约", "签下", "抽取", "是否"])
+                && obs.words.iter().any(|w| Self::season_body_line(w, ok.center_y)
+                    && Self::in_challenge_body(w, title_y, ok.center_y)),
             NoticeKind::ChallengeComplete | NoticeKind::InboxDelivery => obs.probes.has_pixels
                 && highlighted && (0.68..=0.84).contains(&ok.center_y),
             NoticeKind::ChallengeFailed => obs.probes.has_pixels && highlighted
@@ -959,7 +978,9 @@ impl PopupBrain {
             state.confirms += 1;
             return Some(BotAction::Confirm.with_wait(ORDINARY_CONFIRM_WAIT_MS));
         }
-        state.waiting = if !highlighted { "等待 OK 高亮" } else { "等待完整正文及按钮位置复核" };
+        state.waiting = if !highlighted && crate::visual_signals::focus_agrees(obs) {
+            "已定位 OK，等待按钮高亮与画面一致"
+        } else if !highlighted { "等待 OK 高亮" } else { "等待完整正文及按钮位置复核" };
         Some(wait)
     }
 
@@ -980,6 +1001,7 @@ impl PopupBrain {
     fn current_known_notice(obs: &Observation, allow_league_points: bool, white_rating: bool) -> Option<(NoticeKind, f32)> {
         (if allow_league_points {
             Self::challenge_notice(obs)
+                .or_else(|| Self::season_end_title(obs).map(|y| (NoticeKind::SeasonEnd, y)))
                 .or_else(|| Self::centered_notice_title_y(obs, "物品已送到收件箱")
                     .map(|y| (NoticeKind::InboxDelivery, y)))
                 .or_else(|| Self::centered_notice_title_y(obs, "物品已过期").map(|y| (NoticeKind::ItemExpired, y)))
@@ -1017,6 +1039,26 @@ impl PopupBrain {
             .flat_map(|w| w.text.chars())
             .filter(|c| c.is_alphabetic())
             .nth(2).is_some()
+    }
+
+    fn season_body_line(w: &crate::Word, ok_y: f32) -> bool {
+        let (x, row) = center(w);
+        if !(0.25..=0.75).contains(&x) || !(0.57..=0.70).contains(&row) || row + 0.025 >= ok_y {
+            return false;
+        }
+        let text = core(&w.text);
+        ["本赛季", "联赛积分", "排名第", "找到快乐"].iter().any(|s| text.contains(s))
+    }
+
+    // The naked home tile also reads 赛季结束. Only a centered heading and
+    // a separate line of standings text can take priority over that tile.
+    pub(crate) fn season_end_title(obs: &Observation) -> Option<f32> {
+        let y = Self::centered_notice_title_y(obs, "赛季结束")?;
+        if !(0.49..=0.63).contains(&y) { return None; }
+        let body = obs.words.iter().any(|word| {
+            (0.045..=0.15).contains(&(center(word).1 - y)) && Self::season_body_line(word, 1.0)
+        });
+        body.then_some(y)
     }
 
     fn challenge_notice(obs: &Observation) -> Option<(NoticeKind, f32)> {
@@ -1424,6 +1466,10 @@ mod tests {
         };
         assert!(distinct_receipt(&read("GP 5",0.99).unwrap(), &read("GP 8",0.99).unwrap()));
         assert_eq!(read("GP ５",0.99), read("GP 5",0.99));
+        assert_eq!(read("５ GP",0.99),read("GP 5",0.99));
+        assert!(distinct_receipt(&read("5 GP",0.99).unwrap(),&read("8 GP",0.99).unwrap()));
+        assert!(read("1,00 GP",0.99).is_none());
+        assert!(read("1:30 GP",0.99).is_none());
         assert!(read("5",0.99).is_none());
         assert_eq!(read("GP 1,000",0.99), read("GP 1000",0.99));
         for bad in ["GP 1,00", "GP 1.00", "GP 11:00", "GP -5", "GP 1，"] {
@@ -1456,6 +1502,47 @@ mod tests {
         assert!(distinct_receipt(&first, &read("挑战奖励","获得1500积分","上一场比赛")));
         assert!(distinct_receipt(&first, &read("挑战奖励","物品已送达","上一场比赛")));
         assert!(!distinct_receipt(&first, &read("挑战奖励","","上一场比赛")));
+    }
+
+    #[test]
+    fn release_replay_470_season_end_is_not_the_home_tile() {
+        let mut o = verified_item_expiry();
+        o.popup_buttons[0].center_y = 0.76;
+        o.probes.has_pixels = true;
+        o.replace_words(vec![word("下个赛季",0.08,0.24),word("赛季结束",0.11,0.53),
+            word("赛季结束",0.46,0.54),word("你的球队在本赛季排名第1名",0.42,0.64),word("OK",0.46,0.76)]);
+        let mut brain = PopupBrain::new();
+        let run = |b: &mut PopupBrain, o: &Observation| b.arbitrate_foreground_notice(o,true,true,false);
+        assert!(run(&mut brain,&o).unwrap().is_confirm());
+        assert!(!run(&mut brain,&o).unwrap().is_confirm());
+        assert_eq!(brain.notice_status(),Some(("赛季结束",1,3,false)));
+        for index in [2,3,2,3] {
+            let mut partial = o.clone();
+            let mut words = o.words.clone();
+            words.remove(index);
+            partial.replace_words(words);
+            assert_eq!(run(&mut brain,&partial),Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)));
+            assert!(!run(&mut brain,&o).unwrap().is_confirm());
+            assert_eq!(brain.notice_status(),Some(("赛季结束",1,3,false)));
+        }
+        let mut misplaced = o.clone();
+        misplaced.popup_buttons[0].center_y = 0.681;
+        assert!(!run(&mut PopupBrain::new(),&misplaced).unwrap().is_confirm());
+        for danger in ["付款确认","使用物品","覆盖","取消","购买","花费","是否扣除","签约","抽取"] {
+            let mut bad = o.clone();
+            let mut words = o.words.clone();
+            words.push(word(danger,0.4,0.70));
+            bad.replace_words(words);
+            assert!(!run(&mut PopupBrain::new(),&bad).is_some_and(|a| a.is_confirm()));
+        }
+        let mut dim = o.clone();
+        dim.popup_buttons[0].accent = 0.0;
+        assert!(!run(&mut PopupBrain::new(), &dim).unwrap().is_confirm());
+        o.replace_words(vec![word("下个赛季",0.08,0.24),word("赛季结束",0.11,0.53)]);
+        // With the old OK still visible, the title dropout guard must hold.
+        assert_eq!(run(&mut brain,&o),Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS)));
+        o.popup_buttons.clear();
+        assert_eq!(run(&mut brain,&o),None);
     }
 
     #[test]

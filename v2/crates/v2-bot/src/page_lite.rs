@@ -412,7 +412,8 @@ fn score_core_four(o: &Observation, ev: &Evidence<'_>) -> [u8; 4] {
     {
         result = (49 + match_stat * 10 + 10).min(100);
     }
-    if result > 0 {
+    // A real "skip" caption is not supporting evidence for a results page.
+    if result > 0 && o.footer_caption != Some("跳过") {
         if o.probes.blue_advance_button
             && !o.probes.pre_match_roster_layout
             && !o.probes.pre_match_stadium_layout
@@ -1147,6 +1148,13 @@ mod tests {
             w: 0.16,
             h: 0.06,
         });
+        assert!(classify(&res).score >= res_base.saturating_add(12).min(100));
+
+        res.footer_caption = Some("跳过");
+        assert_eq!(classify(&res).score, res_base);
+        res.detects[0].c = crate::match_brain::CLASS_SKIP_PROMPT;
+        assert_eq!(classify(&res).score, res_base);
+        res.footer_caption = Some("下一步");
         assert!(classify(&res).score >= res_base.saturating_add(12).min(100));
 
         // Pre-match roster layout vetoes Hub.

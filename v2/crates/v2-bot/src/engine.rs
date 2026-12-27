@@ -1900,6 +1900,15 @@ impl BotEngine {
                 "page": self.last_page.describe(), "action": format!("{action:?}"),
                 "scenario": self.active_scenario_id(),
                 "decision_reason": self.last_decision_reason,
+                "visual_evidence": {
+                    "footer": obs.footer_caption,
+                    "focus_matches_ok": crate::visual_signals::focus_agrees(&obs),
+                    "weekly_card_badge_masks": crate::visual_signals::weekly(&obs),
+                    "class_counts": obs.detects.iter().fold([0u16; 11], |mut counts,d| {
+                        if let Some(n) = counts.get_mut(d.c as usize) { *n = n.saturating_add(1); }
+                        counts
+                    }),
+                },
                 "proxy_read": delivery.filter(|_| self.last_feedback_submitted).and_then(|(_, read)| read),
                 "notice": self.popup.notice_status().map(|(title,count,limit,expired)| serde_json::json!({
                     "title": title, "submitted": count, "limit": limit, "expired": expired,

@@ -23,6 +23,7 @@ on:
       - 'tools/compare_vision.ps1'
       - 'tools/*compare_ocr_matrix.py'
       - 'tools/*compare_v2_actions.py'
+      - 'tools/*compare_yolo_profiles.py'
       - 'tools/*publish_v2_release.py'
       - 'tools/*package_v2_portable.py'
       - 'tools/package-v2.ps1'
@@ -34,6 +35,7 @@ on:
       - 'tools/compare_vision.ps1'
       - 'tools/*compare_ocr_matrix.py'
       - 'tools/*compare_v2_actions.py'
+      - 'tools/*compare_yolo_profiles.py'
       - 'v2/**'
       - 'rust/vision-core/**'
       - 'rust/xinput-proxy/src/pad_abi.rs'
@@ -122,6 +124,9 @@ jobs:
 
       - name: Test offline action replay comparison
         run: python -B -m unittest discover -s tools -p test_compare_v2_actions.py
+
+      - name: Test YOLO profile comparison
+        run: python -B -m unittest discover -s tools -p test_compare_yolo_profiles.py
 
   check:
     needs: frontend-and-python

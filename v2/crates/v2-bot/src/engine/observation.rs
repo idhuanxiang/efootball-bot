@@ -402,14 +402,11 @@ impl BotEngine {
             self.last_detect_frame = None;
             self.last_detects.clear();
             DetectionRead::Skipped
-        } else if defer_menu_settle_yolo {
-            if let Some(perf) = &self.session_performance { perf.defer_yolo(); }
-            DetectionRead::Skipped
-        } else if detect_enabled && !ocr_due && vision.has_ocr() && self.last_ocr_frame.is_some()
+        } else if defer_menu_settle_yolo || (detect_enabled && !ocr_due && vision.has_ocr() && self.last_ocr_frame.is_some()
             && self.last_detect_frame != Some(frame_key)
             && policy.defer_menu_detection(self.last_page, ocr_changed,
                 self.pending_ui_refresh || self.collection_guard || self.match_active
-                    || review_pending)
+                    || review_pending))
         {
             if let Some(perf) = &self.session_performance { perf.defer_yolo(); }
             DetectionRead::Skipped

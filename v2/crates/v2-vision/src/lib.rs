@@ -1202,6 +1202,7 @@ mod tests {
         swapped.swap(6, 7);
         assert!(!compatible_yolo_classes(&swapped));
         assert!(!compatible_yolo_classes(&swapped[..6]));
+        assert!(!compatible_yolo_classes(&YOLO_CLASSES_11.map(str::to_owned)[..10]));
         assert!(compatible_yolo_classes(&YOLO_CLASSES_11.map(str::to_owned)));
         assert!(compatible_yolo_classes(&YOLO_CLASSES.map(str::to_owned)));
         assert!(!compatible_yolo_classes(&YOLO_CLASSES_16.map(str::to_owned)), "candidate classes must never enter live bot decisions");
