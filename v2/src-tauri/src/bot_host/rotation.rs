@@ -1091,6 +1091,7 @@ mod runner {
                                 }
                                 let active_task = &tasks[task_idx];
                                 let matches = if task_advanced {
+                                    started = std::time::Instant::now();
                                     title = super::super::find_module(active_task)
                                         .map_or(active_task.as_str(), |m| m.display_name);
                                     limits = super::super::find_module(active_task)

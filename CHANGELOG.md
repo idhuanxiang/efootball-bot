@@ -3,6 +3,12 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
+## v4.9.5
+
+本版本一次性修复全库三路审查确认的 10 项真实缺陷并补充回归用例。判页与弹窗链路方面，`PopupBrain::find_buttons` 不再将右下角推进底栏「下一步 / 继续 / Next / Continue」误扫为弹窗按钮，避免赛后页、奖励进度页和任务接力在 YOLO 漏检时因 `popup_buttons` 非空而停等 30 秒（同时在 `queue_return` 的底栏确认分支补入 `PageKind::Unknown`）；前景通知核验（`arbitrate_notice_scoped`）豁免我的联赛主页背景词「兑换积分」（同时保留 `protected` 对原始 `"兑换"` 的严格保护），避免半透明通知透出主页时被误拦 12 秒停机；「活动中心奖励」在背景词超过 12 个时正确交回 `review_dialog_controls` 核验居中 `OK` 而非 8 秒停机；像素核验仅见「取消」按钮时 `MatchBrain::decide_has_confirm` 改为安全等待而非盲按 `Confirm`；切换至非 `ordinary` 确认按钮时清理旧的 `dialog_review.current` 状态。
+
+宿主、采样与界面方面，`ensure_ort_dll` 改用 `setup_ort_dylib()` 判断运行库来源，不再把 `System32/SysWOW64` 旧版 DLL 误判为已就位；`rotation.rs` 的 `trailing` 无缝交接分支补齐 `started` 计时重置，防止下一项耗时统计偏大；捕获从 `wgc` 回退到 `gdi` 时自动降级停靠方式为离屏停靠，避免对 `gdi` 误启透明穿透停靠；采样 `.meta.json` 补写改为先写临时文件再替换的原子方式；前端 `describeRunStep` 在宿主已返回 `idle` 且无 pending 停止时不再滞留显示「正在停止挂机」。
+
 ## v4.9.4
 
 本版本为紧急热修复，回退了 `v4.9.3` 在赛后结算页强制保留未知页底栏跟踪状态的改动。实机诊断显示，比赛结束统计页（右下角「下一步」）推进到下一张「球员评价」页（「下一步」位于左上角、无右下角底栏）后，`v4.9.3` 会持续停留在未知页底栏复核分支中反复 `Wait(350)` 并在 30 秒后误停机。回退后，「球员评价」等无右下角底栏的赛后页面会正常清除 `unknown` 状态并交回 `MatchBrain` 的 `FullTime` 分支推进，并补充了对应的端到端回归测试。

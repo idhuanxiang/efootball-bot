@@ -446,6 +446,14 @@ impl PopupBrain {
             if c.is_empty() || c.chars().count() > MAX_BUTTON_CHARS {
                 continue;
             }
+            // Bottom-right advance footer ("下一步" / "继续" / "Next" / "Continue")
+            // is owned by next_footer / is_reward_track / MatchBrain, never popup_buttons.
+            if cx >= 0.78
+                && cy > 0.84
+                && matches!(c.as_str(), "下一步" | "继续" | "繼續" | "next" | "continue")
+            {
+                continue;
+            }
             // Exclude the settings panel's B 完成 footer.
             let is_confirm = (c == "完成" && (0.37..=0.63).contains(&cx) && (0.45..=0.81).contains(&cy))
                 || CONFIRM_WORDS.contains(&c.as_str())
@@ -954,8 +962,9 @@ impl PopupBrain {
             || !(0.025..=0.42).contains(&(ok.center_y - title_y))
         { return Some(wait); }
         state.waiting = "涉及消费或敏感操作，已拦截";
-        if obs.contains_any(&["取消", "购买", "支付", "付款", "使用金币", "消耗", "消耗GP", "使用GP", "兑换", "删除", "覆盖",
+        if obs.contains_any(&["取消", "购买", "支付", "付款", "使用金币", "消耗", "消耗GP", "使用GP", "删除", "覆盖",
                 "使用物品", "解约", "出售", "重置", "退出比赛", "离开比赛", "放弃"])
+            || crate::screen_predicates::has_non_home_exchange(obs)
         {
             return Some(wait);
         }

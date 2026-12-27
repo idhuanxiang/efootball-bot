@@ -639,10 +639,14 @@ pub(super) fn extract_zip_member(zip: &Path, member: &str, dst: &Path) -> Result
 /// exe 目录不可写时返回明确错误（请用管理员身份运行或手动复制 dll）。
 #[cfg(target_os = "windows")]
 pub(super) fn ensure_ort_dll(app: &AppHandle) -> Result<String, String> {
-    if let Some(p) = std::env::var_os("ORT_DYLIB_PATH") {
-        if Path::new(&p).is_file() {
+    match crate::bot_host::setup_ort_dylib() {
+        crate::bot_host::OrtSource::Bundled => {
+            return Ok("ORT 动态库已就位（随包 onnxruntime.dll）".to_string());
+        }
+        crate::bot_host::OrtSource::Custom => {
             return Ok("ORT 动态库已就位（ORT_DYLIB_PATH）".to_string());
         }
+        crate::bot_host::OrtSource::System | crate::bot_host::OrtSource::Missing => {}
     }
     let Some(exe) = exe_dir() else {
         return Err("无法定位 exe 目录，ORT 动态库下载无处可放".to_string());

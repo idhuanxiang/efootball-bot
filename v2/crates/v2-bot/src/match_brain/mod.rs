@@ -1290,6 +1290,9 @@ impl MatchBrain {
         };
         if !is_difficulty_choice(obs) && !is_game_settings_dialog(obs) {
             if has_cancel_words(obs) {
+                if obs.probes.has_pixels && matches!(obs.popup_buttons.as_slice(), [b] if !b.is_confirm) {
+                    return BotAction::Wait(popup_wait);
+                }
                 if streak >= CONFIRM_REPOSITION_ROUNDS {
                     return BotAction::Confirm.with_wait(popup_wait);
                 }

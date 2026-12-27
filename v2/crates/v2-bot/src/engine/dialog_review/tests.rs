@@ -1774,3 +1774,73 @@
         assert!(e.dialog_review.unknown.is_none(), "ratings screen must clear unknown footer state");
         assert!(act2.is_confirm(), "ratings screen should confirm immediately via MatchBrain FullTime, got {act2:?}");
     }
+
+    #[test]
+    fn release_replay_495_footer_and_exchange_and_cancel_guards() {
+        // 1. Bottom-right advance footer must not pollute PopupBrain::find_buttons.
+        let word = |text: &str, x, y, w, h| crate::Word {
+            text: text.into(), x, y, w, h, score: 0.96,
+        };
+        let mut footer_obs = Observation {
+            words: vec![
+                word("下一步", 0.81, 0.88, 0.08, 0.04),
+                word("继续", 0.81, 0.86, 0.08, 0.04),
+            ],
+            ..Default::default()
+        };
+        footer_obs.probes.has_pixels = true;
+        assert!(PopupBrain::find_buttons(&footer_obs).is_empty(), "bottom-right advance footer must be excluded from popup_buttons");
+
+        // 2. "兑换积分" home tile is exempted by has_non_home_exchange (for arbitrate_notice_scoped),
+        // while protected() intentionally keeps "兑换" guarded unless verified_shared_inbox_receipt clears it.
+        let home_tile = Observation {
+            words: vec![word("兑换积分", 0.40, 0.36, 0.12, 0.04)],
+            ..Default::default()
+        };
+        assert!(!crate::screen_predicates::has_non_home_exchange(&home_tile));
+        assert!(protected(&home_tile));
+        let real_exchange = Observation {
+            words: vec![word("积分兑换确认", 0.40, 0.36, 0.16, 0.04)],
+            ..Default::default()
+        };
+        assert!(crate::screen_predicates::has_non_home_exchange(&real_exchange));
+        assert!(protected(&real_exchange));
+
+        // 3. Cancel-only pixel-verified HasConfirm must wait instead of blind Confirm.
+        let mut cancel_only = Observation {
+            words: vec![word("取消", 0.45, 0.65, 0.10, 0.04)],
+            ..Default::default()
+        };
+        cancel_only.probes.has_pixels = true;
+        cancel_only.popup_buttons.push(PopupButton {
+            label: "取消".into(), is_confirm: false, center_x: 0.50, center_y: 0.67,
+            w: 0.10, h: 0.04, luma: 220, accent: 0.4,
+        });
+        let mut brain = crate::match_brain::MatchBrain::new();
+        for _ in 0..5 {
+            let act = brain.decide(&cancel_only);
+            assert!(!act.is_confirm(), "cancel-only dialog must never blindly confirm, got {act:?}");
+        }
+
+        // 4. Activity center reward with >12 background words clears campaign instead of stalling.
+        let mut e = BotEngine::new(AppConfig::default());
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intl"));
+        e.dialog_review.campaign_kind = Some(super::campaign::CampaignPage::Reward);
+        let mut words = vec![
+            word("活动中心奖励", 0.42, 0.25, 0.16, 0.04),
+            word("奖励已发送至收件箱", 0.40, 0.36, 0.20, 0.04),
+            word("OK", 0.48, 0.72, 0.04, 0.04),
+        ];
+        for i in 0..12 {
+            words.push(word(&format!("背景词{i}"), 0.05, 0.05 + (i as f32) * 0.06, 0.06, 0.02));
+        }
+        let mut crowded = Observation { words, ..Default::default() };
+        crowded.probes.has_pixels = true;
+        crowded.popup_buttons.push(PopupButton {
+            label: "ok".into(), is_confirm: true, center_x: 0.50, center_y: 0.74,
+            w: 0.04, h: 0.04, luma: 240, accent: 0.5,
+        });
+        assert!(e.review_campaign(&crowded, PageKind::HasConfirm, true, Instant::now()).is_none());
+        assert!(e.dialog_review.campaign_kind.is_none());
+    }

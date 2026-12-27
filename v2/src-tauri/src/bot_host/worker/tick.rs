@@ -407,7 +407,14 @@ pub(super) fn worker_loop_windows_tick(
                         Err(e) => lock(state).push_log("warn", format!("无法调整挂机窗口，保留当前画面：{e}")),
                     }
                     if std::mem::take(&mut tick.park_after_resize) && matches!(tick.capturer.backend_name(), "wgc" | "gdi") {
-                        match parker::Parker::start_with_options(tick.hwnd, &tick.data_dir, tick.park_target, tick.park_interval) {
+                        let park_target = if matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough)
+                            && tick.capturer.backend_name() != "wgc"
+                        {
+                            parker::ParkTarget::Offscreen
+                        } else {
+                            tick.park_target
+                        };
+                        match parker::Parker::start_with_options(tick.hwnd, &tick.data_dir, park_target, tick.park_interval) {
                             Ok(p) => {
                                 if let Some(err) = p.record_save_error() {
                                     lock(state).push_log("error", format!("停靠记录保存失败：{err}"));

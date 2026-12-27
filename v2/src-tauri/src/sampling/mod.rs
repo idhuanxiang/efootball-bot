@@ -842,17 +842,30 @@ fn save_paired_image_at(
                 "needs_review": audit.needs_review,
                 "ocr_hard": audit.ocr_hard_reasons,
             });
-            // P1-11：meta 补写失败要留痕——补写可能已截断 meta.json，先尽力
-            // 恢复原内容；PNG + 标签 txt 已完整落盘，样本本身可用，仍计数。
-            if let Err(e) = std::fs::write(&meta_path, meta.to_string()) {
-                let _ = std::fs::write(&meta_path, &text);
+            // P1-11：原子重写 meta.json（先写临时文件再替换），避免截断损坏。
+            let tmp_meta = meta_path.with_extension("json.tmp");
+            if let Err(e) = std::fs::write(&tmp_meta, meta.to_string()) {
+                let _ = std::fs::remove_file(&tmp_meta);
                 crate::file_log::write(
                     "warn",
                     &format!(
-                        "采样 meta 标注补写失败（已恢复原 meta，样本仍计）：{}：{e}",
+                        "采样 meta 标注临时文件写入失败（已保留原 meta，样本仍计）：{}：{e}",
                         meta_path.display()
                     ),
                 );
+            } else {
+                let _ = std::fs::remove_file(&meta_path);
+                if let Err(e) = std::fs::rename(&tmp_meta, &meta_path) {
+                    let _ = std::fs::write(&meta_path, &text);
+                    let _ = std::fs::remove_file(&tmp_meta);
+                    crate::file_log::write(
+                        "warn",
+                        &format!(
+                            "采样 meta 标注替换失败（已恢复原 meta，样本仍计）：{}：{e}",
+                            meta_path.display()
+                        ),
+                    );
+                }
             }
         }
     }

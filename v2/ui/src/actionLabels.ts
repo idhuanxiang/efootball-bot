@@ -65,7 +65,7 @@ export function describeRunStep(
   transition?: "starting" | "stopping" | null,
 ): string {
   if (transition === "starting") return "正在启动挂机";
-  if (transition === "stopping") return "正在停止挂机";
+  if (transition === "stopping" && (!status || status.running || status.stop_pending || status.session_phase !== "idle")) return "正在停止挂机";
   if (!status) return "正在读取运行状态";
   if (status.stop_pending) return "正在停止（等待后台退出）";
   if (status.session_phase === "starting") return "正在启动挂机";

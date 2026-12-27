@@ -91,6 +91,13 @@ impl BotEngine {
                             && (0.87..=0.99).contains(&crate::scenarios::cy(w))
                     }).is_some(),
             });
+            if still_campaign && previous == Some(CampaignPage::Reward)
+                && obs.words.len() > 12
+                && matches!(obs.popup_buttons.as_slice(), [ok] if ordinary(ok) && ok.label == "ok")
+            {
+                self.dialog_review.clear_campaign();
+                return None;
+            }
             if still_campaign && obs.popup_buttons.iter().any(ordinary)
                 && !obs.contains_joined("活动中心奖励")
             {

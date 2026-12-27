@@ -248,7 +248,7 @@ impl BotEngine {
                 && title(obs, btn).is_some() && label_score(obs, btn).is_some_and(|v| v >= 0.85)
                 && matches!(page, PageKind::HasConfirm | PageKind::FullTime | PageKind::Unknown | PageKind::LeaguePage)
                 => BotAction::Confirm,
-            [] if matches!(page, PageKind::FullTime | PageKind::PointsPage | PageKind::HasConfirm)
+            [] if matches!(page, PageKind::FullTime | PageKind::PointsPage | PageKind::HasConfirm | PageKind::Unknown)
                 && DialogReview::has_next_footer(obs) => BotAction::Confirm,
             _ if safe_module_back => BotAction::Back,
             _ => return wait,

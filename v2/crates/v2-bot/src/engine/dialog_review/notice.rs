@@ -501,6 +501,10 @@ impl BotEngine {
                 (target, buttons.iter().find(|b| !b.is_confirm))
             }
             _ => {
+                if !matches!(buttons.as_slice(), [b] if !b.is_confirm) {
+                    self.dialog_review.current = None;
+                    return None;
+                }
                 self.dialog_review.invalidate_frame();
                 return self.dialog_review.current.is_some().then_some(wait);
             }

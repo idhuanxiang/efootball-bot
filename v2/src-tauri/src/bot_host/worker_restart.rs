@@ -171,7 +171,14 @@ pub(super) fn do_restart_game(
         }
     }
     if was_parked && !tick.resize_pending && capture_rebound && matches!(tick.capturer.backend_name(), "wgc" | "gdi") {
-        match parker::Parker::start_with_target(new_hwnd, &tick.data_dir, tick.park_target) {
+        let park_target = if matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough)
+            && tick.capturer.backend_name() != "wgc"
+        {
+            parker::ParkTarget::Offscreen
+        } else {
+            tick.park_target
+        };
+        match parker::Parker::start_with_target(new_hwnd, &tick.data_dir, park_target) {
             Ok(p) => {
                 // P2-14：停靠记录落盘失败要记 error（崩溃后无法按记录还原窗口）。
                 if let Some(e) = p.record_save_error() {

@@ -71,6 +71,14 @@ pub(crate) const OTHER_MODULE_BTN_BACK_EXCLUDED: &[&str] = &[
 ];
 
 #[inline]
+pub(crate) fn has_non_home_exchange(obs: &Observation) -> bool {
+    obs.words.iter().any(|w| {
+        let t = crate::ocr_norm::normalize_text(&w.text);
+        t.contains("兑换") && t != "兑换积分"
+    })
+}
+
+#[inline]
 pub(crate) fn is_non_main_menu_guard(obs: &Observation) -> bool {
     obs.contains_any(NON_MAIN_MENU_GUARD)
 }
