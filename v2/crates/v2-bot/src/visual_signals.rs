@@ -14,7 +14,8 @@ fn footer(d: &Detect) -> bool {
         && (0.035..=0.12).contains(&d.h)
 }
 
-fn label(w: &Word) -> Option<&'static str> {
+/// 运行时与采样共用的高置信度按钮文字。调用方负责限定按钮区域。
+pub fn footer_caption(w: &Word) -> Option<&'static str> {
     if !(0.90..=1.0).contains(&w.score) {
         return None;
     }
@@ -59,7 +60,7 @@ pub(crate) fn read_footer(
             let (x, y) = (w.x + w.w / 2., w.y + w.h / 2.);
             (d.x..=d.x + d.w).contains(&x) && (d.y..=d.y + d.h).contains(&y)
         })
-        .filter_map(label);
+        .filter_map(footer_caption);
     if let Some(first) = words.next() {
         return words.all(|s| s == first).then_some(first);
     }
@@ -70,7 +71,7 @@ pub(crate) fn read_footer(
         y0: d.y + d.h * 0.18,
         y1: d.y + d.h * 0.82,
     };
-    read(crop).as_ref().and_then(label)
+    read(crop).as_ref().and_then(footer_caption)
 }
 
 pub(crate) fn focus_agrees(o: &Observation) -> bool {

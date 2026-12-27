@@ -963,6 +963,33 @@
     }
 
     #[test]
+    fn release_replay_493_unknown_blocked_page_cannot_renew_or_recover() {
+        for blocked in ["签下", "Skip", "跳过", "抽取", "扣除", "是否", "Cancel", "退出", "购买", "加载"] {
+            let mut e = BotEngine::new(AppConfig::default());
+            e.cfg.dry_run = false;
+            for s in crate::scenarios::all_scenarios() { e.register(s); }
+            assert!(e.set_active("intlweekly"));
+            let frame = |text| {
+                let mut obs = league_residual_frame(&[("下一步", 0.86, 0.91), (text, 0.39, 0.50)]);
+                obs.probes.blue_advance_button = true;
+                obs.probes.back_only_footer = false;
+                obs.probes.corner_loading_spinner = text == "加载";
+                obs
+            };
+            let now = Instant::now();
+            assert!(e.review_unknown_menu(&frame("比赛报告"), true, now).unwrap().is_confirm());
+            let obs = frame(blocked);
+            assert!(matches!(e.review_unknown_menu(&obs, true, now + Duration::from_secs(20)), Some(BotAction::Wait(_))));
+            assert_eq!(e.dialog_review.unknown.as_ref().unwrap().page_transitions, 0, "{blocked}");
+            assert!(!e.take_capture_reopen_request());
+            assert_eq!(e.review_unknown_menu(&obs, true, now + Duration::from_secs(30)), Some(BotAction::Nothing));
+            assert!(e.is_stopped() && !e.queue_navigation_stalled(), "{blocked}");
+            e.mark_recoverable_navigation_stop(&obs);
+            assert!(!e.queue_navigation_stalled(), "{blocked}");
+        }
+    }
+
+    #[test]
     fn release_replay_unknown_footer_retries_then_relocates_and_stops() {
         let mut e = BotEngine::new(AppConfig::default());
         e.cfg.dry_run = false;
@@ -1297,6 +1324,43 @@
     }
 
     #[test]
+    fn release_replay_493_late_body_and_stale_frames_keep_press_budget() {
+        let mut engine = BotEngine::new(AppConfig::default());
+        for s in crate::scenarios::all_scenarios() { engine.register(s); }
+        assert!(engine.set_active("intl"));
+        let start = Instant::now();
+        let run = |e: &mut BotEngine, obs: &Observation, ms| {
+            let f = FramePage::for_scenario(obs, Some("intl"));
+            e.review_dialog(&f, PageKind::HasConfirm, true, start + Duration::from_millis(ms))
+                .is_some_and(|a| a.is_confirm())
+        };
+        let mut panel = campaign_samples().0;
+        let mut words = panel.words.clone();
+        words[0].text = "活动通知".into();
+        words[1].y = 0.57;
+        words[1].text = "获得积分：100".into();
+        panel.replace_words(vec![words[0].clone(), words[2].clone()]);
+        assert!(run(&mut engine, &panel, 0));
+        engine.dialog_review.commit_confirmation();
+        engine.dialog_review.reject_confirmation();
+        assert_eq!(engine.dialog_review.current.as_ref().unwrap().confirms, 1);
+        let mut stale = panel.clone();
+        stale.popup_buttons.clear();
+        stale.evidence_stale = true;
+        for ms in [50, 100] { assert!(!run(&mut engine, &stale, ms)); }
+        assert_eq!(engine.dialog_review.current.as_ref().unwrap().confirms, 1);
+        words[1].text = "积分：100".into();
+        panel.replace_words(words.clone());
+        assert!(!run(&mut engine, &panel, 220));
+        assert!(!run(&mut engine, &panel, 440));
+        words[1].text = "积分：200".into();
+        panel.replace_words(words);
+        assert!(!run(&mut engine, &panel, 660));
+        assert!(run(&mut engine, &panel, 880));
+        assert_eq!(engine.dialog_review.current.as_ref().unwrap().chain_confirms, 2);
+    }
+
+    #[test]
     fn release_replay_distinct_body_needs_two_reads_and_ignores_counters() {
         let mut e = BotEngine::new(AppConfig::default());
         for s in crate::scenarios::all_scenarios() { e.register(s); }
@@ -1543,6 +1607,74 @@
     }
 
     #[test]
+    fn release_replay_493_campaign_ignores_background_and_verifies_next_reward() {
+        let mut e = BotEngine::new(AppConfig::default());
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intl"));
+        let now = Instant::now();
+        let run = |e: &mut BotEngine, ms, body: &str, fresh| {
+            let mut obs = campaign_samples().0;
+            let mut words = obs.words.clone();
+            for (text, x, y) in [
+                (format!("活动剩余 {ms}"), 0.16, 0.61),
+                (format!("倒计时 {ms}"), 0.42, 0.68),
+                (body.to_owned(), 0.43, 0.51),
+            ] {
+                words.push(crate::Word { text, x, y, w: 0.14, h: 0.04, score: 0.99 });
+            }
+            obs.replace_words(words);
+            e.review_campaign(&obs, PageKind::HasConfirm, fresh, now + Duration::from_millis(ms))
+                .is_some_and(|a| a.is_confirm())
+        };
+        assert!(run(&mut e, 0, "GP 5000", true));
+        e.dialog_review.commit_confirmation();
+        for (ms, text, fresh) in [(200, "5,000 GP", true), (400, "", true),
+            (600, "GP 6000", true), (800, "GP 6000", false), (1000, "GP 6000", true)] {
+            assert!(!run(&mut e, ms, text, fresh), "{ms}");
+        }
+        assert!(run(&mut e, 1200, "GP 6000", true));
+        assert_eq!(e.dialog_review.campaign_gate.attempts(), 1);
+        assert_eq!(e.dialog_review.campaign_evidence.presses, 2);
+        e.dialog_review.reject_confirmation();
+        e.dialog_review.reject_confirmation();
+        assert_eq!(e.dialog_review.campaign_evidence.presses, 1);
+        assert!(run(&mut e, 1400, "GP 6000", true));
+    }
+
+    #[test]
+    fn release_replay_493_campaign_rejects_flicker_and_allows_last_transition() {
+        let mut e = BotEngine::new(AppConfig::default());
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intl"));
+        let now = Instant::now();
+        let run = |e: &mut BotEngine, ms, n| {
+            let mut obs = campaign_samples().0;
+            let mut words = obs.words.clone();
+            words.push(crate::Word {
+                text: format!("EXP {n}"), x: 0.44, y: 0.53, w: 0.12, h: 0.04, score: 0.99,
+            });
+            obs.replace_words(words);
+            e.review_campaign(&obs, PageKind::HasConfirm, true, now + Duration::from_millis(ms))
+        };
+        assert!(run(&mut e, 0, 100).is_some_and(|a| a.is_confirm()));
+        e.dialog_review.commit_confirmation();
+        for (ms, n) in [(200, 120), (400, 100), (600, 130), (800, 120)] {
+            assert!(!run(&mut e, ms, n).is_some_and(|a| a.is_confirm()));
+        }
+        for n in 1..=7 {
+            let ms = n * 3000;
+            assert!(run(&mut e, ms, 100 + n).is_some_and(|a| a.is_confirm()));
+            e.dialog_review.commit_confirmation();
+        }
+        assert_eq!(e.dialog_review.campaign_evidence.presses, 8);
+        assert!(matches!(run(&mut e, 21200, 107), Some(BotAction::Wait(_))));
+        assert!(!e.is_stopped());
+        assert_eq!(run(&mut e, 24000, 107), Some(BotAction::Nothing));
+        assert!(e.is_stopped());
+        assert_eq!(e.dialog_review.campaign_gate.attempts(), 1);
+    }
+
+    #[test]
     fn campaign_distinct_rewards_reset_budget_and_rejected_confirm_rolls_back() {
         let mut engine = BotEngine::new(AppConfig::default());
         for scenario in crate::scenarios::all_scenarios() { engine.register(scenario); }
@@ -1597,4 +1729,57 @@
             Some(BotAction::Nothing)
         );
         assert!(engine.is_stopped());
+    }
+
+    #[test]
+    fn release_replay_493_fulltime_footer_flicker_and_pitch_keeps_stall_budget() {
+        let mut e = BotEngine::new(AppConfig::default());
+        e.cfg.dry_run = false;
+        for s in crate::scenarios::all_scenarios() {
+            e.register(s);
+        }
+        assert!(e.set_active("intl"));
+
+        let word = |text: &str, x, y, w, h| crate::Word {
+            text: text.into(), x, y, w, h, score: 0.96,
+        };
+        let mut ft_next = Observation {
+            words: vec![
+                word("全场结束", 0.42, 0.08, 0.16, 0.04),
+                word("下一步", 0.85, 0.88, 0.09, 0.04),
+            ],
+            ..Default::default()
+        };
+        ft_next.probes.has_pixels = true;
+        ft_next.probes.blue_advance_button = true;
+
+        let mut ft_no_footer = Observation {
+            words: vec![word("全场结束", 0.42, 0.08, 0.16, 0.04)],
+            ..Default::default()
+        };
+        ft_no_footer.probes.has_pixels = true;
+        ft_no_footer.probes.pitch_like = true;
+
+        let start = Instant::now();
+        // First confirm at t=0s and second confirm at t=3s.
+        assert!(e.review_unknown_menu(&ft_next, true, start).unwrap().is_confirm());
+        e.dialog_review.commit_confirmation();
+        assert!(e.review_unknown_menu(&ft_next, true, start + Duration::from_secs(3)).unwrap().is_confirm());
+        e.dialog_review.commit_confirmation();
+
+        // Single-frame OCR dropout of "下一步" must NOT clear unknown state or press Back.
+        let act_drop = e.review_unknown_menu(&ft_no_footer, true, start + Duration::from_secs(5));
+        assert!(act_drop.is_some_and(|a| !a.is_confirm() && !a.is_back()));
+        assert!(e.dialog_review.unknown.is_some());
+
+        // Capture reopen requested at t=21s.
+        let act_reopen = e.review_unknown_menu(&ft_next, true, start + Duration::from_secs(21));
+        assert!(act_reopen.is_some_and(|a| !a.is_confirm() && !a.is_back()));
+        assert!(e.take_capture_reopen_request());
+
+        // Stops cleanly at t=31s with recoverable navigation stall.
+        let act_stop = e.review_unknown_menu(&ft_next, true, start + Duration::from_secs(31));
+        assert_eq!(act_stop, Some(BotAction::Nothing));
+        assert!(e.is_stopped());
+        assert!(e.queue_navigation_stalled());
     }

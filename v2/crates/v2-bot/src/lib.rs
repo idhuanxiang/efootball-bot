@@ -19,6 +19,7 @@ mod page_lite;
 pub mod pad_rebuild;
 pub mod perception;
 mod visual_signals;
+pub use visual_signals::footer_caption;
 pub mod post_match;
 pub mod probes;
 pub mod scenario;

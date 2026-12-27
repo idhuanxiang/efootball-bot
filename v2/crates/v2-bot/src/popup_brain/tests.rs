@@ -104,6 +104,13 @@ fn release_replay_reward_labels_are_not_clocks_or_invalid_confidences() {
     assert!(read("1:30 GP",0.99).is_none());
     assert!(read("5",0.99).is_none());
     assert_eq!(read("GP 1,000",0.99), read("GP 1000",0.99));
+    for (left, right) in [("EXP：4,000", "4000 exp"), ("５ 金币", "金币 5")] {
+        assert!(read(left, 0.99).is_some());
+        assert_eq!(read(left, 0.99), read(right, 0.99));
+    }
+    for bad in ["EXP 1,00", "金币 5.00", "金币 -50", "EXP 12:01", "Expires 12", "剩余金币 15"] {
+        assert!(read(bad, 0.99).is_none(), "{bad}");
+    }
     for bad in ["GP 1,00", "GP 1.00", "GP 11:00", "GP -5", "GP 1，"] {
         assert!(read(bad,0.99).is_none(), "{bad}");
     }
@@ -119,6 +126,32 @@ fn release_replay_reward_labels_are_not_clocks_or_invalid_confidences() {
     for score in [f32::NAN, f32::INFINITY, 0.88] {
         assert!(read("获得积分2000", score).is_none());
     }
+}
+
+#[test]
+fn release_replay_493_known_notice_late_body_needs_two_fresh_changed_reads() {
+    let mut brain = PopupBrain::new();
+    let mut obs = league_points_word_only();
+    obs.probes.has_pixels = true;
+    obs.popup_buttons.push(PopupButton {
+        label: "ok".into(), is_confirm: true, center_x: 0.50, center_y: 0.80,
+        w: 0.025, h: 0.04, luma: 255, accent: 0.0,
+    });
+    let mut read = |body: &str, fresh| {
+        let mut words = league_points_word_only().words;
+        if !body.is_empty() { words.push(word(body, 0.46, 0.55)); }
+        obs.replace_words(words);
+        brain.arbitrate_foreground_notice(&obs, fresh, true, false)
+            .is_some_and(|a| a.is_confirm())
+    };
+    assert!(read("", true));
+    assert!(!read("积分 1000", true));
+    assert!(!read("积分 1000", true));
+    assert!(!read("积分 1200", true));
+    assert!(!read("积分 1200", false));
+    assert!(!read("积分 1200", true));
+    assert!(read("积分 1200", true));
+    assert_eq!(brain.notice_status(), Some(("收到我的联赛积分", 2, 3, false)));
 }
 
 #[test]

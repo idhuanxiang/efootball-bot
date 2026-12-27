@@ -353,6 +353,52 @@ fn audit_splits_clean_review_and_drops_low() {
 }
 
 #[test]
+fn footer_conflicts_stay_in_review_without_relabelling_or_crossing_boxes() {
+    let button = |c| detect(c, 0.95, 0.77, 0.88, 0.20, 0.09);
+    for (c, caption, conflict) in [
+        (2, "跳过", true), (10, "下一步", true), (10, "OK", true),
+        (10, "SKIP", false), (2, "继续", false), (2, "确定", false),
+    ] {
+        let result = audit_labels(
+            &[button(c)],
+            &[word(caption, 0.83, 0.91, 0.08, 0.03, 0.95)],
+            PageKind::Unknown,
+        );
+        assert_eq!(result.needs_review, conflict, "{c} {caption}");
+        if conflict {
+            assert_eq!(result.review[0].c, c);
+            assert!(result.clean.is_empty() && !result.drop_frame);
+        } else {
+            assert_eq!(result.clean[0].class_id, c as usize);
+        }
+    }
+    let same = audit_labels(&[button(2), button(10)], &[], PageKind::InMatch);
+    assert!(same.clean.is_empty());
+    assert_eq!(same.review.len(), 2);
+    let adjacent = audit_labels(
+        &[button(2), detect(10, 0.90, 0.65, 0.88, 0.10, 0.09)],
+        &[word("跳过", 0.65, 0.91, 0.07, 0.02, 0.95),
+          word("跳过", 0.82, 0.91, 0.07, 0.02, 0.50)],
+        PageKind::MainMenu,
+    );
+    assert_eq!(adjacent.clean.len(), 2);
+    assert!(!adjacent.needs_review);
+}
+
+#[test]
+fn audit_excludes_non_finite_boxes_and_invalid_scores() {
+    let audit = audit_labels(
+        &[detect(2, f32::NAN, 0.2, 0.1, 0.2, 0.1),
+          detect(2, 1.01, 0.2, 0.1, 0.2, 0.1),
+          detect(2, 0.92, f32::INFINITY, 0.1, 0.2, 0.1),
+          detect(10, 0.44, 0.2, 0.1, f32::NAN, 0.1)],
+        &[],
+        PageKind::Unknown,
+    );
+    assert!(audit.clean.is_empty() && audit.review.is_empty());
+}
+
+#[test]
 fn audit_intercepts_bottom_right_btn_back_and_drops_cutscene() {
     // btn_back（类别 1）中心 (0.85, 0.85) → 右下角误检，剔除；
     // 无 clean 框、无菜单返回词、InMatch → 整帧丢弃。
@@ -476,6 +522,13 @@ fn write_labels_preserves_11_class_ids_and_refuses_legacy_9_class_dir() {
     let err = write_labels(&dir, "should_fail", &audit).unwrap_err();
     assert!(err.contains("11"), "unexpected error: {err}");
     assert!(!dir.join("should_fail.txt").exists());
+    let review = audit_labels(
+        &[detect(10, 0.44, 0.7, 0.8, 0.2, 0.1)],
+        &[],
+        PageKind::MainMenu,
+    );
+    assert!(write_labels(&dir, "review_only", &review).is_err());
+    assert!(!dir.join("review").exists());
     assert_eq!(std::fs::read_to_string(dir.join("classes.txt")).unwrap(), legacy);
     std::fs::remove_dir_all(&dir).ok();
 }

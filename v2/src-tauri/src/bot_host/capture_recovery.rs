@@ -38,6 +38,14 @@ pub(super) fn requires_rebind(pending: bool, current: isize, found: Option<isize
 pub(super) fn ready_to_resize(sample: &mut ResizeSample, seq: u64, page: v2_bot::match_brain::PageKind, size: Option<(i32, i32)>) -> bool {
     use v2_bot::match_brain::PageKind::*;
     let size = size.filter(|&(w,h)| w > 100 && h > 100);
+    if let Some((previous, _)) = *sample {
+        if seq < previous {
+            // Rebinding clears the sample explicitly. An older observation
+            // from this session must never promote a cached size to ready.
+            *sample = Some((previous, None));
+            return false;
+        }
+    }
     let valid = seq != 0 && matches!(page, TitleScreen | MainMenu | MatchHub | LeaguePage | PointsPage | DifficultyPage | ItemList | InMatch | FullTime);
     if !valid || size.is_none() {
         *sample = Some((seq, None));
@@ -50,7 +58,18 @@ pub(super) fn ready_to_resize(sample: &mut ResizeSample, seq: u64, page: v2_bot:
         }
     }
     let prior = sample.replace((seq, size));
-    prior.is_some_and(|(previous, old)| previous != seq && old == size)
+    prior.is_some_and(|(previous, old)| previous < seq && old == size)
+}
+
+#[test]
+fn late_startup_frame_needs_two_new_live_observations() {
+    use v2_bot::match_brain::PageKind::MainMenu;
+    let mut sample = None;
+    let mut observe = |seq| ready_to_resize(&mut sample, seq, MainMenu, Some((1920, 1080)));
+    for seq in [10, 9, 10, 11] {
+        assert!(!observe(seq));
+    }
+    assert!(observe(12));
 }
 
 #[test]

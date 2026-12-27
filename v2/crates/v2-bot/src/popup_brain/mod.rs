@@ -276,11 +276,29 @@ pub(crate) fn receipt_text(obs: &Observation, title_y: f32, ok_y: f32) -> Option
             raw = format!("GP {number}");
         }
         if text.contains("倒计时") || text.contains("剩余时间") { continue; }
-        let amount = ["积分", "经验值", "gp", "代币", "奖励数量"].iter().any(|unit| text.contains(unit))
+        // EXP and coins switch order across reward cards. Only an exact
+        // quantity can distinguish these cards. "Expires 12" is not EXP.
+        let mut card_amount = false;
+        if text.contains("金币") || text.contains("exp") {
+            let row = raw.trim().to_ascii_lowercase();
+            for unit in ["金币", "exp"] {
+                let number = row.strip_prefix(unit).map(|s| {
+                    let s = s.trim();
+                    s.strip_prefix([':', '：']).unwrap_or(s).trim()
+                }).or_else(|| row.strip_suffix(unit).map(str::trim));
+                if let Some(number) = number.filter(|n| valid_quantity(n)) {
+                    text = format!("{unit}{}", number.replace([',', '，'], ""));
+                    card_amount = true;
+                    break;
+                }
+            }
+            if !card_amount && text.chars().any(|c| c.is_ascii_digit()) { continue; }
+        }
+        let amount = (card_amount || ["积分", "经验值", "gp", "代币", "奖励数量"].iter().any(|unit| text.contains(unit)))
             && !text.contains("还差") && !text.contains("剩余");
         // A labelled quantity can have a colon. Keep clocks and ambiguous
         // counters out of the receipt, even when another word mentions GP.
-        if raw.contains([':', '：']) {
+        if !card_amount && raw.contains([':', '：']) {
             let mut parts = raw.split([':', '：']);
             let label = parts.next()?.trim();
             let number = parts.next()?.trim();
@@ -302,7 +320,7 @@ pub(crate) fn receipt_text(obs: &Observation, title_y: f32, ok_y: f32) -> Option
         });
         let value: String = text.chars()
             .filter(|c| c.is_alphabetic() || (amount && c.is_ascii_digit())).take(64).collect();
-        if !short_gp && value.chars().count() < 4 { continue; }
+        if !short_gp && !card_amount && value.chars().count() < 4 { continue; }
         rows += 1;
         if rows > 4 { return None; }
         body.push('|');
@@ -965,6 +983,13 @@ impl PopupBrain {
         };
         if verified {
             let body = receipt_text(obs, title_y, ok.center_y);
+            // A heading-only first frame may gain a body while waiting for
+            // the game. Save it without shortening the original cooldown.
+            if state.confirmed_at.is_some() && state.body.is_none()
+                && obs.probes.has_pixels && !obs.yolo_timed_out
+            {
+                state.body = body.clone();
+            }
             let changed = obs.probes.has_pixels && !obs.yolo_timed_out
                 && !obs.contains_any(&["签约", "抽取", "扣除", "花费", "训练课", "重试"])
                 && state.body.as_deref().zip(body.as_deref()).is_some_and(|(a,b)| distinct_receipt(a,b));

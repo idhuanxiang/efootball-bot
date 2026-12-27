@@ -29,6 +29,39 @@ fn observe_game_frame(vision: &mut Vision, config: &AppConfig, root: &Path, rela
         .expect("capture-to-observation pipeline")
 }
 
+// This private case was previously housed in the retired shadow parity suite.
+// Keep it with the live weekly OCR path used by run_private_replay.ps1.
+#[test]
+#[ignore = "private fixture: set EFB_WEEKLY_SAMPLE and run with --include-ignored"]
+fn r1_real_weekly_event_main_reward_done_tiny_and_small() {
+    let sample = std::env::var_os("EFB_WEEKLY_SAMPLE").expect("set EFB_WEEKLY_SAMPLE");
+    let sample = Path::new(&sample);
+    assert!(sample.is_file(), "missing weekly sample");
+    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../src/EfootballBot/models");
+    let (bgra, w, h) = load_image_bgra(sample).expect("load weekly event home");
+    let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+    common::ensure_ort_dylib();
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(
+            &models, v2_vision::Ep::Cpu, VisionOptions { tier, ..Default::default() },
+        ).expect("load vision");
+        assert_eq!(vision.ocr_tier(), tier);
+        let mut engine = BotEngine::new(AppConfig { dry_run: true, ocr_tier: tier, ..Default::default() });
+        engine.register(Box::new(v2_bot::scenarios::my_league::MyLeagueScenario::new()));
+        assert!(engine.set_active("intl"));
+        let obs = engine.observe(&frame, &mut vision).expect("observe R1 weekly frame");
+        assert_eq!(classify_weekly(&obs), WkScreen::EventHome, "{tier:?}");
+        assert!(is_main_reward_done(&obs), "{tier:?} must detect completed main reward");
+        let mut weekly = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        assert_eq!(weekly.step(&obs, &cfg), BotAction::Wait(800));
+        assert_eq!(weekly.step(&obs, &cfg), BotAction::Wait(600));
+        assert_eq!(weekly.step(&obs, &cfg), BotAction::Wait(150));
+        assert_eq!(weekly.step(&obs, &cfg), BotAction::Back);
+        assert!(weekly.done_slots().contains(&0));
+    }
+}
+
 #[test]
 fn weekly_reward_and_intro_screen_regression_in_both_shipping_tiers() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");

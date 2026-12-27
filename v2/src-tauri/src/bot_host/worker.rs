@@ -220,20 +220,14 @@ fn worker_loop_windows(deps: LoopDeps) {
     // `main.rs` 的 `setup` 里已调过一次，这里再调一次兜底（幂等）；
     // 找不到时明说（不找 dll 就会回退到 System32 的 1.17.1，而 ort 2.0
     // 要求 ≥1.31.x，视觉装配会在下一步报缺失错误）。
-    match setup_ort_dylib() {
-        Some(p) => lock(&state).push_log(
-            "info",
-            format!("onnxruntime.dll 已定位：{}", p.display()),
-        ),
-        None if std::env::var_os("ORT_DYLIB_PATH").is_some() => lock(&state).push_log(
-            "info",
-            "ORT_DYLIB_PATH 已设置，沿用现值",
-        ),
-        None => lock(&state).push_log(
-            "warn",
-            "未找到 onnxruntime.dll（exe 旁 / resources / 当前目录均无）：将回退系统 DLL，可能因版本过低导致视觉装配失败",
-        ),
-    }
+    use super::paths::OrtSource;
+    let (level, message) = match setup_ort_dylib() {
+        OrtSource::Bundled => ("info", "ONNX Runtime 已选用随包版本"),
+        OrtSource::Custom => ("info", "ONNX Runtime 沿用自定义路径"),
+        OrtSource::System => ("warn", "未找到随包 ONNX Runtime，沿用系统版本，可能不兼容"),
+        OrtSource::Missing => ("warn", "未找到 ONNX Runtime 文件，将按系统规则搜索，可能不兼容"),
+    };
+    lock(&state).push_log(level, message);
 
     // 模型目录：进程内配置里的 `ModelsDir`（历史段名 `VisionSidecar`） 优先，否则按安装/开发布局找。
     // 视觉选项一并从 `AppConfig.ocr_perf` 取（C12 接线）；手柄后端与接管开关

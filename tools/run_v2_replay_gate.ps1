@@ -28,6 +28,9 @@ function Invoke-ReplaySuite {
 }
 
 $expectedLibReplays = @(
+    'engine::dialog_review::tests::release_replay_493_late_body_and_stale_frames_keep_press_budget',
+    'engine::dialog_review::tests::release_replay_493_unknown_blocked_page_cannot_renew_or_recover',
+    'engine::dialog_review::tests::release_replay_493_campaign_ignores_background_and_verifies_next_reward',
     'engine::dialog_review::tests::release_replay_480_short_notice_chain_and_rejected_input',
     'engine::dialog_review::tests::release_replay_480_unknown_footer_needs_fresh_safe_caption',
     'engine::input_review::release_replay_480_cadence_is_route_local_and_backs_off',

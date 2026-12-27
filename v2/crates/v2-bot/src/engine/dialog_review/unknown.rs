@@ -57,6 +57,28 @@ fn unknown_page_changed(prev: &[String], cur: &[String]) -> bool {
     shared * 100 < prev.len().min(cur.len()) * 35
 }
 
+// Use the same veto for pressing, granting a fresh page budget and declaring
+// a timeout recoverable. A blocked page must never inherit a previous OK.
+pub(super) fn safe_navigation_frame(obs: &Observation) -> bool {
+    obs.probes.has_pixels && !obs.evidence_stale && !obs.mostly_black
+        && obs.popup_buttons.is_empty()
+        && !obs.probes.corner_loading_spinner
+        && !obs.probes.unlabelled_popup_button
+        && !obs.probes.weekly_footer_unlabelled_button
+        && !obs.probes.dialog_panel_on_black
+        && !protected(obs)
+        && super::popup_safety::sensitive_reason(obs).is_none()
+        && !obs.contains_any(&[
+            "跳过", "跳過", "扣除", "签下", "签约", "抽取", "是否", "花费", "取消",
+            "确认", "确定", "退出", "结束比赛",
+        ])
+        && !obs.words.iter().any(|w| {
+            w.text.split(|c: char| !c.is_ascii_alphanumeric()).any(|token| {
+                ["skip", "cancel", "confirm"].iter().any(|word| token.eq_ignore_ascii_case(word))
+            })
+        })
+}
+
 impl BotEngine {
     pub(in crate::engine) fn review_unknown_menu(&mut self, obs: &Observation, fresh: bool, now: Instant) -> Option<BotAction> {
         let next = DialogReview::has_next_footer(obs);
@@ -67,13 +89,16 @@ impl BotEngine {
             && obs.words.iter().any(|w| (0.93..=1.).contains(&w.score)
                 && crate::scenarios::cx(w) >= 0.78 && crate::scenarios::cy(w) > 0.84
                 && matches!(w.text.trim().to_ascii_lowercase().as_str(), "next" | "continue" | "繼續")));
-        if self.collection_guard || self.match_active || (!next && self.match_brain.in_match_recently())
+        let full_time = crate::screen_predicates::is_full_time_header(obs);
+        let tracking_full_time = full_time && self.dialog_review.unknown.is_some();
+        if self.collection_guard || self.match_active || (!next && !tracking_full_time && self.match_brain.in_match_recently())
             || !obs.probes.has_pixels || !matches!(self.active_scenario_id()?, "intl" | "intlweekly" | "intlladder" | "intlstudbuy" | "intlstudtrain" | "intlstud")
-            || crate::match_brain::has_live_match_hud(obs) || (!next && crate::match_brain::is_settlement_evidence(obs))
-            || obs.probes.pitch_like || obs.mostly_black
+            || crate::match_brain::has_live_match_hud(obs) || (!next && !tracking_full_time && crate::match_brain::is_settlement_evidence(obs))
+            || (!full_time && obs.probes.pitch_like) || obs.mostly_black
         { return None; }
+        let safe = fresh && safe_navigation_frame(obs);
         let state = self.dialog_review.unknown.get_or_insert_with(Default::default);
-        if fresh && !obs.evidence_stale && next {
+        if safe && next {
             let cur_sig = unknown_page_signature(obs);
             if !cur_sig.is_empty() {
                 if state.page_sig.is_empty() {
@@ -99,13 +124,10 @@ impl BotEngine {
         }
         let age = now.saturating_duration_since(*state.since.get_or_insert(now));
         if age >= Duration::from_secs(30) {
-            self.dialog_review.recoverable_stop = fresh && !obs.evidence_stale && next
-                && state.confirms > 0 && !protected(obs) && obs.popup_buttons.is_empty()
-                && !obs.probes.dialog_panel_on_black && !obs.probes.unlabelled_popup_button
-                && !obs.probes.weekly_footer_unlabelled_button && !obs.contains_any(&["取消", "退出", "确认", "确定"]);
+            self.dialog_review.recoverable_stop = safe && next && state.confirms > 0;
             return Some(self.stop_dialog("未知页面持续 30 秒未推进，已请求保存诊断信息"));
         }
-        if age >= Duration::from_secs(20) && !state.reopened && !self.cfg.dry_run {
+        if safe && age >= Duration::from_secs(20) && !state.reopened && !self.cfg.dry_run {
             state.reopened = true;
             self.progress.reopen_pending = true;
             self.diag_logs.push("[导航] 未知页面持续 20 秒，请求重建捕获".into());
@@ -118,19 +140,7 @@ impl BotEngine {
         // the two-second input cooldown even when recognition runs faster.
         let verifying = state.last_press.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2));
         let wait = BotAction::Wait(if verifying { VERIFIED_POPUP_RECHECK_MS } else { 350 });
-        if !fresh || obs.evidence_stale || protected(obs) || !obs.popup_buttons.is_empty()
-            || obs.probes.corner_loading_spinner
-            || super::popup_safety::sensitive_reason(obs).is_some()
-            || super::popup_safety::has_sensitive_english(obs).is_some()
-            || obs.contains_any(&["跳过", "跳過", "扣除", "签下", "抽取", "是否"])
-            || obs.words.iter().any(|w| {
-                let lower = w.text.trim().to_ascii_lowercase();
-                lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| tok == "skip")
-            })
-            || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
-            || obs.probes.dialog_panel_on_black || obs.contains_any(&["取消", "确认", "确定", "退出", "结束比赛"])
-            || verifying
-        { return Some(wait); }
+        if !safe || verifying { return Some(wait); }
         let back = || obs.words.iter().any(|w| {
             let x = crate::scenarios::cx(w);
             crate::scenarios::cy(w) > 0.84 && x < 0.28 && (matches!(w.text.trim(), "返回" | "B返回")
@@ -143,7 +153,7 @@ impl BotEngine {
             state.previous_press = state.last_press;
             self.dialog_review.pending_confirm = Some(ReservedConfirm::Unknown);
             BotAction::Confirm
-        } else if !state.backed && age >= Duration::from_secs(8) && back() {
+        } else if !full_time && !state.backed && age >= Duration::from_secs(8) && back() {
             state.backed = true;
             BotAction::Back
         } else { return Some(wait); };

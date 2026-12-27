@@ -15,49 +15,38 @@ impl CampaignPage {
     }
 }
 
-fn campaign_fingerprint(kind: CampaignPage, obs: &Observation) -> u64 {
-    let mut tokens: Vec<String> = obs
-        .words
-        .iter()
-        .filter(|w| w.score.is_finite() && w.score >= 0.85)
-        .filter(|w| {
-            let cx = crate::scenarios::cx(w);
-            let cy = crate::scenarios::cy(w);
-            (0.16..=0.84).contains(&cx) && (0.14..=0.82).contains(&cy)
-        })
-        .filter_map(|w| {
-            let norm: String = crate::ocr_norm::normalize_text(&w.text)
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .flat_map(|c| c.to_lowercase())
-                .collect();
-            if norm.is_empty()
-                || matches!(
-                    norm.as_str(),
-                    "ok" | "next" | "continue" | "确定" | "确认" | "下一步" | "继续" | "活动中心奖励"
-                )
-            {
-                return None;
-            }
-            Some(norm)
-        })
-        .collect();
-    tokens.sort();
-    tokens.dedup();
-    // FNV-1a 64-bit hash over kind + sorted foreground tokens.
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let feed = |h: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    feed(&mut h, &[kind as u8]);
-    for tok in tokens {
-        feed(&mut h, tok.as_bytes());
-        feed(&mut h, &[0xff]);
+// The reward track can repaint every frame. Only the foreground item text
+// on verified reward panels distinguishes otherwise identical receipts.
+#[derive(Default)]
+pub(super) struct CampaignEvidence {
+    body: Option<String>,
+    candidate: Option<String>,
+    pub(super) presses: u8,
+}
+
+impl CampaignEvidence {
+    pub(super) fn interrupt(&mut self) {
+        self.candidate = None;
     }
-    h
+
+    fn update(&mut self, body: Option<String>, cooling: bool) -> bool {
+        let candidate = self.candidate.take();
+        let Some(body) = body else { return false };
+        let Some(previous) = &self.body else {
+            // Late OCR supplies a baseline without creating another attempt.
+            self.body = Some(body);
+            return false;
+        };
+        if !crate::popup_brain::distinct_receipt(previous, &body) {
+            return false;
+        }
+        if cooling && candidate.as_ref() != Some(&body) {
+            self.candidate = Some(body);
+            return false;
+        }
+        self.body = Some(body);
+        true
+    }
 }
 
 impl BotEngine {
@@ -71,6 +60,7 @@ impl BotEngine {
         if matches!(page, PageKind::DifficultyPage | PageKind::PurchaseDialog
             | PageKind::PaymentConfirmDialog | PageKind::MatchPause)
         {
+            self.dialog_review.campaign_evidence.interrupt();
             if fresh && !obs.evidence_stale && !obs.mostly_black {
                 self.dialog_review.clear_campaign();
             }
@@ -84,10 +74,12 @@ impl BotEngine {
         } else {
             None
         };
-        if !fresh || obs.evidence_stale || obs.mostly_black {
+        if !fresh || obs.evidence_stale || obs.mostly_black || obs.probes.corner_loading_spinner {
+            self.dialog_review.campaign_evidence.interrupt();
             return (kind.is_some() || self.dialog_review.campaign_kind.is_some()).then_some(wait);
         }
         let Some(kind) = kind else {
+            self.dialog_review.campaign_evidence.interrupt();
             // Don't mistake dimmed background text for the next page if the
             // activity reward heading or reward footer is still visible.
             let previous = self.dialog_review.campaign_kind;
@@ -119,9 +111,27 @@ impl BotEngine {
             }
             return None;
         };
-        if !self.scenarios[self.active?].prepare_activity_reward() { return None; }
-        let fp = campaign_fingerprint(kind, obs);
-        match self.dialog_review.campaign_gate.evaluate(fp, fresh, now) {
+        if !self.scenarios[self.active?].prepare_activity_reward() {
+            self.dialog_review.campaign_evidence.interrupt();
+            return None;
+        }
+        let body = if kind == CampaignPage::Reward {
+            crate::popup_brain::receipt_text(obs, 0.365, 0.88)
+        } else {
+            None
+        };
+        let review = &mut self.dialog_review;
+        if review.campaign_kind != Some(kind) {
+            review.campaign_evidence.body = body;
+            review.campaign_evidence.interrupt();
+        } else {
+            let cooling = review.campaign_gate.last_press()
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(2));
+            if review.campaign_evidence.update(body, cooling) {
+                review.campaign_gate.clear();
+            }
+        }
+        match review.campaign_gate.evaluate(kind as u64, fresh, now) {
             super::confirm_gate::GateDecision::Wait(_) => return Some(wait),
             super::confirm_gate::GateDecision::Exhausted => {
                 self.dialog_review.recoverable_stop = !obs.contains_any(&["购买", "消耗", "付款", "取消", "删除"]);
@@ -129,7 +139,14 @@ impl BotEngine {
             }
             super::confirm_gate::GateDecision::Confirm => {}
         }
-        let attempt = self.dialog_review.campaign_gate.attempts();
+        // Give the last submitted A the normal transition time. Only a
+        // prospective ninth press can exhaust the chain, not its next frame.
+        if review.campaign_evidence.presses >= 8 {
+            review.campaign_gate.reject_last();
+            return Some(self.stop_dialog("连续确认 8 次仍未离开奖励流程，已停止并保留诊断"));
+        }
+        review.campaign_evidence.presses += 1;
+        let attempt = review.campaign_gate.attempts();
         self.dialog_review.current = None;
         self.dialog_review.campaign_kind = Some(kind);
         self.dialog_review.pending_confirm = Some(ReservedConfirm::Campaign);

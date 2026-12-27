@@ -47,6 +47,7 @@ pub(super) fn worker_loop_windows_tick(
                 pad.heartbeat(v2_input::shm::tick_ms());
                 adaptive.invalidate_samples();
                 load = Default::default();
+                tick.resize_sample = None;
                 if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
                 tick.proxy_watch.wake(Instant::now());
                 lock(state).push_log(
@@ -267,7 +268,7 @@ pub(super) fn worker_loop_windows_tick(
                 let flow_due = tick.collection.as_ref().is_some_and(|run| run.wants_sample(Instant::now()));
                 let collect = (manual_ticket.is_some() || flow_due).then_some(|paired| sample = Some(paired));
                 let seq = e.observed_page_seq();
-                let mut probe = super::super::worker_pad::InputProbe::new(pad);
+                let mut probe = super::super::worker_pad::InputProbe::new(pad, tick.hwnd);
                 let step = if let Some(session) = tick.steam_input.as_ref() {
                     let check = || session.verified();
                     let mut guarded = SteamGuardedPad { inner: &mut probe, verified: &check, stop, blocked: false };
@@ -279,8 +280,8 @@ pub(super) fn worker_loop_windows_tick(
                 };
                 probe.sample();
                 let probe_at = probe.at;
-                let probe_failed = probe.failed;
-                let probe_read = probe.read;
+                let probe_failed = probe.failed || steam_blocked;
+                let probe_read = if probe_failed { None } else { probe.read };
                 drop(probe);
                 input = probe_at.map(|at| {
                     e.note_pad_delivery(!probe_failed, probe_read);
@@ -390,7 +391,11 @@ pub(super) fn worker_loop_windows_tick(
                 let (seq, page) = counters.12;
                 // A failed inference or pause cannot lend old OCR evidence to
                 // a later size poll. Keep the pending resize, not its baseline.
-                let size = if had_error || counters.4 { None } else { client_size_of(tick.hwnd) };
+                let size = if had_error || counters.4 || (observed && !live.0) || (!observed && tick.resize_sample.is_none()) {
+                    None
+                } else {
+                    client_size_of(tick.hwnd)
+                };
                 if capture_recovery::ready_to_resize(&mut tick.resize_sample, seq, page, size) {
                     tick.resize_pending = false;
                     let target = tick.resize_target.expect("pending resize has a target");
@@ -502,17 +507,30 @@ pub(super) fn worker_loop_windows_tick(
                     (&outcome.queue_task_completed, &outcome.handoff_switched)
                 {
                     if st.rotation_owner.is_some() {
-                        st.rotation_view.previous_task = Some(serde_json::json!({
-                            "task": completed, "next": next, "inputs": st.diagnostic_telemetry.recent_inputs,
-                        }));
                         let stats = (st.matches_done, st.key_matches, st.maxed_count);
-                        let log_line = super::super::rotation::on_seamless_handoff(
+                        match super::super::rotation::on_seamless_handoff(
                             &mut st.rotation_view,
                             completed,
                             next,
                             stats,
-                        );
-                        st.push_log("info", log_line);
+                        ) {
+                            Ok(Some(log_line)) => {
+                                st.rotation_view.previous_task = Some(serde_json::json!({
+                                    "task": completed, "next": next, "inputs": st.diagnostic_telemetry.recent_inputs,
+                                }));
+                                st.push_log("info", log_line);
+                            }
+                            Ok(None) => {}
+                            Err(reason) => {
+                                if let Some(owner) = &st.rotation_owner {
+                                    owner.store(true, Ordering::Release);
+                                }
+                                stop.store(true, Ordering::Release);
+                                st.note_error(reason.to_owned());
+                                st.note_stop_reason(reason.to_owned());
+                                checkpoint_update = None;
+                            }
+                        }
                     }
                 }
             }

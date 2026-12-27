@@ -191,25 +191,56 @@ pub(crate) fn resolve_models_dir(configured: &str, data_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| data_dir.join("models"))
 }
 
-/// 给 `ort`（load-dynamic）指定 `onnxruntime.dll`：环境变量已设置且指向
-/// 真实存在的文件就尊重现状，否则在 exe 旁 / 资源目录 / 当前目录里找第一个
-/// 存在的，写进 `ORT_DYLIB_PATH`。
-///
-/// 安装包里 dll 与 exe 同级时 DLL 搜索本来就能命中，但资源被放到
-/// `resources\` 子目录时只有显式指定路径才找得到。
-/// `pub(crate)`：`main.rs` 的 `setup` 里先调一次（建任何 ort 会话之前），
-/// 工作循环开头再调一次兜底——两次调用都幂等（环境变量已设即返回）。
-/// 环境变量指向不存在的文件时不当作“已设置”：直接沿用会让 ort 报
-/// “找不到 DLL”而启动失败，正确做法是当作未设置、继续往下找。
-#[cfg(target_os = "windows")]
-pub(crate) fn setup_ort_dylib() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("ORT_DYLIB_PATH") {
-        if Path::new(&p).exists() {
-            return None;
+/// 只在随包库实际存在时覆盖系统目录的旧 ORT。显式自定义文件优先，
+/// 正式包不从启动工作目录查找 DLL，避免快捷方式或其他软件改变加载结果。
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrtSource {
+    Bundled,
+    Custom,
+    System,
+    Missing,
+}
+
+#[cfg(any(windows, test))]
+fn select_ort(
+    configured: Option<&Path>,
+    candidates: &[PathBuf],
+    windows_dir: Option<&Path>,
+) -> (OrtSource, Option<PathBuf>) {
+    let current = configured.filter(|path| path.is_file());
+    let bundled = candidates.iter().find(|path| path.is_file());
+    if let Some(path) = current {
+        if bundled.is_some_and(|dll| dll == path) {
+            return (OrtSource::Bundled, Some(path.to_owned()));
         }
-        std::env::remove_var("ORT_DYLIB_PATH");
+        let system = windows_dir.zip(path.parent()).is_some_and(|(root, parent)| {
+            ["System32", "SysWOW64"].iter().any(|dir| {
+                parent.to_string_lossy().replace('\\', "/").eq_ignore_ascii_case(
+                    &root.join(dir).to_string_lossy().replace('\\', "/"),
+                )
+            })
+        });
+        if !system {
+            return (OrtSource::Custom, Some(path.to_owned()));
+        }
+        if bundled.is_none() {
+            return (OrtSource::System, Some(path.to_owned()));
+        }
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    match bundled {
+        Some(path) => (OrtSource::Bundled, Some(path.clone())),
+        None => (OrtSource::Missing, None),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn setup_ort_dylib() -> OrtSource {
+    let configured = std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from);
+    let windows = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from);
+    let mut candidates = Vec::new();
     if let Some(dir) = crate::embedded_assets::extracted_dir() {
         candidates.push(dir.join("onnxruntime.dll"));
     }
@@ -220,13 +251,48 @@ pub(crate) fn setup_ort_dylib() -> Option<PathBuf> {
         candidates.push(dir.join("onnxruntime.dll"));
         candidates.push(dir.join("resources").join("onnxruntime.dll"));
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("onnxruntime.dll"));
-        candidates.push(cwd.join("vendor").join("onnxruntime.dll"));
+    #[cfg(debug_assertions)]
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../vendor/onnxruntime.dll"));
+    let (source, selected) = select_ort(configured.as_deref(), &candidates, windows.as_deref());
+    if selected != configured {
+        match selected {
+            Some(path) => std::env::set_var("ORT_DYLIB_PATH", path),
+            None => std::env::remove_var("ORT_DYLIB_PATH"),
+        }
     }
-    let found = candidates.into_iter().find(|p| p.exists())?;
-    std::env::set_var("ORT_DYLIB_PATH", &found);
-    Some(found)
+    source
+}
+
+#[cfg(test)]
+mod ort_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_ort_is_preferred_to_system_only_and_selection_is_idempotent() {
+        let root = std::env::temp_dir().join(format!("efb-ort-policy-{}", std::process::id()));
+        let windows = root.join("Windows");
+        let dll = |folder: &Path| {
+            fs::create_dir_all(folder).unwrap();
+            let path = folder.join("onnxruntime.dll");
+            fs::write(&path, b"fixture").unwrap();
+            path
+        };
+        let bundle = dll(&root.join("app"));
+        let custom = dll(&root.join("custom/Windows/System32"));
+        let cases = [root.clone(), bundle.clone(), custom.clone()];
+        let resolve = |current: Option<&Path>| select_ort(current, &cases, Some(&windows));
+        for dir in ["System32", "SysWOW64"] {
+            let system = dll(&windows.join(dir));
+            assert_eq!(resolve(Some(&system)), (OrtSource::Bundled, Some(bundle.clone())));
+            assert_eq!(select_ort(Some(&system), &[], Some(&windows)).0, OrtSource::System);
+        }
+        assert_eq!(resolve(Some(&custom)), (OrtSource::Custom, Some(custom.clone())));
+        for path in [None, Some(root.as_path()), Some(bundle.as_path()), Some(root.join("absent").as_path())] {
+            assert_eq!(resolve(path), (OrtSource::Bundled, Some(bundle.clone())));
+        }
+        assert_eq!(select_ort(Some(&root), &[], None), (OrtSource::Missing, None));
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// 本地时区相对 UTC 的秒数（如东八区 28800），供每日统计的日期键换算。
@@ -297,7 +363,6 @@ pub(super) fn weekday_label(date: CalDate) -> &'static str {
     let idx = (date.to_unix_days() + 4).rem_euclid(7);
     WEEKDAY_LABELS[idx as usize]
 }
-
 
 #[cfg(windows)]
 pub(crate) fn bundled_viiper_path() -> Option<PathBuf> {

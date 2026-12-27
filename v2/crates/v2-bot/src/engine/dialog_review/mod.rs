@@ -32,6 +32,7 @@ pub(in crate::engine) struct DialogReview {
     pub(in crate::engine::dialog_review) unknown: Option<UnknownPage>,
     pub(in crate::engine::dialog_review) track: Option<(Instant, u8)>,
     pub(in crate::engine::dialog_review) campaign_kind: Option<CampaignPage>,
+    campaign_evidence: campaign::CampaignEvidence,
     pub(in crate::engine::dialog_review) campaign_gate: super::confirm_gate::ConfirmGate,
     pub(in crate::engine::dialog_review) pending_confirm: Option<ReservedConfirm>,
     pub(in crate::engine::dialog_review) inbox_pending: Option<Instant>,
@@ -47,6 +48,7 @@ impl Default for DialogReview {
             unknown: None,
             track: None,
             campaign_kind: None,
+            campaign_evidence: Default::default(),
             campaign_gate: super::confirm_gate::ConfirmGate::new(3, Duration::from_secs(2), true),
             pending_confirm: None,
             inbox_pending: None,
@@ -97,6 +99,7 @@ impl DialogReview {
         match self.pending_confirm.take() {
             Some(ReservedConfirm::Campaign) => {
                 self.campaign_gate.reject_last();
+                self.campaign_evidence.presses = self.campaign_evidence.presses.saturating_sub(1);
             }
             Some(ReservedConfirm::Unknown) => {
                 if let Some(u) = &mut self.unknown {
@@ -106,7 +109,8 @@ impl DialogReview {
                     }
                 }
             }
-            Some(ReservedConfirm::Dialog) | None => {
+            None => {}
+            Some(ReservedConfirm::Dialog) => {
                 if let Some(n) = &mut self.current {
                     if n.last_confirm.is_some() {
                         n.confirms = n.confirms.saturating_sub(1);
@@ -119,6 +123,7 @@ impl DialogReview {
     }
 
     pub(in crate::engine) fn clear_unknown(&mut self) { self.unknown = None; }
+    pub(in crate::engine) fn tracking_unknown(&self) -> bool { self.unknown.is_some() }
 
     pub(in crate::engine) fn has_next_footer(obs: &Observation) -> bool {
         obs.probes.blue_advance_button && obs.words.iter().any(|w| {
@@ -129,6 +134,7 @@ impl DialogReview {
 
     pub(in crate::engine) fn clear_campaign(&mut self) {
         self.campaign_kind = None;
+        self.campaign_evidence = Default::default();
         self.campaign_gate.clear();
     }
 
@@ -154,6 +160,7 @@ impl DialogReview {
 
     pub(in crate::engine) fn invalidate_frame(&mut self) {
         self.submenu.departure = None;
+        self.campaign_evidence.interrupt();
         if let Some(current) = &mut self.current {
             current.conflict = None;
             current.missing = false;
@@ -243,18 +250,7 @@ impl BotEngine {
     pub(in crate::engine) fn mark_recoverable_navigation_stop(&mut self, obs: &Observation) {
         self.dialog_review.recoverable_stop = !self.match_active()
             && !self.collection_guard
-            && obs.probes.has_pixels
-            && !obs.mostly_black
-            && !obs.evidence_stale
-            && !obs.probes.pitch_like
-            && !obs.probes.dialog_panel_on_black
-            && !obs.probes.unlabelled_popup_button
-            && !obs.probes.weekly_footer_unlabelled_button
-            && obs.popup_buttons.is_empty()
-            && !protected(obs)
-            && !obs.contains_any(&[
-                "购买", "消耗", "付款", "支付", "取消", "删除", "退出", "确认", "确定",
-            ]);
+            && unknown::safe_navigation_frame(obs);
     }
 
     pub(in crate::engine) fn stop_dialog(&mut self, reason: &str) -> BotAction {

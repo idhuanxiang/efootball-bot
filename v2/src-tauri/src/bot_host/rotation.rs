@@ -121,6 +121,9 @@ pub(crate) struct QueueView {
     pub(crate) started: Option<std::time::Instant>,
     #[serde(skip)]
     pub(crate) seed: (u32, u32),
+    /// 只用于摘要。无缝切换时引擎保留整次会话的累计值。
+    #[serde(skip)]
+    summary_base: (u32, u32, u32),
     #[serde(skip)]
     pub(crate) recoverable: bool,
     #[serde(skip)]
@@ -319,6 +322,7 @@ fn validate_tasks(tasks: &[String]) -> Result<(), String> {
 #[cfg(any(windows, test))]
 fn set_account(view: &mut QueueView, account_id: &str) {
     view.previous_task = None;
+    view.summary_base = (0, 0, 0);
     view.account_id = Some(account_id.to_owned());
     view.task_id = None;
     view.completed_tasks.clear();
@@ -447,12 +451,35 @@ pub(super) fn format_queue_summary_lines(view: &QueueView, headline: &str) -> St
 }
 
 #[cfg(any(windows, test))]
+fn summary_counts(view: &QueueView, totals: (u32, u32, u32)) -> (u32, u32, u32) {
+    (
+        totals.0.saturating_sub(view.summary_base.0),
+        totals.1.saturating_sub(view.summary_base.1),
+        totals.2.saturating_sub(view.summary_base.2),
+    )
+}
+
+#[cfg(any(windows, test))]
 pub(super) fn on_seamless_handoff(
     view: &mut QueueView,
     completed_task: &str,
     next_task: &str,
-    stats: (u32, u32, u32),
-) -> String {
+    totals: (u32, u32, u32),
+) -> Result<Option<String>, &'static str> {
+    // Validate both ends before altering the live task, timer or checkpoint queue.
+    if view.completed_tasks.iter().any(|task| task == completed_task) {
+        return Ok(None);
+    }
+    let index = view.completed_tasks.len() + view.skipped_tasks.len();
+    if view.task_id.as_deref() != Some(completed_task)
+        || view.task_order.get(index).map(String::as_str) != Some(completed_task)
+        || view.task_order.get(index + 1).map(String::as_str) != Some(next_task)
+        || view.upcoming_tasks.first().map(String::as_str) != Some(next_task)
+    {
+        return Err("任务交接顺序与当前队列不一致，已停止并保留原断点。");
+    }
+    let stats = summary_counts(view, totals);
+    view.summary_base = totals;
     let duration_secs = if let Some(start) = view.started.replace(std::time::Instant::now()) {
         let secs = start.elapsed().as_secs();
         view.task_seconds.insert(completed_task.to_owned(), secs);
@@ -481,19 +508,13 @@ pub(super) fn on_seamless_handoff(
     });
     task_finished(view, completed_task);
     view.seamless_completed.push_back(completed_task.to_owned());
-    if view.upcoming_tasks.first().map(String::as_str) == Some(next_task) {
-        view.upcoming_tasks.remove(0);
-    }
+    view.upcoming_tasks.remove(0);
     view.has_next = !view.upcoming_tasks.is_empty();
     view.task_id = Some(next_task.to_owned());
     view.retry_count = 0;
     view.seed = (0, 0);
     view.recoverable = false;
-    let pos = view
-        .task_order
-        .iter()
-        .position(|t| t == next_task)
-        .map_or(view.completed_tasks.len() + view.skipped_tasks.len() + 1, |i| i + 1);
+    let pos = index + 2;
     let total = view.total_tasks.max(pos);
     let done_label = task_display_name(completed_task);
     let next_label = task_display_name(next_task);
@@ -504,7 +525,7 @@ pub(super) fn on_seamless_handoff(
     };
     view.phase = "running";
     view.message = format!("{account} · 第 {pos}/{total} 项：{next_label}");
-    format!("[任务接力] 无缝衔接：{done_label} 已完成 → 直接进入 {next_label}")
+    Ok(Some(format!("[任务接力] 无缝衔接：{done_label} 已完成 → 直接进入 {next_label}")))
 }
 
 #[cfg(windows)]
@@ -933,6 +954,7 @@ mod runner {
                             v.started = Some(started);
                             v.retry_count = retries;
                             v.seed = seed;
+                            v.summary_base = (0, 0, 0);
                             v.upcoming_tasks = tasks[task_idx + 1..].to_vec();
                             v.seamless_completed.clear();
                             v.account_label = account.clone();
@@ -1127,9 +1149,9 @@ mod runner {
                     saved.record(&self.data_dir, ids, target, task_idx, skipped_task)
                         .map_err(|e| format!("写入队列进度失败，已停止，{e}"))?;
                     let mut st = lock(&self.state);
-                    let matches_done = st.matches_done;
-                    let key_matches = st.key_matches;
-                    let maxed_count = st.maxed_count;
+                    let (matches_done, key_matches, maxed_count) = summary_counts(
+                        &st.rotation_view, (st.matches_done, st.key_matches, st.maxed_count),
+                    );
                     let note = st.last_error.clone().or_else(|| st.stop_reason.clone());
                     st.rotation_view.previous_task = Some(serde_json::json!({
                         "task": finished_task, "page": st.last_screen, "action": st.last_action,
@@ -1375,8 +1397,13 @@ mod tests {
         view.started = Some(std::time::Instant::now());
         view.task_id = Some("intlweekly".into());
 
-        let log1 = on_seamless_handoff(&mut view, "intlweekly", "intl", (2, 0, 0));
+        assert!(on_seamless_handoff(&mut view, "intlweekly", "intlstudtrain", (2, 0, 0)).is_err());
+        assert!(on_seamless_handoff(&mut view, "intl", "intlstudtrain", (2, 0, 0)).is_err());
+        assert!(view.task_summaries.is_empty() && view.seamless_completed.is_empty());
+        let log1 = on_seamless_handoff(&mut view, "intlweekly", "intl", (2, 0, 0)).unwrap().unwrap();
         assert!(log1.contains("无缝衔接"));
+        assert_eq!(on_seamless_handoff(&mut view, "intlweekly", "intl", (99, 1, 1)), Ok(None));
+        assert_eq!(view.task_summaries.len(), 1);
         assert_eq!(view.completed_tasks, ["intlweekly"]);
         assert_eq!(view.seamless_completed.iter().cloned().collect::<Vec<_>>(), ["intlweekly"]);
         assert_eq!(view.task_id.as_deref(), Some("intl"));
@@ -1385,13 +1412,19 @@ mod tests {
         assert!(view.task_seconds.contains_key("intlweekly"));
         assert!(view.message.contains("第 2/3 项"));
 
-        let log2 = on_seamless_handoff(&mut view, "intl", "intlstudtrain", (10, 2, 1));
+        let log2 = on_seamless_handoff(&mut view, "intl", "intlstudtrain", (10, 2, 1)).unwrap().unwrap();
         assert!(log2.contains("无缝衔接"));
+        assert_eq!(view.task_summaries[0].matches_done, 2);
+        assert_eq!(view.task_summaries[1].matches_done, 8);
+        assert_eq!(view.task_summaries[1].key_matches, 2);
+        assert_eq!(summary_counts(&view, (10, 2, 2)), (0, 0, 1));
         assert_eq!(view.completed_tasks, ["intlweekly", "intl"]);
         assert_eq!(view.task_id.as_deref(), Some("intlstudtrain"));
         assert!(view.upcoming_tasks.is_empty());
         assert!(!view.has_next);
         assert!(view.task_seconds.contains_key("intl"));
         assert!(view.message.contains("第 3/3 项"));
+        set_account(&mut view, "acct2");
+        assert_eq!(summary_counts(&view, (3, 1, 0)), (3, 1, 0));
     }
 }

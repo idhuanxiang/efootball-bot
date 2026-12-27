@@ -640,7 +640,7 @@ pub(super) fn extract_zip_member(zip: &Path, member: &str, dst: &Path) -> Result
 #[cfg(target_os = "windows")]
 pub(super) fn ensure_ort_dll(app: &AppHandle) -> Result<String, String> {
     if let Some(p) = std::env::var_os("ORT_DYLIB_PATH") {
-        if Path::new(&p).exists() {
+        if Path::new(&p).is_file() {
             return Ok("ORT 动态库已就位（ORT_DYLIB_PATH）".to_string());
         }
     }

@@ -111,7 +111,7 @@ pub struct RejectedBox {
 pub struct LabelAudit {
     /// 可进 clean 集的框。
     pub clean: Vec<CleanYoloBox>,
-    /// 待复核的框（0.25–0.65，写 `review/` 目录，不进 clean 集）。
+    /// 待复核的框（低置信度或按钮语义冲突，只写入 `review/`）。
     pub review: Vec<Detect>,
     /// 被拦截的伪标签。
     pub rejected: Vec<RejectedBox>,
@@ -125,16 +125,33 @@ pub struct LabelAudit {
     pub ocr_hard_reasons: Vec<String>,
 }
 
-/// 「跳过」词（C# `AutoLabelGuard.SkipTokens`）。
-const SKIP_TOKENS: &[&str] = &[
-    "跳过",
-    "skip",
-    "快进",
-    "按住跳过",
-    "长按跳过",
-    "長押し",
-    "スキップ",
-];
+fn valid_detection(d: &Detect) -> bool {
+    (LABEL_REVIEW_THRESHOLD..=1.0).contains(&d.s)
+        && (0..YOLO_CLASSES_11.len() as i32).contains(&d.c)
+        && [d.x, d.y, d.w, d.h].into_iter().all(f32::is_finite)
+        && d.w > 0.002
+        && d.h > 0.002
+}
+
+// 两类右下角蓝色按钮极相似。仅核对同一个框的文字和重叠类别，
+// 冲突时保留原始候选给复审，不用 OCR 改写类别或决定按键。
+fn footer_conflict(d: &Detect, detects: &[Detect], words: &[Word]) -> bool {
+    let (cx, cy) = (d.x + d.w / 2., d.y + d.h / 2.);
+    if !matches!(d.c, 2 | 10) || cx < 0.65 || cy < 0.72 {
+        return false;
+    }
+    let inside = |x, y| (d.x..=d.x + d.w).contains(&x) && (d.y..=d.y + d.h).contains(&y);
+    words.iter().any(|word| {
+        inside(word.x + word.w / 2., word.y + word.h / 2.)
+            && v2_bot::footer_caption(word).is_some_and(|label| (label == "跳过") != (d.c == 10))
+    }) || detects.iter().any(|other| {
+        matches!((d.c, other.c), (2, 10) | (10, 2))
+            && valid_detection(other)
+            && inside(other.x + other.w / 2., other.y + other.h / 2.)
+            && (other.x..=other.x + other.w).contains(&cx)
+            && (other.y..=other.y + other.h).contains(&cy)
+    })
+}
 
 /// 菜单返回词（C# `AutoLabelGuard.MenuGuardTokens`）。
 const MENU_GUARD_TOKENS: &[&str] = &[
@@ -155,14 +172,10 @@ const MENU_GUARD_TOKENS: &[&str] = &[
 #[must_use]
 pub fn audit_labels(detects: &[Detect], words: &[Word], screen: PageKind) -> LabelAudit {
     let mut audit = LabelAudit::default();
-    let has_skip_word = has_skip_word_in_bottom_right(words);
     let has_menu_back_word = has_menu_back_word(words);
 
     for d in detects {
-        if d.s < LABEL_REVIEW_THRESHOLD {
-            continue;
-        }
-        if !(0..YOLO_CLASSES_11.len() as i32).contains(&d.c) {
+        if !valid_detection(d) {
             continue;
         }
         let class_id = d.c as usize;
@@ -171,9 +184,6 @@ pub fn audit_labels(detects: &[Detect], words: &[Word], screen: PageKind) -> Lab
         let h = f64::from(d.h).clamp(0.0, 1.0);
         let cx = (f64::from(d.x) + f64::from(d.w) / 2.0).clamp(0.0, 1.0);
         let cy = (f64::from(d.y) + f64::from(d.h) / 2.0).clamp(0.0, 1.0);
-        if w <= 0.002 || h <= 0.002 {
-            continue;
-        }
         // 反标拦截：右下角 btn_back 必为「跳过」误检（C# `IsCutsceneSkipMislabel`：
         // 几何判定，screen/词路参数原样忽略——即使同页左下角有真「返回」，
         // 右下角的 btn_back 也必为误检）。
@@ -189,7 +199,7 @@ pub fn audit_labels(detects: &[Detect], words: &[Word], screen: PageKind) -> Lab
             });
             continue;
         }
-        if d.s >= LABEL_ACCEPT_THRESHOLD {
+        if d.s >= LABEL_ACCEPT_THRESHOLD && !footer_conflict(d, detects, words) {
             audit.clean.push(CleanYoloBox {
                 class_id,
                 score: d.s,
@@ -219,21 +229,7 @@ pub fn audit_labels(detects: &[Detect], words: &[Word], screen: PageKind) -> Lab
     };
     audit.ocr_hard_reasons = inspect_ocr_hard_case(words);
     audit.needs_review = !audit.drop_frame && (!audit.review.is_empty() || has_skip_mislabel);
-    let _ = has_skip_word;
     audit
-}
-
-/// 右下角（中心 x≥0.65，y≥0.72）有「跳过」词（C# `HasSkipWordInBottomRight`；
-/// `audit_labels` 里按 C# 原样算出后忽略——拦截本身是几何判定，见 `audit_labels`）。
-#[must_use]
-pub fn has_skip_word_in_bottom_right(words: &[Word]) -> bool {
-    words.iter().any(|w| {
-        f64::from(w.x) + f64::from(w.w) / 2.0 >= 0.65
-            && f64::from(w.y) + f64::from(w.h) / 2.0 >= 0.72
-            && SKIP_TOKENS
-                .iter()
-                .any(|t| v2_bot::ocr_norm::normalize_text(&w.text).contains(t))
-    })
 }
 
 /// 任意 OCR 词含菜单返回词（C# `HasMenuBackWord`）。
@@ -317,27 +313,28 @@ pub fn write_labels(dir: &Path, stem: &str, audit: &LabelAudit) -> Result<LabelW
     if audit.clean.is_empty() && audit.review.is_empty() {
         return Ok(LabelWrite::None);
     }
+    // 只有待复核框时也要核对父目录，不能在旧九类样本下创建十一类子目录。
+    write_classes_txt(dir)
+        .map_err(|e| format!("classes.txt 校验或写入失败（{stem}.txt）：{e}"))?;
+    if !audit.review.is_empty() {
+        write_review_txt(dir, stem, &audit.review)
+            .map_err(|e| format!("review 标签写入失败（{stem}.txt）：{e}"))?;
+    }
     if !audit.clean.is_empty() {
-        // 先校验目录中的 classes.txt 是否与正式 11 类一致，避免混写旧 9 类目录。
-        write_classes_txt(dir)
-            .map_err(|e| format!("classes.txt 校验或写入失败（{stem}.txt）：{e}"))?;
         let lines: Vec<String> = audit.clean.iter().map(CleanYoloBox::to_yolo_line).collect();
         // 标签写失败要留痕 + 返回 Err：调用方删 PNG，不留“无目标负样本”。
         if let Err(e) = std::fs::write(dir.join(format!("{stem}.txt")), lines.join("\n") + "\n") {
+            if !audit.review.is_empty() {
+                let _ = std::fs::remove_file(dir.join("review").join(format!("{stem}.txt")));
+            }
             crate::file_log::write(
                 "warn",
                 &format!("采样标签写入失败（该帧会被当成负样本）：{stem}.txt：{e}"),
             );
             return Err(format!("采样标签写入失败（{stem}.txt）：{e}"));
         }
-        if !audit.review.is_empty() {
-            write_review_txt(dir, stem, &audit.review)
-                .map_err(|e| format!("review 标签写入失败（{stem}.txt）：{e}"))?;
-        }
         Ok(LabelWrite::Clean)
     } else {
-        write_review_txt(dir, stem, &audit.review)
-            .map_err(|e| format!("review 标签写入失败（{stem}.txt）：{e}"))?;
         Ok(LabelWrite::ReviewOnly)
     }
 }

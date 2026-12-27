@@ -9,7 +9,7 @@ use super::worker::WindowsTickState;
 pub(super) const PROXY_SEEN_FIRST_CHECK_DELAY: Duration = Duration::from_secs(10);
 #[cfg(target_os = "windows")]
 pub(super) const PROXY_SEEN_CHECK_DELAY: Duration = Duration::from_secs(30);
-#[cfg(target_os = "windows")]
+#[cfg(any(windows, test))]
 pub(super) const PROXY_SEEN_FRESH_MS: u64 = 5_000;
 
 /// Session-scoped timers. A wake must not evaluate an outstanding reclaim
@@ -101,11 +101,45 @@ fn sample_proxy_reply(
     (reply, clock())
 }
 
+#[cfg(any(windows, test))]
+fn read_receipt(
+    reply: v2_input::pad::ProxyReply,
+    now_ms: u64,
+    seq: u32,
+    before: u32,
+    game_pid: impl FnOnce() -> Option<u32>,
+) -> bool {
+    seq != 0
+        && reply.last_served_seq == seq
+        && reply.state_calls != 0
+        && reply.state_calls != before
+        && reply.fresh(now_ms, PROXY_SEEN_FRESH_MS)
+        && reply.pid != 0
+        && game_pid() == Some(reply.pid)
+}
+
 #[cfg(test)]
 mod proxy_heartbeat_sampling_tests {
-    use super::sample_proxy_reply;
+    use super::{read_receipt, sample_proxy_reply};
     use std::cell::Cell;
     use v2_input::pad::ProxyReply;
+
+    #[test]
+    fn read_needs_fresh_state_call_from_bound_game_for_this_press() {
+        let reply = ProxyReply {
+            seen_at_ms: Some(100), pid: 123, state_calls: 22, last_served_seq: 6,
+            ..Default::default()
+        };
+        assert!(read_receipt(reply, 101, 6, 21, || Some(123)));
+        assert!(!read_receipt(reply, 101, 6, 21, || Some(321)));
+        assert!(!read_receipt(reply, 101, 6, 21, || None));
+        assert!(!read_receipt(reply, 101, 6, 22, || unreachable!()));
+        assert!(!read_receipt(reply, 101, 8, 21, || unreachable!()));
+        assert!(!read_receipt(reply, 99, 6, 21, || unreachable!()));
+        assert!(!read_receipt(reply, 5101, 6, 21, || unreachable!()));
+        let empty = ProxyReply { last_served_seq: 0, ..reply };
+        assert!(!read_receipt(empty, 101, 0, 21, || unreachable!()));
+    }
 
     #[test]
     fn concurrent_heartbeat_is_not_compared_to_an_older_clock() {
@@ -168,7 +202,8 @@ impl WorkerPad<'_> {
 #[cfg(windows)]
 pub(super) struct InputProbe<'a, 'm> {
     pad: &'a mut WorkerPad<'m>,
-    pressed: Option<u32>,
+    hwnd: isize,
+    pressed: Option<(u32, u32)>,
     pub(super) at: Option<i64>,
     pub(super) failed: bool,
     pub(super) read: Option<bool>,
@@ -176,14 +211,21 @@ pub(super) struct InputProbe<'a, 'm> {
 
 #[cfg(windows)]
 impl<'a, 'm> InputProbe<'a, 'm> {
-    pub(super) fn new(pad: &'a mut WorkerPad<'m>) -> Self {
-        Self { pad, pressed: None, at: None, failed: false, read: None }
+    pub(super) fn new(pad: &'a mut WorkerPad<'m>, hwnd: isize) -> Self {
+        Self { pad, hwnd, pressed: None, at: None, failed: false, read: None }
     }
 
     pub(super) fn sample(&mut self) {
-        if let (Some(seq), WorkerPad::Proxy(w)) = (self.pressed, &*self.pad) {
-            let reply = w.proxy_reply();
-            if reply.state_calls != 0 && reply.last_served_seq == seq {
+        if let Some((seq, before)) = self.pressed {
+            let Some((reply, now)) = self.pad.timed_proxy_reply() else { return };
+            // Query only the bound HWND, and only after the inexpensive checks.
+            // A stale/missing receipt is unknown and must never trigger a retry.
+            if read_receipt(reply, now, seq, before, || {
+                use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetWindowThreadProcessId};
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(HWND(self.hwnd as *mut _), Some(&mut pid)) };
+                (pid != 0).then_some(pid)
+            }) {
                 self.read = Some(true);
             }
         }
@@ -200,7 +242,7 @@ fn proxy_publish_does_not_imply_a_game_read() {
     let mut writer = PadWriter::new(&mut buf.0).unwrap();
     writer.init(1234);
     let mut pad = WorkerPad::Proxy(writer);
-    let mut probe = InputProbe::new(&mut pad);
+    let mut probe = InputProbe::new(&mut pad, 0);
     probe.publish(&PadState::neutral());
     assert!(probe.at.is_none());
     assert_eq!(probe.submission_evidence(), Some((false, None)));
@@ -231,9 +273,10 @@ impl PadSink for InputProbe<'_, '_> {
         }
         match &mut *self.pad {
             WorkerPad::Proxy(w) => {
+                let before = active.then(|| w.proxy_reply().state_calls);
                 let seq = w.publish(state);
                 if active { self.read = None; } // A new key needs its own receipt.
-                self.pressed = active.then_some(seq as u32);
+                self.pressed = before.map(|calls| (seq as u32, calls));
             }
             WorkerPad::Viiper(v) => {
                 let before = v.pending_submit_failures();
@@ -328,6 +371,7 @@ mod steam_input_gate_tests {
         valid.set(false);
         gate.publish(&down);
         assert!(gate.blocked);
+        assert_eq!(gate.submission_evidence(), Some((false, None)));
         assert!(stop.load(Ordering::Acquire));
         valid.set(true);
         gate.publish(&down);

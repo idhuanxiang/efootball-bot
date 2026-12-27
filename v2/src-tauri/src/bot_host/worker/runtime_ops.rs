@@ -280,11 +280,9 @@ pub(super) fn reload_or_schedule_vision(
         plan.validate_replacement(vision, candidate, change.is_some(), target, adaptive.cpu)
     });
     adaptive.finish_with_reason(Instant::now(), target, next.is_ok(), reason_text);
-    if next.is_ok() {
-        *load = Default::default();
-    }
     match next {
         Ok(mut replacement) => {
+            load.sessions_replaced();
             replacement.set_stop_flag(Arc::clone(stop));
             *vision = replacement;
             if let Some(e) = lock(engine).as_mut() {

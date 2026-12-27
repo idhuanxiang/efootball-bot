@@ -192,13 +192,23 @@ impl Load {
     }
 
     pub(super) fn record_gpu_sample(&mut self, now: Instant, index: usize, sample: InferenceSample, small_ocr: bool) {
+        // Errors are handled by Adaptive::observe. A fast failure is not a
+        // cool inference, and a timeout is not a successful latency sample.
+        if sample.failed {
+            return;
+        }
         // Full Small reads normally cost >100ms on some GPUs. Treat only
         // heavy tails as pressure in that tier; keep Tiny/YOLO sensitivity.
         let threshold = Duration::from_millis(if index == 1 && small_ocr { 400 } else { 100 });
         self.dml[index].record(now, sample.elapsed, threshold);
-        if !sample.failed {
-            self.tails[index].record(now, sample.elapsed, threshold);
-        }
+        self.tails[index].record(now, sample.elapsed, threshold);
+    }
+
+    // Both sessions are rebuilt together. Host CPU pressure is independent
+    // of the replaced sessions and must survive their warm-up.
+    pub(super) fn sessions_replaced(&mut self) {
+        self.dml = Default::default();
+        self.tails = Default::default();
     }
 
     pub(super) fn sources(&self, now: Instant) -> [bool; 3] {
@@ -459,6 +469,30 @@ impl Adaptive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failure_samples_cannot_change_load_and_reload_preserves_cpu_pressure() {
+        let now = Instant::now();
+        let mut load = Load::default();
+        for n in 0..=2 {
+            load.record_cpu_at(now, Some((n, n * 100)));
+            load.record_gpu(now, 0, Duration::from_millis(140), false);
+        }
+        assert_eq!(load.sources(now), [true, true, false]);
+        for _ in 0..3 {
+            for (i, ms) in [1, 800].into_iter().enumerate() {
+                load.record_gpu_sample(now, i, InferenceSample {
+                    elapsed: Duration::from_millis(ms), failed: true,
+                }, false);
+            }
+        }
+        assert_eq!(load.sources(now), [true, true, false]);
+        load.sessions_replaced();
+        assert_eq!(load.sources(now), [true, false, false]);
+        assert_eq!(load.tails[0].count, 0);
+        load.record_gpu(now, 0, Duration::from_millis(140), false);
+        assert_eq!(load.sources(now), [true, false, false]);
+    }
+
     #[test]
     fn dml_tail_needs_both_percentiles_and_fresh_successful_samples() {
         let now = Instant::now();

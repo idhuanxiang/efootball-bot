@@ -295,7 +295,8 @@ impl BotEngine {
         &mut self, frame: &FramePage<'_>, page: PageKind, fresh: bool, now: Instant,
     ) -> Option<BotAction> {
         use crate::scenarios::weekly::WkScreen;
-        if fresh && !frame.obs.evidence_stale && !shared_inbox_heading(frame.obs) {
+        let fresh = fresh && !frame.obs.evidence_stale && !frame.obs.mostly_black;
+        if fresh && !shared_inbox_heading(frame.obs) {
             self.dialog_review.inbox_pending = None;
         }
         let active = self.active_scenario_id()?;
@@ -309,7 +310,7 @@ impl BotEngine {
         if !shared_receipt && (matches!(frame.scenario.weekly_page(), WkScreen::EventsList | WkScreen::EventIntro)
             || (active == "intlweekly" && crate::scenarios::weekly::is_intro_detail_panel(frame.obs)))
         {
-            self.dialog_review.current = None;
+            if fresh { self.dialog_review.current = None; }
             return None;
         }
         self.review_dialog_controls(frame, page, fresh, now)
@@ -320,6 +321,7 @@ impl BotEngine {
     ) -> Option<BotAction> {
         if self.collection_guard { return None; }
         let obs = frame.obs;
+        let fresh = fresh && !obs.evidence_stale && !obs.mostly_black;
         let active = self.scenarios[self.active?].id();
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
         // A dimmed menu can outrank HasConfirm. Only a centered, titled
@@ -427,6 +429,7 @@ impl BotEngine {
         }
         let buttons = &obs.popup_buttons;
         if let Some(prior) = &mut self.dialog_review.current {
+            if prior.blackout.is_some() && !fresh { return Some(wait); }
             if let Some(start) = prior.blackout.take() {
                 prior.loading = (prior.loading + now.saturating_duration_since(start)).min(Duration::from_secs(30));
                 self.diag_logs.push(format!("[弹窗复核] 加载结束，累计扣除黑屏 {}ms，重新核验焦点", prior.loading.as_millis()));
@@ -535,6 +538,15 @@ impl BotEngine {
                 && (target.center_x - prior.center.0).abs() <= 0.06
                 && (target.center_y - prior.center.1).abs() <= 0.06 {
                 prior.title = heading.clone();
+            }
+            // A delayed OCR line fills the original receipt. It cannot by
+            // itself shorten the cooldown or spend another confirmation.
+            if prior.body.is_none() && heading.is_some() && prior.title == heading
+                && !prior.paired && buttons.len() == 1 && prior.label == target.label
+                && (target.center_x - prior.center.0).abs() <= 0.06
+                && (target.center_y - prior.center.1).abs() <= 0.06
+            {
+                prior.body = body.clone();
             }
             let new_body = prior.last_confirm.is_some() && !prior.paired && prior.title == heading
                 && heading.is_some() && prior.body.as_ref().zip(body.as_ref()).is_some_and(|(a,b)| crate::popup_brain::distinct_receipt(a,b));
