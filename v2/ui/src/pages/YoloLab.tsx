@@ -8,21 +8,20 @@ import {
 } from "./yoloLabels";
 import "./yoloLab.css";
 
-const names = ["球员卡", "返回", "确认", "货币栏", "主菜单", "物品行", "空技能槽", "升序箭头", "降序箭头",
-  "弹窗面板", "焦点按钮", "非焦点按钮", "选中勾", "活动卡片", "已领取", "加载标记"];
+const names = ["球员卡", "返回", "确认", "主菜单", "物品行", "弹窗面板", "焦点按钮", "活动卡片", "已领取", "加载标记", "跳过提示"];
 const groups = [
-  { label: "页面和物品", ids: [0,3,4,5,6,9,13] },
-  { label: "按钮和方向", ids: [1,2,7,8] },
-  { label: "焦点和状态", ids: [10,11,12,14,15] },
+  { label: "页面和物品", ids: [0,3,4,5,7] },
+  { label: "按钮和跳过", ids: [1,2,10] },
+  { label: "焦点和状态", ids: [6,8,9] },
 ];
-const hints = ["列表中的一张球员卡", "返回键图标", "确认操作按钮", "顶部余额区", "主菜单入口", "物品列表整行",
-  "未使用的技能槽", "升序排序图标", "降序排序图标", "前景弹窗完整外框", "当前获得焦点的按钮",
-  "同组可选但未聚焦的按钮", "当前选项的勾", "活动列表中的一张卡片", "已领取奖励的标志", "加载中的图标或动画区域"];
+const hints = ["列表中的一张球员卡", "返回键图标", "确认操作按钮", "主菜单入口", "物品列表整行",
+  "前景弹窗完整外框", "当前获得焦点的按钮", "活动列表中的一张卡片", "已领取奖励的标志",
+  "加载中的图标或动画区域", "过场动画跳过提示"];
 
 const dateLabel = (s: string) => /^\d{8}$/.test(s) ? [s.slice(0, 4), s.slice(4, 6), s.slice(6)].join("-") : s;
 const empty = (): Draft => ({ rows: [], negative: false });
 const unsaved = new Map<string, Draft>();
-const lastDraftKey = (sha: string) => "yolo16:last-draft:" + sha;
+const lastDraftKey = (sha: string) => "yolo11:last-draft:" + sha;
 
 function getDraft(key: string): Draft | null {
   if (unsaved.has(key)) return unsaved.get(key)!;
@@ -59,7 +58,7 @@ export default function YoloLab() {
   const [day, setDay] = useState("");
   const [classId, setClassId] = useState<number | null>(null);
   const [state, setState] = useState<ReviewState>("any");
-  const [id, setId] = useState(9);
+  const [id, setId] = useState(5);
   const [reading, setReading] = useState(false);
   const [status, setStatus] = useState("");
   const [version, setVersion] = useState(0);
@@ -170,7 +169,7 @@ export default function YoloLab() {
         {catalog && <>
           {tips.length ? <ul className="list-disc pl-5 space-y-2">{tips.map(tip => <li key={tip}>{tip}</li>)}</ul>
             : <p>常见场景已有样本线索，遇到新样式或卡住的页面再拍即可。</p>}
-          <Muted>建议参考本机已复核和预标注的画面，可能有遗漏。无需凑齐 16 类，正式挂机仍使用九类模型。</Muted>
+          <Muted>建议参考本机已复核和预标注的画面，可能有遗漏。正式挂机与复核统一使用 11 类 YOLO 契约。</Muted>
           <Muted>高清原图 {catalog.total} 张 · 待 AI 复审 {catalog.pending} 张 · 已复核 {catalog.reviewed} 张</Muted>
         </>}
         <Muted>{catalog?.paused ? "自动预标注已暂停。" : "空闲时自动预标注。"} 无法判断的图片留待复审，无需你标框或查漏。图片仅保存在本机，不会自动上传。</Muted>
@@ -199,7 +198,7 @@ export default function YoloLab() {
             <div><dt>高清样本</dt><dd>{catalog.total}</dd></div>
             <div><dt>待 AI 复审</dt><dd>{catalog.pending}</dd></div>
             <div><dt>已复核</dt><dd>{catalog.reviewed}</dd></div>
-            <div><dt>已复核类别</dt><dd>{16-catalog.missing.length}</dd></div>
+            <div><dt>已复核类别</dt><dd>{11-catalog.missing.length}</dd></div>
           </dl>
           {(catalog.skipped ?? 0) > 0 && <Muted>已跳过 {catalog.skipped} 张无法读取或不符合要求的图片。</Muted>}
           {(catalog.review_errors ?? 0) > 0 && <p role="alert" className="yolo-warning text-sm">
@@ -210,7 +209,7 @@ export default function YoloLab() {
             <p className="text-sm text-sec mt-2">
               {catalog.missing.length
                 ? "本库暂未覆盖（无需凑齐）：" + catalog.missing.map(c => names[c]).join("、")
-                : "16 类均已有复核标注。导出前仍需检查训练集和验证集是否各自覆盖。"}
+                : "11 类均已有复核标注。导出前仍需检查训练集和验证集是否各自覆盖。"}
             </p>
             <Muted>同一类别可有多种样式。外观分组仅供抽查，样式少的排在前面，不增加模型类别。</Muted>
             <ul className="yolo-counts mt-2">
@@ -325,11 +324,11 @@ function Editor({ rel, id, choose, onSaved }: {
         saved = getDraft(token);
         if (!saved && !f.reviewed) {
           // Recover previous versions' session-only drafts, if any.
-          const legacy = sessionStorage.getItem("yolo16:" + f.sha);
+          const legacy = sessionStorage.getItem("yolo11:" + f.sha);
           if (legacy !== null) saved = { rows: parse(legacy), negative: false };
         }
         const previous = localStorage.getItem(lastDraftKey(f.sha));
-        if (previous?.startsWith("yolo16:draft:" + f.sha + ":") && previous !== token) setStale(getDraft(previous));
+        if (previous?.startsWith("yolo11:draft:" + f.sha + ":") && previous !== token) setStale(getDraft(previous));
       } catch { setMsg("无法读取本机草稿，磁盘复核结果未改动。"); }
       setHasDraft(!!saved);
       setHistory(history(f.reviewed ? base : saved ?? base));
@@ -617,10 +616,10 @@ function Editor({ rel, id, choose, onSaved }: {
         {result && <GhostButton small onClick={() => setResult(undefined)}>隐藏候选框</GhostButton>}
         {(hasConflict || (frame.reviewed && !revision)) && <GhostButton small disabled={!!busy} onClick={() => setLoadVersion(n => n + 1)}>重新读取最新复核</GhostButton>}
       </div>
-      {frame.auto?.baseline && <GhostButton small onClick={()=>setResult({spec:"九类原始预测",suggestions:frame.auto?.baseline ?? []})}>九类原始框</GhostButton>}
-      {frame.auto && result!==frame.auto && <GhostButton small onClick={()=>setResult(frame.auto ?? undefined)}>查看九类及图像提示</GhostButton>}
+      {frame.auto?.baseline && <GhostButton small onClick={()=>setResult({spec:"11 类原始预测",suggestions:frame.auto?.baseline ?? []})}>11 类原始框</GhostButton>}
+      {frame.auto && result!==frame.auto && <GhostButton small onClick={()=>setResult(frame.auto ?? undefined)}>查看 11 类及图像提示</GhostButton>}
       {result && diff && <>
-        <Muted>{result.spec ?? "九类模型与图像提示"} · {result.suggestions.length} 个候选框
+        <Muted>{result.spec ?? "11 类模型与图像提示"} · {result.suggestions.length} 个候选框
           {!result.suggestions.length ? " · 待定，未识别到目标" : result.low_detail ? " · 待定，画面细节较少" : ""} · {frame.reviewed && !editing ? "对照已复核框" : "对照当前草稿"}
           ，多出 {diff.extra.length} 个，未匹配 {diff.missing.length} 个（同类 IoU ≥ 0.5）</Muted>
         {!readOnly && <div className="flex flex-wrap gap-2">
@@ -639,7 +638,7 @@ function Editor({ rel, id, choose, onSaved }: {
           } catch(e){setMsg(friendlyInvokeError(e));} finally {setBusy(null);}
         }}>载入历史框到草稿（0 为初版）</GhostButton>
       </div>}
-      <Muted>候选模型文件：data/yolo16/candidate.onnx 和 classes.txt。未标注的修改先存在本机草稿中。</Muted>
+      <Muted>候选模型文件：data/yolo11/candidate.onnx 和 classes.txt。未标注的修改先存在本机草稿中。</Muted>
       <p role="status" className="text-sm text-sec break-words">{busy === "save" ? "正在保存…" : busy === "verify" ? "正在验证候选模型…" : msg}</p>
     </Card>
   );

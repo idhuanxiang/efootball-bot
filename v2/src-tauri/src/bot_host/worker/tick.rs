@@ -489,10 +489,12 @@ pub(super) fn worker_loop_windows_tick(
                         st.rotation_view.previous_task = Some(serde_json::json!({
                             "task": completed, "next": next, "inputs": st.diagnostic_telemetry.recent_inputs,
                         }));
+                        let stats = (st.matches_done, st.key_matches, st.maxed_count);
                         let log_line = super::super::rotation::on_seamless_handoff(
                             &mut st.rotation_view,
                             completed,
                             next,
+                            stats,
                         );
                         st.push_log("info", log_line);
                     }

@@ -669,6 +669,12 @@ impl Default for AiLadderConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct StudTrainingConfig {
+    /// 是否启用胚子购买（`None` 时按历史数量字段兼容推断）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buy_enabled: Option<bool>,
+    /// 是否启用技巧培训（`None` 时按历史卡数配置兼容推断）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_enabled: Option<bool>,
     /// 本次买入门将种马数量（0 = 不买）。
     pub buy_goalkeeper_count: i32,
     /// 本次买入非门将种马数量（0 = 不买；默认 1）。
@@ -687,6 +693,8 @@ pub struct StudTrainingConfig {
 impl Default for StudTrainingConfig {
     fn default() -> Self {
         Self {
+            buy_enabled: None,
+            train_enabled: None,
             buy_goalkeeper_count: 0,
             buy_outfield_count: 1,
             train_goalkeepers: false,

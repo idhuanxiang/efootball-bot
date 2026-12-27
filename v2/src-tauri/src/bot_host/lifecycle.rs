@@ -403,6 +403,12 @@ impl BotHost {
                 if let Some(action) = st.last_action.as_deref().filter(|s| !s.is_empty()) {
                     parts.push(format!("动作：{action}"));
                 }
+                if st.rotation_owner.is_some() {
+                    let v = &st.rotation_view;
+                    let done = v.completed_tasks.len();
+                    let total = v.total_tasks.max(done);
+                    parts.push(format!("队列：{done}/{total} 项已完成"));
+                }
                 if !st.running {
                     if let Some(reason) = st.stop_reason.as_deref().filter(|s| !s.is_empty()) {
                         parts.push(format!("原因：{reason}"));

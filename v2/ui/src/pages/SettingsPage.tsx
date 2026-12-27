@@ -1005,7 +1005,7 @@ export default function SettingsPage({
           <li>data/diagnostics/unpaired-sampling</li>
         </ul>
         <p className="mt-2 text-xs leading-5" style={{ color: "var(--text-muted)" }}>
-          不会影响配置文件、运行日志或 yolo16 中已归档的标注数据。
+          不会影响配置文件、运行日志或 yolo11 / yolo16 中已归档的标注数据。
         </p>
       </Modal>
     ) : null}

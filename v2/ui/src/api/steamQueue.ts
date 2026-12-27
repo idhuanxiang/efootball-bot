@@ -15,10 +15,25 @@ export interface SteamAccountCard {
   remembered: boolean;
   current: boolean;
 }
+export interface QueueTaskSummary {
+  account_id: string;
+  account_label: string;
+  task_id: string;
+  task_name: string;
+  outcome: "completed" | "skipped" | "failed" | "stopped";
+  duration_secs: number;
+  matches_done: number;
+  key_matches: number;
+  maxed_count: number;
+  retries: number;
+  note?: string | null;
+}
+
 export interface SteamQueueView {
   resume_count?: number;
   resume_issue?: string | null;
   resume_preview?: { account: number; task: string; played: number; key: number; games: number; keys: number; settled: boolean; next_account?: number | null; next_task?: string | null; skipped_count?: number } | null;
+  task_summaries?: QueueTaskSummary[];
   skipped_tasks?: string[];
   skipped_task_count?: number;
   task_seconds?: Record<string, number>;

@@ -38,6 +38,8 @@ pub use vision_core::capture_wgc::wgc_is_supported;
 
 /// YOLO26n 的类别表（兼容 9 类、11 类与 16 类契约）。
 pub use vision_core::infer::{YOLO_CLASSES, YOLO_CLASSES_11, YOLO_CLASSES_16};
+/// 正式 11 类 YOLO 类别数唯一数据源。
+pub const YOLO_CLASS_COUNT_11: usize = YOLO_CLASSES_11.len();
 
 fn compatible_yolo_classes(labels: &[String]) -> bool {
     labels == YOLO_CLASSES_11 || labels == YOLO_CLASSES

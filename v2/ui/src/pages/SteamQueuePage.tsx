@@ -6,6 +6,7 @@ import {
   steamQueueStatus, steamQueueStop, type AppConfig, type SteamAccountCard, type SteamQueueView,
 } from "../api";
 import { Card, GhostButton, Muted, PageContainer, SectionTitle, Toggle } from "../components/ui";
+import { QueueSummaryList } from "../components/QueueSummaryList";
 import { effectiveAccountOrder, moveQueuedAccount, queueProgress, taskOrderLabel } from "../steamQueuePlan";
 
 const MIN_QUEUE_ACCOUNTS = 2;
@@ -198,6 +199,7 @@ function AccountRotation({ onGoBot }: Props) {
             <GhostButton small onClick={() => onGoBot("task-queue")}>{active ? "查看任务顺序" : "修改任务顺序"}</GhostButton>
           </div>
           {view?.message && <p className="mt-2 text-sm" role="status" style={{ color: view.phase === "failed" ? "var(--danger)" : partial ? "var(--warn)" : "var(--text-secondary)" }}>{view.message}</p>}
+          <QueueSummaryList summaries={view?.task_summaries} multiAccount={(view?.total_accounts ?? 0) > 1} />
           {error && <p className="mt-2 text-sm" role="alert" style={{ color: "var(--danger)" }}>{error}</p>}
         </Card>
 

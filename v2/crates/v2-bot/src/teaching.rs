@@ -41,8 +41,8 @@ use v2_input::pad_probe::XInputState;
 use crate::ocr_norm::normalize_text;
 use crate::{BotAction, Detect, Observation, Word};
 
-/// YOLO 类别数（与 `v2_vision::YOLO_CLASSES_11` 顺序一致，0–10）。
-const YOLO_CLASS_COUNT: usize = 11;
+/// YOLO 类别数（唯一数据源：`v2_vision::YOLO_CLASS_COUNT_11`，0–10）。
+const YOLO_CLASS_COUNT: usize = v2_vision::YOLO_CLASS_COUNT_11;
 
 fn deserialize_yolo_counts<'de, D>(deserializer: D) -> Result<[u32; YOLO_CLASS_COUNT], D::Error>
 where

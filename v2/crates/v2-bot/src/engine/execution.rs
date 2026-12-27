@@ -246,8 +246,12 @@ impl BotEngine {
         } else {
             transition_expectation(self.last_page, &action)
         };
+        let ladder_promotion_confirm = self.last_decision_reason.as_ref()
+            .is_some_and(|reason| reason.code == "ladder_promotion")
+            && action.is_confirm() && evidence.ocr == EvidenceOrigin::CurrentFrame;
         let hub_confirm_without_focus = self.last_page == PageKind::MatchHub
-            && action.is_confirm() && !evidence.visual_focus && !foreground_notice_confirm;
+            && action.is_confirm() && !evidence.visual_focus
+            && !foreground_notice_confirm && !ladder_promotion_confirm;
         let mut measured = MeasuredPad {
             sink: pad,
             submit: Duration::ZERO,

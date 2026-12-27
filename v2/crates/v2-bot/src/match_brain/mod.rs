@@ -719,6 +719,18 @@ impl MatchBrain {
         if is_league_season_end(obs) || has_my_league_home_layout(obs) {
             return PageKind::LeaguePage;
         }
+        // 购买后的「使用物品 / OK」纯告知回执：绝不可落入下面的 `MatchHub` 兜底。
+        if obs.contains_joined("使用物品")
+            && !obs.contains_joined("取消")
+            && !obs.contains_joined("消耗")
+            && obs.popup_buttons.iter().any(|b| b.is_confirm && b.label == "ok")
+        {
+            return PageKind::HasConfirm;
+        }
+        // AI 排位提前晋级「跳过剩余比赛」确认弹窗：绝不可被背景「比赛场次」/「联赛」拉回 MatchHub。
+        if obs.contains_joined("跳过剩余比赛") || obs.contains_joined("结束本轮前往下一轮") {
+            return PageKind::HasConfirm;
+        }
         // 比赛选择页。
         if is_match_hub(obs) {
             return PageKind::MatchHub;
@@ -728,9 +740,12 @@ impl MatchBrain {
             return PageKind::LeaguePage;
         }
         // 比赛页无 YOLO 训练特征时的兜底。
-        let has_my_league = lines
-            .iter()
-            .any(|l| strip_spaces(&l.text).contains("我的联赛"));
+        let has_my_league = lines.iter().any(|l| {
+            let s = strip_spaces(&l.text);
+            s.contains("我的联赛")
+                && !s.contains("我的联赛物品")
+                && !s.contains("我的联赛积分")
+        });
         let has_exit = lines
             .iter()
             .any(|l| strip_spaces(&l.text).contains("退出游戏"));

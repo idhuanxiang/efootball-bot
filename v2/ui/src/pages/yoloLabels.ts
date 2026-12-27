@@ -35,7 +35,7 @@ export function validateRows(value: unknown): LabelRow[] {
     if (!Array.isArray(row) || row.length !== 5
       || !row.every(n => typeof n === "number" && Number.isFinite(n))) throw Error(invalid);
     const [id, x, y, w, h] = row;
-    if (!Number.isInteger(id) || id < 0 || id >= 16 || w < 0.00001 || h < 0.00001
+    if (!Number.isInteger(id) || id < 0 || id >= 11 || w < 0.00001 || h < 0.00001
       || x - w / 2 < -0.000001 || y - h / 2 < -0.000001
       || x + w / 2 > 1.000001 || y + h / 2 > 1.000001) throw Error(invalid);
     // Disk reviews normalize coordinates to eight decimals. A different spelling
@@ -79,7 +79,7 @@ export function applyReview<T extends SampleRecord, C extends CatalogRecord<T>>(
   const classes = [...new Set(receipt.classes)].sort((a,b) => a-b);
   const before = new Set(previous.reviewed ? previous.classes : []);
   const after = new Set(classes);
-  const counts = Array.from({ length: 16 }, (_, id) =>
+  const counts = Array.from({ length: 11 }, (_, id) =>
     (catalog.counts[id] ?? 0) - Number(before.has(id)) + Number(after.has(id)));
   const items = [...catalog.items];
   items[index] = { ...previous, sha: receipt.sha, reviewed: true, classes, revision: receipt.revision };
@@ -121,7 +121,7 @@ export function redo(state: History): History {
   return present ? { past: [...state.past, state.present], present, future } : state;
 }
 
-export const draftKey = (sha: string, revision: string | null) => "yolo16:draft:" + sha + ":" + (revision ?? "new");
+export const draftKey = (sha: string, revision: string | null) => "yolo11:draft:" + sha + ":" + (revision ?? "new");
 
 export function decodeDraft(text: string): Draft {
   const value: unknown = JSON.parse(text);
@@ -158,9 +158,8 @@ export function differences(reference: number[][], proposed: number[][]) {
 export function mergeProposals(rows: LabelRow[], proposals: number[][]) {
   const merged = [...rows];
   for (const p of proposals) {
-    if (merged.some(r => (r[0] === p[0] || ([10,11].includes(r[0]) && [10,11].includes(p[0])))
-      && intersection(r,p) >= 0.5)) continue;
-    merged.push(validateRows([p.slice(0,5)])[0]);
+    if (merged.some(r => r[0] === p[0] && intersection(r, p) >= 0.5)) continue;
+    merged.push(validateRows([p.slice(0, 5)])[0]);
   }
   return validateRows(merged);
 }
@@ -168,11 +167,10 @@ export function mergeProposals(rows: LabelRow[], proposals: number[][]) {
 export function captureTips(samples: { classes: number[] }[]) {
   const seen = new Set(samples.flatMap(s => s.classes));
   return [
-    { ids: [6,7,8], tip: "技能培训 · 空技能槽、升序和降序箭头，切换排序前后各拍一张" },
-    { ids: [5], tip: "联赛物品 · 2×、3×、4× 同屏，或列表滚动后高亮不同物品" },
-    { ids: [1,2,9,10,11], tip: "弹窗 · 单个 OK、双按钮焦点切换、连续奖励，画面稳定后再拍" },
-    { ids: [13,14], tip: "每周活动 · 对阵 AI 和对阵玩家列表，保留已领取与未领取的卡片" },
-    { ids: [12], tip: "赛事等级 · 不同可选档数和选中位置，保留蓝勾" },
-    { ids: [4,0,3], tip: "菜单与球员 · 主菜单、球员列表和顶部余额栏，保留完整画面" },
+    { ids: [4], tip: "联赛物品 · 2×、3×、4× 同屏，或列表滚动后高亮不同物品" },
+    { ids: [1,2,5,6], tip: "弹窗 · 单个 OK、双按钮焦点切换、连续奖励，画面稳定后再拍" },
+    { ids: [7,8], tip: "每周活动 · 对阵 AI 和对阵玩家列表，保留已领取与未领取的卡片" },
+    { ids: [9,10], tip: "加载与过场 · 转圈加载动画和赛前/赛中跳过提示" },
+    { ids: [3,0], tip: "菜单与球员 · 主菜单和球员列表，保留完整画面" },
   ].filter(group => group.ids.some(id => !seen.has(id))).map(group => group.tip);
 }

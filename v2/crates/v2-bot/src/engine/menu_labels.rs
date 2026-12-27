@@ -68,12 +68,31 @@ pub(super) fn review_weak_label(
 ) -> Option<std::time::Duration> {
     use crate::match_numbers::Region;
     let weak = |w: &Word| (0.0..0.60).contains(&w.score) && !w.text.is_empty();
+    let weak_nav = |w: &Word| (0.0..0.70).contains(&w.score) && !w.text.is_empty();
     let (idx, region, expected) = if let Some(idx) = words.iter().position(|w|
         weak(w) && w.text != "返回" && in_band(w, (0.055, 0.105), (0.91, 0.96)))
         .filter(|_| words.iter().any(|w| matches!(w.text.as_str(), "锦标赛" | "自定义锦标赛") && w.y > 0.60)
             && words.iter().any(|w| w.text == "比赛" && w.y < 0.16))
     {
         (idx, Region { x0: 0.070, y0: 0.912, x1: 0.109, y1: 0.952 }, "返回")
+    } else if let Some(idx) = words.iter().position(|w|
+        weak_nav(w) && w.text != "前往比赛" && in_band(w, (0.06, 0.26), (0.18, 0.32)))
+        .filter(|_| words.iter().any(|w| w.text.contains("赛程表") || w.text.contains("比赛历史")))
+    {
+        let w = &words[idx];
+        (idx, Region {
+            x0: (w.x - 0.015).max(0.0), y0: (w.y - 0.012).max(0.0),
+            x1: (w.x + w.w + 0.015).min(1.0), y1: (w.y + w.h + 0.012).min(1.0),
+        }, "前往比赛")
+    } else if let Some(idx) = words.iter().position(|w|
+        weak_nav(w) && w.text != "我的联赛物品" && in_band(w, (0.48, 0.86), (0.35, 0.65)))
+        .filter(|_| words.iter().any(|w| w.text.contains("我的联赛积分")))
+    {
+        let w = &words[idx];
+        (idx, Region {
+            x0: (w.x - 0.015).max(0.0), y0: (w.y - 0.012).max(0.0),
+            x1: (w.x + w.w + 0.015).min(1.0), y1: (w.y + w.h + 0.012).min(1.0),
+        }, "我的联赛物品")
     } else {
         let idx = words.iter().position(|w| weak(w) && w.text != "传奇"
             && in_band(w, (0.25, 0.29), (0.72, 0.75)))?;
@@ -87,7 +106,9 @@ pub(super) fn review_weak_label(
     }
     let crop = region.crop_line(frame)?;
     let start = std::time::Instant::now();
-    let result = if expected == "传奇" && vision.ocr_tier() == v2_core::config::OcrModelTier::Tiny {
+    let result = if matches!(expected, "传奇" | "前往比赛" | "我的联赛物品")
+        && vision.ocr_tier() == v2_core::config::OcrModelTier::Tiny
+    {
         vision.review_tiny_line(&crop)
     } else {
         let first = vision.recognize_text_line(&crop).ok().flatten();
@@ -100,7 +121,11 @@ pub(super) fn review_weak_label(
             first
         }
     };
-    let threshold = if expected == "传奇" { 0.95 } else { 0.80 };
+    let threshold = match expected {
+        "传奇" => 0.95,
+        "前往比赛" | "我的联赛物品" => 0.85,
+        _ => 0.80,
+    };
     if let Some(read) = result.filter(|v| v.text.trim() == expected && v.score >= threshold) {
         words[idx].text = expected.to_owned();
         words[idx].score = read.score;

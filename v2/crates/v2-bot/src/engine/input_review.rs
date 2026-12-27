@@ -516,7 +516,10 @@ fn menu_identity(mode: &str, page: PageKind, obs: &Observation) -> Option<MenuId
             },
         },
         "intl" => match page {
-            PageKind::LeaguePage if crate::match_brain::has_my_league_home_layout(obs) => Some(LeagueHome),
+            PageKind::LeaguePage
+                if crate::match_brain::has_my_league_home_layout(obs)
+                    || (crate::match_brain::is_league_season_end(obs) && obs.contains_joined("前往比赛"))
+                => Some(LeagueHome),
             PageKind::PointsPage if obs.contains_joined("我的联赛积分") && obs.contains_joined("我的联赛物品") => Some(LeaguePoints),
             PageKind::ItemList if crate::match_brain::has_league_item_list_layout(obs) => Some(LeagueItems),
             PageKind::LeagueInfoPage => Some(LeagueInfo),
@@ -623,6 +626,7 @@ impl MenuSettleReview {
             || !(matches!(self.from, Some(MenuIdentity::Main | MenuIdentity::Hub))
                 || (matches!(self.key, MenuKey::Back) && matches!(self.from,
                     Some(MenuIdentity::LeagueHome | MenuIdentity::LeagueInfo | MenuIdentity::LeagueSquad
+                        | MenuIdentity::LeaguePoints | MenuIdentity::LeagueItems
                         | MenuIdentity::Weekly(crate::scenarios::weekly::WkScreen::EventsList
                             | crate::scenarios::weekly::WkScreen::MatchHistory
                             | crate::scenarios::weekly::WkScreen::AdvicePanel)

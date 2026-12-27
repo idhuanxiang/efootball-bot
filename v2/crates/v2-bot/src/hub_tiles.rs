@@ -80,7 +80,7 @@ fn word_cy(w: &crate::Word) -> f32 {
 /// 一直停在“找不到入口”。这里按标题级关键词归并，但先用长度把描述句
 /// 挡在外面——标题都很短，长句里出现「我的…联」不算。
 pub(crate) fn normalize_title(norm: &str) -> Option<String> {
-    if norm.contains("自定义") {
+    if norm.contains("自定义") || norm.contains("物品") || norm.contains("积分") {
         return None;
     }
     if HUB_TITLES.contains(&norm) {
@@ -198,7 +198,7 @@ pub fn is_real_match_hub(obs: &Observation, is_match_hub_screen: bool) -> bool {
 
 // 周活动移植 C 的标题规则；其他场景保留 v2 原有宽松容错。
 fn normalize_c_title(norm: &str) -> Option<String> {
-    if norm.contains("自定义") {
+    if norm.contains("自定义") || norm.contains("物品") || norm.contains("积分") {
         return None;
     }
     if HUB_TITLES.contains(&norm) {

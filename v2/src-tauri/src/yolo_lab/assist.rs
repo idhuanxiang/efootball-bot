@@ -16,10 +16,7 @@ fn push(out: &mut Vec<Proposal>, p: Proposal) {
     if out.len() >= 300 || p.iter().any(|x| !x.is_finite()) || p[3] < 0.002 || p[4] < 0.002 {
         return;
     }
-    if let Some(old) = out.iter_mut().find(|a| {
-        (a[0] == p[0] || ([10., 11.].contains(&a[0]) && [10., 11.].contains(&p[0])))
-            && overlap(a, &p) > 0.6
-    }) {
+    if let Some(old) = out.iter_mut().find(|a| a[0] == p[0] && overlap(a, &p) > 0.6) {
         if old[5] < p[5] {
             *old = p;
         }
@@ -28,23 +25,25 @@ fn push(out: &mut Vec<Proposal>, p: Proposal) {
     }
 }
 
-fn draft_id(name: &str) -> Option<usize> {
-    YOLO_CLASSES_16.iter().position(|label| *label == name)
-}
-
 #[test]
-fn live_labels_map_by_name_and_unsupported_prompts_are_not_drafted() {
-    assert_eq!(v2_vision::YOLO_CLASSES_11.map(draft_id),
-        [Some(0), Some(1), Some(2), Some(4), Some(5), Some(9), Some(10), Some(13), Some(14), Some(15), None]);
+fn live_labels_emit_native_11_class_ids_including_skip_prompt() {
+    assert_eq!(YOLO_CLASSES_11.len(), YOLO_CLASS_COUNT_11);
+    assert_eq!(YOLO_CLASSES_11[10], "skip_prompt");
 }
 
 fn detect(engine: &mut YoloEngine, frame: &Bgra<'_>) -> Result<Vec<Proposal>, String> {
+    if engine.classes != YOLO_CLASSES_11 {
+        return Err("辅助识别需要正式 11 类 YOLO 模型".into());
+    }
     let mut out = vec![];
     for d in engine
         .detect(frame, 0.25, 0.45)
         .map_err(|e| e.to_string())?
     {
-        let Some(id) = engine.classes.get(d.c as usize).and_then(|name| draft_id(name)) else { continue; };
+        if d.c < 0 || d.c as usize >= YOLO_CLASS_COUNT_11 {
+            continue;
+        }
+        let id = d.c as usize;
         let w = d.w.min(1. - d.x);
         let h = d.h.min(1. - d.y);
         push(
@@ -109,10 +108,9 @@ fn visual(f: &Bgra<'_>, out: &mut Vec<Proposal>) -> (bool, u64) {
         > H / 2;
     if drawer {
         out.clear();
-        push(out, [9., 0.756, 0.527, 0.486, 0.944, 0.58]);
+        push(out, [5., 0.756, 0.527, 0.486, 0.944, 0.58]);
     }
     let mut blue = false;
-    let mut neutral = vec![];
     for start in 0..tags.len() {
         let t = tags[start];
         if t == 0 {
@@ -156,7 +154,7 @@ fn visual(f: &Bgra<'_>, out: &mut Vec<Proposal>) -> (bool, u64) {
             push(out, rect(1.));
         }
         if t == 4 && fill > 0.42 && (x - 0.5).abs() < 0.04 && w > 180. && h > 85. {
-            push(out, rect(9.));
+            push(out, rect(5.));
         }
         if (t == 1 || t == 2 || t == 5)
             && fill > 0.62
@@ -168,20 +166,8 @@ fn visual(f: &Bgra<'_>, out: &mut Vec<Proposal>) -> (bool, u64) {
                 blue = true;
             }
             if t == 2 || t == 1 && y > 0.65 && !blue {
-                push(out, rect(10.));
-            } else {
-                neutral.push(rect(11.));
+                push(out, rect(6.));
             }
-        }
-        if t == 2
-            && (5. ..=11.).contains(&w)
-            && (4. ..=11.).contains(&h)
-            && fill < 0.58
-            && (drawer && x > 0.85 || out.iter().any(|p| p[0] == 9.) && x > 0.2)
-            && y > 0.2
-            && y < 0.8
-        {
-            push(out, rect(12.));
         }
         if t == 1
             && light < W * H * 24
@@ -190,66 +176,18 @@ fn visual(f: &Bgra<'_>, out: &mut Vec<Proposal>) -> (bool, u64) {
             && (0.18..0.45).contains(&fill)
             && (y > 0.8 || (x - 0.5).abs() < 0.08 && (y - 0.5).abs() < 0.1)
         {
-            push(out, rect(15.));
+            push(out, rect(9.));
         }
         if t == 3
             && (7. ..=14.).contains(&w)
             && (0.8..1.25).contains(&(w / h))
             && (0.38..0.85).contains(&fill)
         {
-            push(out, rect(14.));
+            push(out, rect(8.));
         }
     }
-    for &p in &neutral {
-        if out.iter().any(|a| {
-            a[0] == 10.
-                && ((a[1] - p[1]).abs() < 0.035 && (a[2] - p[2]).abs() < 0.17
-                    || (a[2] - p[2]).abs() < 0.03 && (a[1] - p[1]).abs() < 0.36)
-        }) {
-            push(out, p);
-        }
-    }
-    // Three aligned action buttons on a carousel locate full visible cards.
-    let mut actions: Vec<_> = out
-        .iter()
-        .filter(|p| {
-            [10., 11.].contains(&p[0])
-                && (0.77..0.88).contains(&p[2])
-                && (0.20..0.27).contains(&p[3])
-        })
-        .copied()
-        .collect();
-    actions.extend(
-        neutral
-            .iter()
-            .filter(|p| (0.77..0.88).contains(&p[2]) && (0.20..0.27).contains(&p[3]))
-            .copied(),
-    );
-    actions.sort_by(|a, b| a[1].total_cmp(&b[1]));
-    actions.dedup_by(|a, b| (a[1] - b[1]).abs() < 0.02);
-    if actions.len() == 3
-        && actions
-            .windows(2)
-            .all(|p| (0.27..0.33).contains(&(p[1][1] - p[0][1])))
-        && actions.iter().any(|a| a[0] == 10.)
-    {
-        for p in actions {
-            push(out, p);
-            push(
-                out,
-                [
-                    13.,
-                    p[1],
-                    p[2] - 0.26,
-                    p[3] + 0.04,
-                    if p[0] == 10. { 0.67 } else { 0.63 },
-                    0.51,
-                ],
-            );
-        }
-    }
-    if out.iter().any(|p| p[0] == 9.) {
-        out.retain(|p| ![1., 3., 6.].contains(&p[0]));
+    if out.iter().any(|p| p[0] == 5.) {
+        out.retain(|p| p[0] != 1.);
     }
     // Never treat a single hollow or dark frame as verified training data.
     // Never reject an action solely for its colour. Keep the original model
@@ -333,7 +271,7 @@ fn propose(root: &Path, rel: &str, digest: &str, engine: &mut YoloEngine) -> Res
     if active_review(root, digest, None)?.is_some() {
         return Ok(json!({"skip":true}));
     }
-    let dir = directory(root, &["yolo16", "proposals-v2"], true)?.unwrap();
+    let dir = directory(root, &["yolo11", "proposals-v1"], true)?.unwrap();
     let target = dir.join(format!("{digest}.json"));
     if let Some(existing) = cached(root, digest) {
         return Ok(existing);
@@ -367,7 +305,7 @@ pub(super) fn cached(root: &Path, sha: &str) -> Option<Value> {
     if !hex_sha(sha) {
         return None;
     }
-    let p = root.join("yolo16/proposals-v2").join(format!("{sha}.json"));
+    let p = root.join("yolo11/proposals-v1").join(format!("{sha}.json"));
     let raw = bounded(root, &p, MAX_TEXT).ok()??;
     let v: Value = serde_json::from_slice(&raw).ok()?;
     let rows: Vec<Proposal> = serde_json::from_value(v["suggestions"].clone()).ok()?;
@@ -383,7 +321,7 @@ pub(super) fn cached(root: &Path, sha: &str) -> Option<Value> {
         let base: Vec<Proposal> = serde_json::from_value(raw.clone()).ok()?;
         if base.len() > 300
             || base.iter().any(|p| {
-                !(0.0..16.0).contains(&p[0])
+                !(0.0..(YOLO_CLASS_COUNT_11 as f64)).contains(&p[0])
                     || labels(&[[p[0], p[1], p[2], p[3], p[4]]], false).is_err()
             })
         {
@@ -394,16 +332,16 @@ pub(super) fn cached(root: &Path, sha: &str) -> Option<Value> {
 }
 
 #[test]
-fn cached_accepts_16_class_mapped_baseline_ids() {
+fn cached_accepts_native_11_class_baseline_ids() {
     let dir = std::env::temp_dir().join(format!("v2-assist-cache-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let cache_dir = dir.join("yolo16/proposals-v2");
+    let cache_dir = dir.join("yolo11/proposals-v1");
     std::fs::create_dir_all(&cache_dir).unwrap();
     let sha = "a".repeat(64);
     let path = cache_dir.join(format!("{sha}.json"));
     let v = serde_json::json!({
-        "suggestions": [[15.0, 0.5, 0.5, 0.1, 0.1, 0.9]],
-        "baseline": [[10.0, 0.5, 0.5, 0.1, 0.1, 0.9], [15.0, 0.8, 0.9, 0.1, 0.05, 0.85]],
+        "suggestions": [[10.0, 0.5, 0.5, 0.1, 0.1, 0.9]],
+        "baseline": [[5.0, 0.5, 0.5, 0.1, 0.1, 0.9], [10.0, 0.8, 0.9, 0.1, 0.05, 0.85]],
     });
     std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
     assert!(cached(&dir, &sha).is_some());
@@ -439,7 +377,7 @@ pub(super) fn batch(
     let _lock = CANDIDATE_LOCK
         .try_lock()
         .map_err(|_| "验证中，请稍后继续")?;
-    let dir = directory(root, &["yolo16", "proposals-v2"], true)?.unwrap();
+    let dir = directory(root, &["yolo11", "proposals-v1"], true)?.unwrap();
     let total = fs::read_dir(&dir)
         .map_err(fail)?
         .try_fold(0u64, |sum, item| {
@@ -480,7 +418,7 @@ pub(super) fn batch(
 #[test]
 fn overlapping_hints_do_not_duplicate_or_hide_focus() {
     let mut v = vec![];
-    for c in [2., 10., 11., 2.] {
+    for c in [2., 6., 6., 2.] {
         push(&mut v, [c, 0.5, 0.5, 0.3, 0.1, 0.9]);
     }
     assert_eq!(v.len(), 2);
@@ -510,12 +448,12 @@ fn local_model_produces_drafts_and_recovers_first_save() {
     assert_eq!(stats["stats"][0], 1, "{stats}");
     assert!(cached(&root, &sha).is_some());
     assert!(active_review(&root, &sha, None).unwrap().is_none());
-    let archive = directory(&root, &["yolo16", "originals", "20261222"], true)
+    let archive = directory(&root, &["yolo11", "originals", "20261222"], true)
         .unwrap()
         .unwrap()
         .join(format!("{sha}.png"));
     fs::copy(source, archive).unwrap();
-    let journal = directory(&root, &["yolo16", "transactions"], true)
+    let journal = directory(&root, &["yolo11", "transactions"], true)
         .unwrap()
         .unwrap()
         .join(format!("20261222-{sha}.json"));
@@ -622,11 +560,11 @@ pub(crate) fn start_assistant(app: tauri::AppHandle) {
                         continue;
                     };
                     if root
-                        .join("yolo16/reviews")
+                        .join("yolo11/reviews")
                         .join(format!("{sha}.txt"))
                         .exists()
                         || root
-                            .join("yolo16/proposals-v2")
+                            .join("yolo11/proposals-v1")
                             .join(format!("{sha}.json"))
                             .exists()
                     {

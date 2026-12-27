@@ -80,11 +80,27 @@ impl TaskLaunch {
     }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct QueueTaskSummary {
+    pub account_id: String,
+    pub account_label: String,
+    pub task_id: String,
+    pub task_name: String,
+    pub outcome: &'static str, // "completed" | "skipped" | "failed" | "stopped"
+    pub duration_secs: u64,
+    pub matches_done: u32,
+    pub key_matches: u32,
+    pub maxed_count: u32,
+    pub retries: u8,
+    pub note: Option<String>,
+}
+
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct QueueView {
     pub resume_count: usize,
     pub resume_preview: Option<super::queue_progress::Preview>,
     pub resume_issue: Option<String>,
+    pub task_summaries: Vec<QueueTaskSummary>,
     #[serde(skip)]
     pub(crate) has_next: bool,
     #[serde(skip)]
@@ -389,15 +405,80 @@ pub(super) fn task_finished(view: &mut QueueView, task: &str) {
 }
 
 #[cfg(any(windows, test))]
+pub(super) fn format_queue_summary_lines(view: &QueueView, headline: &str) -> String {
+    if view.task_summaries.is_empty() {
+        return headline.to_owned();
+    }
+    let mut lines = vec![headline.to_owned()];
+    for s in &view.task_summaries {
+        let state = match s.outcome {
+            "completed" => "已完成",
+            "skipped" => "已跳过",
+            "failed" => "失败",
+            _ => "已停止",
+        };
+        let mins = s.duration_secs / 60;
+        let secs = s.duration_secs % 60;
+        let mut parts = vec![format!("{state} · {mins}分{secs:02}秒")];
+        if s.matches_done > 0 || s.key_matches > 0 {
+            if s.key_matches > 0 {
+                parts.push(format!("{}场(关键{})", s.matches_done, s.key_matches));
+            } else {
+                parts.push(format!("{}场", s.matches_done));
+            }
+        }
+        if s.maxed_count > 0 {
+            parts.push(format!("满级{}", s.maxed_count));
+        }
+        if s.retries > 0 {
+            parts.push(format!("重试{}次", s.retries));
+        }
+        if let Some(note) = s.note.as_deref().filter(|n| !n.trim().is_empty()) {
+            parts.push(note.to_owned());
+        }
+        let prefix = if view.total_accounts > 1 && !s.account_label.is_empty() {
+            format!("[{}] {}", s.account_label, s.task_name)
+        } else {
+            s.task_name.clone()
+        };
+        lines.push(format!("• {prefix}：{}", parts.join(" · ")));
+    }
+    lines.join("\n")
+}
+
+#[cfg(any(windows, test))]
 pub(super) fn on_seamless_handoff(
     view: &mut QueueView,
     completed_task: &str,
     next_task: &str,
+    stats: (u32, u32, u32),
 ) -> String {
-    if let Some(start) = view.started.replace(std::time::Instant::now()) {
-        view.task_seconds
-            .insert(completed_task.to_owned(), start.elapsed().as_secs());
-    }
+    let duration_secs = if let Some(start) = view.started.replace(std::time::Instant::now()) {
+        let secs = start.elapsed().as_secs();
+        view.task_seconds.insert(completed_task.to_owned(), secs);
+        secs
+    } else {
+        0
+    };
+    let account_id = view.account_id.clone().unwrap_or_default();
+    let account_label = if view.account_label.is_empty() {
+        account_id.clone()
+    } else {
+        view.account_label.clone()
+    };
+    view.task_summaries.push(QueueTaskSummary {
+        account_id,
+        account_label,
+        task_id: completed_task.to_owned(),
+        task_name: task_display_name(completed_task).to_owned(),
+        outcome: "completed",
+        duration_secs,
+        matches_done: stats.0,
+        key_matches: stats.1,
+        maxed_count: stats.2,
+        retries: view.retry_count,
+        note: None,
+    });
     task_finished(view, completed_task);
     view.seamless_completed.push_back(completed_task.to_owned());
     if view.upcoming_tasks.first().map(String::as_str) == Some(next_task) {
@@ -473,21 +554,29 @@ mod runner {
                 return Ok(())
             }
             "intlstudbuy"
-                if cfg.stud_training.extra.get("BuyEnabled").and_then(|v| v.as_bool()) != Some(false)
+                if cfg.stud_training.buy_enabled
+                    .or_else(|| cfg.stud_training.extra.get("BuyEnabled").and_then(|v| v.as_bool()))
+                    != Some(false)
                     && (cfg.stud_training.buy_outfield_count > 0
                         || cfg.stud_training.buy_goalkeeper_count > 0) =>
             {
                 return Ok(())
             }
             "intlstudtrain"
-                if cfg.stud_training.extra.get("TrainEnabled").and_then(|v| v.as_bool()) != Some(false)
+                if cfg.stud_training.train_enabled
+                    .or_else(|| cfg.stud_training.extra.get("TrainEnabled").and_then(|v| v.as_bool()))
+                    != Some(false)
                     && (cfg.stud_training.skill_card_all || cfg.stud_training.skill_card_count > 0) =>
             {
                 return Ok(())
             }
             "intlstud"
-                if cfg.stud_training.extra.get("BuyEnabled").and_then(|v| v.as_bool()) != Some(false)
-                    && cfg.stud_training.extra.get("TrainEnabled").and_then(|v| v.as_bool()) != Some(false)
+                if cfg.stud_training.buy_enabled
+                    .or_else(|| cfg.stud_training.extra.get("BuyEnabled").and_then(|v| v.as_bool()))
+                    != Some(false)
+                    && cfg.stud_training.train_enabled
+                        .or_else(|| cfg.stud_training.extra.get("TrainEnabled").and_then(|v| v.as_bool()))
+                        != Some(false)
                     && (cfg.stud_training.buy_outfield_count > 0
                         || cfg.stud_training.buy_goalkeeper_count > 0)
                     && (cfg.stud_training.skill_card_all
@@ -706,8 +795,12 @@ mod runner {
                         }
                     }
                     if let Some((kind, title, message)) = terminal_notice {
+                        let summary_body = {
+                            let st = lock(&host.state);
+                            format_queue_summary_lines(&st.rotation_view, &message)
+                        };
                         let cfg = host.load_config();
-                        host.notify.notify_with_config(&cfg, kind, title, &message);
+                        host.notify.notify_with_config(&cfg, kind, title, &summary_body);
                     }
                 });
             if let Err(e) = spawned {
@@ -1034,13 +1127,37 @@ mod runner {
                     saved.record(&self.data_dir, ids, target, task_idx, skipped_task)
                         .map_err(|e| format!("写入队列进度失败，已停止，{e}"))?;
                     let mut st = lock(&self.state);
+                    let matches_done = st.matches_done;
+                    let key_matches = st.key_matches;
+                    let maxed_count = st.maxed_count;
+                    let note = st.last_error.clone().or_else(|| st.stop_reason.clone());
                     st.rotation_view.previous_task = Some(serde_json::json!({
                         "task": finished_task, "page": st.last_screen, "action": st.last_action,
                         "reason": st.stop_reason, "inputs": st.diagnostic_telemetry.recent_inputs,
                     }));
                     let view = &mut st.rotation_view;
                     view.started = None;
-                    view.task_seconds.insert(finished_task.clone(), started.elapsed().as_secs());
+                    let duration_secs = started.elapsed().as_secs();
+                    view.task_seconds.insert(finished_task.clone(), duration_secs);
+                    let account_id = view.account_id.clone().unwrap_or_default();
+                    let account_label = if view.account_label.is_empty() {
+                        account_id.clone()
+                    } else {
+                        view.account_label.clone()
+                    };
+                    view.task_summaries.push(QueueTaskSummary {
+                        account_id,
+                        account_label,
+                        task_id: finished_task.clone(),
+                        task_name: task_display_name(finished_task).to_owned(),
+                        outcome: if skipped_task { "skipped" } else { "completed" },
+                        duration_secs,
+                        matches_done,
+                        key_matches,
+                        maxed_count,
+                        retries,
+                        note: if skipped_task { note } else { None },
+                    });
                     if skipped_task {
                         view.skipped_tasks.push(finished_task.clone());
                         view.skipped_task_count += 1;
@@ -1258,7 +1375,7 @@ mod tests {
         view.started = Some(std::time::Instant::now());
         view.task_id = Some("intlweekly".into());
 
-        let log1 = on_seamless_handoff(&mut view, "intlweekly", "intl");
+        let log1 = on_seamless_handoff(&mut view, "intlweekly", "intl", (2, 0, 0));
         assert!(log1.contains("无缝衔接"));
         assert_eq!(view.completed_tasks, ["intlweekly"]);
         assert_eq!(view.seamless_completed.iter().cloned().collect::<Vec<_>>(), ["intlweekly"]);
@@ -1268,7 +1385,7 @@ mod tests {
         assert!(view.task_seconds.contains_key("intlweekly"));
         assert!(view.message.contains("第 2/3 项"));
 
-        let log2 = on_seamless_handoff(&mut view, "intl", "intlstudtrain");
+        let log2 = on_seamless_handoff(&mut view, "intl", "intlstudtrain", (10, 2, 1));
         assert!(log2.contains("无缝衔接"));
         assert_eq!(view.completed_tasks, ["intlweekly", "intl"]);
         assert_eq!(view.task_id.as_deref(), Some("intlstudtrain"));

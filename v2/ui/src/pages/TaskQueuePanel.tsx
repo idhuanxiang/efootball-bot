@@ -3,6 +3,7 @@ import { friendlyInvokeError, getSteamQueueConfig, steamQueueSave, steamQueueSta
 import { useBotStatus } from "../botStatus";
 import { taskPresentation } from "../eta";
 import { ModuleIcon } from "../components/ModuleIcon";
+import { QueueSummaryList } from "../components/QueueSummaryList";
 import { AccentButton, Card, Dropdown, GhostButton, Muted, SectionTitle, Toggle } from "../components/ui";
 import { CORE_TASKS, coreKey, inferStudTask, moveCard, queueDropTarget, restoreTaskDisplayOrder, studFlowLabel, taskSummary, type CoreTask, type QueueTask, type StudTask } from "../steamQueuePlan";
 
@@ -37,9 +38,7 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
   const goals = draft ?? cfg;
   const inferredStud = inferStudTask(goals);
   const effectiveStud: StudTask = inferredStud ?? stud;
-  // Viewing or reordering a saved queue must not change the selected operation.
-  const savedStudTask: StudTask = cfg?.SteamRotationTasks?.some(id => coreKey(id) === "stud")
-    ? stud : inferStudTask(cfg) ?? stud;
+  const savedStudTask: StudTask = effectiveStud;
   const orderedTasks = order.filter((key) => selected.includes(key));
   const queueTasks: QueueTask[] = orderedTasks.map((key) => key === "stud" ? savedStudTask : key);
 
@@ -211,6 +210,7 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
             {live && <Muted>{[live.counts, live.key, live.review || live.eta].filter(Boolean).join(" · ")}</Muted>}
           </div>}
           {!active && view?.message && <div className="mt-3 text-sm" role="status">上次运行 · {view.message}</div>}
+          <QueueSummaryList summaries={view?.task_summaries} multiAccount={(view?.total_accounts ?? 0) > 1} />
           <div className="mt-4 flex flex-wrap justify-between gap-2 text-sm">
             <strong>已选 {orderedTasks.length} 项</strong>
             <Muted>{active ? "停止队列后可调整顺序和目标。" : orderedTasks.length ? "拖动或用箭头排序，点击「设置」调整任务目标。" : "先勾选任务，再开启自动切换。"}</Muted>

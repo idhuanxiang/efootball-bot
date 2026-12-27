@@ -11,17 +11,17 @@ const {
 } = await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
 
 test("forward and reverse drags use the same normalized box, clipped to the image", () => {
-  const expected = [15, .5, .5, 1, .5];
-  assert.deepEqual(box(15, [1,.75], [0,.25]), expected);
-  assert.deepEqual(box(15, [-1,.25], [2,.75]), expected);
+  const expected = [10, .5, .5, 1, .5];
+  assert.deepEqual(box(10, [1,.75], [0,.25]), expected);
+  assert.deepEqual(box(10, [-1,.25], [2,.75]), expected);
   assert.deepEqual(parse(expected.join(" ")), [expected]);
 });
 
 test("legacy proposals and extended reviews share the same five columns", () => {
   assert.deepEqual(parse(""), []);
-  assert.equal(parse("0 .5 .5 1 1\r\n15 .5 .5 .2 .2\n").length, 2);
+  assert.equal(parse("0 .5 .5 1 1\r\n10 .5 .5 .2 .2\n").length, 2);
   for (const value of [
-    "16 0 0 1 1", "4.5 0 0 1 1", "2 NaN .5 .2 .2",
+    "11 0 0 1 1", "4.5 0 0 1 1", "2 NaN .5 .2 .2",
     "2 .5 .5 .2 .2 .9", "1 0 0 1 1", "1 .5 .5 0 0",
   ]) assert.throws(() => parse(value));
 });
@@ -40,7 +40,7 @@ test("date, class and status filters compose, and next pending wraps without sel
   const files = [
     { rel_path: "one", date: "20261222", reviewed:false, classes:[1,9] },
     { rel_path: "two", date: "20261222", reviewed:true, classes:[9] },
-    { rel_path: "three", date: "20261221", reviewed:false, classes:[15] },
+    { rel_path: "three", date: "20261221", reviewed:false, classes:[10] },
   ];
   assert.deepEqual(filterSamples(files, "20261222", 9, "reviewed").map(f => f.rel_path), ["two"]);
   assert.deepEqual(filterSamples(files, "", null, "pending").map(f => f.rel_path), ["one", "three"]);
@@ -53,7 +53,7 @@ test("date, class and status filters compose, and next pending wraps without sel
 test("undo/redo preserves negatives, drops redo after a new edit, and suppresses no-op edits", () => {
   const initial = history({ rows: [], negative: false });
   const negative = record(initial, { rows: [], negative: true });
-  const positive = record(negative, { rows: [[15,.5,.5,.5,.5]], negative: false });
+  const positive = record(negative, { rows: [[10,.5,.5,.5,.5]], negative: false });
   assert.equal(undo(positive).present.negative, true);
   assert.equal(redo(undo(positive)).present.negative, false);
   assert.strictEqual(record(positive, positive.present), positive);
@@ -91,8 +91,8 @@ test("drafts reject repeated labels, strings, booleans, nested objects and inval
 test("save updates the one SHA record, metrics and unique classes; revisions do not decrement pending", () => {
   const a = {rel_path:"captures/day/a",sha:"a",date:"d1",dates:["d1","d0"],reviewed:false,classes:[9],revision:null};
   const b = {rel_path:"captures/day/b",sha:"b",date:"d0",reviewed:false,classes:[],revision:null};
-  const original = {items:[a,b], reviewed:0, pending:2, total:2, counts:Array(16).fill(0), missing:Array.from({length:16},(_,i)=>i)};
-  const saved = applyReview(original, {rel_path:"yolo16/archive/a",sha:"a",revision:"v1",classes:[9,9,10]});
+  const original = {items:[a,b], reviewed:0, pending:2, total:2, counts:Array(11).fill(0), missing:Array.from({length:11},(_,i)=>i)};
+  const saved = applyReview(original, {rel_path:"yolo11/archive/a",sha:"a",revision:"v1",classes:[9,9,10]});
   assert.deepEqual(saved.items.map(i=>i.rel_path), [a.rel_path,b.rel_path]);
   assert.equal(saved.items[0].revision,"v1");
   assert.equal(saved.counts[9],1);
@@ -113,7 +113,7 @@ test("a real higher revision from disk wins over an older in-flight save receipt
   const rev = (version, digit) => String(version).padStart(8, "0") + "-" + digit.repeat(64);
   const path = "captures/day/a";
   const record = { rel_path:path, sha:"a", date:"d1", reviewed:true, classes:[10], revision:rev(2,"a") };
-  const counts = Array(16).fill(0);
+  const counts = Array(11).fill(0);
   counts[10] = 1;
   const catalog = { items:[record], counts, reviewed:1, pending:0, missing:counts.flatMap((n,i)=>n?[]:[i]) };
   const older = { rel_path:path, sha:"a", revision:rev(1,"b"), classes:[9] };
@@ -125,17 +125,17 @@ test("a real higher revision from disk wins over an older in-flight save receipt
   assert.equal(applyReview(catalog,{...older,revision:"mock"}).items[0].revision,"mock");
 });
 test("match once per class and preserve edited focus",()=>{
-  const focus=[10,.5,.5,.3,.1];
+  const focus=[6,.5,.5,.3,.1];
   const button=[2,.5,.5,.3,.1,.9];
-  const rows=mergeProposals([focus],[button,button,[11,...focus.slice(1),.7]]);
+  const rows=mergeProposals([focus],[button,button,[6,...focus.slice(1),.7]]);
   assert.deepEqual(rows,[focus,button.slice(0,5)]);
   assert.deepEqual(differences(rows,[button,button]),{extra:[button],missing:[focus]});
   assert.deepEqual(mergeProposals([],[]),[]);
 });
 
-test("collection hints cover missing views without requiring all sixteen classes", () => {
-  assert.match(captureTips([])[0], /技能培训/);
-  assert.match(captureTips([{ classes: [6,7] }])[0], /降序/);
-  assert.doesNotMatch(captureTips([{ classes: [6,7] }, {classes:[8]}]).join(" "), /技能培训/);
-  assert.deepEqual(captureTips([{classes:Array.from({length:15},(_,i)=>i)}]), []);
+test("collection hints cover missing views across the 11-class contract", () => {
+  assert.match(captureTips([])[0], /联赛物品/);
+  assert.match(captureTips([{ classes: [4,1,2,5,6] }])[0], /每周活动/);
+  assert.match(captureTips([{ classes: [4,1,2,5,6,7,8,9] }])[0], /加载与过场/);
+  assert.deepEqual(captureTips([{classes:Array.from({length:11},(_,i)=>i)}]), []);
 });

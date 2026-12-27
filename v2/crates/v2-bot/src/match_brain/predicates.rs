@@ -380,6 +380,8 @@ pub(super) fn is_match_hub(obs: &Observation) -> bool {
             && !l.text.contains("前往")
             && !l.text.contains("排名")
             && !l.text.contains("记录")
+            && !l.text.contains("场次")
+            && !l.text.contains("历史")
     })
 }
 

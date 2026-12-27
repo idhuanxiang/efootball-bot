@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tauri::Manager;
-use v2_vision::{Bgra, Ep, YoloEngine, YOLO_CLASSES_16};
+use v2_vision::{Bgra, Ep, YoloEngine, YOLO_CLASSES_11, YOLO_CLASS_COUNT_11};
 
 mod assist;
 pub(crate) use assist::{notify_sample, start_assistant};
@@ -50,7 +50,7 @@ fn source_parts(rel: &str) -> Result<(&str, &str, bool), String> {
     let parts: Vec<_> = rel.split('/').collect();
     let (day, name, archived) = match parts.as_slice() {
         ["captures", day, name] => (*day, *name, false),
-        ["yolo16", "originals", day, name] => (*day, *name, true),
+        ["yolo11", "originals", day, name] => (*day, *name, true),
         _ => return Err("请选择采样目录中的图片".into()),
     };
     let Some(stem) = name.strip_suffix(".png") else {
@@ -243,7 +243,7 @@ fn validate_review(data: Vec<u8>) -> Result<String, String> {
         let id = fields
             .next()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|id| *id < 16)
+            .filter(|id| *id < YOLO_CLASS_COUNT_11)
             .ok_or("复核标注类别无效")?;
         let mut row = [0.0; 5];
         row[0] = id as f64;
@@ -263,7 +263,7 @@ fn validate_review(data: Vec<u8>) -> Result<String, String> {
 }
 
 fn has_archived_sample(root: &Path, sha: &str) -> Result<bool, String> {
-    let Some(dir) = directory(root, &["yolo16", "originals"], false)? else {
+    let Some(dir) = directory(root, &["yolo11", "originals"], false)? else {
         return Ok(false);
     };
     let name = format!("{sha}.png");
@@ -272,7 +272,7 @@ fn has_archived_sample(root: &Path, sha: &str) -> Result<bool, String> {
         let Some(date) = day.file_name().into_string().ok().filter(|s| day_ok(s)) else {
             continue;
         };
-        let Some(dir) = directory(root, &["yolo16", "originals", &date], false)? else {
+        let Some(dir) = directory(root, &["yolo11", "originals", &date], false)? else {
             continue;
         };
         match fs::symlink_metadata(dir.join(&name)) {
@@ -288,9 +288,9 @@ fn active_review(
     sha: &str,
     archive_known: Option<bool>,
 ) -> Result<Option<Review>, String> {
-    let base = root.join("yolo16/reviews").join(format!("{sha}.txt"));
-    let revisions = directory(root, &["yolo16", "revisions", sha], false)?;
-    let found = if directory(root, &["yolo16", "reviews"], false)?.is_some() {
+    let base = root.join("yolo11/reviews").join(format!("{sha}.txt"));
+    let revisions = directory(root, &["yolo11", "revisions", sha], false)?;
+    let found = if directory(root, &["yolo11", "reviews"], false)?.is_some() {
         bounded(root, &base, MAX_TEXT)?
     } else {
         None
@@ -339,7 +339,7 @@ fn active_review(
 }
 
 fn class_ids(text: &str) -> Vec<usize> {
-    let mut found = [false; 16];
+    let mut found = [false; YOLO_CLASS_COUNT_11];
     for id in text
         .lines()
         .filter_map(|l| l.split_whitespace().next()?.parse::<usize>().ok())
@@ -356,6 +356,24 @@ fn class_ids(text: &str) -> Vec<usize> {
 }
 
 fn draft_text(root: &Path, path: &Path) -> String {
+    // 门禁：若采样目录存在 classes.txt，必须严格匹配正式 11 类；避免把旧 9 类标注错当 11 类草稿。
+    if let Some(parent) = path.parent() {
+        let classes_path = parent.join("classes.txt");
+        if let Ok(Some(bytes)) = bounded(root, &classes_path, MAX_CLASSES) {
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return String::new();
+            };
+            let matches_11 = text
+                .trim_start_matches('\u{feff}')
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .eq(YOLO_CLASSES_11.iter().copied());
+            if !matches_11 {
+                return String::new();
+            }
+        }
+    }
     bounded(root, &path.with_extension("txt"), MAX_TEXT)
         .ok()
         .flatten()
@@ -408,7 +426,7 @@ fn captured_black(root: &Path, path: &Path) -> bool {
 // its corresponding complete PNG was published before interruption.
 fn recover(root: &Path) -> Result<(), String> {
     let _guard = REVIEW_WRITE_LOCK.lock().map_err(|_| "复核锁异常")?;
-    let Some(dir) = directory(root, &["yolo16", "transactions"], false)? else {
+    let Some(dir) = directory(root, &["yolo11", "transactions"], false)? else {
         return Ok(());
     };
     for item in fs::read_dir(dir).map_err(fail)?.flatten() {
@@ -433,10 +451,10 @@ fn recover(root: &Path) -> Result<(), String> {
             continue;
         }
         let archive = root
-            .join("yolo16/originals")
+            .join("yolo11/originals")
             .join(day)
             .join(format!("{sha}.png"));
-        let target = directory(root, &["yolo16", "reviews"], true)?
+        let target = directory(root, &["yolo11", "reviews"], true)?
             .unwrap()
             .join(format!("{sha}.txt"));
         if !target.exists() {
@@ -461,7 +479,7 @@ fn catalog(root: &Path) -> Result<Value, String> {
     let mut rels = catalog_paths(root, &["captures"], &mut skipped)?;
     // A current capture has its original draft/metadata, so prefer it over
     // archive-only copies, with stable newest-first ordering within each group.
-    rels.extend(catalog_paths(root, &["yolo16", "originals"], &mut skipped)?);
+    rels.extend(catalog_paths(root, &["yolo11", "originals"], &mut skipped)?);
     struct Entry {
         rel: String,
         date: String,
@@ -509,7 +527,7 @@ fn catalog(root: &Path) -> Result<Value, String> {
     }
 
     let mut items = Vec::new();
-    let mut counts = [0usize; 16];
+    let mut counts = [0usize; YOLO_CLASS_COUNT_11];
     let mut reviewed = 0usize;
     let mut review_errors = 0usize;
     for (sha, entry) in by_sha {
@@ -588,7 +606,7 @@ fn labels(rows: &[Row], negative: bool) -> Result<String, String> {
     for &[id, x, y, w, h] in rows {
         if ![id, x, y, w, h].iter().all(|v| v.is_finite())
             || id.fract() != 0.0
-            || !(0.0..16.0).contains(&id)
+            || !(0.0..(YOLO_CLASS_COUNT_11 as f64)).contains(&id)
             || ![x, y, w, h].iter().all(|v| (0.0..=1.0).contains(v))
             || w < 0.00001
             || h < 0.00001
@@ -682,9 +700,9 @@ fn inspect(
             .filter(|v| *v < 100_000_000)
             .ok_or("无效版本")?;
         let target = if n == 0 {
-            root.join("yolo16/reviews").join(format!("{sha}.txt"))
+            root.join("yolo11/reviews").join(format!("{sha}.txt"))
         } else {
-            root.join("yolo16/revisions")
+            root.join("yolo11/revisions")
                 .join(&sha)
                 .join(format!("{n:08}.txt"))
         };
@@ -700,7 +718,7 @@ fn inspect(
             .unwrap_or_else(|| draft_text(root, &path));
         return Ok(
             json!({"auto":assist::cached(root,&sha),"sha":sha,"image":base64_encode(&bytes),"text":text,
-            "reviewed":review.is_some(),"classes":YOLO_CLASSES_16,
+            "reviewed":review.is_some(),"classes":YOLO_CLASSES_11,
             "revision":review.as_ref().map(Review::revision),
             "history_count":review.as_ref().map(|r| r.version).unwrap_or(0)}),
         );
@@ -718,7 +736,7 @@ fn inspect(
         let current = active_review(root, &sha, None)?;
         let (version, target) = match (action, current) {
             ("save", None) if !archived => {
-                let dir = directory(root, &["yolo16", "reviews"], true)?.unwrap();
+                let dir = directory(root, &["yolo11", "reviews"], true)?.unwrap();
                 (0, dir.join(format!("{sha}.txt")))
             }
             ("revise", Some(current)) if revision == Some(current.revision().as_str()) => {
@@ -730,17 +748,17 @@ fn inspect(
                     .checked_add(1)
                     .filter(|n| *n < 100_000_000)
                     .ok_or("历史版本数达到上限")?;
-                let dir = directory(root, &["yolo16", "revisions", &sha], true)?.unwrap();
+                let dir = directory(root, &["yolo11", "revisions", &sha], true)?.unwrap();
                 (version, dir.join(format!("{version:08}.txt")))
             }
             ("save", _) => return Err("此图已有复核，请刷新并明确选择修订".into()),
             _ => return Err("复核版本已改变，请刷新后再修订".into()),
         };
-        let archive = directory(root, &["yolo16", "originals", day], true)?
+        let archive = directory(root, &["yolo11", "originals", day], true)?
             .unwrap()
             .join(format!("{sha}.png"));
         let journal = if version == 0 {
-            let path = directory(root, &["yolo16", "transactions"], true)?
+            let path = directory(root, &["yolo11", "transactions"], true)?
                 .unwrap()
                 .join(format!("{day}-{sha}.json"));
             publish_bytes(
@@ -770,22 +788,22 @@ fn inspect(
     if action != "verify" {
         return Err("未知操作".into());
     }
-    let dir = directory(root, &["yolo16"], false)?.ok_or("请先放入候选模型")?;
+    let dir = directory(root, &["yolo11"], false)?.ok_or("请先放入候选模型")?;
     let model = dir.join("candidate.onnx");
     let classes = dir.join("classes.txt");
     let _model = checked_file(root, &model, MAX_MODEL)?
-        .ok_or("请在 data/yolo16 放入 candidate.onnx（大小不超过 128 MiB）")?;
+        .ok_or("请在 data/yolo11 放入 candidate.onnx（大小不超过 128 MiB）")?;
     let class_bytes = bounded(root, &classes, MAX_CLASSES)?
-        .ok_or("请在 data/yolo16 放入十六类 classes.txt（大小不超过 16 KiB）")?;
+        .ok_or("请在 data/yolo11 放入 11 类 classes.txt（大小不超过 16 KiB）")?;
     let class_text = std::str::from_utf8(&class_bytes).map_err(|_| "类别文件必须是 UTF-8")?;
     if !class_text
         .trim_start_matches('\u{feff}')
         .lines()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .eq(YOLO_CLASSES_16.iter().copied())
+        .eq(YOLO_CLASSES_11.iter().copied())
     {
-        return Err("候选模型类别文件必须严格使用十六类固定顺序".into());
+        return Err("候选模型类别文件必须严格使用 11 类固定顺序".into());
     }
     let mut engine = YoloEngine::new(
         model.to_str().ok_or("模型路径无效")?,
@@ -794,8 +812,8 @@ fn inspect(
         Ep::Cpu,
     )
     .map_err(|e| e.to_string())?;
-    if engine.classes != YOLO_CLASSES_16 {
-        return Err("此处只验证十六类候选模型".into());
+    if engine.classes != YOLO_CLASSES_11 {
+        return Err("此处只验证 11 类候选模型".into());
     }
     let (pixels, w, h) = v2_vision::decode_png_bytes_bgra(&bytes).map_err(fail)?;
     let frame = Bgra {
@@ -860,10 +878,10 @@ pub async fn yolo_review(
 fn only_explicit_negatives_and_valid_sixteen_class_boxes() {
     assert!(labels(&[], false).is_err());
     assert_eq!(labels(&[], true).unwrap(), "");
-    for id in 0..16 {
+    for id in 0..YOLO_CLASS_COUNT_11 {
         assert!(labels(&[[id as f64, 0.5, 0.5, 1., 1.]], false).is_ok());
     }
-    for id in [-1., 2.5, 16., f64::NAN] {
+    for id in [-1., 2.5, 11., f64::NAN] {
         assert!(labels(&[[id, 0.5, 0.5, 1., 1.]], false).is_err());
     }
     assert!(labels(&[[2., 0., 0., 1., 1.]], false).is_err());
@@ -896,16 +914,16 @@ fn review_is_bound_to_original_and_never_replaces_legacy_or_reviewed_labels() {
     let before = read();
     assert_eq!(before["reviewed"], false);
     let sha = before["sha"].as_str().unwrap();
-    let row = [15., 0.5, 0.5, 0.1, 0.1];
+    let row = [10., 0.5, 0.5, 0.1, 0.1];
     assert!(inspect(&root, rel, "save", "wrong", &[row], false, None).is_err());
     assert!(labels(&[row, row], false).is_err());
     inspect(&root, rel, "save", sha, &[row], false, None).unwrap();
     assert!(inspect(&root, rel, "save", sha, &[], true, None).is_err());
     let after = read();
     assert_eq!(after["reviewed"], true);
-    assert!(after["text"].as_str().unwrap().starts_with("15 "));
+    assert!(after["text"].as_str().unwrap().starts_with("10 "));
     assert_eq!(fs::read_to_string(txt).unwrap(), before["text"]);
-    assert_eq!(catalog(&root).unwrap()["counts"][15], 1);
+    assert_eq!(catalog(&root).unwrap()["counts"][10], 1);
     assert_eq!(catalog(&root).unwrap()["total"], 1);
     let first = after["revision"].as_str().unwrap();
     assert!(inspect(&root, rel, "revise", sha, &[], true, None).is_err());
@@ -914,7 +932,7 @@ fn review_is_bound_to_original_and_never_replaces_legacy_or_reviewed_labels() {
     assert_eq!(revised["history_count"], 1);
     assert_ne!(revised["revision"], first);
     assert!(inspect(&root, rel, "revise", sha, &[row], false, Some(first)).is_err());
-    let prior = root.join("yolo16/reviews").join(format!("{sha}.txt"));
+    let prior = root.join("yolo11/reviews").join(format!("{sha}.txt"));
     assert_eq!(
         fs::read_to_string(prior).unwrap(),
         after["text"].as_str().unwrap()
@@ -923,9 +941,9 @@ fn review_is_bound_to_original_and_never_replaces_legacy_or_reviewed_labels() {
     let index = catalog(&root).unwrap();
     assert_eq!(index["reviewed"], 1);
     assert_eq!(index["pending"], 0);
-    assert_eq!(index["missing"].as_array().unwrap().len(), 16);
+    assert_eq!(index["missing"].as_array().unwrap().len(), YOLO_CLASS_COUNT_11);
     let archived_rel = index["items"][0]["rel_path"].as_str().unwrap();
-    assert!(archived_rel.starts_with("yolo16/originals/20261222/"));
+    assert!(archived_rel.starts_with("yolo11/originals/20261222/"));
     let archived = inspect(&root, archived_rel, "read", "", &[], false, None).unwrap();
     assert_eq!(archived["sha"], sha);
     assert_eq!(archived["text"], "");
@@ -944,7 +962,7 @@ fn review_is_bound_to_original_and_never_replaces_legacy_or_reviewed_labels() {
     .unwrap();
     assert_eq!(active_review(&root, sha, None).unwrap().unwrap().version, 2);
     assert_eq!(
-        fs::read(root.join("yolo16/revisions").join(sha).join("00000001.txt")).unwrap(),
+        fs::read(root.join("yolo11/revisions").join(sha).join("00000001.txt")).unwrap(),
         b""
     );
     fs::remove_dir_all(root).unwrap();
@@ -987,7 +1005,7 @@ fn catalog_counts_each_sha_once_across_pending_dates_and_archives() {
         first,
         "save",
         &sha,
-        &[[14., 0.5, 0.5, 0.1, 0.1]],
+        &[[8., 0.5, 0.5, 0.1, 0.1]],
         false,
         None,
     )
@@ -997,7 +1015,7 @@ fn catalog_counts_each_sha_once_across_pending_dates_and_archives() {
     assert_eq!(reviewed["total"], 1);
     assert_eq!(reviewed["reviewed"], 1);
     assert_eq!(reviewed["pending"], 0);
-    assert_eq!(reviewed["counts"][14], 1);
+    assert_eq!(reviewed["counts"][8], 1);
     assert_eq!(
         reviewed["items"][0]["dates"],
         json!(["20261220", "20261222"])
@@ -1028,14 +1046,14 @@ fn catalog_quarantines_corrupt_reviews_without_enabling_first_save() {
     second.push(0);
     fs::write(root.join("captures/20261222/good.png"), second).unwrap();
     let sha = hash(&raw);
-    let dir = root.join("yolo16/reviews");
+    let dir = root.join("yolo11/reviews");
     fs::create_dir_all(&dir).unwrap();
     let label = dir.join(format!("{sha}.txt"));
     for corrupt in [
         vec![0xff],
         vec![b'x'; MAX_TEXT as usize + 1],
         b" \r\n".to_vec(),
-        b"16 .5 .5 .1 .1".to_vec(),
+        b"11 .5 .5 .1 .1".to_vec(),
         b"0 .02 .5 .3 .3".to_vec(),
         b"0 .5 .5 .1 .1\n0 .5 .5 .1 .1".to_vec(),
     ] {
@@ -1049,12 +1067,12 @@ fn catalog_quarantines_corrupt_reviews_without_enabling_first_save() {
         assert_eq!(fs::read(&label).unwrap(), corrupt);
     }
     fs::remove_file(&label).unwrap();
-    let archive = root.join("yolo16/originals/20261221");
+    let archive = root.join("yolo11/originals/20261221");
     fs::create_dir_all(&archive).unwrap();
     fs::write(archive.join(format!("{sha}.png")), &raw).unwrap();
     assert_eq!(catalog(&root).unwrap()["review_errors"], 1);
     assert!(inspect(&root, bad_rel, "save", &sha, &[], true, None).is_err());
-    fs::create_dir_all(root.join("yolo16/revisions").join(&sha)).unwrap();
+    fs::create_dir_all(root.join("yolo11/revisions").join(&sha)).unwrap();
     assert_eq!(catalog(&root).unwrap()["review_errors"], 1);
     assert!(inspect(&root, bad_rel, "save", &sha, &[], true, None).is_err());
     assert!(!label.exists());

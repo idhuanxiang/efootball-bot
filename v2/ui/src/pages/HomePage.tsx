@@ -309,6 +309,7 @@ export default function HomePage({
   const readyAllOk = ready !== null && readyOk === 4;
 
   const lastModeName =
+    (stats?.last_mode?.startsWith("intlstud") ? "技巧工坊" : undefined) ??
     modules.find((m) => m.id === stats?.last_mode)?.display_name ??
     stats?.last_mode ??
     "";
@@ -708,7 +709,7 @@ export default function HomePage({
                     ariaLabel="切换模块"
                     onChange={(id) => {
                       setSwitchModule(id);
-                      if (id) onGoBot(id);
+                      if (id) onGoBot(id === "stud" ? "stud" : id);
                     }}
                     className="rounded-lg px-2 py-2 text-sm"
                     options={[
@@ -716,7 +717,7 @@ export default function HomePage({
                       ...modules
                         .filter((m) => m.id !== "intlstudbuy" && m.id !== "intlstud")
                         .map((m) => ({
-                          value: m.id,
+                          value: m.id === "intlstudtrain" ? "stud" : m.id,
                           label: m.id === "intlstudtrain" ? "技巧工坊" : m.display_name,
                         })),
                     ]}
