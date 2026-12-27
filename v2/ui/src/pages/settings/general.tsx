@@ -262,26 +262,6 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     ),
   },
   {
-    id: "virtual-display-park",
-    section: "窗口与后台",
-    title: "虚拟显示器后台",
-    desc: "在虚拟显示器中运行游戏，需本机控制台会话。首次使用会自动安装签名驱动，正式版不生效。",
-    badge: "仅测试版",
-    keywords: "虚拟显示器 后台 virtual display",
-    paths: ["VirtualDisplayPark.Enabled"],
-    render: (d, p) => (
-      <Toggle
-        label="虚拟显示器后台"
-        checked={d.VirtualDisplayPark?.Enabled ?? false}
-        onChange={(v) =>
-          p((c) => {
-            c.VirtualDisplayPark = { ...(c.VirtualDisplayPark ?? {}), Enabled: v };
-          })
-        }
-      />
-    ),
-  },
-  {
     id: "post-match-activity",
     section: "赛后活动任务",
     title: "自动推进周任务",

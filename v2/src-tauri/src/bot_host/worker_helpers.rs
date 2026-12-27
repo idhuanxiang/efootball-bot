@@ -162,20 +162,38 @@ pub(super) fn cleanup_before_terminal_io<T>(cleanup: impl FnOnce(), terminal: im
     terminal()
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn action_button_label(btn: &str) -> Option<&'static str> {
+    match btn {
+        "Confirm" => Some("A（确认）"),
+        "Back" => Some("B（返回）"),
+        "DpadUp" => Some("方向上"),
+        "DpadDown" => Some("方向下"),
+        "DpadLeft" => Some("方向左"),
+        "DpadRight" => Some("方向右"),
+        "PressX" => Some("X"),
+        "PressY" => Some("Y"),
+        "Start" => Some("Start（暂停）"),
+        "PressLb" => Some("LB"),
+        "PressRb" => Some("RB"),
+        "PressRt" => Some("RT"),
+        "RsFlickLeft" => Some("右摇杆左拨"),
+        "RsFlickRight" => Some("右摇杆右拨"),
+        "IdleTap" => Some("轻点（防息屏）"),
+        _ => None,
+    }
+}
+
 /// 将引擎动作字符串转成 C# 同款中文日志（`手柄 A` / `手柄 方向下` / `等待 300ms`），
 /// 供前端按 `手柄 ` / `等待 ` 前缀自动弱化高频机械流水。
 #[cfg(any(target_os = "windows", test))]
 pub(super) fn format_action_log(action: &str) -> String {
     let trimmed = action.trim();
-    match trimmed {
-        "DpadUp" => return "手柄 方向上".to_string(),
-        "DpadDown" => return "手柄 方向下".to_string(),
-        "DpadLeft" => return "手柄 方向左".to_string(),
-        "DpadRight" => return "手柄 方向右".to_string(),
-        "Confirm" => return "手柄 A（确认）".to_string(),
-        "Back" => return "手柄 B（返回）".to_string(),
-        "None" => return "等待".to_string(),
-        _ => {}
+    if matches!(trimmed, "Nothing" | "None") {
+        return "等待".to_string();
+    }
+    if let Some(label) = action_button_label(trimmed) {
+        return format!("手柄 {label}");
     }
     if let Some(inner) = trimmed
         .strip_prefix("WaitAfter(")
@@ -184,15 +202,7 @@ pub(super) fn format_action_log(action: &str) -> String {
         let mut parts = inner.splitn(2, ',');
         let btn = parts.next().unwrap_or("").trim();
         let ms = parts.next().unwrap_or("").trim();
-        let label = match btn {
-            "Confirm" => "A（确认）",
-            "Back" => "B（返回）",
-            "DpadUp" => "方向上",
-            "DpadDown" => "方向下",
-            "DpadLeft" => "方向左",
-            "DpadRight" => "方向右",
-            other => other,
-        };
+        let label = action_button_label(btn).unwrap_or(btn);
         return if ms.is_empty() {
             format!("手柄 {label}")
         } else {
@@ -318,5 +328,16 @@ mod game_watch_tests {
         assert_eq!(format_action_log("Hold(A, 500)"), "手柄 长按 A, 500");
         assert_eq!(format_action_log("Wait(300)"), "等待 300ms");
         assert_eq!(format_action_log("None"), "等待");
+        assert_eq!(format_action_log("Nothing"), "等待");
+        assert_eq!(format_action_log("IdleTap"), "手柄 轻点（防息屏）");
+        assert_eq!(format_action_log("PressX"), "手柄 X");
+        assert_eq!(format_action_log("PressY"), "手柄 Y");
+        assert_eq!(format_action_log("Start"), "手柄 Start（暂停）");
+        assert_eq!(format_action_log("PressLb"), "手柄 LB");
+        assert_eq!(format_action_log("PressRb"), "手柄 RB");
+        assert_eq!(format_action_log("PressRt"), "手柄 RT");
+        assert_eq!(format_action_log("RsFlickLeft"), "手柄 右摇杆左拨");
+        assert_eq!(format_action_log("RsFlickRight"), "手柄 右摇杆右拨");
+        assert_eq!(format_action_log("WaitAfter(PressX, 500)"), "手柄 X（等待 500ms）");
     }
 }

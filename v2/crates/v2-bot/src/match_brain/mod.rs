@@ -80,16 +80,8 @@ pub const MATCH_CONTEXT_WINDOW: Duration = Duration::from_secs(90);
 /// 掉线重登窗口：最近 100s 见过标题页或未登录页（C# `MatchShared::LoginRecovery`）。
 pub const LOGIN_RECOVERY_WINDOW: Duration = Duration::from_secs(100);
 
-/// 难度选项（C# `Difficulties`，顺序 = 列表行序）。
-pub const DIFFICULTIES: [&str; 7] = [
-    "新手",
-    "业余",
-    "标准",
-    "职业",
-    "顶尖球员",
-    "超级球星",
-    "传奇",
-];
+/// 难度选项（单一真源见 `crate::screen_predicates::DIFFICULTIES`）。
+pub use crate::screen_predicates::DIFFICULTIES;
 
 /// 底部推进键词表（C# `PushWords`）。
 pub const PUSH_WORDS: [&str; 24] = [
@@ -516,10 +508,14 @@ impl MatchBrain {
         }
 
         // 难度选择页标题置顶：覆盖在联赛主页上，不先判会被 LeaguePage 抢走。
-        if lines
-            .iter()
-            .any(|l| !probes.dialog_panel_on_black && l.center_y < 0.15 && l.text.contains("选择赛事等级"))
-        {
+        if lines.iter().any(|l| {
+            !probes.dialog_panel_on_black
+                && !probes.unlabelled_popup_button
+                && !contains_text("付款确认")
+                && !is_key_match_dialog(obs)
+                && l.center_y < 0.15
+                && l.text.contains("选择赛事等级")
+        }) {
             return PageKind::DifficultyPage;
         }
         // A post-match points receipt may list “关键比赛：胜” in its details.
@@ -531,8 +527,20 @@ impl MatchBrain {
         if is_key_match_dialog(obs) {
             return PageKind::KeyMatchDialog;
         }
+        // 付款确认弹窗：必须先于 LeagueSquadPage / MatchStartPage / HasConfirm。
+        if contains_text("付款确认") {
+            return PageKind::PaymentConfirmDialog;
+        }
+        // 「要覆盖目前的物品吗？」或「使用物品 + 取消」购买确认弹窗。
+        if crate::screen_predicates::is_purchase_dialog_text(obs) {
+            return PageKind::PurchaseDialog;
+        }
         // 我的联赛·首发站位页：先于 btn_confirm / LeaguePage 兜底。
-        if !contains_text("前往比赛")
+        if !probes.dialog_panel_on_black
+            && !probes.unlabelled_popup_button
+            && !has_ok_button(obs)
+            && obs.popup_buttons.is_empty()
+            && !contains_text("前往比赛")
             && !contains_text("下个赛季")
             && (contains_text("替补球员") || contains_text("自动配置球员"))
             && contains_text("整体实力")
@@ -545,10 +553,6 @@ impl MatchBrain {
             return PageKind::MatchStartPage;
         }
         // ---- 防掉线重登链 ----
-        // 付款确认弹窗：必须最先判（底下就是抽取页，落入 HasConfirm 会上移到付款键）。
-        if contains_text("付款确认") {
-            return PageKind::PaymentConfirmDialog;
-        }
         // 抽取界面。
         if contains_text("有限次数抽取") || (contains_text("查看全部") && contains_text("名球员"))
         {
@@ -575,8 +579,11 @@ impl MatchBrain {
         {
             return PageKind::CampaignGridPage;
         }
-        // 掉线重登后的弹窗链：只认推进按钮词，必须 loginRecovery 门控。
+        // 掉线重登后的弹窗链：只认推进按钮词，必须 loginRecovery 门控，且不抢占已知菜单页。
         if self.login_recovery()
+            && !has_main_menu_nav_bar(obs)
+            && !has_weekly_evidence(obs)
+            && !is_match_hub(obs)
             && (contains_text("继续")
                 || has_ok_button(obs)
                 || contains_text("下一步")
@@ -609,20 +616,23 @@ impl MatchBrain {
         {
             return PageKind::TitleScreen;
         }
-        // 「要覆盖目前的物品吗？」替换确认弹窗：按购买弹窗处理。
-        if contains_text("覆盖目前的物品") || contains_text("要覆盖") {
-            return PageKind::PurchaseDialog;
-        }
-        // 物品购买确认弹窗：标题 + 取消，焦点默认在取消。
-        if contains_text("取消") && (contains_text("使用物品") || contains_text("消耗我的联赛积分"))
+        let non_main_menu_guard = crate::screen_predicates::is_non_main_menu_guard(obs);
+        if !non_main_menu_guard
+            && count(CLASS_BTN_CONFIRM) == 0
+            && obs.popup_buttons.is_empty()
+            && !probes.dialog_panel_on_black
+            && !probes.unlabelled_popup_button
+            && count(CLASS_MAIN_MENU) >= 1
         {
-            return PageKind::PurchaseDialog;
-        }
-        if count(CLASS_MAIN_MENU) >= 1 {
             return PageKind::MainMenu;
         }
-        if has_item_list_focus(obs) || has_league_item_list_layout(obs)
-            || (count(CLASS_ITEM_ROW) >= 2 && count(CLASS_BTN_BACK) >= 1) {
+        let item_row_yolo_ok = crate::screen_predicates::is_item_row_yolo_ok(
+            obs,
+            count(CLASS_ITEM_ROW),
+            count(CLASS_BTN_BACK),
+            count(CLASS_BTN_CONFIRM),
+        );
+        if has_item_list_focus(obs) || has_league_item_list_layout(obs) || item_row_yolo_ok {
             return PageKind::ItemList;
         }
         // 全场结束：优先于一切比赛判定。
@@ -658,6 +668,14 @@ impl MatchBrain {
                 .any(|w| word_cy(w) < 0.22 && strip_spaces(&w.text).contains("比赛历史"))
         {
             return PageKind::MatchHistory;
+        }
+        // 购买后的「使用物品 / OK」纯告知回执：绝不可落入 DivisionHome / LeaguePage / MatchHub 兜底。
+        if crate::screen_predicates::is_post_purchase_item_receipt(obs) {
+            return PageKind::HasConfirm;
+        }
+        // AI 排位提前晋级「跳过剩余比赛」确认弹窗：绝不可被背景「比赛场次」/「联赛」拉回 DivisionHome / MatchHub。
+        if crate::screen_predicates::is_ladder_skip_modal(obs) {
+            return PageKind::HasConfirm;
         }
         // Division history contains real scores. Never start a match from its scoreboard.
         if contains_text("当前积分") && contains_text("比赛场次")
@@ -695,6 +713,10 @@ impl MatchBrain {
         if contains_text("今天的进球") || contains_text("比赛回放") {
             return PageKind::HasConfirm;
         }
+        // 前景弹窗兜底：YOLO 漏检 btn_confirm 时，仍避免穿透到 InMatch / LeaguePage / MatchHub / MainMenu。
+        if crate::screen_predicates::is_foreground_modal_fallback(obs) {
+            return PageKind::HasConfirm;
+        }
         // 我的联赛积分页。
         if lines
             .iter()
@@ -719,18 +741,6 @@ impl MatchBrain {
         if is_league_season_end(obs) || has_my_league_home_layout(obs) {
             return PageKind::LeaguePage;
         }
-        // 购买后的「使用物品 / OK」纯告知回执：绝不可落入下面的 `MatchHub` 兜底。
-        if obs.contains_joined("使用物品")
-            && !obs.contains_joined("取消")
-            && !obs.contains_joined("消耗")
-            && obs.popup_buttons.iter().any(|b| b.is_confirm && b.label == "ok")
-        {
-            return PageKind::HasConfirm;
-        }
-        // AI 排位提前晋级「跳过剩余比赛」确认弹窗：绝不可被背景「比赛场次」/「联赛」拉回 MatchHub。
-        if obs.contains_joined("跳过剩余比赛") || obs.contains_joined("结束本轮前往下一轮") {
-            return PageKind::HasConfirm;
-        }
         // 比赛选择页。
         if is_match_hub(obs) {
             return PageKind::MatchHub;
@@ -745,11 +755,19 @@ impl MatchBrain {
             s.contains("我的联赛")
                 && !s.contains("我的联赛物品")
                 && !s.contains("我的联赛积分")
+                && !s.contains("我的联赛奖励")
+                && !s.contains("我的联赛介绍")
+                && !s.contains("我的联赛简介")
         });
         let has_exit = lines
             .iter()
             .any(|l| strip_spaces(&l.text).contains("退出游戏"));
-        if has_my_league && !has_exit {
+        if has_my_league
+            && !has_exit
+            && !probes.dialog_panel_on_black
+            && !probes.unlabelled_popup_button
+            && !obs.contains_any(&["比赛历史", "赛季记录", "赛季纪录"])
+        {
             return PageKind::MatchHub;
         }
         // 主菜单导航条 OCR 兜底。
@@ -757,14 +775,13 @@ impl MatchBrain {
             return PageKind::MainMenu;
         }
         // 联赛内部页兜底：显式排除其它模块页与主菜单「我的球队 / 横幅设置」等子页。
-        let other_module_page = (contains_text("对阵AI") && contains_text("对阵玩家"))
-            || contains_text("特殊球员名单")
-            || contains_text("组合包")
-            || (contains_text("我的球队") && !contains_text("前往比赛"))
-            || contains_text("横幅设置")
-            || contains_text("比赛历史");
+        let other_module_page = crate::screen_predicates::is_other_module_btn_back_excluded(obs)
+            || (contains_text("我的球队") && !contains_text("前往比赛"));
         // 与 classify_menu 一致，返回框叠加纯性能浮层不能证明已进入联赛。
         if !other_module_page
+            && !probes.dialog_panel_on_black
+            && !probes.unlabelled_popup_button
+            && obs.popup_buttons.is_empty()
             && count(CLASS_BTN_BACK) >= 1
             && obs.words.iter().any(|w| w.text.chars().any(|c| c >= '\u{2E80}'))
         {

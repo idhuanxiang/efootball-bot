@@ -142,8 +142,17 @@ pub fn is_weekly_residual(obs: &Observation) -> bool {
     // 周活动自己的分类命中也算，但只认「周活动独有」那些页——比赛历史页、
     // 选球队/选地区、球队确认、阵容编辑这些是所有模块共用的开赛流程页，
     // 当成残留页按 B 会把本模块自己的开赛流程打断（见 `is_weekly_only`）。
-    if crate::scenarios::weekly::is_weekly_only(crate::scenarios::weekly::classify_weekly(obs)) {
-        return true;
+    // 同时排除无周活动页签的通用难度页与纯页脚通知弹窗。
+    let wk = crate::scenarios::weekly::classify_weekly(obs);
+    if crate::scenarios::weekly::is_weekly_only(wk) {
+        let my_league_difficulty = wk == crate::scenarios::weekly::WkScreen::EventDifficulty
+            && !obs.probes.weekly_difficulty_layout
+            && !obs.contains_any(&["对阵AI", "对阵玩家"]);
+        let generic_footer_notice = wk == crate::scenarios::weekly::WkScreen::EntryPopup
+            && !obs.contains_any(&["对阵AI", "对阵玩家", "专用比赛计划", "活动积分", "主要奖励", "挑战清单"]);
+        if !my_league_difficulty && !generic_footer_notice {
+            return true;
+        }
     }
     // 复用共享决策那份词表（C# `MatchBrain.HasWeeklyEvidence`）：
     // 「对阵AI」单独出现即算（排除「对阵AI类别」），「赛事等级 / Team Effort /

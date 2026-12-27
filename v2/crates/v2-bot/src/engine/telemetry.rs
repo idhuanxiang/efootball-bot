@@ -30,6 +30,9 @@ impl BotEngine {
         if obs.mostly_black || looks_like_own_gui(obs) {
             self.runtime_stale_since = None;
             self.runtime_stale_reported = false;
+            if obs.mostly_black {
+                self.last_logged_screen = None;
+            }
             return;
         }
         if obs.evidence_stale {

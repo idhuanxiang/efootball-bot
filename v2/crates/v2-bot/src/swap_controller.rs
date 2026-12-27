@@ -358,6 +358,9 @@ impl SwapController {
         self.log(format!(
             "满级巡检放弃：{reason}。按 B 尝试退出，下次比赛结束后重试"
         ));
+        self.queue.clear();
+        self.pending_swap_press = false;
+        self.done_rounds = 0;
         self.phase = Phase::Done;
         self.finished_patrol = false;
         self.rounds = 0;

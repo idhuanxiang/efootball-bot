@@ -25,7 +25,7 @@ pub mod scenario;
 pub mod session_perf;
 pub mod scheduler;
 pub mod swap_controller;
-pub mod teaching;
+pub(crate) mod screen_predicates;
 pub mod title_grace;
 pub mod ui_ocr;
 

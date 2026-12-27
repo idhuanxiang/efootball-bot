@@ -500,7 +500,7 @@ export default function SettingsPage({
           if (def !== undefined) setByPath(c, p, structuredClone(def));
         }
       });
-      if (row.paths.some((p) => p.startsWith("Hotkey"))) {
+      if (row.paths.includes("Hotkey.VirtualKey")) {
         const defVk = SCHEMA_DEFAULTS.Hotkey?.VirtualKey;
         if (typeof defVk === "number") {
           setHotkeyText(keyName(defVk));

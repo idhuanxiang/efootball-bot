@@ -1,0 +1,265 @@
+use super::*;
+
+#[test]
+fn replay_heading_requires_adjacent_aligned_confident_fragments() {
+    let a = Word { text: "比赛".into(), x: 0.14, y: 0.08, w: 0.025, h: 0.025, score: 0.99 };
+    let b = Word { text: "回放".into(), x: 0.163, y: 0.081, score: 0.97, ..a.clone() };
+    let mut words = vec![a.clone(), b.clone()];
+    join_replay_heading(&mut words);
+    assert_eq!(words.len(), 1);
+    assert_eq!(words[0].text, "比赛回放");
+    assert_eq!(words[0].score, 0.97);
+    assert!((words[0].w - 0.048).abs() < 1e-6);
+    for other in [
+        Word { x: 0.24, ..b.clone() },
+        Word { y: 0.12, ..b.clone() },
+        Word { score: 0.7, ..b.clone() },
+        Word { text: "回访".into(), ..b.clone() },
+    ] {
+        let mut words = vec![a.clone(), other];
+        join_replay_heading(&mut words);
+        assert_eq!(words.len(), 2);
+    }
+}
+
+#[test]
+fn ep_diagnostic_line_reports_effective_eps_and_missing_engines() {
+    let line = ep_diagnostic_line(Ep::Dml, Some(Ep::Cpu), Some(Ep::Dml), 960, 8, false);
+    assert!(line.contains("请求 dml"), "{line}");
+    assert!(line.contains("实际生效 YOLO=cpu OCR=dml"), "{line}");
+    assert!(
+        line.contains("OCR det_limit=960 线程=8 int8=false"),
+        "{line}"
+    );
+    // 引擎缺失时显示“无”，不把请求值冒充成实际生效值。
+    let line = ep_diagnostic_line(Ep::Cpu, None, None, 960, 2, true);
+    assert!(line.contains("实际生效 YOLO=无 OCR=无"), "{line}");
+    assert!(line.contains("请求 cpu"), "{line}");
+}
+
+#[test]
+fn yolo_classes_match_classes_txt_order() {
+    let shipped = include_str!("../../../../src/EfootballBot/models/yolo/classes.txt");
+    assert_eq!(shipped.lines().collect::<Vec<_>>(), YOLO_CLASSES_11);
+    let mut swapped = YOLO_CLASSES_11.map(str::to_owned);
+    swapped.swap(6, 7);
+    assert!(!compatible_yolo_classes(&swapped));
+    assert!(!compatible_yolo_classes(&swapped[..6]));
+    assert!(!compatible_yolo_classes(&YOLO_CLASSES_11.map(str::to_owned)[..10]));
+    assert!(compatible_yolo_classes(&YOLO_CLASSES_11.map(str::to_owned)));
+    assert!(compatible_yolo_classes(&YOLO_CLASSES.map(str::to_owned)));
+    assert!(!compatible_yolo_classes(&YOLO_CLASSES_16.map(str::to_owned)), "candidate classes must never enter live bot decisions");
+    assert_eq!(YOLO_CLASSES_11.len(), 11);
+    assert_eq!(YOLO_CLASSES_11[0], "player_card");
+    assert_eq!(YOLO_CLASSES_11[3], "main_menu");
+    assert_eq!(YOLO_CLASSES_11[10], "skip_prompt");
+}
+
+#[test]
+fn box_iou_identical_is_one_and_disjoint_is_zero() {
+    assert!((box_iou((0.1, 0.1, 0.2, 0.2), (0.1, 0.1, 0.2, 0.2)) - 1.0).abs() < 1e-6);
+    assert_eq!(box_iou((0.0, 0.0, 0.1, 0.1), (0.9, 0.9, 0.1, 0.1)), 0.0);
+    // 半重叠：交 0.1*0.2=0.02，并 0.04+0.04-0.02=0.06 → 1/3
+    assert!((box_iou((0.0, 0.0, 0.2, 0.2), (0.1, 0.0, 0.2, 0.2)) - 1.0 / 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn resolve_ep_is_cpu_by_default_and_dml_is_windows_only() {
+    assert_eq!(default_ep(), Ep::Cpu);
+    assert_eq!(resolve_ep("cpu"), Ep::Cpu);
+    assert_eq!(resolve_ep("bogus"), Ep::Cpu);
+    // cuda 在所有平台都认（有 CUDA EP 时用，无则回落 CPU 并记日志，不静默）。
+    assert_eq!(resolve_ep("cuda"), Ep::Cuda);
+    assert_eq!(Ep::from_name("cuda"), Ep::Cuda);
+    #[cfg(not(windows))]
+    assert_eq!(resolve_ep("dml"), Ep::Cpu);
+    #[cfg(not(windows))]
+    assert_eq!(resolve_ep("auto"), Ep::Cpu);
+    #[cfg(windows)]
+    assert_eq!(resolve_ep("dml"), Ep::Dml);
+}
+
+#[test]
+fn ocr_tier_fallback_only_loads_an_installed_small_after_tiny_failure() {
+    use OcrModelTier::{Small, Tiny};
+    let (tier, got) = load_ocr_tier(Tiny, || panic!("successful Tiny cannot check Small"), |t| Some(t));
+    assert_eq!((tier, got), (Tiny, Some(Tiny)));
+
+    let mut attempts = Vec::new();
+    let (tier, got) = load_ocr_tier(Tiny, || true, |t| {
+        attempts.push(t);
+        (t == Small).then_some(t)
+    });
+    assert_eq!(attempts, [Tiny, Small]);
+    assert_eq!((tier, got), (Small, Some(Small)));
+
+    assert_eq!(load_ocr_tier::<()>(Tiny, || false, |t| {
+        assert_eq!(t, Tiny);
+        None
+    }), (Tiny, None));
+    assert_eq!(load_ocr_tier::<()>(Tiny, || true, |_| None), (Tiny, None));
+    assert_eq!(load_ocr_tier::<()>(Small, || panic!("Small never falls back"), |t| {
+        assert_eq!(t, Small);
+        None
+    }), (Small, None));
+}
+
+#[test]
+fn select_ocr_model_paths_prefers_int8_when_present() {
+    let dir = std::env::temp_dir().join(format!(
+        "v2-vision-int8-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let v6 = dir.join("v6");
+    let int8 = v6.join("int8");
+    std::fs::create_dir_all(&int8).unwrap();
+    std::fs::write(v6.join("PP-OCRv6_det_small.onnx"), b"fp32").unwrap();
+    std::fs::write(v6.join("PP-OCRv6_rec_small.onnx"), b"fp32").unwrap();
+    // 只有 rec 有 int8：det 走 fp32，rec 走 int8。
+    std::fs::write(int8.join("PP-OCRv6_rec_small_int8.onnx"), b"int8").unwrap();
+    let (det, rec, det_int8, rec_int8) =
+        select_ocr_model_paths(&dir, OcrModelTier::Small, true);
+    assert!(!det_int8 && rec_int8);
+    assert!(det.ends_with("PP-OCRv6_det_small.onnx"));
+    assert!(rec.ends_with("PP-OCRv6_rec_small_int8.onnx"));
+    // prefer_int8=false 时全部走 fp32。
+    let (_, _, det_int8, rec_int8) = select_ocr_model_paths(&dir, OcrModelTier::Small, false);
+    assert!(!det_int8 && !rec_int8);
+    // int8 文件缺失时回退 fp32。
+    std::fs::remove_file(int8.join("PP-OCRv6_rec_small_int8.onnx")).unwrap();
+    let (_, _, det_int8, rec_int8) = select_ocr_model_paths(&dir, OcrModelTier::Small, true);
+    assert!(!det_int8 && !rec_int8);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn select_ocr_model_paths_tier_tiny_uses_v6_tiny_and_small_uses_v6() {
+    // P2-3：档位决定模型目录——Tiny 走 v6_tiny/，Small 走 v6/。
+    let dir = PathBuf::from("/tmp/v2-vision-tier-test");
+    let (det, rec, det_int8, rec_int8) =
+        select_ocr_model_paths(&dir, OcrModelTier::Tiny, true);
+    assert_eq!(det, dir.join("v6_tiny").join("PP-OCRv6_det_tiny.onnx"));
+    assert_eq!(rec, dir.join("v6_tiny").join("PP-OCRv6_rec_tiny.onnx"));
+    // tiny 没有 int8 量化版：prefer_int8=true 也恒为 false。
+    assert!(!det_int8 && !rec_int8);
+    let (det, rec, _, _) = select_ocr_model_paths(&dir, OcrModelTier::Tiny, false);
+    assert_eq!(det, dir.join("v6_tiny").join("PP-OCRv6_det_tiny.onnx"));
+    assert_eq!(rec, dir.join("v6_tiny").join("PP-OCRv6_rec_tiny.onnx"));
+    let (det, rec, _, _) = select_ocr_model_paths(&dir, OcrModelTier::Small, true);
+    assert_eq!(det, dir.join("v6").join("PP-OCRv6_det_small.onnx"));
+    assert_eq!(rec, dir.join("v6").join("PP-OCRv6_rec_small.onnx"));
+}
+
+#[test]
+fn vision_options_default_tier_is_small() {
+    // 默认档位 Tiny，与 AppConfig.ocr_tier 一致。
+    assert_eq!(VisionOptions::default().tier, OcrModelTier::Tiny);
+}
+
+#[test]
+fn open_capturer_is_unsupported_on_linux() {
+    #[cfg(not(windows))]
+    {
+        let err = open_capturer("auto", 0)
+            .err()
+            .expect("Linux 上 open_capturer 应返回 Unsupported 错误");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
+}
+
+#[test]
+fn load_image_rejects_unknown_extension() {
+    let err = load_image_bgra(Path::new("x.bmp")).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+}
+
+fn word(text: &str, x: f32, y: f32, w: f32, h: f32) -> Word {
+    Word {
+        text: text.to_string(),
+        x,
+        y,
+        w,
+        h,
+        score: 0.9,
+    }
+}
+
+#[test]
+fn norm_text_len_strips_spaces_and_punctuation() {
+    assert_eq!(norm_text_len("对阵 AI"), 4);
+    assert_eq!(norm_text_len("比 赛："), 2);
+    assert_eq!(norm_text_len("，、。"), 0);
+}
+
+#[test]
+fn fragment_lines_only_picks_fragment_rows() {
+    // 第 1 行：3 个单字词 → 碎词行；第 2 行：2 个双字词 → 平均词长 2，不治；
+    // 第 3 行：只有 1 个词 → 不治。
+    let words = vec![
+        word("前", 0.1, 0.10, 0.05, 0.05),
+        word("往", 0.16, 0.10, 0.05, 0.05),
+        word("比", 0.22, 0.10, 0.05, 0.05),
+        word("对阵", 0.1, 0.20, 0.10, 0.05),
+        word("AI", 0.21, 0.20, 0.08, 0.05),
+        word("设置", 0.1, 0.30, 0.10, 0.05),
+    ];
+    let lines = fragment_lines(&words, 12);
+    assert_eq!(lines, vec![0..3]);
+}
+
+#[test]
+fn fragment_lines_respects_max_lines() {
+    let mut words = Vec::new();
+    for row in 0..3 {
+        let y = 0.1 + row as f32 * 0.1;
+        words.push(word("前", 0.1, y, 0.05, 0.05));
+        words.push(word("往", 0.16, y, 0.05, 0.05));
+    }
+    assert_eq!(fragment_lines(&words, 2).len(), 2);
+    assert_eq!(fragment_lines(&words, 0).len(), 0);
+}
+
+#[test]
+fn from_models_dir_errors_when_both_engines_missing() {
+    // 模型目录为空：YOLO 与 OCR 皆无 → Err（旧行为是 Ok 空 Vision）。
+    let dir = std::env::temp_dir().join(format!(
+        "v2-vision-empty-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let err = Vision::from_models_dir(&dir, default_ep(), VisionOptions::default())
+        .err()
+        .expect("空模型目录应返回 Err");
+    assert!(err.to_string().contains("均未加载"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn from_models_dir_degrades_corrupt_yolo_but_keeps_ocr_missing() {
+    // 损坏的 YOLO 文件 + 缺失 OCR：YOLO 降级为 None，OCR 也无 → 仍返回 Err，
+    // 但不能 panic（损坏文件不得拖垮装配流程本身）。
+    let dir = std::env::temp_dir().join(format!(
+        "v2-vision-corrupt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("yolo")).unwrap();
+    std::fs::write(dir.join("yolo/yolo26n.onnx"), b"not an onnx model").unwrap();
+    let res = Vision::from_models_dir(&dir, default_ep(), VisionOptions::default());
+    assert!(
+        res.is_err(),
+        "YOLO 损坏且 OCR 缺失时应返回 Err（不是 panic）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

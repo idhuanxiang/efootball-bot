@@ -111,12 +111,7 @@
   "Learning": {
     "CollectSuspicious": false,
     "ThrottleSeconds": 60,
-    "MaxFramesPerDay": 4000,
-    "TeachingEnabled": false,
-    "TeachingMode": "Off",
-    "TeachingTraceName": "demo",
-    "TeachingSimilarity": 0.72,
-    "TeachingMaxMisses": 3
+    "MaxFramesPerDay": 4000
   },
   "AutoCloseWhenDone": false,
   "MinimizeToTrayOnDone": false,
@@ -182,7 +177,6 @@
   },
   "GamePaths": { "IntlSettingsTool": "" },
   "BackgroundParking": { "Enabled": true, "WatchdogIntervalMs": 2500 },
-  "VirtualDisplayPark": { "Enabled": false, "DesktopWidth": 1920, "DesktopHeight": 1080 },
   "Schedule": {
     "Enabled": false,
     "StartTime": "09:00",

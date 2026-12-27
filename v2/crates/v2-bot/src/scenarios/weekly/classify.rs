@@ -157,8 +157,9 @@ pub fn is_challenge_unlock_popup(obs: &Observation) -> bool {
     {
         return true;
     }
-    // 兜底：盖在挑战清单上的其它单按钮 OK 弹窗。
+    // 兜底：盖在挑战清单上的其它单按钮 OK 弹窗（排除活动积分回执）。
     has_ocr_ok_button(obs)
+        && !obs.contains_joined("获得的活动积分")
         && (obs.contains_joined("挑战清单") || has_challenge_list_card_numbers(obs))
 }
 
@@ -248,7 +249,9 @@ pub(super) fn has_random_chip(obs: &Observation) -> bool {
 /// 球队确认弹窗「要使用<队名>吗？」（C# `IsTeamConfirmPopup`）。
 #[must_use]
 pub fn is_team_confirm_popup(obs: &Observation) -> bool {
-    if obs.contains_joined("选择要使用的物品") {
+    if obs.contains_joined("选择要使用的物品")
+        || obs.contains_any(&["物品", "代币", "金币", "GP", "经验值"])
+    {
         return false;
     }
     obs.contains_joined("更改选择的球队") || obs.words.iter().chain(&obs.merged_words()).any(|w| {
@@ -482,7 +485,11 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
     if is_reward_track(obs) {
         return WkScreen::RewardTrack;
     }
-    if verified_next_opponent(obs) || verified_loan_players(obs) {
+    if verified_next_opponent(obs)
+        || verified_loan_players(obs)
+        || is_verified_activity_points_award(obs)
+        || verified_footer_notice(obs)
+    {
         return WkScreen::EntryPopup;
     }
     if crate::match_brain::has_main_menu_top_bar(obs) {
@@ -518,9 +525,6 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
     if is_event_difficulty_page(obs) {
         return WkScreen::EventDifficulty;
     }
-    if is_verified_activity_points_award(obs) || verified_footer_notice(obs) {
-        return WkScreen::EntryPopup;
-    }
     // 盖层弹窗探测：主页词透过暗化背景仍可读，命中推进词/确认按钮即先清弹窗。
     // A focused activity card has its own white "Continue" button. On this
     // list only, it is not evidence of a popup sitting above the cards.
@@ -540,9 +544,13 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
         && !obs.probes.unlabelled_popup_button && in_card_footer(x, y);
     let card_continue = matches!(obs.popup_buttons.as_slice(), [button]
         if button.label == "继续" && is_card_footer(button.center_x, button.center_y));
-    let ocr_popup_on_top =
-        obs.contains_joined("下一步") || obs.contains_joined("确认") || has_ocr_ok_button(obs)
-            || (!card_continue && home_notice(obs));
+    let ocr_popup_on_top = obs.contains_joined("下一步")
+        || obs.contains_joined("确认")
+        || obs.contains_joined("确定")
+        || has_ocr_ok_button(obs)
+        || (!card_continue
+            && obs.contains_any(&["取消", "关闭"]))
+        || (!card_continue && home_notice(obs));
     let yolo_confirm_on_top = obs.detects.iter().any(|d| {
         let y = d.y + d.h / 2.0;
         d.c == 2 && d.s >= 0.45 && y < 0.85
@@ -582,10 +590,43 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
         return WkScreen::EventsList;
     }
     // 活动介绍页：「进入」+「详情」两枚按钮同屏。
-    if obs.contains_joined("进入") && obs.contains_joined("详情") {
+    if obs.contains_joined("进入")
+        && obs.contains_joined("详情")
+        && !obs.contains_joined("商品详情")
+        && !obs.contains_joined("我的联赛物品")
+    {
         return WkScreen::EventIntro;
     }
     WkScreen::None
+}
+
+/// 每周活动界面中文标签（用于日志、实时状态与导航 telemetry）。
+pub(crate) fn describe_weekly_screen(obs: &Observation) -> Option<&'static str> {
+    if obs.evidence_stale || obs.mostly_black {
+        return None;
+    }
+    Some(match classify_weekly(obs) {
+        WkScreen::None => return None,
+        WkScreen::EventsList => "每周活动·活动列表",
+        WkScreen::EventIntro => "每周活动·活动介绍",
+        WkScreen::EntryPopup => "每周活动·入场弹窗",
+        WkScreen::RewardTrack => "每周活动·奖励进度",
+        WkScreen::EventHome => "每周活动·活动主页",
+        WkScreen::MatchHistory => "每周活动·比赛历史",
+        WkScreen::EventSettings => "每周活动·活动设置",
+        WkScreen::AdvicePanel => "每周活动·建议面板",
+        WkScreen::ChallengeList => "每周活动·挑战清单",
+        WkScreen::ChallengeUnlockPopup => "每周活动·解锁挑战弹窗",
+        WkScreen::EventDifficulty => "每周活动·难度选择",
+        WkScreen::RegionSelect => "每周活动·地区选择",
+        WkScreen::TeamSelect => "每周活动·球队选择",
+        WkScreen::TeamConfirm => "每周活动·球队确认",
+        WkScreen::TeamEffortHome => "每周活动·团队活动主页",
+        WkScreen::PlayerCardRestrictPopup => "每周活动·球员卡限制弹窗",
+        WkScreen::MatchPlanInvalidPopup => "每周活动·比赛计划无效弹窗",
+        WkScreen::SquadLineupEdit => "每周活动·阵容编辑",
+        WkScreen::AutoConfigOptions => "每周活动·自动配置选项",
+    })
 }
 
 /// 活动设置浮层的解析结果（C# `WkActivitySettings`）。

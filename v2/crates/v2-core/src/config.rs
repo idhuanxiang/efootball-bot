@@ -186,16 +186,9 @@ int_enum!(
 );
 
 impl PadBackendKind {
-    /// 编译期急停位：C# `PadBackendInfo.ProxyBackendEnabled`，v6.5 起恒为 true。
-    pub const PROXY_BACKEND_ENABLED: bool = true;
-
-    /// 对应 `PadBackendInfo.Normalize`：未知值一律归 `Viiper`；
-    /// 急停位关闭时代理也归 `Viiper`。
+    /// 对应 `PadBackendInfo.Normalize`：未知值一律归 `Viiper`。
     #[must_use]
     pub fn normalize(kind: Self) -> Self {
-        if kind == Self::XInputProxy && !Self::PROXY_BACKEND_ENABLED {
-            return Self::Viiper;
-        }
         match kind {
             Self::Viiper | Self::XInputProxy => kind,
             Self::Unknown(_) => Self::Viiper,
@@ -347,8 +340,6 @@ pub struct AppConfig {
     #[serde(default, deserialize_with = "null_as_default")]
     pub background_parking: BackgroundParkingConfig,
     #[serde(default, deserialize_with = "null_as_default")]
-    pub virtual_display_park: VirtualDisplayParkConfig,
-    #[serde(default, deserialize_with = "null_as_default")]
     pub schedule: ScheduleConfig,
     /// 影子模式（dry-run）：感知/判定照常跑，手柄输出被吞掉并记日志。
     pub dry_run: bool,
@@ -436,7 +427,6 @@ impl Default for AppConfig {
             stud_training: StudTrainingConfig::default(),
             game_paths: GamePathsConfig::default(),
             background_parking: BackgroundParkingConfig::default(),
-            virtual_display_park: VirtualDisplayParkConfig::default(),
             schedule: ScheduleConfig::default(),
             dry_run: false,
             steam_rotation_enabled: false,

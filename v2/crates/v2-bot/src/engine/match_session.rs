@@ -220,14 +220,12 @@ impl BotEngine {
                 // P2-9：开赛事件——计数恰好 +1（通知侧按它认开赛），并记一行
                 // 开赛日志（C# `MatchPlay` 的 `[{module}] 比赛开始` 同款）。
                 self.matches_started += 1;
-                eprintln!(
-                    "{}",
-                    Self::match_started_line(
-                        self.current_match_id.as_deref().unwrap_or(""),
-                        self.matches_started,
-                        self.active.map(|i| self.scenarios[i].id()).unwrap_or(""),
-                    )
+                let line = Self::match_started_line(
+                    self.current_match_id.as_deref().unwrap_or(""),
+                    self.matches_started,
+                    self.active.map(|i| self.scenarios[i].id()).unwrap_or(""),
                 );
+                self.diag_logs.push(line);
                 if let Some(i) = self.active {
                     self.scenarios[i].on_match_started();
                 }
@@ -289,14 +287,12 @@ impl BotEngine {
             if self.finish_current_requested {
                 self.stop_at_match_boundary("比赛画面长时间未确认，已停止且未记为结算完成");
             }
-            eprintln!(
-                "{}",
-                Self::match_timeout_line(
-                    cause,
-                    closing_id.as_deref().unwrap_or(""),
-                    seen_span_secs,
-                )
+            let line = Self::match_timeout_line(
+                cause,
+                closing_id.as_deref().unwrap_or(""),
+                seen_span_secs,
             );
+            self.diag_logs.push(line);
             return;
         }
         if let (Some(id), Some(started_wall), Some(started)) =

@@ -14,45 +14,8 @@ export const MOTION_MODE_TO_ID: Record<number, MotionMode> = {
   2: "reduced",
 };
 
-/** C# HotkeyConfig.SpecDisplay：修饰键顺序 Win/Ctrl/Shift/Alt。 */
-export function keyName(vk: number): string {
-  if ((vk >= 0x41 && vk <= 0x5a) || (vk >= 0x30 && vk <= 0x39))
-    return String.fromCharCode(vk);
-  if (vk >= 0x70 && vk <= 0x87) return `F${vk - 0x6f}`;
-  switch (vk) {
-    case 0x0d: return "Enter";
-    case 0x1b: return "Esc";
-    case 0x09: return "Tab";
-    case 0x20: return "空格";
-    case 0x21: return "PageUp";
-    case 0x22: return "PageDown";
-    case 0x23: return "End";
-    case 0x24: return "Home";
-    case 0x2d: return "Insert";
-    case 0x2e: return "Delete";
-    default: return `0x${vk.toString(16).toUpperCase().padStart(2, "0")}`;
-  }
-}
-
-export function specDisplay(vk: number, modifiers: number, isMouse: boolean): string {
-  let out = "";
-  if (modifiers & 8) out += "Win+";
-  if (modifiers & 2) out += "Ctrl+";
-  if (modifiers & 4) out += "Shift+";
-  if (modifiers & 1) out += "Alt+";
-  if (isMouse) {
-    out +=
-      vk === 1 ? "鼠标左键"
-      : vk === 2 ? "鼠标右键"
-      : vk === 4 ? "鼠标中键"
-      : vk === 5 ? "鼠标侧键1"
-      : vk === 6 ? "鼠标侧键2"
-      : `鼠标键${vk}`;
-  } else {
-    out += keyName(vk);
-  }
-  return out;
-}
+import { keyName, hotkeySpecDisplay as specDisplay } from "../../utils/hotkeyDisplay.ts";
+export { keyName, specDisplay };
 
 /** 把用户输入的键名（A / T / F5 / Enter …）解析为虚拟键码，解析失败返回 null。 */
 export function parseKeyText(text: string): number | null {
@@ -149,13 +112,12 @@ export const SCHEMA_DEFAULTS: AppConfig = {
     Modifiers: 2,
     Enabled: true,
     ResumeVirtualKey: 0,
-    ResumeModifiers: 0,
+    ResumeModifiers: 6,
     ResumeIsMouse: false,
   },
   Update: { CheckOnStartup: true, IncludePrerelease: false, AutoDownloadInstall: false },
   Appearance: { World: "Glass", Backdrop: "Acrylic", GlassTint: 50 },
   BackgroundParking: { Enabled: true, TransparentClickThrough: false },
-  VirtualDisplayPark: { Enabled: false },
   Schedule: { Enabled: false, StartTime: "09:00", EndTime: "23:30", DailyCapHours: 6, DriftMinutes: 20 },
   PostMatchActivity: { AutoAdvanceWeeklyTasks: false },
   VisionSidecar: { ModelsDir: "", Ep: "auto", OcrEp: "auto" },
@@ -167,7 +129,7 @@ export const SCHEMA_DEFAULTS: AppConfig = {
   },
   Monitor: {
     Enabled: false,
-    Port: 8787,
+    Port: 18321,
     Token: "",
   },
   Pad: { Backend: 1 },
@@ -190,12 +152,7 @@ export const SCHEMA_DEFAULTS: AppConfig = {
   Learning: {
     CollectSuspicious: false,
     ThrottleSeconds: 60,
-    TeachingEnabled: false,
-    TeachingMode: "Off",
-    TeachingTraceName: "demo",
     DiagnosticReplay: false,
-    TeachingSimilarity: 0.75,
-    TeachingMaxMisses: 3,
   },
 };
 
@@ -243,7 +200,6 @@ export const ROW_TAB: Record<string, SettingsTabId> = {
   "close-game-done": "tasks",
   "power-action-done": "tasks",
   "sleep-on-outage": "tasks",
-  "virtual-display-park": "anti",
   "hotkey-enabled": "anti",
   "hotkey-main": "anti",
   "hotkey-resume": "anti",

@@ -30,14 +30,14 @@ pub(super) fn strip_spaces(text: &str) -> String {
 }
 
 /// 一条排版行：行内词按 X 排序后的拼接文本 + 整行包围盒中心 y。
-pub(super) struct TextLine {
-    pub(super) text: String,
-    pub(super) center_y: f32,
+pub(crate) struct TextLine {
+    pub(crate) text: String,
+    pub(crate) center_y: f32,
 }
 
 /// 按排版行聚类，复用 `perception::grouped_lines`（C# `OcrResult::GetGroupedLines`
 /// 同款），使 `text_lines` 与 `joined_text`/`compact_joined` 的行切分完全一致。
-pub(super) fn text_lines(obs: &Observation) -> Vec<TextLine> {
+pub(crate) fn text_lines(obs: &Observation) -> Vec<TextLine> {
     // 与 perception::grouped_lines / C# `OcrResult::GetGroupedLines` 共用同一份聚类，
     // 避免三处（joined_text / compact_joined / text_lines）各写一份日后漂移。
     crate::perception::grouped_lines(&obs.words)
@@ -362,6 +362,11 @@ pub(crate) fn is_league_season_end(obs: &Observation) -> bool {
 
 /// 比赛选择页判定（新旧 UI 双形态）。
 pub(super) fn is_match_hub(obs: &Observation) -> bool {
+    if has_weekly_evidence(obs)
+        || obs.contains_any(&["对阵AI类别", "对阵玩家类别", "自定义物品", "联赛介绍", "比赛历史"])
+    {
+        return false;
+    }
     let has_tile_words = contains(obs, "锦标赛")
         || contains(obs, "自定义")
         || contains(obs, "活动")
@@ -619,10 +624,20 @@ pub(super) fn match_start_from_text(
     contains_text: impl Fn(&str) -> bool,
     bottom_line: impl Fn(&str) -> bool,
 ) -> bool {
-    if ["付款确认", "选择赛事等级", "取消", "关闭"].into_iter().any(&contains_text) {
+    if ["付款确认", "选择赛事等级", "取消", "关闭"].into_iter().any(&contains_text)
+        || obs.probes.dialog_panel_on_black
+        || obs.probes.unlabelled_popup_button
+        || has_ok_button(obs)
+        || obs
+            .popup_buttons
+            .iter()
+            .any(|b| !matches!(b.label.as_str(), "下一步" | "继续"))
+    {
         return false;
     }
-    let stadium = ["球场", "Stadium", "体育场"].into_iter().any(&contains_text);
+    let stadium = (contains_text("球场") && !contains_text("自定义球场"))
+        || contains_text("Stadium")
+        || contains_text("体育场");
     let bottom_word = |label: &str| obs.words.iter().any(|w| {
         word_cy(w) > 0.80 && crate::ocr_norm::normalize_text(&w.text).contains(label)
     }) || bottom_line(label)

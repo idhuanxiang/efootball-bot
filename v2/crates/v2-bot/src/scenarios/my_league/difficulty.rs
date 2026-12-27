@@ -112,8 +112,15 @@ impl MyLeagueScenario {
         if obs.evidence_stale || obs.mostly_black { return BotAction::Wait(450); }
         if respect_game_difficulty(self.next_match_is_key, obs) {
             self.next_match_is_key = true;
-            if let Some(rank) = DIFFICULTIES.iter().position(|&d| d == cfg.my_league.key_match_difficulty) {
+            let key_wanted = cfg.my_league.key_match_difficulty.trim();
+            if let Some(rank) = DIFFICULTIES.iter().position(|&d| d == key_wanted) {
                 return self.handle_key_difficulty(obs, cfg, rank as u8);
+            } else if !key_wanted.is_empty() {
+                self.stop_requested = true;
+                self.stop_reason = Some(format!(
+                    "无法识别配置的关键比赛难度「{key_wanted}」，未确认开赛"
+                ));
+                return BotAction::Wait(1200);
             }
         } else {
             let wanted = cfg.my_league.difficulty.as_str();

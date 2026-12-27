@@ -3,6 +3,14 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
+## v4.9.1
+
+本版本完成判页与日志系统的全量排查修复、其余业务与宿主模块的 10 项运行时缺陷修复，以及低维护成本的精简与模块拆分。判页层新增共享谓词真源 `screen_predicates.rs`，统一 `match_brain::classify_page` 与 `scenarios::classify_menu` 的前景弹窗、物品列表、主菜单、比赛历史、购买弹窗与 `DIFFICULTIES` 常量，避免两套分类器持续漂移；修复 `hub_tiles` 子串误命中（排除「奖励 / 简介 / 介绍 / 赛季 / 历史」并支持繁体归一）、`stud` 误把「使用物品 / OK」判为技能结果或获得球员、`weekly` 挑战清单与活动积分回执遮挡、以及 `ai_ladder` 组别主页被弹窗穿透的问题。同时补齐全场景中文界面标签（每周活动 / AI 排位 / 满级换人 / 技巧工坊），修正黑帧与提前返回时的旧界面残留、静默按键拦截无诊断原因、`NavigationEvent` 前后标签不一致、`[MatchSession]` 日志未入宿主日志以及 `format_action_log` / `runtimeLogFilter.ts` 的显示缺口。
+
+在业务与宿主可靠性方面，本版本修复了技巧工坊 `foreground_notice` 泄漏导致高频 220ms OCR、满级换人 `SwapController::abort` 未清空旧动作队列、周活动挑战卡经难度页直达开赛页误停、周活动完成后误在比赛大厅接力到技巧工坊、我的联赛非空无效 `key_match_difficulty` 落入盲选确认、赛后活动 `AwaitPopupExit` 死等、`backend_memory.rs` 解析损坏非 ASCII JSON 时 UTF-8 切片 panic、任务顺序页按未保存草稿自动落盘技巧工坊模式、设置页 `SCHEMA_DEFAULTS` 与 Rust 默认值漂移及 `resetRow` 误覆写主热键框，并为 Windows 工作循环外层补充 `WorkerPanicGuard` 异常退出清理守卫（恢复物理手柄、刷盘每日统计、停止通知定时器）。
+
+按瘦身与模块化目标，本版本移除未接通或仅测试版的 `teaching`（示教回放）与 `virtual_display`（虚拟显示器后台）模块及对应设置项（保留 `#[serde(flatten)] extra` 以无损兼容旧 `Config.json`），统一后端 `MODULES` 显示名（「每周活动」「AI排位」）并移除前端硬改名补丁，抽取共享热键显示工具 `hotkeyDisplay.ts`，同时将 `stud`、`ai_ladder`、`popup_brain`、`sampling` 及 `v2-vision/src/lib.rs` 中的大型测试块拆分为独立 `tests.rs` 子模块，减少生产文件体量约 3,000 行。
+
 ## v4.9.0
 
 - 决策层模块化拆分：将 `dialog_review.rs` 按职责拆分为 `mod`、`league_debit`、`submenu`、`campaign`、`unknown`、`notice`、`tests` 七个子模块，行为零漂移；统一从 `v2_vision::YOLO_CLASS_COUNT_11` 导出正式 11 类类别数唯一数据源。

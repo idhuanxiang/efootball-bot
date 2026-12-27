@@ -437,8 +437,12 @@ impl PostMatchActivityController {
                 }
                 if screen == PmScreen::Popup {
                     self.popup_settle_polls = self.popup_settle_polls.saturating_add(1);
-                    if self.popup_settle_polls == 4 {
+                    if self.popup_settle_polls == 4 || self.popup_settle_polls == 7 {
                         return Some(BotAction::Back.with_wait(1200));
+                    }
+                    if self.popup_settle_polls >= 10 {
+                        self.reset();
+                        return None;
                     }
                     return Some(BotAction::Wait(500));
                 }

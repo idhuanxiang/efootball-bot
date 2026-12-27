@@ -148,12 +148,7 @@ export interface BotEvent extends LogEntry {
 }
 
 export async function listModules(): Promise<BotModule[]> {
-  const modules = await call<BotModule[]>("list_modules");
-  return modules.map((module) => {
-    if (module.id === "intlweekly") return { ...module, display_name: "每周活动" };
-    if (module.id === "intlladder") return { ...module, display_name: "AI排位" };
-    return module;
-  });
+  return call<BotModule[]>("list_modules");
 }
 
 /** Specialized tools have their own entry points; keep them out of the general picker. */

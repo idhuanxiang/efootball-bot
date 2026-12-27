@@ -36,8 +36,11 @@ export default function TaskQueuePanel({ running, botBusy, onPlan, draft, onOpen
   const active = ["preparing", "switching", "running"].includes(view?.phase ?? "");
   const locked = active || running || botBusy || busy || !cfg;
   const goals = draft ?? cfg;
+  // Auto-save must only infer Stud mode from persisted config (`cfg`) so an
+  // unsaved draft in BotPage never persists a mismatched SteamRotationTasks list.
+  const persistedStud = inferStudTask(cfg);
   const inferredStud = inferStudTask(goals);
-  const effectiveStud: StudTask = inferredStud ?? stud;
+  const effectiveStud: StudTask = persistedStud ?? stud;
   const savedStudTask: StudTask = effectiveStud;
   const orderedTasks = order.filter((key) => selected.includes(key));
   const queueTasks: QueueTask[] = orderedTasks.map((key) => key === "stud" ? savedStudTask : key);

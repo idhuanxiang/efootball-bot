@@ -54,7 +54,7 @@ mod settings;
 
 pub use reward::is_main_reward_done;
 pub use classify::{WkScreen, is_weekly_only, is_activity_completed, is_team_effort_home, is_player_card_restrict_popup, is_match_plan_invalid_popup, is_squad_lineup_edit, is_auto_config_options_popup, is_challenge_unlock_popup, has_challenge_list_card_numbers, is_advice_panel, is_event_difficulty_page, is_team_confirm_popup, is_region_select_page, is_team_select_page, is_tournament_page, classify_weekly, WkActivitySettings, parse_activity_settings, WkChallengeCard, scan_challenge_cards, is_challenge_card_home, challenge_progress_done, is_intro_detail_panel};
-pub(crate) use classify::{is_pause_without_skip, verified_footer_notice, is_verified_activity_points_award};
+pub(crate) use classify::{describe_weekly_screen, is_pause_without_skip, verified_footer_notice, is_verified_activity_points_award};
 #[allow(unused_imports)]
 use classify::{INTRO_RECHECK_MS, is_intro_destination, has_squad_sidebar, has_match_tab_row, is_event_difficulty_confirm_popup, has_random_chip, challenge_list_visual_evidence, setup_over_contract_reward, home_notice, verified_home_notice, activity_points_receipt_title, activity_settings_switch_rows, verified_next_opponent, next_opponent_title, verified_loan_players, loan_players_title};
 use challenge::ChallengeProbe;
@@ -1885,6 +1885,12 @@ impl Scenario for WeeklyScenario {
             || (self.phase != WkPhase::LevelDropdown && ml == MenuScreen::DifficultyPage)
             || (self.difficulty_active && is_event_difficulty_confirm_popup(obs))
         {
+            if self.phase == WkPhase::ChallengeList {
+                if let Some(index) = self.challenge_pending.take() {
+                    self.challenge_tried.insert(index);
+                    self.challenge_active = Some(index);
+                }
+            }
             self.seq.clear();
             self.slot_press_queued = false;
             self.seq_screen = None;
@@ -2016,8 +2022,12 @@ impl Scenario for WeeklyScenario {
         // B2：交接力时不置 `stop_requested`——停机信号会盖掉接力，引擎停机；
         // 无接力配置时才停机。
         if self.phase == WkPhase::Handoff {
-            if matches!(ml, MenuScreen::MainMenu | MenuScreen::MatchHub) || self.handoff_force {
-                let target = cfg.weekly.after_complete_module.trim().to_string();
+            let target = cfg.weekly.after_complete_module.trim().to_string();
+            let hub_allowed = matches!(target.as_str(), "" | "intl" | "intlweekly" | "intlladder");
+            let ready = ml == MenuScreen::MainMenu
+                || (hub_allowed && ml == MenuScreen::MatchHub)
+                || self.handoff_force;
+            if ready {
                 if !target.is_empty() {
                     self.handoff_target = Some(target);
                     self.handoff_done = true;
@@ -2025,6 +2035,15 @@ impl Scenario for WeeklyScenario {
                 }
                 self.stop_requested = true;
                 return BotAction::Nothing;
+            }
+            if ml == MenuScreen::MatchHub {
+                // 目标是主菜单分支（如技巧工坊），在比赛大厅继续按 B 退回主菜单。
+                self.attempts += 1;
+                if self.attempts > 8 {
+                    self.handoff_force = true;
+                    return BotAction::Nothing;
+                }
+                return BotAction::Back;
             }
             if let Some(a) = self.handle_handoff(ml, obs) {
                 return a;

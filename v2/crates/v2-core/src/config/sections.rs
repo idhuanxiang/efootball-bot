@@ -309,16 +309,6 @@ pub struct LearningConfig {
     pub throttle_seconds: i32,
     /// 单日样本目录的帧数上限（0 或负数=不限）。默认 4000。
     pub max_frames_per_day: i32,
-    /// 自学习总开关。默认关。
-    pub teaching_enabled: bool,
-    /// Off / Record / ReplaySequential / ReplayRuleBook。
-    pub teaching_mode: String,
-    /// 轨迹名（data\traces\{name}.json），只允许字母数字下划线连字符。
-    pub teaching_trace_name: String,
-    /// 状态签名相似度阈值 0~1，默认 0.72。
-    pub teaching_similarity: f64,
-    /// 复现时连续多少帧画面不匹配就自动退出并交回正常挂机。
-    pub teaching_max_misses: i32,
     /// 未知字段，往返保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -331,11 +321,6 @@ impl Default for LearningConfig {
             diagnostic_replay: false,
             throttle_seconds: 60,
             max_frames_per_day: 4000,
-            teaching_enabled: false,
-            teaching_mode: "Off".to_string(),
-            teaching_trace_name: "demo".to_string(),
-            teaching_similarity: 0.72,
-            teaching_max_misses: 3,
             extra: Map::new(),
         }
     }
@@ -752,32 +737,6 @@ impl Default for BackgroundParkingConfig {
             enabled: true,
             watchdog_interval_ms: 2500,
             transparent_click_through: false,
-            extra: Map::new(),
-        }
-    }
-}
-
-/// 虚拟显示器后台（测试版）配置，对应 C# `VirtualDisplayParkConfig`。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
-pub struct VirtualDisplayParkConfig {
-    /// 启用虚拟显示器停靠（替代「移出屏幕」式后台停靠）。
-    pub enabled: bool,
-    /// 虚拟显示器分辨率宽。
-    pub desktop_width: i32,
-    /// 虚拟显示器分辨率高。
-    pub desktop_height: i32,
-    /// 未知字段，往返保留。
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
-}
-
-impl Default for VirtualDisplayParkConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            desktop_width: 1920,
-            desktop_height: 1080,
             extra: Map::new(),
         }
     }

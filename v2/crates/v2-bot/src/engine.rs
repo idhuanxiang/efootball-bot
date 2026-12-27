@@ -73,7 +73,6 @@ use crate::popup_brain::{PopupBrain, ReconnectVerdict, ReconnectWatch, MULTI_BUT
 use crate::probes::{compute_screen_probes, inspect_hub_focus, probe_match_wake, MatchWakeCue};
 use crate::scheduler::SessionScheduler;
 use crate::step_metrics::{ActionTiming, FrameTiming, MeasuredPad, StepMetrics};
-use crate::teaching::TeachingController;
 use crate::title_grace::TitleGrace;
 use crate::{BotAction, Detect, Observation, Scenario, Word};
 
@@ -845,6 +844,7 @@ pub struct BotEngine {
     foreground_notice_confirm_this_tick: bool,
     last_decision_reason: Option<crate::scenario::DecisionReason>,
     last_feedback_submitted: bool,
+    last_suppressed_action: Option<(String, &'static str)>,
     last_live_observation: bool,
     timing_frame: Option<FrameTiming>,
     /// PerfTrace 日志宿（任务 7）：宿主接线后，分段耗时经宿主日志通道
@@ -853,8 +853,6 @@ pub struct BotEngine {
     step_metrics: StepMetrics,
     session_performance: Option<Arc<crate::session_perf::SessionPerformance>>,
     timestamps: MatchTimestamps,
-    /// 教学控制器（G-教学：录制/复现；默认 Off，见 `teaching.rs`）。
-    teaching: TeachingController,
     /// 连续平稳处于 InMatch + 球场绿的拍数（≥4 拍跳过 YOLO 并将 OCR 降频至 4s）。
     pitch_pressure: u8,
     inference_pressure: u8,
@@ -912,8 +910,6 @@ impl BotEngine {
         match_brain.set_min_score(classify_score as f32);
         // G-教学：控制器随引擎构造，配置在 `apply_config` 里同步一次
         //（默认 Off，不读盘、不轮询）。
-        let mut teaching = TeachingController::new(classify_score as f32);
-        teaching.apply_config(&cfg.learning);
         Self {
             cfg,
             collection_guard: false,
@@ -1020,13 +1016,13 @@ impl BotEngine {
             foreground_notice_confirm_this_tick: false,
             last_decision_reason: None,
             last_feedback_submitted: false,
+            last_suppressed_action: None,
             last_live_observation: false,
             timing_frame: None,
             perf_trace_sink: None,
             step_metrics: StepMetrics::default(),
             session_performance: None,
             timestamps: MatchTimestamps::default(),
-            teaching,
             pitch_pressure: 0,
             inference_pressure: 0,
             steady_in_match_streak: 0,
@@ -1270,6 +1266,74 @@ impl BotEngine {
         self.last_screen_label.unwrap_or_else(|| self.last_page.describe())
     }
 
+    /// 场景感知的界面覆盖标签（共享关键页/弹窗保持 `PageKind::describe()` 稳定口径）。
+    pub(super) fn resolve_screen_override(&self, page: PageKind, obs: &Observation) -> Option<&'static str> {
+        if obs.evidence_stale || obs.mostly_black {
+            return None;
+        }
+        let id = self.active_scenario_id()?;
+        if matches!(id, "intlstud" | "intlstudbuy" | "intlstudtrain") {
+            let allow = matches!(
+                page,
+                PageKind::LeaguePage
+                    | PageKind::Unknown
+                    | PageKind::ItemList
+                    | PageKind::DifficultyPage
+                    | PageKind::PointsPage
+                    | PageKind::LeagueInfoPage
+                    | PageKind::LeagueSquadPage
+                    | PageKind::MainMenu
+                    | PageKind::HasConfirm
+                    | PageKind::PaymentConfirmDialog
+            );
+            return if allow {
+                crate::scenarios::stud::describe_stud_screen(id, obs)
+            } else {
+                None
+            };
+        }
+        let allow_non_stud = matches!(
+            page,
+            PageKind::LeaguePage
+                | PageKind::Unknown
+                | PageKind::ItemList
+                | PageKind::DifficultyPage
+                | PageKind::PointsPage
+                | PageKind::LeagueInfoPage
+                | PageKind::LeagueSquadPage
+        );
+        match id {
+            "intlweekly" if matches!(page, PageKind::HasConfirm) => {
+                use crate::scenarios::weekly::WkScreen;
+                match crate::scenarios::weekly::classify_weekly(obs) {
+                    WkScreen::EntryPopup
+                    | WkScreen::ChallengeUnlockPopup
+                    | WkScreen::TeamConfirm
+                    | WkScreen::PlayerCardRestrictPopup
+                    | WkScreen::MatchPlanInvalidPopup
+                    | WkScreen::AutoConfigOptions => {
+                        crate::scenarios::weekly::describe_weekly_screen(obs)
+                    }
+                    _ => None,
+                }
+            }
+            "intlweekly" if allow_non_stud => crate::scenarios::weekly::describe_weekly_screen(obs),
+            "intlladder" if allow_non_stud => crate::scenarios::ai_ladder::describe_ai_ladder_screen(obs),
+            "intl" if allow_non_stud => crate::max_level::describe_swap_screen(obs),
+            _ => None,
+        }
+    }
+
+    pub(super) fn resolve_screen_label(&self, page: PageKind, obs: &Observation) -> &'static str {
+        self.resolve_screen_override(page, obs)
+            .unwrap_or_else(|| page.describe())
+    }
+
+    pub(super) fn sync_observed_page(&mut self, page: PageKind, obs: &Observation) {
+        self.last_page = page;
+        self.last_screen_label = self.resolve_screen_override(page, obs);
+    }
+
     /// 最近一次分类出的游戏画面（采样标注的反标整帧丢弃判定用）。
     #[must_use]
     pub const fn last_page_kind(&self) -> PageKind {
@@ -1344,22 +1408,6 @@ impl BotEngine {
     #[must_use]
     pub const fn pad_fail_streak(&self) -> u32 {
         self.pad_rebuild.fail_streak()
-    }
-
-    /// G-教学：设置轨迹目录（宿主传 `data_dir/traces`；未设置时
-    /// 录制/复现不可用，控制器记日志并回 Off）。
-    pub fn set_teaching_data_dir(&mut self, dir: &Path) {
-        self.teaching.set_data_dir(dir);
-    }
-
-    /// G-教学：脏轨迹落盘（宿主在工作循环结束时调；C# 停机时 `Flush` 同款）。
-    pub fn flush_teaching(&mut self) {
-        self.teaching.flush();
-    }
-
-    /// G-教学：设置游戏窗口是否前台（宿主每拍同步；非前台时不录新键）。
-    pub fn set_teaching_foreground(&mut self, foreground: bool) {
-        self.teaching.set_game_foreground(foreground);
     }
 
     /// 当前组别（G23：从当前场景回填；无则空串，不编造）。
@@ -1478,9 +1526,8 @@ impl BotEngine {
     ///
     /// 热更新：Timing 全段、Schedule（原地换，不 new——否则当日累计/
     /// 休息日/短暂离开排程清零）、Notify、PostMatchActivity、
-    /// MyLeague/AiLadder/Weekly、Learning.CollectSuspicious/ThrottleSeconds/
-    /// Teaching*（G-教学：模式/阈值/轨迹名即时生效，Replay 读盘）、
-    /// YOLO `classify_score`（G38，教学签名阈值随之同步）。
+    /// MyLeague/AiLadder/Weekly、Learning.CollectSuspicious/ThrottleSeconds、
+    /// YOLO `classify_score`（G38）。
     /// 下次重启生效（进 `needs_restart`）：DryRun 变更、手柄后端、
     /// 捕获后端、OCR 配置、热键。
     pub fn apply_hot_config(&mut self, cfg: &AppConfig) -> HotApplyReport {
@@ -1511,18 +1558,9 @@ impl BotEngine {
         self.cfg.learning.collect_suspicious = cfg.learning.collect_suspicious;
         self.cfg.learning.diagnostic_replay = cfg.learning.diagnostic_replay;
         self.cfg.learning.throttle_seconds = cfg.learning.throttle_seconds;
-        // G-教学：教学配置热更新（模式切换时读盘/开新轨迹，见
-        // `TeachingController::apply_config`）。
-        self.teaching.apply_config(&cfg.learning);
-        self.cfg.learning.teaching_enabled = cfg.learning.teaching_enabled;
-        self.cfg.learning.teaching_mode = cfg.learning.teaching_mode.clone();
-        self.cfg.learning.teaching_trace_name = cfg.learning.teaching_trace_name.clone();
-        self.cfg.learning.teaching_similarity = cfg.learning.teaching_similarity;
-        self.cfg.learning.teaching_max_misses = cfg.learning.teaching_max_misses;
         report.applied.push("learning".to_string());
         self.match_brain
             .set_min_score(cfg.yolo.classify_score as f32);
-        self.teaching.set_min_score(cfg.yolo.classify_score as f32);
         // Same pixels are reusable only under the same detector configuration.
         if self.cfg.yolo.enabled != cfg.yolo.enabled
             || self.cfg.yolo.score_threshold != cfg.yolo.score_threshold
@@ -1741,14 +1779,15 @@ impl BotEngine {
                 event.observed_frame = Some(self.observation_sequence);
                 event.observed_at_ms = Some(captured_at_ms);
                 let observed_page = frame_page.get(&self.match_brain);
-                event.observed = Some(observed_page.describe());
+                let observed_label = self.resolve_screen_label(observed_page, &obs);
+                event.observed = Some(observed_label);
                 event.focus_after = navigation_focus(observed_page, &obs);
                 event.ocr_words = obs.word_count();
                 event.fresh_ocr = fresh_ocr;
                 event.evidence_after = Some(evidence);
                 // Keep one more observation for a delayed scroll. This is telemetry
                 // only: no extra capture, OCR request or controller input.
-                if observed_page == PageKind::ItemList && event.from == observed_page.describe()
+                if observed_page == PageKind::ItemList && event.from == observed_label
                     && event.focus_before.is_some() && event.focus_before == event.focus_after
                     && event.unchanged_at_ms.is_none()
                     && matches!(event.action.as_str(), "DpadDown" | "DpadUp")
@@ -1757,7 +1796,7 @@ impl BotEngine {
                     follow_up.unchanged_at_ms = Some(captured_at_ms);
                     self.page_transition.observation = Some(follow_up);
                 }
-                let result = if event.from != observed_page.describe() {
+                let result = if event.from != observed_label {
                     if matches!(observed_page, PageKind::Unknown | PageKind::Black) {
                         "unclassified_page"
                     } else {
@@ -1841,6 +1880,7 @@ impl BotEngine {
             return Ok(BotAction::Nothing);
         }
         let previous = self.last_page;
+        let previous_label = self.last_page_label();
         self.phase_probe.mark(EnginePhase::Decision);
         let t_tick = Instant::now();
         let mut fragment_cost = None;
@@ -1884,7 +1924,7 @@ impl BotEngine {
         // Attribute it once, without discarding decision-side enrichment time.
         let decision_cost = t_tick.elapsed().saturating_sub(fragment_cost.unwrap_or_default());
         let tick_ms = decision_cost.as_millis();
-        if !self.session.paused || self.last_page != previous {
+        if !self.session.paused || self.last_page_label() != previous_label {
             self.log_runtime_observation(previous, &obs, Instant::now());
         }
         // P1-5：执行前再检查一次——感知（OCR+YOLO）耗时近 1s，期间置位的
@@ -1934,7 +1974,11 @@ impl BotEngine {
             let reviews = vision.small_line_reviews();
             serde_json::json!({
                 "frame": self.observation_sequence, "captured_at_ms": captured_at_ms,
-                "page": self.last_page.describe(), "action": format!("{action:?}"),
+                "page": self.last_page_label(), "page_kind": self.last_page.describe(),
+                "action": format!("{action:?}"),
+                "suppressed_action": self.last_suppressed_action.as_ref().map(|(act, reason)| {
+                    serde_json::json!({ "action": act, "reason": reason })
+                }),
                 "scenario": self.active_scenario_id(),
                 "decision_reason": self.last_decision_reason,
                 "visual_evidence": {
@@ -1997,10 +2041,18 @@ impl BotEngine {
                 self.costs.full_ocr, self.costs.roi_ocr,
             ]);
         }
+        if self.perf_trace_sink.is_some() {
+            if let Some((orig, reason)) = self.last_suppressed_action.clone() {
+                let page = self.last_page_label();
+                self.emit_perf_trace(&format!(
+                    "[决策抑制] 界面：{page} / 原动作={orig} / 原因={reason}"
+                ));
+            }
+        }
         if self.perf_trace_sink.is_some()
             && !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap)
         {
-            let page = self.last_page.describe();
+            let page = self.last_page_label();
             self.emit_perf_trace(&format!("[决策] 界面：{page} / {action:?} / 执行 {exec_ms}ms"));
             if self.last_page == PageKind::MatchHub {
                 let (_, focus_diag) = crate::probes::find_focused_slot_with_diag(frame);

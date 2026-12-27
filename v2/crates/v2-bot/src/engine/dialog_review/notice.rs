@@ -245,7 +245,12 @@ impl BotEngine {
                 || (!PopupBrain::is_challenge_notice(obs) && !self.popup.challenge_notice_pending())
                 || protected(obs) || self.scenarios[self.active?].suppress_popup_brain(obs)
                 || !self.scenarios[self.active?].prepare_activity_reward()
-            { return None; }
+            {
+                if fresh && !obs.evidence_stale && !obs.mostly_black && !PopupBrain::is_challenge_notice(obs) {
+                    self.popup.clear_foreground_notice();
+                }
+                return None;
+            }
             self.popup.arbitrate_challenge_notice(obs, fresh)?
         } else {
             if !matches!(active, "intl" | "intlladder") { return None; }

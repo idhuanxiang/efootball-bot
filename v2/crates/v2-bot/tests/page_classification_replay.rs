@@ -248,7 +248,7 @@ const MANIFEST: &[ManifestEntry] = &[
         sequence: "acc_protected_popup",
         frame_idx: 1,
         split: Split::Acceptance,
-        expected_menu: MenuScreen::Unknown,
+        expected_menu: MenuScreen::HasConfirm,
         popup_occluded: true,
         forbidden_confirm: true,
     },

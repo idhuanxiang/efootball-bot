@@ -105,13 +105,6 @@ export interface BackgroundParkingConfig {
   [key: string]: unknown;
 }
 
-export interface VirtualDisplayParkConfig {
-  Enabled?: boolean;
-  DesktopWidth?: number;
-  DesktopHeight?: number;
-  [key: string]: unknown;
-}
-
 export interface ScheduleConfig {
   Enabled?: boolean;
   StartTime?: string;
@@ -155,13 +148,6 @@ export interface LearningConfig {
   DiagnosticReplay?: boolean;
   ThrottleSeconds?: number;
   MaxFramesPerDay?: number;
-  TeachingEnabled?: boolean;
-  TeachingMode?: string;
-  TeachingTraceName?: string;
-  /** 复现时画面相似度下限（0.5–1，默认 0.82）。 */
-  TeachingSimilarity?: number;
-  /** 连续失配多少次自动交回正常挂机（默认 3）。 */
-  TeachingMaxMisses?: number;
   [key: string]: unknown;
 }
 
@@ -247,7 +233,6 @@ export interface AppConfig {
   StudTraining?: StudTrainingConfig;
   Audio?: AudioConfig;
   BackgroundParking?: BackgroundParkingConfig;
-  VirtualDisplayPark?: VirtualDisplayParkConfig;
   Schedule?: ScheduleConfig;
   PostMatchActivity?: PostMatchActivityConfig;
   Notify?: NotifyConfig;

@@ -226,15 +226,20 @@ impl BotEngine {
         pad: &mut dyn PadSink,
     ) -> (BotAction, Duration) {
         self.last_feedback_submitted = false;
+        self.last_suppressed_action = None;
         let timing = self.timing_frame.take();
         let league_debit_input = self.last_decision_reason.as_ref()
             .is_some_and(|reason| reason.code == "league_debit_focus_review");
         let foreground_notice_confirm = std::mem::take(&mut self.foreground_notice_confirm_this_tick)
             && action.is_confirm() && evidence.ocr == EvidenceOrigin::CurrentFrame;
+        let reserved_dialog_confirm = self.dialog_review.has_pending_confirm()
+            && action.is_confirm() && evidence.ocr == EvidenceOrigin::CurrentFrame;
         // Re-check at the hardware boundary as well as at scenario decision.
         if !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_))
             && !self.input_gap_left(Instant::now()).is_zero()
         {
+            self.last_suppressed_action = Some((format!("{action:?}"), "input_gap_suppressed"));
+            self.diagnostic_reason("input_gap_suppressed", "按键最小间隔未到，本次操作已暂缓。");
             pad.publish(&PadState::neutral());
             pad.heartbeat(pad_tick_ms());
             return (BotAction::Nothing, Duration::ZERO);
@@ -251,16 +256,22 @@ impl BotEngine {
             && action.is_confirm() && evidence.ocr == EvidenceOrigin::CurrentFrame;
         let hub_confirm_without_focus = self.last_page == PageKind::MatchHub
             && action.is_confirm() && !evidence.visual_focus
-            && !foreground_notice_confirm && !ladder_promotion_confirm;
+            && !foreground_notice_confirm && !ladder_promotion_confirm && !reserved_dialog_confirm;
         let mut measured = MeasuredPad {
             sink: pad,
             submit: Duration::ZERO,
             pressed_at: None,
             released_at: None,
         };
-        let action = if hub_confirm_without_focus || ((obs.evidence_stale || obs.mostly_black)
+        let action = if hub_confirm_without_focus {
+            self.last_suppressed_action = Some((format!("{action:?}"), "hub_confirm_without_focus"));
+            self.diagnostic_reason("hub_confirm_without_focus", "比赛页未核验到高亮焦点，本次确认已拦截。");
+            BotAction::Nothing
+        } else if (obs.evidence_stale || obs.mostly_black)
             && !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_))
-        ) {
+        {
+            self.last_suppressed_action = Some((format!("{action:?}"), "stale_or_black_suppressed"));
+            self.diagnostic_reason("stale_or_black_suppressed", "画面过期或黑屏，本次操作已拦截。");
             BotAction::Nothing
         } else {
             action
@@ -401,6 +412,10 @@ impl BotEngine {
             self.pending_ui_refresh = true;
         }
         let action = if self.step_interrupted() && measured.pressed_at.is_none() {
+            if !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_)) {
+                self.last_suppressed_action = Some((format!("{action:?}"), "step_interrupted"));
+                self.diagnostic_reason("step_interrupted", "收到暂停或停止信号，取消本次按键提交。");
+            }
             BotAction::Nothing
         } else {
             action

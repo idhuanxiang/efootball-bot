@@ -99,16 +99,16 @@ pub const MODULES: &[ModuleInfo] = &[
         id: "intlweekly",
         queue_slot: Some("weekly"),
         match_goal: MatchGoal::Weekly,
-        display_name: "周活动",
-        summary: "周活动：活动列表/介绍页/挑战清单/阵容挑战(Team Effort)/赛后活动地图",
+        display_name: "每周活动",
+        summary: "每周活动：活动列表/介绍页/挑战清单/阵容挑战(Team Effort)/赛后活动地图",
         handoff_eligible: false,
     },
     ModuleInfo {
         id: "intlladder",
         queue_slot: Some("ladder"),
         match_goal: MatchGoal::Ladder,
-        display_name: "AI天梯联赛",
-        summary: "AI 天梯联赛：组别主页→比赛循环",
+        display_name: "AI排位",
+        summary: "AI 排位：组别主页→比赛循环",
         handoff_eligible: true,
     },
     ModuleInfo {
@@ -279,15 +279,8 @@ pub fn has_scoreboard_clock(obs: &Observation) -> bool {
 
 /// 难度名（与游戏内「选择赛事等级」一一对应，顺序 = 列表行序第 1~7 行）。
 /// 对应 C# `MatchBrain.Difficulties`。
-pub const DIFFICULTIES: [&str; 7] = [
-    "新手",
-    "业余",
-    "标准",
-    "职业",
-    "顶尖球员",
-    "超级球星",
-    "传奇",
-];
+/// 7 档难度名（单一真源见 `crate::screen_predicates::DIFFICULTIES`）。
+pub use crate::screen_predicates::DIFFICULTIES;
 
 /// 在一帧 OCR 里找出读到的难度名（按 y 排序，与 C# `DetectDifficultyOptions` 同款）。
 #[must_use]
@@ -424,8 +417,20 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     if crate::match_brain::is_key_match_dialog(obs) {
         return MenuScreen::KeyMatchDialog;
     }
+    // 付款确认弹窗（最先判：底下抽取页含「取消」，落 HasConfirm 会误操作）。
+    if obs.contains_joined("付款确认") {
+        return MenuScreen::PaymentConfirm;
+    }
+    // 购买确认弹窗（排除技巧工坊「选择要使用的物品」）。
+    if crate::screen_predicates::is_purchase_dialog_text(obs) {
+        return MenuScreen::PurchaseDialog;
+    }
     // 首发站位页：侧栏 + 右侧「整体实力」，无「前往比赛」。
-    if !obs.contains_joined("前往比赛")
+    if !obs.probes.dialog_panel_on_black
+        && !obs.probes.unlabelled_popup_button
+        && !crate::match_brain::has_ok_button(obs)
+        && obs.popup_buttons.is_empty()
+        && !obs.contains_joined("前往比赛")
         && !obs.contains_joined("下个赛季")
         && (obs.contains_joined("替补球员") || obs.contains_joined("自动配置球员"))
         && obs.contains_joined("整体实力")
@@ -435,13 +440,9 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     if crate::match_brain::has_match_start_text(obs) {
         return MenuScreen::MatchStartPage;
     }
-    // 付款确认弹窗（最先判：底下抽取页含「取消」，落 HasConfirm 会误操作）。
-    if obs.contains_joined("付款确认") {
-        return MenuScreen::PaymentConfirm;
-    }
     // 全场结束：顶部「全场」或终场标题词；「比赛历史」页里的终场比分不算。
     if !obs.contains_joined("比赛历史")
-        && obs.words.iter().any(|w| {
+        && (obs.words.iter().any(|w| {
             let y = cy(w);
             if y >= 0.45 {
                 return false;
@@ -455,7 +456,13 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
                     let up = wn.to_ascii_uppercase();
                     up.contains("MATCHEND") || up.contains("FULLTIME")
                 }
-        })
+        }) || crate::match_brain::text_lines(obs).iter().any(|l| {
+            (l.center_y < 0.35 && l.text.contains("全场"))
+                || (l.center_y < 0.45
+                    && (l.text.contains("比赛结束")
+                        || l.text.contains("终场")
+                        || l.text.contains("赛事结束")))
+        }))
     {
         return MenuScreen::FullTime;
     }
@@ -467,46 +474,13 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     {
         return MenuScreen::MatchPause;
     }
-    // 购买确认弹窗。
-    if obs.contains_joined("覆盖目前的物品")
-        || obs.contains_joined("要覆盖")
-        || (obs.contains_joined("取消")
-            && (obs.contains_joined("使用物品") || obs.contains_joined("消耗我的联赛积分")))
+    // 购买后的「使用物品 / OK」与 AI 排位「跳过剩余比赛」优先于 MainMenu / ItemList / MatchHub。
+    if crate::screen_predicates::is_post_purchase_item_receipt(obs)
+        || crate::screen_predicates::is_ladder_skip_modal(obs)
     {
-        return MenuScreen::PurchaseDialog;
+        return MenuScreen::HasConfirm;
     }
-    // 主菜单：YOLO main_menu（先排除抽卡/公告/未登录/活动地图/启动图/设置弹窗误检）。
-    let non_main_menu_guard = obs.contains_any(&[
-        "特殊球员名单",
-        "组合包",
-        "公告",
-        "收件箱",
-        "登录奖励",
-        "重新连接",
-        "画面模式",
-        "分辨率",
-    ]);
-    if crate::match_brain::has_main_menu_nav_bar(obs)
-        || (!non_main_menu_guard && count_detect(obs, crate::match_brain::CLASS_MAIN_MENU) >= 1)
-    {
-        return MenuScreen::MainMenu;
-    }
-    // 物品列表：item_row ≥ 2 + btn_back ≥ 1。
-    if crate::match_brain::has_item_list_focus(obs)
-        || crate::match_brain::has_league_item_list_layout(obs)
-        || (count_detect(obs, crate::match_brain::CLASS_ITEM_ROW) >= 2
-            && count_detect(obs, crate::match_brain::CLASS_BTN_BACK) >= 1)
-    {
-        return MenuScreen::ItemList;
-    }
-    // 通用确认弹窗：确认按钮即判（与共享层 `MatchBrain::classify`
-    //（`match_brain.rs:612-632`）同款，不再要求弹窗词），或回放类词。
-    // P1-19：对方阵容页的蓝色推进键（前往比赛/开始比赛/开球）是 YOLO
-    // `btn_confirm`，但文案不是弹窗词，旧判据（按钮 + 弹窗词）漏判成
-    // LeaguePage，天梯 Home 门再把它当组别主页盲归位、原地死循环。
-    // 唯一例外与共享层同款：无弹窗词 + 草地球场 + 比分板 → 赛中画面，
-    // 不判 HasConfirm，照旧往下走（难度选择/游戏设置子判据从略：场景
-    // 在 HasConfirm 上交 MatchBrain，共享层会补全套规则）。
+    // 通用确认弹窗：确认按钮即判（与共享层 `MatchBrain::classify` 同款），先于 MainMenu/ItemList。
     let popup_words = obs.contains_any(&[
         "取消",
         "关闭",
@@ -526,6 +500,29 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     }
     if obs.contains_joined("今天的进球") || obs.contains_joined("比赛回放") {
         return MenuScreen::HasConfirm;
+    }
+    if crate::screen_predicates::is_foreground_modal_fallback(obs) {
+        return MenuScreen::HasConfirm;
+    }
+    // 主菜单：YOLO main_menu（先排除抽卡/公告/未登录/活动地图/启动图/设置弹窗误检）。
+    let non_main_menu_guard = crate::screen_predicates::is_non_main_menu_guard(obs);
+    if crate::match_brain::has_main_menu_nav_bar(obs)
+        || (!non_main_menu_guard && count_detect(obs, crate::match_brain::CLASS_MAIN_MENU) >= 1)
+    {
+        return MenuScreen::MainMenu;
+    }
+    // 物品列表：item_row ≥ 2 + btn_back ≥ 1。
+    let item_row_yolo_ok = crate::screen_predicates::is_item_row_yolo_ok(
+        obs,
+        count_detect(obs, crate::match_brain::CLASS_ITEM_ROW),
+        count_detect(obs, crate::match_brain::CLASS_BTN_BACK),
+        count_detect(obs, crate::match_brain::CLASS_BTN_CONFIRM),
+    );
+    if crate::match_brain::has_item_list_focus(obs)
+        || crate::match_brain::has_league_item_list_layout(obs)
+        || item_row_yolo_ok
+    {
+        return MenuScreen::ItemList;
     }
     // 标题画面：与 MatchBrain::classify 同款门槛（纯 ASCII、1~5 词、含 footbal）。
     // 旧门槛（≤8 词 + 含 efootball）太松：水印页（eFootball + 实况足球）
@@ -566,13 +563,34 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     if crate::match_brain::is_league_season_end(obs) || crate::match_brain::has_my_league_home_layout(obs) {
         return MenuScreen::LeaguePage;
     }
+    // 比赛历史页：与 classify_page 对齐，绝不落入 MatchHub / LeaguePage。
+    if !obs.contains_joined("前往比赛")
+        && obs.contains_joined("返回")
+        && obs
+            .words
+            .iter()
+            .any(|w| cy(w) < 0.22 && word_contains(w, "比赛历史"))
+    {
+        return MenuScreen::Unknown;
+    }
     // 比赛页磁贴行：顶部含「比赛」的标题行 + 磁贴词，且无「前往比赛」且非球场绿地。
-    let hub_title = obs
-        .words
-        .iter()
-        .any(|w| cy(w) < 0.25 && word_contains(w, "比赛"));
+    let hub_title = obs.words.iter().any(|w| {
+        cy(w) < 0.25
+            && word_contains(w, "比赛")
+            && !word_contains(w, "前往")
+            && !word_contains(w, "排名")
+            && !word_contains(w, "记录")
+            && !word_contains(w, "场次")
+            && !word_contains(w, "历史")
+    });
     let hub_tile = obs.contains_any(&["锦标赛", "自定义", "初出茅庐", "活动", "我的联赛", "友谊", "联赛"]);
-    if !obs.probes.pitch_like && hub_title && hub_tile && !obs.contains_joined("前往比赛") {
+    if !obs.probes.pitch_like
+        && !crate::match_brain::has_weekly_evidence(obs)
+        && !obs.contains_any(&["对阵AI类别", "对阵玩家类别", "自定义物品", "联赛介绍", "比赛历史"])
+        && hub_title
+        && hub_tile
+        && !obs.contains_joined("前往比赛")
+    {
         return MenuScreen::MatchHub;
     }
     // 联赛主页。
@@ -584,11 +602,15 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     // 可能检出一个返回键框，旧判据会把这种帧当联赛页，然后一路按 A 乱走
     //（用户实机日志：整帧只读出「FPS 142 CPU 88C GPU 86℃」一条 ASCII）。
     if count_detect(obs, 1) >= 1
+        && !obs.probes.dialog_panel_on_black
+        && !obs.probes.unlabelled_popup_button
+        && obs.popup_buttons.is_empty()
+        && !crate::screen_predicates::is_other_module_btn_back_excluded(obs)
+        && !(obs.contains_joined("我的球队") && !obs.contains_joined("前往比赛"))
         && obs
             .words
             .iter()
             .any(|w| w.text.chars().any(|c| c >= '\u{2E80}'))
-        && !obs.contains_any(&["对阵AI", "对阵玩家", "特殊球员名单", "组合包", "比赛历史"])
     {
         return MenuScreen::LeaguePage;
     }

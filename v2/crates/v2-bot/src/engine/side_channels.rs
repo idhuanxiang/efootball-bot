@@ -25,8 +25,7 @@ impl BotEngine {
             };
         }
         if let Some((completed, next)) = self.pending_queue_handoff.take() {
-            let mut logs = self.teaching.take_pending_logs();
-            logs.extend(std::mem::take(&mut self.diag_logs));
+            let logs = std::mem::take(&mut self.diag_logs);
             return SideChannelOutcome {
                 logs,
                 navigation: std::mem::take(&mut self.navigation_events),
@@ -66,13 +65,11 @@ impl BotEngine {
     }
 
     fn poll_scenario_channels(&mut self) -> SideChannelOutcome {
-        // G-教学：教学日志先读（无活跃场景时也排出，不随 early return 丢）。
         let mut out = SideChannelOutcome {
-            logs: self.teaching.take_pending_logs(),
+            logs: std::mem::take(&mut self.diag_logs),
             navigation: std::mem::take(&mut self.navigation_events),
             ..Default::default()
         };
-        out.logs.extend(std::mem::take(&mut self.diag_logs));
         let Some(i) = self.active else {
             return out;
         };

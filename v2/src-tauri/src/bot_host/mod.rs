@@ -136,8 +136,6 @@ use crate::frame_ring::StaleTracker;
 use crate::parker;
 #[cfg(target_os = "windows")]
 use crate::restart;
-#[cfg(target_os = "windows")]
-use crate::virtual_display;
 
 #[cfg(target_os = "windows")]
 use v2_input::pad_probe::{describe_slot, witness_with_pad};

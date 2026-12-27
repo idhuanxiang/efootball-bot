@@ -238,7 +238,6 @@ pub(super) fn worker_loop_windows_tick(
                 e.set_pressure_level(if constrained { load.pressure_level(sampled_at) } else { 0 });
                 lock(&tick.ring).configure_history(e.config().learning.diagnostic_replay);
                 // G-教学：每拍同步游戏窗口是否前台（录制门）。
-                e.set_teaching_foreground(is_game_foreground(tick.hwnd));
                 if tick.collection.is_none() {
                     if e.config().frame_dump.enabled {
                         if !auto_dump_armed {
@@ -415,8 +414,8 @@ pub(super) fn worker_loop_windows_tick(
                         });
                     }
                 }
-                if observed && !had_error {
-                    if live.0 {
+                if !had_error && (observed || decision_code.is_some()) {
+                    if observed && live.0 {
                         telemetry.observe_current_input(counters.10, live.3, counters.5.as_deref());
                     }
                     telemetry.record_decision(super::super::host_state::LiveDecision {

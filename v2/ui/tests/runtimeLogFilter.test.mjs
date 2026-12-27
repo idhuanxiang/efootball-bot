@@ -48,6 +48,8 @@ test("standard hides trace, debug, routine inputs and low-level metrics", () => 
 test("standard simplifies known progress without altering errors or original input", () => {
   const page = { level: "info", message: "界面：比赛页（OCR 21 词 / YOLO 3 框）" };
   assert.equal(format(page), "[界面] 当前画面：比赛页");
+  assert.equal(format({ level: "info", message: "界面：比赛页" }), "[界面] 当前画面：比赛页");
+  assert.equal(format({ level: "info", message: "界面：每周活动·活动主页" }), "[界面] 当前画面：每周活动·活动主页");
   assert.equal(page.message, "界面：比赛页（OCR 21 词 / YOLO 3 框）");
   assert.equal(
     format({ level: "info", message: "[感知] 持续等待同帧 OCR/YOLO，暂不发送按键" }),

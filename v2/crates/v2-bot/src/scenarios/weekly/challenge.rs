@@ -255,6 +255,18 @@ impl WeeklyScenario {
             }
             WkScreen::ChallengeList => {}
             _ => {
+                if matches!(
+                    classify_menu(obs),
+                    MenuScreen::MatchStartPage | MenuScreen::InMatch | MenuScreen::FullTime
+                ) {
+                    if let Some(index) = self.challenge_pending.take() {
+                        self.challenge_tried.insert(index);
+                        self.challenge_active = Some(index);
+                    }
+                    self.challenge_attempts = 0;
+                    self.set_phase(WkPhase::Flow);
+                    return None;
+                }
                 self.challenge_attempts += 1;
                 if self.challenge_attempts > 10 {
                     if let Some(index) = self.challenge_pending {

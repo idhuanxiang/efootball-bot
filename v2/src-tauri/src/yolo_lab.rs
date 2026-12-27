@@ -875,7 +875,7 @@ pub async fn yolo_review(
 }
 
 #[test]
-fn only_explicit_negatives_and_valid_sixteen_class_boxes() {
+fn only_explicit_negatives_and_valid_eleven_class_boxes() {
     assert!(labels(&[], false).is_err());
     assert_eq!(labels(&[], true).unwrap(), "");
     for id in 0..YOLO_CLASS_COUNT_11 {

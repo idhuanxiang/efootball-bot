@@ -2,7 +2,7 @@ import { friendlyInvokeError, manualSampleSnap, manualSampleStart, manualSampleS
 import type { ManualSampleStatus } from "../../api";
 import { Checkbox, GhostButton, NumberField, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
-import { DecimalField, Select, TextInput } from "./fields";
+import { Select } from "./fields";
 
 interface Context {
   samplingMsg: string | null;
@@ -368,101 +368,6 @@ export function diagnosticsRows({
                 {samplingMsg}
               </span>
             ) : null}
-          </span>
-        </span>
-      ),
-    },
-    {
-      id: "teaching",
-      section: "轨迹录制",
-      title: "录制与回放手柄操作",
-      stack: true,
-      desc: (
-        <span className="block space-y-1">
-          <span className="block"><strong>录制：</strong>仅游戏在前台时记录支持的实体手柄按键（含 RT）。</span>
-          <span className="block"><strong>保存：</strong>在 <code>data\traces</code> 保存识别文字、检测数量和按键，不保存截图、不上传。</span>
-          <span className="block"><strong>复现：</strong>画面不匹配就停手；达到下方设定的连续失配次数后，交回正常挂机。</span>
-        </span>
-      ),
-      keywords: "自学习 轨迹 录制 复现 teaching 开发者 手柄 失配",
-      paths: [
-        "Learning.TeachingEnabled",
-        "Learning.TeachingMode",
-        "Learning.TeachingTraceName",
-        "Learning.TeachingSimilarity",
-        "Learning.TeachingMaxMisses",
-      ],
-      render: (d, p) => (
-        <span className="flex w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
-          <Toggle
-            label="自学习"
-            checked={d.Learning?.TeachingEnabled ?? false}
-            onChange={(v) =>
-              p((c) => {
-                c.Learning = { ...(c.Learning ?? {}), TeachingEnabled: v };
-              })
-            }
-          />
-          <Select
-            value={d.Learning?.TeachingMode ?? "Off"}
-            ariaLabel="自学习模式"
-            options={[
-              { value: "Off", label: "关闭" },
-              { value: "Record", label: "录制（Record）" },
-              { value: "ReplaySequential", label: "顺序复现（Sequential）" },
-              { value: "ReplayRuleBook", label: "规则库复现（RuleBook）" },
-            ]}
-            onChange={(v) =>
-              p((c) => {
-                c.Learning = { ...(c.Learning ?? {}), TeachingMode: v };
-              })
-            }
-          />
-          <span className="flex items-center gap-1 text-sm">
-            <span style={{ color: "var(--text-muted)" }}>轨迹名</span>
-            <TextInput
-              value={d.Learning?.TeachingTraceName ?? "demo"}
-              ariaLabel="轨迹名"
-              placeholder="轨迹名"
-              widthClass="w-32"
-              onChange={(v) =>
-                p((c) => {
-                  c.Learning = { ...(c.Learning ?? {}), TeachingTraceName: v };
-                })
-              }
-            />
-          </span>
-          {/* 复现时的两道门：画面相似度低于阈值就停手；连续不匹配
-              `TeachingMaxMisses` 次自动交回正常挂机。默认 0.82 / 3 与
-              C# 一致，之前这两项只能改配置文件。 */}
-          <span className="flex items-center gap-1 text-sm">
-            <span style={{ color: "var(--text-muted)" }}>相似度</span>
-            <DecimalField
-              value={d.Learning?.TeachingSimilarity ?? 0.82}
-              ariaLabel="画面相似度阈值"
-              min={0.5}
-              max={1}
-              onChange={(v) =>
-                p((c) => {
-                  c.Learning = { ...(c.Learning ?? {}), TeachingSimilarity: v };
-                })
-              }
-            />
-          </span>
-          <span className="flex items-center gap-1 text-sm">
-            <span style={{ color: "var(--text-muted)" }}>连续失配</span>
-            <NumberField
-              value={d.Learning?.TeachingMaxMisses ?? 3}
-              ariaLabel="连续失配次数上限"
-              min={1}
-              max={20}
-              suffix="次后交回"
-              onChange={(v) =>
-                p((c) => {
-                  c.Learning = { ...(c.Learning ?? {}), TeachingMaxMisses: v };
-                })
-              }
-            />
           </span>
         </span>
       ),

@@ -276,8 +276,6 @@ impl Snapshot {
         let cfg = host.load_config();
         let parking_mode = if !cfg.background_parking.enabled {
             "关闭"
-        } else if cfg.virtual_display_park.enabled {
-            "虚拟显示器"
         } else if cfg.background_parking.transparent_click_through {
             "透明穿透（实验性）"
         } else {

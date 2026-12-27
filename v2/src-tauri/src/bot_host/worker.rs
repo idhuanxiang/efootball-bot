@@ -131,8 +131,6 @@ pub(super) struct WindowsTickState {
     park_interval: Duration,
     /// G-虚拟显示器：本次会话的停靠目标（重停靠时沿用；默认屏外）。
     pub(super) park_target: parker::ParkTarget,
-    /// G-虚拟显示器：本次会话是否用了虚拟屏停靠（结束时 `try_disable` 用）。
-    virtual_parked: bool,
     blind: parker::ParkedBlindWatch,
     /// 盲视触发过还原后，本会话不再重新停靠（避免“停靠→黑帧→还原→停靠”死循环）。
     pub(super) blind_unparked: bool,
@@ -605,50 +603,21 @@ fn worker_loop_windows(deps: LoopDeps) {
     let mut park_after_resize = false;
     let mut park_interval = Duration::from_millis(2500);
     let mut park_target = parker::ParkTarget::Offscreen;
-    let mut virtual_display_enabled = false;
     {
-        let (cfg_enabled, transparent_ct, watchdog_ms, vpark) = lock(&engine)
+        let (cfg_enabled, transparent_ct, watchdog_ms) = lock(&engine)
             .as_ref()
             .map(|e| {
                 (
                     e.config().background_parking.enabled,
                     e.config().background_parking.transparent_click_through,
                     e.config().background_parking.watchdog_interval_ms,
-                    e.config().virtual_display_park.clone(),
                 )
             })
-            .unwrap_or((false, false, 2500, Default::default()));
+            .unwrap_or((false, false, 2500));
         let can_park_backend = backend_wgc || backend_gdi;
         if cfg_enabled && hwnd != 0 {
             if can_park_backend {
-                if vpark.enabled {
-                    // 分辨率非法（≤0）时用 1920×1080 兜底并记 warn。
-                    let (w, h) = if vpark.desktop_width > 0 && vpark.desktop_height > 0 {
-                        (vpark.desktop_width, vpark.desktop_height)
-                    } else {
-                        lock(&state).push_log(
-                            "warn",
-                            format!(
-                                "虚拟显示器分辨率非法（{}×{}），用 1920×1080",
-                                vpark.desktop_width, vpark.desktop_height
-                            ),
-                        );
-                        (1920, 1080)
-                    };
-                    let state_ref = &state;
-                    let mut log = |level: &str, msg: &str| {
-                        lock(state_ref).push_log(level, msg.to_string());
-                    };
-                    if let Some(screen) = virtual_display::ensure_enabled(w, h, &mut log) {
-                        virtual_display_enabled = true;
-                        park_target = parker::ParkTarget::Virtual {
-                            x: screen.x,
-                            y: screen.y,
-                        };
-                    } else {
-                        lock(&state).push_log("warn", "虚拟显示器不可用，已回退到屏外停靠");
-                    }
-                } else if transparent_ct && backend_wgc {
+                if transparent_ct && backend_wgc {
                     park_target = parker::ParkTarget::TransparentClickThrough;
                 }
                 park_interval = Duration::from_millis(watchdog_ms.clamp(500, 60_000) as u64);
@@ -669,9 +638,7 @@ fn worker_loop_windows(deps: LoopDeps) {
                                 format!("停靠记录保存失败（崩溃后无法自动还原窗口）：{e}"),
                             );
                         }
-                        if matches!(park_target, parker::ParkTarget::Virtual { .. }) {
-                            lock(&state).push_log("info", "游戏窗口已停靠到虚拟显示器");
-                        } else if matches!(park_target, parker::ParkTarget::TransparentClickThrough) {
+                        if matches!(park_target, parker::ParkTarget::TransparentClickThrough) {
                             lock(&state).push_log("info", "游戏窗口已启用透明穿透后台停靠");
                         } else {
                             lock(&state).push_log("info", "游戏窗口已停靠到屏幕外");
@@ -708,7 +675,6 @@ fn worker_loop_windows(deps: LoopDeps) {
         resize_sample: None,
         park_after_resize,
         park_interval,
-        virtual_parked: virtual_display_enabled,
         blind: parker::ParkedBlindWatch::new(),
         blind_unparked: false,
         watcher: NotifyWatcher::from_state(&lock(&state)),
@@ -726,10 +692,6 @@ fn worker_loop_windows(deps: LoopDeps) {
         pad_last_rebuild_attempt: None,
         hide_physical,
     };
-    // G-教学：轨迹落 `data/traces/`（C# `data\traces\` 同款）。
-    if let Some(e) = lock(&engine).as_mut() {
-        e.set_teaching_data_dir(&data_dir.join("traces"));
-    }
     // N15：pad 的所有权在工作循环内——无论正常停机、panic 捕获后
     // 还是 stop 超时后线程自行退出，循环结束时都调 `panic_release()`
     //（代理：拉 PANIC 总闸 + 发布一次中性状态；VIIPER：发一次中性状态），
@@ -741,6 +703,33 @@ fn worker_loop_windows(deps: LoopDeps) {
         st.capture_active = Some(tick_state.capturer.backend_name());
         super::calibration::publish(&mut st, &vision, [false; 2]);
     }
+    // Guard against panics escaping the outer tick loop (restore physical pads,
+    // flush daily stats, and stop notify timer even during unwinding).
+    struct WorkerPanicGuard<'a> {
+        armed: bool,
+        state: &'a Arc<Mutex<HostState>>,
+        engine: &'a Arc<Mutex<Option<BotEngine>>>,
+        data_dir: &'a Path,
+        notify: &'a Arc<Feed>,
+    }
+    impl Drop for WorkerPanicGuard<'_> {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            restore_pads_logged(self.state, self.data_dir, "Worker 异常退出时");
+            let stats_writer = end_daily_stats(self.engine);
+            self.notify.session_stop();
+            let _ = wait_for_daily_stats(stats_writer, self.state);
+        }
+    }
+    let mut panic_guard = WorkerPanicGuard {
+        armed: true,
+        state: &state,
+        engine: &engine,
+        data_dir: &data_dir,
+        notify: &notify,
+    };
     let (engine_stopped, reason) = worker_loop_windows_tick(
         &engine,
         &state,
@@ -750,6 +739,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         &mut pad,
         plan,
     );
+    panic_guard.armed = false;
     let stats_saved = cleanup_before_terminal_io(
         || {
             // Release input before device/window cleanup or writes. A failed
@@ -767,23 +757,13 @@ fn worker_loop_windows(deps: LoopDeps) {
                 .then(|| pad.last_pad_submit_error().unwrap_or_else(|| "原因未知".into()));
             // Drop the parker (restoring the window) before any device or
             // display cleanup which may take longer than a native window move.
-            let virtual_display_enabled = tick_state.virtual_parked;
             drop(tick_state);
             if let Some(detail) = submit_error {
                 lock(&state).push_log("warn", format!("停机时虚拟手柄提交失败（仍会断开设备）：{detail}"));
             }
             restore_pads_logged(&state, &data_dir, "Worker 断开时");
-            if virtual_display_enabled {
-                let mut log = |level: &str, msg: &str| {
-                    lock(&state).push_log(level, msg.to_string());
-                };
-                virtual_display::try_disable(&mut log);
-            }
         },
         || {
-            if let Some(e) = lock(&engine).as_mut() {
-                e.flush_teaching();
-            }
             let resume_cfg = lock(&engine).as_ref().and_then(|e| {
                 checkpoint::keep_after(reason, e.task_completed(), stop.load(Ordering::Acquire))
                     .then(|| e.config().clone())
@@ -924,7 +904,7 @@ fn worker_loop_windows(deps: LoopDeps) {
 }
 
 #[cfg(target_os = "windows")]
-use super::worker_restart::{client_size_of, do_restart_game, is_game_foreground};
+use super::worker_restart::{client_size_of, do_restart_game};
 #[cfg(target_os = "windows")]
 pub(super) use super::worker_restart::wait_for_game_window_stop_aware;
 

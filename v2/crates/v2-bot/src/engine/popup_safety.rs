@@ -39,6 +39,7 @@ const ALWAYS_BLOCKED: &[&str] = &[
     "使用GP",
     "消耗",
     "购买",
+    "选择要使用的物品",
 ];
 
 fn in_modal_band(x: f32, y: f32, w: f32, h: f32) -> bool {

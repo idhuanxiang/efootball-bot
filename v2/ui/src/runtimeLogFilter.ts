@@ -97,7 +97,7 @@ export function formatStandardRuntimeLog(entry: { level: string; message: string
     if (recovery) return `[识别] 当前画面已重新识别（等待 ${recovery[1]} 毫秒）`;
   }
   if (!tag) {
-    const page = /^界面：(.+)（OCR \d+ 词 \/ YOLO \d+ 框）$/.exec(body);
+    const page = /^界面：(.+?)(?:（OCR \d+ 词 \/ YOLO \d+ 框）)?$/.exec(body);
     if (page) return `[界面] 当前画面：${page[1]}`;
     const started = /^启动场景 (\S+)$/.exec(body);
     if (started && recentModuleNames[started[1]]) {
@@ -209,7 +209,7 @@ function summarizeRecent(event: RecentEvent): { tag: string; body: string } | nu
   if (levelRank(event.level) < 3) {
     if (
       tag === "[词典]" ||
-      /^(?:界面：|当前画面：识别中|检测到仍被禁用的真实手柄|热更新已应用：|=== 会话开始：|已停止$|场景请求停止$|右栏宽度已保存|配置已保存|检测到 \d+ 张显卡|游戏静音|取消静音|已静音游戏|已恢复游戏音频状态|游戏音频会话原本已静音|无需取消静音|重启后游戏静音：|LAN 监控|等待 eFootball 窗口打开|以下配置需重启挂机才生效)/.test(body)
+      /^(?:界面：|当前画面：|检测到仍被禁用的真实手柄|热更新已应用：|=== 会话开始：|已停止$|场景请求停止$|右栏宽度已保存|配置已保存|检测到 \d+ 张显卡|游戏静音|取消静音|已静音游戏|已恢复游戏音频状态|游戏音频会话原本已静音|无需取消静音|重启后游戏静音：|LAN 监控|等待 eFootball 窗口打开|以下配置需重启挂机才生效)/.test(body)
     ) {
       return null;
     }

@@ -49,6 +49,24 @@ pub enum SwapScreen {
     CardType,
 }
 
+/// 我的联赛满级换人界面中文标签（用于日志、实时状态与导航 telemetry）。
+pub(crate) fn describe_swap_screen(obs: &Observation) -> Option<&'static str> {
+    if obs.evidence_stale || obs.mostly_black {
+        return None;
+    }
+    Some(match classify_swap_screen(obs) {
+        SwapScreen::None => return None,
+        SwapScreen::Lineup => "我的联赛·换人阵容",
+        SwapScreen::Detail => "我的联赛·球员详情",
+        SwapScreen::ActionPopup => "我的联赛·球员动作",
+        SwapScreen::Alloc => "我的联赛·能力点分配",
+        SwapScreen::Bench => "我的联赛·储备球员列表",
+        SwapScreen::Sort => "我的联赛·排序菜单",
+        SwapScreen::Filter => "我的联赛·筛选页",
+        SwapScreen::CardType => "我的联赛·卡片类型",
+    })
+}
+
 /// 词归一文本（C# `OcrWord.NormText` = `OcrText.Norm`，与
 /// `crate::ocr_norm::normalize_text` 同口径）。
 fn norm_text(text: &str) -> String {

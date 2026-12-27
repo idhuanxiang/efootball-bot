@@ -79,12 +79,21 @@ fn word_cy(w: &crate::Word) -> f32 {
 /// 「锦标赛」→「锦标褰」），逐字精确比对会让整页磁贴都认不出来，进而
 /// 一直停在“找不到入口”。这里按标题级关键词归并，但先用长度把描述句
 /// 挡在外面——标题都很短，长句里出现「我的…联」不算。
-pub(crate) fn normalize_title(norm: &str) -> Option<String> {
-    if norm.contains("自定义") || norm.contains("物品") || norm.contains("积分") {
+pub(crate) fn normalize_title(raw: &str) -> Option<String> {
+    let norm = crate::ocr_norm::normalize_text(raw);
+    if norm.contains("自定义")
+        || norm.contains("物品")
+        || norm.contains("积分")
+        || norm.contains("奖励")
+        || norm.contains("简介")
+        || norm.contains("介绍")
+        || norm.contains("赛季")
+        || norm.contains("历史")
+    {
         return None;
     }
-    if HUB_TITLES.contains(&norm) {
-        return Some(norm.to_string());
+    if HUB_TITLES.contains(&norm.as_str()) {
+        return Some(norm);
     }
     let lower = norm.to_lowercase();
     if lower.contains("efootball") && norm.contains("联赛") {

@@ -235,8 +235,9 @@ pub(super) fn stall_observation(
         "采样的画面特征与焦点提示未观察到变化"
     };
     format!(
-        "连续 {} 秒识别文字未变，期间记录 {actions} 次操作（界面={page:?}）；{visual}。无法据此确认游戏是否收到输入。",
-        elapsed.as_secs()
+        "连续 {} 秒识别文字未变，期间记录 {actions} 次操作（界面={}）；{visual}。无法据此确认游戏是否收到输入。",
+        elapsed.as_secs(),
+        page.describe(),
     )
 }
 

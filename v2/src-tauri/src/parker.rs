@@ -58,25 +58,16 @@ pub fn is_shrunk(orig_w: i32, cur_w: i32) -> bool {
 pub enum ParkTarget {
     /// 屏外停靠：虚拟屏幕右边界外 64px，Y 保持原位（C# 同款）。
     Offscreen,
-    /// 虚拟显示器停靠：窗口左上角落虚拟屏左上角，保持原尺寸。
-    Virtual {
-        /// 虚拟屏左上角 x。
-        x: i32,
-        /// 虚拟屏左上角 y。
-        y: i32,
-    },
     /// 零位移透明穿透停靠（实验性）：原地设为透明穿透并置于窗口底层。
     TransparentClickThrough,
 }
 
 impl ParkTarget {
-    /// 停靠点（左上角）：屏外 =（虚拟屏幕右边界 + 64，原 top）；
-    /// 虚拟屏 =（虚拟屏左上角）。
+    /// 停靠点（左上角）：屏外 =（虚拟屏幕右边界 + 64，原 top）。
     #[must_use]
     pub fn point(self, virtual_screen_right: i32, orig_top: i32) -> (i32, i32) {
         match self {
             Self::Offscreen => (park_x(virtual_screen_right), orig_top),
-            Self::Virtual { x, y } => (x, y),
             Self::TransparentClickThrough => (0, orig_top),
         }
     }
@@ -362,7 +353,7 @@ impl Parker {
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag2 = std::sync::Arc::clone(&stop_flag);
         let data_dir2 = data_dir.to_path_buf();
-        let check_y_drift = matches!(target, ParkTarget::Virtual { .. });
+        let check_y_drift = false;
         let check_x_drift = !transparent_click_through;
         let watchdog = std::thread::spawn(move || {
             let h = HWND(hwnd as *mut core::ffi::c_void);
@@ -938,11 +929,6 @@ mod tests {
             ParkTarget::Offscreen.point(3840, 100),
             (3904, 100),
             "屏外停靠：右边界 +64，Y 保持原位"
-        );
-        assert_eq!(
-            ParkTarget::Virtual { x: 3840, y: 0 }.point(3840, 100),
-            (3840, 0),
-            "虚拟屏停靠：虚拟屏左上角"
         );
     }
 

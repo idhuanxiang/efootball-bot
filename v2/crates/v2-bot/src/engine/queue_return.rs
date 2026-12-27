@@ -97,8 +97,8 @@ impl BotEngine {
             self.session.stopped = true;
             self.session.failure_dump_requested = true;
             let labels: Vec<&str> = obs.popup_buttons.iter().map(|b| b.label.as_str()).collect();
-            self.diag_logs.push(format!("[任务接力] 未核实交接入口，保留当前游戏并重新定位 · 目标={target:?} 最后页面={page:?} 已按键={presses} 新识别={fresh} 过期={} 黑屏={} 按钮数={} 按钮={labels:?}",
-                obs.evidence_stale, obs.mostly_black, obs.popup_buttons.len()));
+            self.diag_logs.push(format!("[任务接力] 未核实交接入口，保留当前游戏并重新定位 · 目标={target:?} 最后页面={} 已按键={presses} 新识别={fresh} 过期={} 黑屏={} 按钮数={} 按钮={labels:?}",
+                page.describe(), obs.evidence_stale, obs.mostly_black, obs.popup_buttons.len()));
             return BotAction::Nothing;
         }
         self.wait_watch.force_read = true;
@@ -263,7 +263,7 @@ impl BotEngine {
         state.last_back = (action == BotAction::Back).then_some(page);
         state.presses += 1;
         state.last = Some(now);
-        self.diag_logs.push(format!("[任务接力] {page:?} → {action:?}，等待页面变化"));
+        self.diag_logs.push(format!("[任务接力] {} → {action:?}，等待页面变化", page.describe()));
         action
     }
 }

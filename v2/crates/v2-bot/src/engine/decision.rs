@@ -261,6 +261,7 @@ impl BotEngine {
 
         // 黑帧门控：捕获全黑时不识别不按键（单帧黑只是过场闪黑）。
         if obs.mostly_black {
+            self.last_page = PageKind::Black;
             self.last_screen_label = None;
             self.diagnostic_reason("black_frame", "捕获画面为黑帧，等待可用画面。");
             self.clear_black_transition_liveness();
@@ -327,6 +328,7 @@ impl BotEngine {
             && crate::scenarios::stud::training_inventory_exhausted(obs)
         {
             if let Some(i) = self.active {
+                self.sync_observed_page(page, obs);
                 let action = self.scenarios[i].step_on_frame(&frame_page.scenario, &self.cfg, reread);
                 self.diagnostic_reason("stud_skill_cards_insufficient", "技能卡数量不足，已停止本次培训。");
                 return action;
@@ -342,6 +344,7 @@ impl BotEngine {
             && crate::scenarios::stud::owns_buy_menu(obs);
         let stud_owned_menu = stud_training_menu || stud_buy_menu;
         if is_high_risk_degraded_blocked(page, obs) {
+            self.sync_observed_page(page, obs);
             self.diagnostic_reason(
                 "degraded_high_risk_guard",
                 "推理降级期间遇到购买、消耗或删除确认，等待完整识别后再操作。",
@@ -351,6 +354,7 @@ impl BotEngine {
         let replacement = !matches!(self.active_scenario_id(), Some("intlstudbuy" | "intlstudtrain" | "intlstud"))
             && PopupBrain::is_replace_dialog(obs);
         if replacement {
+            self.sync_observed_page(page, obs);
             if !fresh_ocr || obs.evidence_stale || obs.mostly_black {
                 return BotAction::Wait(150);
             }
@@ -396,12 +400,14 @@ impl BotEngine {
                     && obs.contains_joined("取消") && !spend_prompt));
         if matches!(page, PageKind::PurchaseDialog | PageKind::HasConfirm) && spend_prompt {
             if !fresh_ocr || obs.evidence_stale {
+                self.sync_observed_page(page, obs);
                 return BotAction::Wait(150);
             }
             let approved = page == PageKind::PurchaseDialog && self.active.is_some_and(|i| {
                 price.is_some_and(|price| self.scenarios[i].accepts_item_charge(price, &self.cfg))
             });
             if !approved && !league_debit_owned {
+                self.sync_observed_page(page, obs);
                 self.match_brain.clear_sequence();
                 self.popup.clear_regular_dialog();
                 return BotAction::Back.with_wait(1200);
@@ -415,10 +421,7 @@ impl BotEngine {
         if page != self.last_page && self.last_page != PageKind::Unknown {
             self.wait_watch = Default::default();
         }
-        self.last_page = page;
-        self.last_screen_label = self
-            .active_scenario_id()
-            .and_then(|id| crate::scenarios::stud::describe_stud_screen(id, obs));
+        self.sync_observed_page(page, obs);
         if fresh_ocr && !obs.evidence_stale {
             self.observed_page_seq = self.observed_page_seq.wrapping_add(1);
         }
@@ -601,18 +604,8 @@ impl BotEngine {
         }
         self.replay_popup_fast_waits = 0;
 
-        // Preserve explicit teaching takeover before ordinary popup automation.
-        let pad = if self.teaching.needs_pad_poll() {
-            v2_input::pad_probe::try_read_slot(0)
-        } else {
-            None
-        };
-        if let Some(action) = self.teaching.tick(obs, pad) {
-            return action;
-        }
-
-        // Page history, session/progress guards, textual reconnect and teaching
-        // all run first. Do not let the former page leak into input tracking.
+        // Page history, session/progress guards and textual reconnect all run
+        // first. Do not let the former page leak into input tracking.
         if let Some(expected_price) = league_debit_price.filter(|_| league_debit_owned) {
             // Purchase dialogs are excluded from ordinary menu-loop recovery.
             self.loop_watch = Default::default();
@@ -658,6 +651,11 @@ impl BotEngine {
         }
 
         if stud_training_menu {
+            if fresh_ocr && !obs.evidence_stale && !obs.mostly_black
+                && !PopupBrain::is_challenge_notice(obs)
+            {
+                self.popup.clear_foreground_notice();
+            }
             if let Some(i) = self.active {
                 let action = self.scenarios[i].step_on_frame(&frame_page.scenario, &self.cfg, reread);
                 self.diagnostic_reason("stud_training_menu", "专属菜单由技巧工坊训练流程处理。");
@@ -1053,7 +1051,9 @@ impl BotEngine {
             self.last_loop_diag_at = Some(now);
             let scenario = self.active.map(|i| self.scenarios[i].id()).unwrap_or("-");
             self.diag_logs.push(format!(
-                "[进度告警] 跨页循环：界面识别结果在 {p0:?} ↔ {p1:?} 之间多次交替；无法仅凭记录区分实际切页与识别波动（模块={scenario}）。原因未确认。"
+                "[进度告警] 跨页循环：界面识别结果在 {} ↔ {} 之间多次交替；无法仅凭记录区分实际切页与识别波动（模块={scenario}）。原因未确认。",
+                p0.describe(),
+                p1.describe(),
             ));
         }
     }
@@ -1123,6 +1123,12 @@ impl BotEngine {
                 mode, frame_page.get(&self.match_brain), obs, settle_fresh, owned, now)
             {
                 input_review::Outcome::Wait => {
+                    if obs.mostly_black {
+                        self.last_page = PageKind::Black;
+                        self.last_screen_label = None;
+                    } else {
+                        self.sync_observed_page(frame_page.get(&self.match_brain), obs);
+                    }
                     self.diagnostic_reason("menu_transition_review", "按键已松开，短间隔复核目标页面，不重复发送指令。");
                     let eligible = fresh_ocr && self.inference_pressure == 0 && !self.cfg.timing.compat_mode
                         && !obs.mostly_black && !obs.yolo_timed_out && obs.probes.has_pixels
@@ -1171,6 +1177,12 @@ impl BotEngine {
         } else { input_review::Outcome::Proceed };
         match focus_outcome {
             _ if self.field_review.pending() && !self.session.paused => {
+                if obs.mostly_black {
+                    self.last_page = PageKind::Black;
+                    self.last_screen_label = None;
+                } else {
+                    self.sync_observed_page(frame_page.get(&self.match_brain), obs);
+                }
                 if self.active_scenario_id() == Some("intlweekly")
                     && frame_page.scenario.weekly_page() == crate::scenarios::weekly::WkScreen::EventSettings
                 {
@@ -1183,6 +1195,12 @@ impl BotEngine {
                 BotAction::Wait(120)
             },
             input_review::Outcome::Wait => {
+                if obs.mostly_black {
+                    self.last_page = PageKind::Black;
+                    self.last_screen_label = None;
+                } else {
+                    self.sync_observed_page(frame_page.get(&self.match_brain), obs);
+                }
                 self.diagnostic_reason("input_observation_pending", "等待同次按键后的画面与焦点复核。");
                 let now = Instant::now();
                 BotAction::Wait(self.page_transition.difficulty_review.as_ref().map(|r| r.poll_ms(now))
@@ -1192,6 +1210,12 @@ impl BotEngine {
             input_review::Outcome::Proceed => self.tick_frame(frame_page, fresh_ocr, reread),
             other => {
                 if !fresh_ocr || obs.evidence_stale {
+                    if obs.mostly_black {
+                        self.last_page = PageKind::Black;
+                        self.last_screen_label = None;
+                    } else {
+                        self.sync_observed_page(frame_page.get(&self.match_brain), obs);
+                    }
                     self.wait_watch.force_read = true;
                     self.diagnostic_reason("input_review_needs_current_ocr", "上一次按键后的焦点复核缺少当前识别。");
                     return BotAction::Wait(100);
@@ -1218,9 +1242,15 @@ fn is_high_risk_degraded_blocked(page: PageKind, obs: &Observation) -> bool {
             classify_stud(obs),
             StudScreen::PaymentConfirm | StudScreen::SkillItemSelect | StudScreen::SkillConfirm
         )
-        || obs.contains_joined("购买")
-        || obs.contains_joined("删除")
-        || obs.contains_joined("解约")
+        || obs.contains_any(&[
+            "购买",
+            "删除",
+            "解约",
+            "覆盖目前的物品",
+            "要覆盖",
+            "付款确认",
+            "消耗我的联赛积分",
+        ])
 }
 
 #[cfg(test)]

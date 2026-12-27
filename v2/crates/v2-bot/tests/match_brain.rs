@@ -720,11 +720,11 @@ fn decide_menu_pages() {
 
 #[test]
 fn decide_league_page_other_module_evidence_waits() {
-    // 联赛主页判进来了却读到周活动证据（对阵AI）：不盲按 A，先等。
+    // 单一「对阵AI」+ 返回键不应被兜底判成联赛主页，且绝不盲按 A。
     let mut brain = MatchBrain::new();
     let o = obs_d(vec![w("对阵AI", 0.30, 0.30)], vec![det(1, 0.9, 0.10, 0.90)]);
-    assert_eq!(brain.classify(&o), PageKind::LeaguePage);
-    assert_eq!(brain.decide(&o), BotAction::Wait(2500));
+    assert_eq!(brain.classify(&o), PageKind::Unknown);
+    assert!(!brain.decide(&o).is_confirm());
 }
 
 #[test]

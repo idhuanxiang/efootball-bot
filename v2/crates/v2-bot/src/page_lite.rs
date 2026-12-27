@@ -149,6 +149,15 @@ fn extract_evidence<'a>(o: &'a Observation) -> Evidence<'a> {
         "获取机会交易",
         "选择要使用的物品",
         "积分不足",
+        "跳过剩余比赛",
+        "活动奖励",
+        "活动中心奖励",
+        "奖励已发送至收件箱",
+        "物品已送到收件箱",
+        "挑战失败",
+        "挑战已完成",
+        "已升级至组别",
+        "新的一轮开始了",
     ]);
     let dialog_popup_word = any(&["确定", "取消", "关闭", "确认"]);
 
@@ -207,8 +216,11 @@ fn extract_evidence<'a>(o: &'a Observation) -> Evidence<'a> {
     }
 
     let popup_button_mid = o.popup_buttons.iter().any(|b| {
-        (0.30..=0.80).contains(&b.center_y)
-            && (b.is_confirm || matches!(b.label.as_str(), "取消" | "关闭"))
+        ((0.30..=0.80).contains(&b.center_y)
+            && (b.is_confirm || matches!(b.label.as_str(), "取消" | "关闭")))
+            || ((0.30..=0.96).contains(&b.center_y)
+                && b.is_confirm
+                && matches!(b.label.as_str(), "ok" | "确定" | "确认" | "跳过"))
     });
 
     Evidence {
