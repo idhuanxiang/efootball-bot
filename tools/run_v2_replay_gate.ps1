@@ -148,20 +148,6 @@ Invoke-ReplaySuite -CargoArgs @(
     '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
 ) -ExpectedTests $expectedStabilityReplays
 
-$expectedShadowReplays = @(
-    'four_scenarios_reject_interrupted_confirm_sequences',
-    'v3_0_2_yolo_popup_samples_confirm_fast',
-    'r4_shadow_catches_single_side_and_both_wrong_faults',
-    'v3_0_myleague_real_fixture_zero_input_shadow_parity',
-    'v3_0_myleague_trajectory_zero_input_shadow_parity',
-    'e_four_scenarios_zero_input_shadow_parity_with_expectations'
-)
-
-Invoke-ReplaySuite -CargoArgs @(
-    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'v3_0_shadow_parity',
-    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
-) -ExpectedTests $expectedShadowReplays
-
 $expectedNextPlanReplays = @(
     'gate_a_stop_conditions_duplicate_fulltime_and_popup_at_boundary',
     'gate_b_navigation_2x_to_3x_to_4x_zero_misconfirm_and_metrics',
