@@ -1732,9 +1732,8 @@
     }
 
     #[test]
-    fn release_replay_493_fulltime_footer_flicker_and_pitch_keeps_stall_budget() {
+    fn release_replay_494_fulltime_stats_to_ratings_clears_unknown_and_confirms() {
         let mut e = BotEngine::new(AppConfig::default());
-        e.cfg.dry_run = false;
         for s in crate::scenarios::all_scenarios() {
             e.register(s);
         }
@@ -1743,43 +1742,35 @@
         let word = |text: &str, x, y, w, h| crate::Word {
             text: text.into(), x, y, w, h, score: 0.96,
         };
-        let mut ft_next = Observation {
+        // FullTime screen #1: match stats with bottom-right "下一步" button.
+        let mut stats = Observation {
             words: vec![
-                word("全场结束", 0.42, 0.08, 0.16, 0.04),
-                word("下一步", 0.85, 0.88, 0.09, 0.04),
+                word("全场", 0.46, 0.23, 0.08, 0.03),
+                word("下一步", 0.85, 0.90, 0.09, 0.04),
             ],
             ..Default::default()
         };
-        ft_next.probes.has_pixels = true;
-        ft_next.probes.blue_advance_button = true;
+        stats.probes.has_pixels = true;
+        stats.probes.blue_advance_button = true;
 
-        let mut ft_no_footer = Observation {
-            words: vec![word("全场结束", 0.42, 0.08, 0.16, 0.04)],
-            ..Default::default()
-        };
-        ft_no_footer.probes.has_pixels = true;
-        ft_no_footer.probes.pitch_like = true;
-
-        let start = Instant::now();
-        // First confirm at t=0s and second confirm at t=3s.
-        assert!(e.review_unknown_menu(&ft_next, true, start).unwrap().is_confirm());
-        e.dialog_review.commit_confirmation();
-        assert!(e.review_unknown_menu(&ft_next, true, start + Duration::from_secs(3)).unwrap().is_confirm());
-        e.dialog_review.commit_confirmation();
-
-        // Single-frame OCR dropout of "下一步" must NOT clear unknown state or press Back.
-        let act_drop = e.review_unknown_menu(&ft_no_footer, true, start + Duration::from_secs(5));
-        assert!(act_drop.is_some_and(|a| !a.is_confirm() && !a.is_back()));
+        let act1 = e.tick(&stats);
+        assert!(act1.is_confirm(), "stats screen should confirm, got {act1:?}");
         assert!(e.dialog_review.unknown.is_some());
 
-        // Capture reopen requested at t=21s.
-        let act_reopen = e.review_unknown_menu(&ft_next, true, start + Duration::from_secs(21));
-        assert!(act_reopen.is_some_and(|a| !a.is_confirm() && !a.is_back()));
-        assert!(e.take_capture_reopen_request());
+        // FullTime screen #2: player ratings with top-left "下一步" tile and NO bottom-right footer.
+        let mut ratings = Observation {
+            words: vec![
+                word("全场", 0.56, 0.06, 0.06, 0.03),
+                word("球员评价", 0.56, 0.25, 0.08, 0.03),
+                word("下一步", 0.09, 0.28, 0.08, 0.04),
+                word("建议", 0.10, 0.70, 0.06, 0.04),
+            ],
+            ..Default::default()
+        };
+        ratings.probes.has_pixels = true;
+        ratings.probes.blue_advance_button = false;
 
-        // Stops cleanly at t=31s with recoverable navigation stall.
-        let act_stop = e.review_unknown_menu(&ft_next, true, start + Duration::from_secs(31));
-        assert_eq!(act_stop, Some(BotAction::Nothing));
-        assert!(e.is_stopped());
-        assert!(e.queue_navigation_stalled());
+        let act2 = e.tick(&ratings);
+        assert!(e.dialog_review.unknown.is_none(), "ratings screen must clear unknown footer state");
+        assert!(act2.is_confirm(), "ratings screen should confirm immediately via MatchBrain FullTime, got {act2:?}");
     }

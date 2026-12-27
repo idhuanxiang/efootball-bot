@@ -123,7 +123,6 @@ impl DialogReview {
     }
 
     pub(in crate::engine) fn clear_unknown(&mut self) { self.unknown = None; }
-    pub(in crate::engine) fn tracking_unknown(&self) -> bool { self.unknown.is_some() }
 
     pub(in crate::engine) fn has_next_footer(obs: &Observation) -> bool {
         obs.probes.blue_advance_button && obs.words.iter().any(|w| {

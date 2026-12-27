@@ -674,7 +674,7 @@ impl BotEngine {
         let next_footer = matches!(page, PageKind::HasConfirm | PageKind::Unknown | PageKind::FullTime
             | PageKind::LeaguePage | PageKind::MatchHub | PageKind::MainMenu)
             && dialog_review::DialogReview::has_next_footer(obs);
-        if fresh_ocr && !matches!(page, PageKind::Unknown | PageKind::FullTime) && !next_footer { self.dialog_review.clear_unknown(); }
+        if fresh_ocr && page != PageKind::Unknown && !next_footer { self.dialog_review.clear_unknown(); }
         // These exact foreground league receipts own the input even before
         // background menu/submenu classification catches up.
         if PopupBrain::is_challenge_notice(obs) || self.popup.challenge_notice_pending()
@@ -700,7 +700,7 @@ impl BotEngine {
 
         // Known reward tracks have their own retry budget. Use the footer
         // fallback only when the page-specific route cannot identify the track.
-        if (next_footer || (page == PageKind::FullTime && self.dialog_review.tracking_unknown())) && obs.popup_buttons.is_empty() && !crate::post_match::verified_campaign_progress(obs)
+        if next_footer && obs.popup_buttons.is_empty() && !crate::post_match::verified_campaign_progress(obs)
             && self.active.is_some_and(|i| !self.scenarios[i].suppress_popup_on_frame(&frame_page.scenario)
                 || (matches!(self.scenarios[i].id(), "intl" | "intlladder") && self.scenarios[i].prepare_activity_reward()))
         {

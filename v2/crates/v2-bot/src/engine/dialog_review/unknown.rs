@@ -89,12 +89,10 @@ impl BotEngine {
             && obs.words.iter().any(|w| (0.93..=1.).contains(&w.score)
                 && crate::scenarios::cx(w) >= 0.78 && crate::scenarios::cy(w) > 0.84
                 && matches!(w.text.trim().to_ascii_lowercase().as_str(), "next" | "continue" | "繼續")));
-        let full_time = crate::screen_predicates::is_full_time_header(obs);
-        let tracking_full_time = full_time && self.dialog_review.unknown.is_some();
-        if self.collection_guard || self.match_active || (!next && !tracking_full_time && self.match_brain.in_match_recently())
+        if self.collection_guard || self.match_active || (!next && self.match_brain.in_match_recently())
             || !obs.probes.has_pixels || !matches!(self.active_scenario_id()?, "intl" | "intlweekly" | "intlladder" | "intlstudbuy" | "intlstudtrain" | "intlstud")
-            || crate::match_brain::has_live_match_hud(obs) || (!next && !tracking_full_time && crate::match_brain::is_settlement_evidence(obs))
-            || (!full_time && obs.probes.pitch_like) || obs.mostly_black
+            || crate::match_brain::has_live_match_hud(obs) || (!next && crate::match_brain::is_settlement_evidence(obs))
+            || obs.probes.pitch_like || obs.mostly_black
         { return None; }
         let safe = fresh && safe_navigation_frame(obs);
         let state = self.dialog_review.unknown.get_or_insert_with(Default::default);
@@ -153,7 +151,7 @@ impl BotEngine {
             state.previous_press = state.last_press;
             self.dialog_review.pending_confirm = Some(ReservedConfirm::Unknown);
             BotAction::Confirm
-        } else if !full_time && !state.backed && age >= Duration::from_secs(8) && back() {
+        } else if !state.backed && age >= Duration::from_secs(8) && back() {
             state.backed = true;
             BotAction::Back
         } else { return Some(wait); };
