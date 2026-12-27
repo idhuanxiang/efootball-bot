@@ -16,6 +16,8 @@ pub struct MatchRecord {
 /// 挂机状态（`bot_status` / `bot_start` / `bot_stop` 等的返回值）。
 #[derive(Debug, Clone, Serialize)]
 pub struct BotStatus {
+    pub decision: Option<host_state::LiveDecision>,
+    pub recent_input: Option<host_state::InputTimelineEntry>,
     pub resume_offer: Option<checkpoint::Offer>,
     pub steam_rotation_active: bool,
     pub next_task_label: Option<String>,

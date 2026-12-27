@@ -262,7 +262,8 @@ impl BotEngine {
         // Never delay a changed focus. Only an unsolicited menu repaint can
         // opt into exact crop reuse under sustained inference pressure.
         let low_cost_wake = early && menu_woke && !urgent && !self.pending_ui_refresh
-            && self.static_ocr_pixels.as_ref().is_some_and(|s| s.under_pressure());
+            && (self.inference_pressure >= 2
+                || self.static_ocr_pixels.as_ref().is_some_and(|s| s.under_pressure()));
         let ocr_due_for_input = (ocr_due && !low_cost_wake) || retry_menu || input_due || self.pending_ui_refresh;
         let reuse_static = reuse_static && !retry_menu;
         let ocr_due = ocr_due || (periodic && !reuse_static);
@@ -364,11 +365,13 @@ impl BotEngine {
         use super::detection::DetectionRead;
         // A failed OCR attempt cannot authorize input, even on an unchanged image.
         // Keep the old words for diagnostics, but never mix them with new boxes.
+        // On a fresh OCR pass the old text may have changed even on identical
+        // pixels. Cached probes are eligible only for the matching words.
         let precomputed_probes = if !mostly_black {
             Some(
                 self.static_ocr_pixels
                     .as_ref()
-                    .filter(|_| exact.is_some() && !ocr_changed)
+                    .filter(|_| !fresh_ocr && exact.is_some() && !ocr_changed)
                     .map_or_else(|| compute_screen_probes(frame, &words), |s| s.probes),
             )
         } else {
@@ -429,13 +432,9 @@ impl BotEngine {
             DetectionRead::Disabled | DetectionRead::Skipped | DetectionRead::TimedOut => Vec::new(),
         };
         let evidence_stale = skipped || self.evidence_is_stale(frame_key, detect_enabled && !yolo_timed_out);
-        // A detector timeout cannot change these pixels or OCR words.
-        // Recompute only if the earlier probes came from an old snapshot
-        // and the current read is stale.
-        let cached_stale = evidence_stale && !defer_menu_settle_yolo
-            && exact.is_some() && !ocr_changed && self.static_ocr_pixels.is_some();
-        let mut probes = precomputed_probes.filter(|_| !cached_stale)
-            .unwrap_or_else(|| compute_screen_probes(frame, &words));
+        // The detector never mutates pixels or OCR. Even a discarded frame
+        // needs at most one probe scan; eligibility still uses evidence_stale.
+        let mut probes = precomputed_probes.unwrap_or_else(|| compute_screen_probes(frame, &words));
         if probes.has_pixels {
             if let Some(grid) = crate::probes::frame_luma_grid(frame) {
                 let mad = self

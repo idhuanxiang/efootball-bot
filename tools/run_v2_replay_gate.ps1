@@ -31,6 +31,7 @@ $expectedLibReplays = @(
     'popup_brain::tests::release_replay_reward_labels_are_not_clocks_or_invalid_confidences',
     'popup_brain::tests::release_replay_challenge_failure_owns_single_ok_over_background',
     'popup_brain::tests::release_replay_challenge_season_end_requires_current_safe_single_ok',
+    'popup_brain::tests::release_replay_460_notice_rejection_preserves_budget_and_deadline',
     'engine::dialog_review::tests::release_replay_stud_league_challenge_receipts_are_navigation_only',
     'engine::dialog_review::tests::release_replay_queue_needs_the_same_destination_after_rebind',
     'popup_brain::tests::release_replay_same_layout_reward_changes_require_fresh_reads_and_keep_budget',

@@ -18,7 +18,7 @@ export interface SteamAccountCard {
 export interface SteamQueueView {
   resume_count?: number;
   resume_issue?: string | null;
-  resume_preview?: { account: number; task: string; played: number; key: number; games: number; keys: number; settled: boolean } | null;
+  resume_preview?: { account: number; task: string; played: number; key: number; games: number; keys: number; settled: boolean; next_account?: number | null; next_task?: string | null; skipped_count?: number } | null;
   skipped_tasks?: string[];
   skipped_task_count?: number;
   task_seconds?: Record<string, number>;

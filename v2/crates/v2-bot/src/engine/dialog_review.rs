@@ -1038,7 +1038,8 @@ impl BotEngine {
             self.popup.clear_regular_dialog();
             if expired {
                 self.diagnostic_reason("foreground_notice_timeout", "前景通知持续未消失，停止输入并保存诊断。");
-                return Some(self.stop_dialog(&format!("{title}：12 秒内未能关闭，已尝试确认 {attempts} 次")));
+                let reason = self.popup.notice_wait();
+                return Some(self.stop_dialog(&format!("{title}：12 秒内未能关闭，已尝试确认 {attempts} 次 · {reason}")));
             }
             if self.popup.take_notice_refresh() {
                 self.wait_watch.force_read = true;
@@ -1050,13 +1051,13 @@ impl BotEngine {
         }
         self.foreground_notice_confirm_this_tick = action.is_confirm();
         let detail = if action.is_confirm() {
-            "已识别唯一高亮 OK，等待通知关闭。"
+            "已识别唯一高亮 OK，准备确认。"
         } else if attempts >= limit {
             "通知确认次数已达上限，等待通知消失。"
         } else if !fresh || obs.evidence_stale || obs.mostly_black {
             "等待通知的新画面，未沿用旧按钮。"
         } else {
-            "等待重新核验通知标题和唯一高亮 OK。"
+            self.popup.notice_wait()
         };
         self.last_decision_reason = Some(crate::scenario::DecisionReason::new(
             "foreground_notice_review", Some(title), detail,

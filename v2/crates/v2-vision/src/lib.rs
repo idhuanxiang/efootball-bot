@@ -265,6 +265,8 @@ pub struct FeedbackFrameHint {
     pub observed_input: Option<u64>,
     pub visible_progress: bool,
     pub inference_fault: bool,
+    /// A foreground notice reached its timeout or an input was suppressed.
+    pub notice_fault: bool,
     pub unchanged_focus: bool,
     pub black: bool,
 }

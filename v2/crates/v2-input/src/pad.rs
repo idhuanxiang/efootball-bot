@@ -144,6 +144,9 @@ unsafe fn write_u32(base: *mut u8, off: usize, v: u32) {
 /// `publish` 不返回错误：代理写内存不会失败；VIIPER 提交失败时由实现方
 /// 记一次去重日志，引擎侧不因单次提交失败丢整拍（与代理侧同口径）。
 pub trait PadSink {
+    /// Per-step evidence for the last active input. Unknown is not a failed read.
+    /// The second field indicates a matching proxy sequence, never game acceptance.
+    fn submission_evidence(&self) -> Option<(bool, Option<bool>)> { None }
     /// 发布一次完整手柄状态。
     fn publish(&mut self, state: &PadState);
     /// 写心跳（代理后端用；VIIPER 无心跳概念，实现为空操作）。

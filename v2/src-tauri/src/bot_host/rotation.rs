@@ -41,6 +41,18 @@ fn attempt_task(tasks: &[String], index: usize) -> Result<&str, String> {
     tasks.get(index).map(String::as_str).ok_or_else(|| "待执行任务已不在队列中".into())
 }
 
+// Both the live handoff and final drain can see the same completion.
+#[cfg(any(windows, test))]
+fn accept_completion(tasks: &[String], index: usize, id: &str) -> Result<bool, &'static str> {
+    if tasks.get(index).is_some_and(|task| task == id) {
+        Ok(true)
+    } else if tasks.get(..index).is_some_and(|done| done.iter().any(|task| task == id)) {
+        Ok(false)
+    } else {
+        Err("任务交接顺序与队列不一致，已保留断点。")
+    }
+}
+
 #[cfg(any(windows, test))]
 fn queue_prefix(switch_accounts: bool) -> &'static str {
     if switch_accounts { "[Steam 换号]" } else { "[任务接力]" }
@@ -884,8 +896,10 @@ mod runner {
                                 )
                             };
                             for done_id in seamless {
-                                if tasks.get(task_idx).map(String::as_str) != Some(done_id.as_str()) {
-                                    continue;
+                                match accept_completion(tasks, task_idx, &done_id) {
+                                    Ok(true) => {}
+                                    Ok(false) => continue,
+                                    Err(reason) => { self.stop(); return Err(reason.into()); }
                                 }
                                 if steam::active_user().ok().flatten() != Some(target) {
                                     self.stop();
@@ -938,8 +952,10 @@ mod runner {
                                     .drain(..)
                                     .collect();
                                 for done_id in trailing {
-                                    if tasks.get(task_idx).map(String::as_str) != Some(done_id.as_str()) {
-                                        continue;
+                                    match accept_completion(tasks, task_idx, &done_id) {
+                                        Ok(true) => {}
+                                        Ok(false) => continue,
+                                        Err(reason) => { self.stop(); return Err(reason.into()); }
                                     }
                                     if steam::active_user()? != Some(target) {
                                         return Err("完成时账号已变化，未更新队列断点".into());
@@ -1021,6 +1037,17 @@ mod runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_accepts_only_the_current_task_and_ignores_completed_ids() {
+        let tasks = ["intlweekly", "intl", "intlladder"].map(str::to_owned);
+        assert_eq!(accept_completion(&tasks, 1, "intl"), Ok(true));
+        assert_eq!(accept_completion(&tasks, 1, "intlweekly"), Ok(false));
+        assert_eq!(accept_completion(&tasks, 3, "intlladder"), Ok(false));
+        assert!(accept_completion(&tasks, 1, "intlladder").is_err());
+        assert!(accept_completion(&tasks, 1, "unknown").is_err());
+        assert!(accept_completion(&tasks, 4, "intl").is_err());
+    }
 
     #[test]
     fn handoff_retry_uses_current_task_and_cannot_wrap_to_first() {

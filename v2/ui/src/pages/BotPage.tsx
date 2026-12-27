@@ -1000,6 +1000,20 @@ export default function BotPage({
                         </div>
                         {isIdle ? <div className="shrink-0 self-center">{primaryAction}</div> : null}
                       </div>
+                      {running && !viewingOtherTask && !statusError && !status?.stop_pending && status?.decision && (
+                        <details className="text-sm min-w-0">
+                          <summary className="cursor-pointer">执行详情 · {status.decision.notice || status.current_screen || "正在识别"}</summary>
+                          <div className="mt-2 space-y-1 break-words" style={{ color: "var(--text-secondary)" }}>
+                            <p>第 {status.decision.frame} 帧 · {status.decision.fresh ? "本帧已识别" : "等待新识别结果"}</p>
+                            {status.decision.detail && <p>{status.decision.detail}</p>}
+                            {status.recent_input && <>
+                              <p>最近输入 · 第 {status.recent_input.frame} 帧 · {status.recent_input.action} · {
+                                !status.recent_input.submitted ? "提交失败" : status.recent_input.game_read ? "代理已读取" : "已提交，读取状态未知"}</p>
+                              <p>{status.recent_input.page_before} → {status.recent_input.page_after || (status.recent_input.submitted ? "等待新画面" : "未提交")}</p>
+                            </>}
+                          </div>
+                        </details>
+                      )}
                       {running && !statusError && !status?.stop_pending && status?.next_task_label && (
                         <p className="text-sm">当前账号下一项 · {status.next_task_label}</p>
                       )}

@@ -207,6 +207,7 @@ impl BotEventEmitter {
 /// v3.6.4 结构化诊断遥测（全部有界环形缓冲，零阻塞）。
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub(crate) struct DiagnosticTelemetry {
+    pub(crate) decision: Option<LiveDecision>,
     pub(crate) pad_health: PadHealthSnapshot,
     pub(crate) last_progress_fault: Option<&'static str>,
     pub(crate) recent_inputs: VecDeque<InputTimelineEntry>,
@@ -268,6 +269,9 @@ fn recovered_proxy_clears_old_missing_module_verdict() {
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub(crate) struct InputTimelineEntry {
+    pub(crate) frame: u64,
+    pub(crate) task: Option<String>,
+    pub(crate) observed_frame: Option<u64>,
     pub(crate) at_ms: i64,
     pub(crate) action: String,
     pub(crate) submitted: bool,
@@ -299,14 +303,30 @@ pub(crate) struct PopupTelemetry {
     pub(crate) blocked_reason: Option<String>,
 }
 
-impl DiagnosticTelemetry {
-    const MAX_RING: usize = 64;
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct LiveDecision {
+    pub frame: u64,
+    pub task: Option<String>,
+    pub fresh: bool,
+    pub notice: Option<&'static str>,
+    pub detail: Option<&'static str>,
+}
 
-    pub(crate) fn observe_input_destination(&mut self, page: &str) {
-        for entry in self.recent_inputs.iter_mut().rev().take_while(|e| e.page_after.is_empty()) {
-            entry.page_after = page.to_string();
+impl DiagnosticTelemetry {
+    // A new frame can only close the latest input of its own task. A late
+    // observation must not make an earlier missed action look successful.
+    pub(crate) fn observe_current_input(&mut self, page: &str, frame: u64, task: Option<&str>) {
+        if let Some(entry) = self.recent_inputs.back_mut() {
+            if entry.submitted && entry.frame < frame && entry.observed_frame.is_none()
+                && entry.task.as_deref() == task && entry.page_after.is_empty()
+            {
+                entry.observed_frame = Some(frame);
+                entry.page_after = page.to_string();
+            }
         }
     }
+
+    const MAX_RING: usize = 64;
 
     pub(crate) fn record_input(&mut self, entry: InputTimelineEntry) {
         if self.recent_inputs.len() >= Self::MAX_RING {
@@ -348,14 +368,29 @@ fn input_timeline_is_bounded_and_preserves_first_observed_destination() {
             at_ms, submitted: true, ..Default::default()
         });
     }
-    telemetry.observe_input_destination("活动列表");
-    telemetry.observe_input_destination("主菜单");
+    telemetry.observe_current_input("活动列表",1,None);
+    telemetry.observe_current_input("主菜单",2,None);
+    assert_eq!(telemetry.recent_inputs.back().unwrap().observed_frame, Some(1));
+    assert!(telemetry.recent_inputs.front().unwrap().page_after.is_empty());
     let json = telemetry.to_json();
     let entries = json["recent_inputs"].as_array().unwrap();
     assert_eq!(entries.len(), 64);
     assert_eq!(entries[0]["at_ms"], 6);
     assert_eq!(entries[63]["page_after"], "活动列表");
     assert!(entries[63]["game_read"].is_null());
+}
+
+#[cfg(test)]
+#[test]
+fn input_destination_excludes_failed_and_cross_task_events() {
+    let mut t = DiagnosticTelemetry::default();
+    t.record_input(InputTimelineEntry { frame: 8, submitted: true, task: Some("intl".into()), ..Default::default() });
+    t.observe_current_input("A", 8, Some("intl"));
+    t.observe_current_input("B", 9, Some("intlweekly"));
+    assert!(t.recent_inputs[0].page_after.is_empty());
+    t.record_input(InputTimelineEntry { frame: 10, submitted: false, ..Default::default() });
+    t.observe_current_input("C", 11, None);
+    assert!(t.recent_inputs.iter().all(|e| e.observed_frame.is_none()));
 }
 
 #[derive(Clone, Copy)]

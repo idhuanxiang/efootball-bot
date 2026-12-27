@@ -9,6 +9,14 @@ const { checkQueueProgress, resumeLabel, CORE_TASKS, resolveStudFlags, inferStud
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
+test("queue resume labels show the effective task after a settled account and preserve skip history", () => {
+  const preview = { account: 1, task: "intl", played: 2, games: 2, settled: true, next_account: 3, next_task: "intlweekly", skipped_count: 1 };
+  const label = resumeLabel({ resume_preview: preview });
+  assert.match(label, /账号 3.*每周活动/);
+  assert.match(label, /已跳过 1 项/);
+  assert.match(resumeLabel({ resume_preview: { ...preview, next_task: null } }), /所有任务均已处理/);
+});
+
 test("legacy workshop mode overrides dormant counts until explicitly changed", () => {
   for (const mode of ["intlstudbuy", "intlstudtrain", "intlstud"]) {
     const cfg = { SteamRotationTasks: ["intlweekly", mode], StudTraining: { BuyOutfieldCount: 1, SkillCardCount: 3 } };

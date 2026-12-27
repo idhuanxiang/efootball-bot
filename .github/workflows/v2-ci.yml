@@ -22,6 +22,7 @@ on:
       - 'tools/run_v2_replay_gate.ps1'
       - 'tools/compare_vision.ps1'
       - 'tools/*compare_ocr_matrix.py'
+      - 'tools/*compare_v2_actions.py'
       - 'tools/*publish_v2_release.py'
       - 'tools/*package_v2_portable.py'
       - 'tools/package-v2.ps1'
@@ -32,6 +33,7 @@ on:
     paths:
       - 'tools/compare_vision.ps1'
       - 'tools/*compare_ocr_matrix.py'
+      - 'tools/*compare_v2_actions.py'
       - 'v2/**'
       - 'rust/vision-core/**'
       - 'rust/xinput-proxy/src/pad_abi.rs'
@@ -117,6 +119,9 @@ jobs:
 
       - name: Test OCR matrix comparison helper
         run: python -B -m unittest discover -s tools -p test_compare_ocr_matrix.py
+
+      - name: Test offline action replay comparison
+        run: python -B -m unittest discover -s tools -p test_compare_v2_actions.py
 
   check:
     needs: frontend-and-python

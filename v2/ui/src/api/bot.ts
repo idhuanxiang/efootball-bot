@@ -70,6 +70,8 @@ export interface BotStatus {
   matches_done: number;
   key_matches: number;
   skipped_matches: number;
+  decision?: { frame: number; task: string | null; fresh: boolean; notice: string | null; detail: string | null } | null;
+  recent_input?: { frame: number; action: string; submitted: boolean; game_read: boolean | null; page_before: string; page_after: string; observed_frame: number | null } | null;
   last_action: string | null;
   current_screen?: string | null;
   recent_issue?: LogEntry | null;

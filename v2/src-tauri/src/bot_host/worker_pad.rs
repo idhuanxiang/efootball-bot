@@ -203,6 +203,7 @@ fn proxy_publish_does_not_imply_a_game_read() {
     let mut probe = InputProbe::new(&mut pad);
     probe.publish(&PadState::neutral());
     assert!(probe.at.is_none());
+    assert_eq!(probe.submission_evidence(), Some((false, None)));
     probe.publish(&PadState::neutral().with_button(1));
     probe.publish(&PadState::neutral());
     assert!(probe.at.is_some() && !probe.failed);
@@ -212,12 +213,16 @@ fn proxy_publish_does_not_imply_a_game_read() {
     probe.read = Some(true);
     probe.publish(&PadState::neutral());
     assert_eq!(probe.read, Some(true));
+    assert_eq!(probe.submission_evidence(), Some((true, Some(true))));
     probe.publish(&PadState::neutral().with_button(2));
     assert_eq!(probe.read, None);
 }
 
 #[cfg(windows)]
 impl PadSink for InputProbe<'_, '_> {
+    fn submission_evidence(&self) -> Option<(bool, Option<bool>)> {
+        Some((self.at.is_some() && !self.failed, self.read))
+    }
     fn publish(&mut self, state: &v2_input::PadState) {
         self.sample();
         let active = *state != v2_input::PadState::neutral();
@@ -279,6 +284,9 @@ pub(super) struct SteamGuardedPad<'a> {
 
 #[cfg(any(windows, test))]
 impl PadSink for SteamGuardedPad<'_> {
+    fn submission_evidence(&self) -> Option<(bool, Option<bool>)> {
+        if self.blocked { Some((false, None)) } else { self.inner.submission_evidence() }
+    }
     fn publish(&mut self, pad: &v2_input::PadState) {
         if *pad == v2_input::PadState::neutral() {
             self.inner.publish(pad);

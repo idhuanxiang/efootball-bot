@@ -25,7 +25,12 @@ export function resumeLabel(view?: Partial<SteamQueueView>): string {
   if (!p) return view?.resume_issue || "未能核实上次进度";
   const progress = p.games > 0 || p.played ? " · 已完成 " + p.played + (p.games > 0 ? "/" + p.games : "") + " 场" : "";
   const key = p.keys > 0 ? " · 关键场 " + p.key + "/" + p.keys : "";
-  return "账号 " + p.account + " · " + taskOrderLabel([p.task]) + progress + key + (p.settled ? " · 已达标，继续时跳过此任务" : "");
+  const next = p.next_account && p.next_task
+    ? " · 将从账号 " + p.next_account + " 的" + taskOrderLabel([p.next_task]) + "继续"
+    : p.next_task === null ? " · 所有任务均已处理，继续后结算" : "";
+  const skipped = p.skipped_count ? " · 已跳过 " + p.skipped_count + " 项" : "";
+  return "账号 " + p.account + " · " + taskOrderLabel([p.task]) + progress + key
+    + (p.settled ? " · 已达标，继续时跳过此任务" + next : "") + skipped;
 }
 
 export const CORE_TASKS = [

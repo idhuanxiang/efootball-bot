@@ -47,6 +47,9 @@ pub(crate) struct Preview {
     games: i32,
     keys: i32,
     settled: bool,
+    next_account: Option<usize>,
+    next_task: Option<String>,
+    skipped_count: u32,
 }
 
 fn reached((played, key): (u32, u32), (games, keys): (i32, i32)) -> Result<bool, String> {
@@ -76,6 +79,7 @@ impl Progress {
             let settled = reached((played, key), (games, keys))?;
             preview.get_or_insert_with(|| Preview {
                 account: idx + 1, task: task.clone(), played, key, games, keys, settled,
+                next_account: None, next_task: None, skipped_count: 0,
             });
             if settled {
                 let i = ids.iter().filter(|&&n| n < id).count();
@@ -87,7 +91,19 @@ impl Progress {
             self.counts[i] += 1;
             self.details[i].matches = (0, 0);
         }
-        preview.ok_or_else(|| "队列已全部完成".into())
+        let mut p = preview.ok_or("队列已全部完成")?;
+        // Resolve only after all completed boundaries are consumed. Account
+        // order can differ from the sorted checkpoint slots.
+        for (idx, &id) in ids.iter().enumerate() {
+            p.skipped_count += self.skipped(ids,id).count_ones();
+            if p.next_task.is_none() {
+                if let Some(task) = tasks.get(self.completed(ids,id)) {
+                    p.next_task = Some(task.clone());
+                    p.next_account = Some(idx+1);
+                }
+            }
+        }
+        Ok(p)
     }
 
     pub(super) fn new(cfg: &AppConfig, ids: &[u32], tasks: &[String]) -> Self {
@@ -267,6 +283,22 @@ mod tests {
             assert_eq!(next.task, if settled { "intlweekly" } else { "intl" });
         }
         assert!(reached((11, 1), (10, 2)).is_err());
+    }
+
+    #[test]
+    fn resume_preview_uses_first_unfinished_task_after_all_boundaries() {
+        let mut cfg = AppConfig::default();
+        cfg.my_league.stop_after_matches = 2;
+        let tasks = vec!["intl".into()];
+        let ids = [51, 21, 42];
+        let mut p = Progress::new(&cfg,&ids,&tasks);
+        p.details[2].matches = (2,0);
+        p.details[0].skipped = 1;
+        p.counts[0] = 1;
+        let view = p.validate_resume(&cfg,&ids,&tasks).unwrap();
+        assert_eq!((view.next_account, view.next_task.as_deref(),view.skipped_count),(Some(3),Some("intl"),1));
+        p.details[1].matches = (2,0);
+        assert!(p.validate_resume(&cfg,&ids,&tasks).unwrap().next_task.is_none());
     }
 
     #[test]

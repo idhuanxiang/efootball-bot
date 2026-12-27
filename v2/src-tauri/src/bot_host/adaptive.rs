@@ -24,6 +24,11 @@ struct GpuPressure {
 
 impl GpuPressure {
     fn record(&mut self, now: Instant, elapsed: Duration, threshold: Duration) {
+        // Retire an old burst after an idle interval. A new, sustained burst
+        // must refresh pressure even if calls are interleaved with fast ones.
+        if self.slow[0].is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(12)) {
+            *self = Self::default();
+        }
         if elapsed >= threshold {
             self.slow = [Some(now), self.slow[0]];
             self.cooling = false;
@@ -35,8 +40,27 @@ impl GpuPressure {
     }
 
     fn hot(&self, now: Instant) -> bool {
-        self.slow[1].is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(12))
+        self.slow[1].is_some() && self.slow[0].is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(12))
     }
+}
+
+#[test]
+fn recent_confirmed_burst_survives_expiry_of_first_sample() {
+    let mut p = GpuPressure::default();
+    let start = Instant::now();
+    let hot = Duration::from_millis(120);
+    let threshold = Duration::from_millis(100);
+    let at = |s| start + Duration::from_secs(s);
+    p.record(start, hot, threshold);
+    p.record(at(11), hot, threshold);
+    assert!(p.hot(at(13)));
+    p.record(at(14), Duration::ZERO, threshold);
+    assert!(p.hot(at(14)));
+    p.record(at(15), Duration::ZERO, threshold);
+    assert!(!p.hot(at(15)));
+    p.record(at(16), hot, threshold);
+    p.record(at(29), hot, threshold);
+    assert!(!p.hot(at(29)));
 }
 
 const MIN_BUSY_HOLD: Duration = Duration::from_secs(6);

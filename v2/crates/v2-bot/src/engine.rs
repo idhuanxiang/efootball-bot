@@ -821,6 +821,7 @@ pub struct BotEngine {
     foreground_notice_confirm_this_tick: bool,
     last_decision_reason: Option<crate::scenario::DecisionReason>,
     last_feedback_submitted: bool,
+    last_live_observation: bool,
     timing_frame: Option<FrameTiming>,
     /// PerfTrace 日志宿（任务 7）：宿主接线后，分段耗时经宿主日志通道
     /// 进内存环 + 文件日志；`None` 时仍走 `eprintln!`（单测 / 无宿主不断流）。
@@ -995,6 +996,7 @@ impl BotEngine {
             foreground_notice_confirm_this_tick: false,
             last_decision_reason: None,
             last_feedback_submitted: false,
+            last_live_observation: false,
             timing_frame: None,
             perf_trace_sink: None,
             step_metrics: StepMetrics::default(),
@@ -1695,6 +1697,7 @@ impl BotEngine {
         let ObservedFrame { observation: mut obs, fresh_ocr, fresh_yolo } =
             self.observe_with_quality(frame, vision, force_ocr, Some(mostly_black))?;
         self.review_frame_health(&mut obs, mostly_black, dequeued_at.elapsed());
+        self.last_live_observation = fresh_ocr && !obs.evidence_stale && !obs.mostly_black;
         self.observed_live_frame(fresh_ocr, mostly_black);
         let frame_page = FramePage::for_scenario(&obs, self.active_scenario_id());
         let evidence = FrameEvidence::from_observation(
@@ -1829,7 +1832,9 @@ impl BotEngine {
             Some(Self::enrich_fragment_ocr(base, frame, words))
         };
         self.last_decision_reason = None;
+        self.foreground_notice_confirm_this_tick = false;
         let action = self.reviewed_decision(&frame_page, fresh_ocr, &mut reread);
+        let reserved_notice = self.foreground_notice_confirm_this_tick;
         let requested_input = !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap);
         if let Some(cost) = fragment_cost { self.add_roi_ocr_cost(cost); }
         if let Some(perf) = &self.session_performance {
@@ -1858,6 +1863,7 @@ impl BotEngine {
         // P1-5：执行前再检查一次——感知（OCR+YOLO）耗时近 1s，期间置位的
         // 停机信号不应再花按键保持时间才退出。
         if self.step_interrupted() {
+            if reserved_notice { self.popup.finish_notice_input(false); }
             return Ok(BotAction::Nothing);
         }
         self.phase_probe.mark(EnginePhase::Input);
@@ -1871,6 +1877,16 @@ impl BotEngine {
         let (action, submit_cost) =
             self.execute_on_observation(action, &obs, evidence, captured_at_ms, captured.source, pad);
         let execute_cost = t_exec.elapsed();
+        let delivery = pad.submission_evidence();
+        self.last_feedback_submitted &= delivery.is_none_or(|(sent, _)| sent);
+        if reserved_notice {
+            let sent = self.last_feedback_submitted && action.is_confirm();
+            self.popup.finish_notice_input(sent);
+            if !sent && !self.cfg.dry_run {
+                self.wait_watch.force_read = true;
+                self.diagnostic_reason("notice_not_submitted", "本次确认未提交，保留次数并重新识别。");
+            }
+        }
         let decision_json = || {
             // Restrict OCR evidence to known game controls. Never dump names or free text.
             let markers = ["前往比赛", "比赛历史", "活动设置", "主要奖励", "进入", "详情",
@@ -1884,6 +1900,11 @@ impl BotEngine {
                 "page": self.last_page.describe(), "action": format!("{action:?}"),
                 "scenario": self.active_scenario_id(),
                 "decision_reason": self.last_decision_reason,
+                "proxy_read": delivery.filter(|_| self.last_feedback_submitted).and_then(|(_, read)| read),
+                "notice": self.popup.notice_status().map(|(title,count,limit,expired)| serde_json::json!({
+                    "title": title, "submitted": count, "limit": limit, "expired": expired,
+                    "waiting": if self.last_feedback_submitted { "" } else { self.popup.notice_wait() }
+                })),
                 "input_submission": if self.last_feedback_submitted { "submitted_to_pad" }
                     else if requested_input { "not_submitted" } else { "not_requested" },
                 "observation": feedback_observation.map(|(prior, result)| serde_json::json!({
@@ -1915,6 +1936,8 @@ impl BotEngine {
             input_submitted: self.last_feedback_submitted,
             observed_input: feedback_observation.map(|(prior, _)| prior),
             visible_progress: feedback_progress,
+            notice_fault: self.last_decision_reason.as_ref().is_some_and(|r|
+                matches!(r.code, "foreground_notice_timeout" | "notice_not_submitted")),
             inference_fault: obs.yolo_timed_out || self.ocr_stale_failures > 0,
             unchanged_focus: matches!(feedback_observation, Some((_, "no_change_seen"))) && !obs.evidence_stale,
             black: obs.mostly_black,

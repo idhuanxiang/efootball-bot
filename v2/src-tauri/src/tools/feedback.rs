@@ -219,7 +219,7 @@ fn input_counts(telemetry: &serde_json::Value) -> String {
     let failed = entries.iter().filter(|e| e["submitted"] == false).count();
     let same = entries.iter().filter(|e| e["submitted"] == true && e["game_read"] == true
         && e["page_before"].as_str().is_some_and(|s| !s.is_empty()) && e["page_before"] == e["page_after"]).count();
-    format!("最近 {} 次输入，提交成功 {submitted} 次，确认游戏读取 {read} 次，后续页面变化 {changed} 次。未提交 {failed} 次，读取状态未知 {pending} 次，已读且首帧同页 {same} 次。焦点移动可能保持同页，缺少回报不能判定按键失败。", entries.len())
+    format!("最近 {} 次输入，提交成功 {submitted} 次，确认代理读取 {read} 次，后续页面变化 {changed} 次。未提交 {failed} 次，读取状态未知 {pending} 次，已读且首帧同页 {same} 次。焦点移动可能保持同页，缺少回报不能判定按键失败。", entries.len())
 }
 
 #[test]
@@ -229,7 +229,7 @@ fn pending_input_is_not_a_failed_read_or_transition() {
         {"submitted":true,"game_read":true,"page_before":"A","page_after":"B"}
     ]}));
     assert!(summary.contains("读取状态未知 1 次，已读且首帧同页 0 次"));
-    assert!(summary.contains("提交成功 2 次，确认游戏读取 1 次，后续页面变化 1 次"));
+    assert!(summary.contains("提交成功 2 次，确认代理读取 1 次，后续页面变化 1 次"));
 }
 
 fn triage(unchanged: usize, pending: usize, ignored: u64, diverged: bool) -> (&'static str, &'static str) {
@@ -369,6 +369,16 @@ impl Snapshot {
             lines.push(format!("决策理由：{page} · {reason}"));
         } else {
             lines.push("该帧未记录具体决策理由。".into());
+        }
+        if let Some(n) = d.get("notice").filter(|n| n.is_object()) {
+            let count = n["submitted"].as_u64().unwrap_or(0);
+            let reason = n["waiting"].as_str().unwrap_or("");
+            let step = match (count, d["proxy_read"].as_bool()) {
+                (0, _) => "尚无确认提交，请先核对识别和拦截原因",
+                (_, Some(true)) => "本帧代理已读取，请核对后续画面",
+                _ => "已有确认提交，请核对按键时间线与后续画面",
+            };
+            lines.push(format!("{} · 已提交 {count} 次 · {step}。{reason}", n["title"].as_str().unwrap_or("前景通知")));
         }
         if let Some(submission) = d["input_submission"].as_str() {
             let detail = match submission {

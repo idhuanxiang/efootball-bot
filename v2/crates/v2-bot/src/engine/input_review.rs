@@ -591,7 +591,11 @@ impl MenuSettleReview {
         let normal = self.poll_ms(now);
         if !eligible || cost.is_zero() || cost > Duration::from_millis(55)
             || !matches!(self.mode, "intl" | "intlweekly" | "intlladder")
-            || !matches!(self.from, Some(MenuIdentity::Main | MenuIdentity::Hub))
+            || !(matches!(self.from, Some(MenuIdentity::Main | MenuIdentity::Hub))
+                || (matches!(self.key, MenuKey::Back) && matches!(self.from,
+                    Some(MenuIdentity::LeagueHome | MenuIdentity::LeagueInfo | MenuIdentity::LeagueSquad
+                        | MenuIdentity::Weekly(crate::scenarios::weekly::WkScreen::EventsList)
+                        | MenuIdentity::Ladder(crate::scenarios::ai_ladder::AlScreen::CategorySelect)))))
             || self.label.is_some() || now.saturating_duration_since(self.started) >= Duration::from_millis(600)
         { return normal; }
         normal.min(if cost <= Duration::from_millis(30) { 75 } else { 95 })
@@ -823,6 +827,14 @@ fn menu_settle_popup_interrupt_backoff_stud_edges_and_timing() {
         assert_eq!(review.adaptive_poll_ms(now, Duration::from_millis(ms), eligible), expected);
     }
     assert_eq!(review.adaptive_poll_ms(now + Duration::from_millis(700), Duration::from_millis(10), true), 220);
+    let mut back = MenuSettleReview {
+        mode: "intl", from: Some(LeagueHome), key: MenuKey::Back, label: None,
+        started: now, budget_ms: 1200, until: now + Duration::from_millis(1200),
+    };
+    assert_eq!(back.adaptive_poll_ms(now, Duration::from_millis(20), true), 75);
+    assert_eq!(back.adaptive_poll_ms(now, Duration::from_millis(20), false), 120);
+    back.key = MenuKey::Confirm;
+    assert_eq!(back.adaptive_poll_ms(now, Duration::from_millis(20), true), 120);
     let mut notice = popup.clone();
     notice.replace_words(vec![crate::Word {text:"挑战已完成".into(), x:0.4,y:0.5,w:0.2,h:0.03,score:0.99}]);
     assert!(fresh_dialog(PageKind::LeaguePage, &notice, true));

@@ -205,23 +205,32 @@ impl FrameBuffer {
             hint.observed_input.is_some_and(|sequence| {
                 self.feedback.pending.as_ref().is_some_and(|(frame, _)| *frame == sequence)
             }),
-            sampled || self.feedback.latest.is_none() || hint.inference_fault,
+            sampled || self.feedback.latest.is_none() || hint.inference_fault || hint.notice_fault,
         ]
     }
 
     fn retain_feedback(&mut self, hint: v2_vision::FeedbackFrameHint, sampled: bool, image: &LatestFrame, decision: &str) {
         if !image.feedback_window_only || image.black { return; }
         let [progress, before, after, latest] = self.feedback_roles(hint, sampled);
+        // Paired screenshots may have different decisions but identical HD
+        // pixels. Share only on exact equality inside this session.
+        let pixels = if after {
+            self.feedback.pending.as_ref().map(|(_, p)| p)
+                .filter(|p| p.width == image.width && p.height == image.height
+                    && p.pixels.rgb == image.pixels.rgb)
+                .map_or_else(|| Arc::clone(&image.pixels), |p| Arc::clone(&p.pixels))
+        } else { Arc::clone(&image.pixels) };
         let frame = |role| {
             let decision_cell = std::sync::OnceLock::new();
             let _ = decision_cell.set(decision.to_owned());
             Arc::new(LatestFrame {
-                pixels: Arc::clone(&image.pixels), decision: decision_cell,
+                pixels: Arc::clone(&pixels), decision: decision_cell,
                 width: image.width, height: image.height, black: image.black, at: image.at,
                 feedback_window_only: true, feedback_role: Some(role),
             })
         };
-        if hint.inference_fault { self.feedback.fault = Some(frame("inference_fault")); }
+        if hint.notice_fault { self.feedback.fault = Some(frame("notice_fault")); }
+        else if hint.inference_fault { self.feedback.fault = Some(frame("inference_fault")); }
         if progress { self.feedback.progress = Some(frame("last_progress")); }
         // Commit a pair only when the observation refers to our exact earlier
         // decision. A new submission in this same frame belongs to the next pair.
@@ -645,14 +654,14 @@ impl v2_vision::Capturer for TappingCapturer {
         let keep_image = self.ring.lock().ok().and_then(|ring| {
             (ring.session_generation == self.session_generation).then(|| {
                 let roles = ring.feedback_roles(hint, recent);
-                (window_only && !hint.black && roles.into_iter().any(|role| role), roles[1] || roles[2] || hint.inference_fault)
+                (window_only && !hint.black && roles.into_iter().any(|role| role), roles[1] || roles[2] || hint.inference_fault || hint.notice_fault)
             })
         });
         let Some((keep_image, critical)) = keep_image else { return; };
         // Capture outages can leave only a black or non-window frame.
         // Preserve the decision text even when retaining pixels is forbidden.
         if !keep_image && !recent && !hint.input_submitted && hint.observed_input.is_none()
-            && !hint.inference_fault && !hint.visible_progress { return; }
+            && !hint.inference_fault && !hint.notice_fault && !hint.visible_progress { return; }
         let text = build();
         // Reuse sampled pixels from this exact capture; otherwise shrink only
         // critical frames, without any additional capture or PNG encoding.
@@ -704,6 +713,36 @@ impl v2_vision::Capturer for TappingCapturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_pair_reuses_only_identical_pixels_not_decisions() {
+        use v2_vision::FeedbackFrameHint as H;
+        let mut ring = FrameBuffer::default();
+        ring.begin_session(9,false);
+        for value in [1,2] {
+            let mut make = |v, hint, label| {
+                let mut frame = LatestFrame::new(vec![v;3],1,1,false,SystemTime::now());
+                frame.feedback_window_only = true;
+                ring.retain_feedback(hint,false,&frame,label);
+            };
+            make(1,H{frame:10,input_submitted:true,..H::default()},"before");
+            make(value,H{frame:11,observed_input:Some(10),..H::default()},"after");
+            let a = ring.feedback.before.as_ref().unwrap();
+            let b = ring.feedback.after.as_ref().unwrap();
+            assert_eq!(Arc::ptr_eq(&a.pixels,&b.pixels),value==1);
+            assert_ne!(a.decision.get(),b.decision.get());
+        }
+        let mut blocked = LatestFrame::new(vec![7;3],1,1,false,SystemTime::now());
+        let hint = H {frame:12, notice_fault:true,..H::default()};
+        ring.retain_feedback(hint,false,&blocked,"not_allowed");
+        assert!(ring.feedback.fault.is_none());
+        blocked.feedback_window_only = true;
+        ring.retain_feedback(hint,false,&blocked,"blocked");
+        assert_eq!(ring.feedback.fault.as_ref().unwrap().feedback_role, Some("notice_fault"));
+        ring.begin_session(10,false);
+        assert!(ring.feedback.fault.is_none());
+        assert!(ring.feedback.before.is_none() && ring.feedback.after.is_none());
+    }
 
     #[test]
     fn feedback_keeps_exact_navigation_pairs_and_newest_evidence_per_session() {

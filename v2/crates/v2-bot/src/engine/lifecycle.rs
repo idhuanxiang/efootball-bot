@@ -82,8 +82,12 @@ impl BotEngine {
         }
     }
 
-    /// 是否处于暂停状态。
-    /// 记录最近一次手柄提交与代理读取推进状态（仅写内存字段，零阻塞）。
+    /// Freshness and sanitized evidence for the latest engine observation.
+    pub fn live_decision(&self) -> (bool, Option<&'static str>, Option<&'static str>, u64) {
+        let reason = self.last_decision_reason.as_ref();
+        (self.last_live_observation, reason.and_then(|r| r.page), reason.map(|r| r.detail), self.observation_sequence)
+    }
+
     pub fn note_pad_delivery(&mut self, submitted: bool, proxy_read_advanced: Option<bool>) {
         if !submitted {
             self.diag.last_pad_submit_failed_at = Some(Instant::now());

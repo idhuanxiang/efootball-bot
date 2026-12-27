@@ -276,6 +276,14 @@ fn fault_hint_zh(code: &str) -> &'static str {
 fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
     let st = lock(state);
     BotStatus {
+        decision: st.diagnostic_telemetry.decision.clone().filter(|d| st.running && d.task == st.active_scenario),
+        recent_input: st.diagnostic_telemetry.recent_inputs.back()
+            .filter(|i| st.running && i.task == st.active_scenario).cloned()
+            .map(|mut input| {
+                #[cfg(any(windows, test))]
+                { input.action = worker_helpers::format_action_log(&input.action); }
+                input
+            }),
         resume_offer: st.resume_checkpoint.as_ref().map(checkpoint::Checkpoint::offer),
         steam_rotation_active: st.rotation_owner.is_some(),
         next_task_label: st.rotation_owner.as_ref()
