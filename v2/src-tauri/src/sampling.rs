@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use v2_bot::{engine::TrainingFrame, match_brain::PageKind};
-use v2_vision::{Detect, Frame, Word, YOLO_CLASSES};
+use v2_vision::{Detect, Frame, Word, YOLO_CLASSES_11};
 
 use crate::frame_ring::{FrameRing, LatestFrame};
 
@@ -61,7 +61,7 @@ pub const LABEL_REVIEW_THRESHOLD: f32 = 0.25;
 /// 一条清洗后的 YOLO 标注（C# `CleanYoloBox`）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CleanYoloBox {
-    /// 类别 id（`YOLO_CLASSES` 下标）。
+    /// 类别 id（`YOLO_CLASSES_11` 下标，0–10）。
     pub class_id: usize,
     /// 检测置信度。
     pub score: f32,
@@ -162,7 +162,7 @@ pub fn audit_labels(detects: &[Detect], words: &[Word], screen: PageKind) -> Lab
         if d.s < LABEL_REVIEW_THRESHOLD {
             continue;
         }
-        if !(0..YOLO_CLASSES.len() as i32).contains(&d.c) {
+        if !(0..YOLO_CLASSES_11.len() as i32).contains(&d.c) {
             continue;
         }
         let class_id = d.c as usize;
@@ -177,7 +177,7 @@ pub fn audit_labels(detects: &[Detect], words: &[Word], screen: PageKind) -> Lab
         // 反标拦截：右下角 btn_back 必为「跳过」误检（C# `IsCutsceneSkipMislabel`：
         // 几何判定，screen/词路参数原样忽略——即使同页左下角有真「返回」，
         // 右下角的 btn_back 也必为误检）。
-        if YOLO_CLASSES[class_id] == "btn_back" && cx >= 0.70 && cy >= 0.78 {
+        if YOLO_CLASSES_11[class_id] == "btn_back" && cx >= 0.70 && cy >= 0.78 {
             audit.rejected.push(RejectedBox {
                 class_id,
                 score: d.s,
@@ -318,6 +318,9 @@ pub fn write_labels(dir: &Path, stem: &str, audit: &LabelAudit) -> Result<LabelW
         return Ok(LabelWrite::None);
     }
     if !audit.clean.is_empty() {
+        // 先校验目录中的 classes.txt 是否与正式 11 类一致，避免混写旧 9 类目录。
+        write_classes_txt(dir)
+            .map_err(|e| format!("classes.txt 校验或写入失败（{stem}.txt）：{e}"))?;
         let lines: Vec<String> = audit.clean.iter().map(CleanYoloBox::to_yolo_line).collect();
         // 标签写失败要留痕 + 返回 Err：调用方删 PNG，不留“无目标负样本”。
         if let Err(e) = std::fs::write(dir.join(format!("{stem}.txt")), lines.join("\n") + "\n") {
@@ -327,7 +330,6 @@ pub fn write_labels(dir: &Path, stem: &str, audit: &LabelAudit) -> Result<LabelW
             );
             return Err(format!("采样标签写入失败（{stem}.txt）：{e}"));
         }
-        write_classes_txt(dir).map_err(|e| format!("classes.txt 写入失败：{e}"))?;
         if !audit.review.is_empty() {
             write_review_txt(dir, stem, &audit.review)
                 .map_err(|e| format!("review 标签写入失败（{stem}.txt）：{e}"))?;
@@ -345,9 +347,10 @@ pub fn write_labels(dir: &Path, stem: &str, audit: &LabelAudit) -> Result<LabelW
 fn write_review_txt(dir: &Path, stem: &str, review: &[Detect]) -> std::io::Result<()> {
     let review_dir = dir.join("review");
     std::fs::create_dir_all(&review_dir)?;
+    write_classes_txt(&review_dir)?;
     let lines: Vec<String> = review
         .iter()
-        .filter(|d| (0..YOLO_CLASSES.len() as i32).contains(&d.c))
+        .filter(|d| (0..YOLO_CLASSES_11.len() as i32).contains(&d.c))
         .map(|d| {
             let w = f64::from(d.w).clamp(0.0, 1.0);
             let h = f64::from(d.h).clamp(0.0, 1.0);
@@ -359,18 +362,29 @@ fn write_review_txt(dir: &Path, stem: &str, review: &[Detect]) -> std::io::Resul
     std::fs::write(
         review_dir.join(format!("{stem}.txt")),
         lines.join("\n") + "\n",
-    )?;
-    write_classes_txt(&review_dir)
+    )
 }
 
-/// `classes.txt`（`YOLO_CLASSES` 顺序，每目录一份；已存在不重写）。
-/// 失败返回 `Err`（P1-11：调用方按“未保存”处理）。
+/// `classes.txt`（正式 11 类 `YOLO_CLASSES_11` 顺序，每目录一份）。
+/// 若目录已存在旧版本/不匹配的 `classes.txt`，拒绝覆盖或混写并返回 `InvalidData`。
 fn write_classes_txt(dir: &Path) -> std::io::Result<()> {
     let path = dir.join("classes.txt");
     if path.exists() {
-        return Ok(());
+        let existing = std::fs::read_to_string(&path)?;
+        let lines: Vec<&str> = existing.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if lines == YOLO_CLASSES_11 {
+            return Ok(());
+        }
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "classes.txt 与正式 11 类不匹配（现有 {} 类，期望 {} 类）；已拒绝覆盖旧目录",
+                lines.len(),
+                YOLO_CLASSES_11.len()
+            ),
+        ));
     }
-    std::fs::write(&path, YOLO_CLASSES.join("\n") + "\n")
+    std::fs::write(&path, YOLO_CLASSES_11.join("\n") + "\n")
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -1599,13 +1613,13 @@ mod tests {
     #[test]
     fn audit_splits_clean_review_and_drops_low() {
         // 类别 4（item_row）0.9 → clean；类别 2（btn_confirm）0.5 → review；
-        // 0.2 → 丢弃；类别 9 越界 → 丢弃；w 0.001 → 丢弃。
+        // 0.2 → 丢弃；类别 11 越界 → 丢弃；w 0.001 → 丢弃。
         let audit = audit_labels(
             &[
                 detect(4, 0.9, 0.4, 0.1, 0.2, 0.1),
                 detect(2, 0.5, 0.4, 0.3, 0.2, 0.1),
                 detect(2, 0.2, 0.4, 0.5, 0.2, 0.1),
-                detect(9, 0.9, 0.4, 0.5, 0.2, 0.1),
+                detect(11, 0.9, 0.4, 0.5, 0.2, 0.1),
                 detect(4, 0.9, 0.4, 0.5, 0.001, 0.1),
             ],
             &[],
@@ -1704,8 +1718,8 @@ mod tests {
         let txt = std::fs::read_to_string(dir.join("120000.txt")).unwrap();
         assert_eq!(txt, "4 0.500000 0.150000 0.200000 0.100000\n");
         let classes = std::fs::read_to_string(dir.join("classes.txt")).unwrap();
-        assert_eq!(classes.lines().count(), 9);
-        assert!(classes.starts_with("player_card\nbtn_back\n"));
+        let class_lines: Vec<&str> = classes.lines().collect();
+        assert_eq!(class_lines, YOLO_CLASSES_11);
         // review 框进了 review/ 子目录。
         let review_txt = std::fs::read_to_string(dir.join("review").join("120000.txt")).unwrap();
         assert!(review_txt.starts_with("2 "));
@@ -1721,6 +1735,32 @@ mod tests {
         );
         assert!(!dir.join("120001.txt").exists());
         assert!(dir.join("review").join("120001.txt").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_labels_preserves_11_class_ids_and_refuses_legacy_9_class_dir() {
+        let audit = audit_labels(
+            &[
+                detect(9, 0.9, 0.4, 0.1, 0.2, 0.1),
+                detect(10, 0.85, 0.7, 0.8, 0.2, 0.1),
+            ],
+            &[],
+            PageKind::MainMenu,
+        );
+        assert_eq!(audit.clean.len(), 2);
+        assert_eq!(audit.clean[0].class_id, 9);
+        assert_eq!(audit.clean[1].class_id, 10);
+
+        let dir = std::env::temp_dir().join(format!("v2-labels-legacy9-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = "player_card\nbtn_back\nbtn_cancel\ncoin_bar\nmatch_hud\nmodal_dialog\nmain_menu\nsettings_row\nloading_spinner\n";
+        std::fs::write(dir.join("classes.txt"), legacy).unwrap();
+        let err = write_labels(&dir, "should_fail", &audit).unwrap_err();
+        assert!(err.contains("11"), "unexpected error: {err}");
+        assert!(!dir.join("should_fail.txt").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("classes.txt")).unwrap(), legacy);
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -41,8 +41,20 @@ use v2_input::pad_probe::XInputState;
 use crate::ocr_norm::normalize_text;
 use crate::{BotAction, Detect, Observation, Word};
 
-/// YOLO 类别数（与 `v2_vision::YOLO_CLASSES` 顺序一致，0–8）。
-const YOLO_CLASS_COUNT: usize = 9;
+/// YOLO 类别数（与 `v2_vision::YOLO_CLASSES_11` 顺序一致，0–10）。
+const YOLO_CLASS_COUNT: usize = 11;
+
+fn deserialize_yolo_counts<'de, D>(deserializer: D) -> Result<[u32; YOLO_CLASS_COUNT], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Vec<u32> = Vec::deserialize(deserializer)?;
+    let mut out = [0u32; YOLO_CLASS_COUNT];
+    for (i, v) in raw.into_iter().take(YOLO_CLASS_COUNT).enumerate() {
+        out[i] = v;
+    }
+    Ok(out)
+}
 
 /// 录制白名单（C# `WhiteMask`）：方向键 / Start / 肩键 / A/B/X/Y；
 /// Back、摇杆按下、扳机不录（RT ≥128 单独记）。
@@ -107,7 +119,8 @@ impl TeachingMode {
 pub struct TraceSignature {
     /// 归一化 OCR 词（已去重、排序、上限 60）。
     pub words: Vec<String>,
-    /// YOLO 各类别命中数（下标 = 类别 id，0–8）。
+    /// YOLO 各类别命中数（下标 = 类别 id，0–10；兼容读取旧 9 类轨迹）。
+    #[serde(deserialize_with = "deserialize_yolo_counts")]
     pub yolo_counts: [u32; YOLO_CLASS_COUNT],
 }
 
@@ -706,36 +719,45 @@ mod tests {
                 detect(0, 0.9),
                 detect(0, 0.9),
                 detect(3, 0.4),
-                detect(9, 0.9),
+                detect(10, 0.9),
+                detect(11, 0.9),
             ],
             0.45,
         );
-        // "，" 归一化后为空（<2 字）丢弃；"a" 1 字丢弃；类别 9 越界丢弃；
-        // 0.4 分的类别 3 低于阈值丢弃。
+        // "，" 归一化后为空（<2 字）丢弃；"a" 1 字丢弃；类别 11 越界丢弃；
+        // 0.4 分的类别 3 低于阈值丢弃；类别 10（skip_prompt）正常保留。
         assert_eq!(sig.words, vec!["对阵AI", "我的联赛"]);
         assert_eq!(sig.yolo_counts[0], 2);
         assert_eq!(sig.yolo_counts[3], 0);
+        assert_eq!(sig.yolo_counts[10], 1);
     }
 
     #[test]
     fn similarity_weights_words_over_yolo() {
         let a = TraceSignature {
             words: vec!["甲".to_string(), "乙".to_string()],
-            yolo_counts: [1, 0, 0, 0, 0, 0, 0, 0, 0],
+            yolo_counts: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         };
         let same = a.clone();
         assert!((a.similarity(&same) - 1.0).abs() < 1e-9);
         let b = TraceSignature {
             words: vec!["甲".to_string(), "丙".to_string()],
-            yolo_counts: [1, 0, 0, 0, 0, 0, 0, 0, 0],
+            yolo_counts: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         };
         // Jaccard 1/3，YOLO 全等：0.8/3 + 0.2 = 0.4667。
         assert!((a.similarity(&b) - (0.8 / 3.0 + 0.2)).abs() < 1e-9);
         let empty = TraceSignature {
             words: vec![],
-            yolo_counts: [0; 9],
+            yolo_counts: [0; YOLO_CLASS_COUNT],
         };
         assert!((empty.similarity(&empty) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn loads_legacy_9_class_trace_signature() {
+        let json = r#"{"words":["我的联赛"],"yolo_counts":[1,2,0,0,0,0,0,0,3]}"#;
+        let sig: TraceSignature = serde_json::from_str(json).expect("legacy 9-class should load");
+        assert_eq!(sig.yolo_counts, [1, 2, 0, 0, 0, 0, 0, 0, 3, 0, 0]);
     }
 
     #[test]
@@ -779,7 +801,7 @@ mod tests {
                 index: 0,
                 signature: TraceSignature {
                     words: vec!["我的联赛".to_string()],
-                    yolo_counts: [0; 9],
+                    yolo_counts: [0; YOLO_CLASS_COUNT],
                 },
                 button: "A".to_string(),
                 delay_ms: 500,
@@ -842,7 +864,7 @@ mod tests {
         ));
         let sig = TraceSignature {
             words: vec!["我的联赛".to_string()],
-            yolo_counts: [0; 9],
+            yolo_counts: [0; YOLO_CLASS_COUNT],
         };
         ActionTrace {
             name: "demo".to_string(),
@@ -887,7 +909,7 @@ mod tests {
                 index: 0,
                 signature: TraceSignature {
                     words: vec!["我的联赛".to_string()],
-                    yolo_counts: [0; 9],
+                    yolo_counts: [0; YOLO_CLASS_COUNT],
                 },
                 button: "A".to_string(),
                 delay_ms: 500,

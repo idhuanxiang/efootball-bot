@@ -561,6 +561,7 @@ struct FramePage<'a> {
     obs: &'a Observation,
     scenario: crate::scenario::ScenarioFrame<'a>,
     known: Cell<Option<(PageClassifierContext, PageKind)>>,
+    vetoed_weak_in_match: Cell<bool>,
     weekly_pause_without_skip: bool,
     #[cfg(test)]
     bypass: bool,
@@ -572,6 +573,7 @@ impl<'a> FramePage<'a> {
             obs,
             scenario: crate::scenario::ScenarioFrame::new(obs),
             known: Cell::new(None),
+            vetoed_weak_in_match: Cell::new(false),
             weekly_pause_without_skip: false,
             #[cfg(test)]
             bypass: false,
@@ -596,18 +598,39 @@ impl<'a> FramePage<'a> {
         }
     }
 
+    fn veto_weak_in_match(&self) {
+        self.vetoed_weak_in_match.set(true);
+        if let Some((ctx, PageKind::InMatch)) = self.known.get() {
+            self.known.set(Some((ctx, PageKind::Unknown)));
+        }
+    }
+
     fn get(&self, brain: &MatchBrain) -> PageKind {
         #[cfg(test)]
         if self.bypass {
-            return self.with_weekly_pause(brain.classify_without_same_frame_reuse(self.obs, &self.obs.probes));
+            let page = self.with_weekly_pause(brain.classify_without_same_frame_reuse(self.obs, &self.obs.probes));
+            return if self.vetoed_weak_in_match.get() && page == PageKind::InMatch {
+                PageKind::Unknown
+            } else {
+                page
+            };
         }
         let context = brain.page_classifier_context();
         if let Some((known_context, page)) = self.known.get() {
             if known_context == context {
-                return page;
+                return if self.vetoed_weak_in_match.get() && page == PageKind::InMatch {
+                    PageKind::Unknown
+                } else {
+                    page
+                };
             }
         }
-        let page = self.with_weekly_pause(brain.classify_with_probes(self.obs, &self.obs.probes));
+        let raw_page = self.with_weekly_pause(brain.classify_with_probes(self.obs, &self.obs.probes));
+        let page = if self.vetoed_weak_in_match.get() && raw_page == PageKind::InMatch {
+            PageKind::Unknown
+        } else {
+            raw_page
+        };
         // The two time-based contexts can expire during a classification.
         // Do not retain a result evaluated across that boundary.
         self.known.set((context == brain.page_classifier_context()).then_some((context, page)));
@@ -1834,10 +1857,11 @@ impl BotEngine {
         };
         self.last_decision_reason = None;
         self.foreground_notice_confirm_this_tick = false;
+        self.dialog_review.clear_pending_confirm();
         let action = self.reviewed_decision(&frame_page, fresh_ocr, &mut reread);
         let reserved_notice = self.foreground_notice_confirm_this_tick;
         let reserved_dialog = !self.cfg.dry_run && action.is_confirm()
-            && self.last_decision_reason.as_ref().is_some_and(|r| r.code == "dialog_review");
+            && self.dialog_review.has_pending_confirm();
         let requested_input = !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap);
         if let Some(cost) = fragment_cost { self.add_roi_ocr_cost(cost); }
         if let Some(perf) = &self.session_performance {
@@ -1883,10 +1907,14 @@ impl BotEngine {
         let execute_cost = t_exec.elapsed();
         let delivery = pad.submission_evidence();
         self.last_feedback_submitted &= delivery.is_none_or(|(sent, _)| sent);
-        if reserved_dialog && !(self.last_feedback_submitted && action.is_confirm()) {
-            self.dialog_review.reject_confirmation();
-            self.wait_watch.force_read = true;
-            self.diagnostic_reason("dialog_not_submitted", "确认未提交，保留弹窗重试次数并重新识别。");
+        if reserved_dialog {
+            if self.last_feedback_submitted && action.is_confirm() {
+                self.dialog_review.commit_confirmation();
+            } else {
+                self.dialog_review.reject_confirmation();
+                self.wait_watch.force_read = true;
+                self.diagnostic_reason("dialog_not_submitted", "确认未提交，保留弹窗重试次数并重新识别。");
+            }
         }
         if reserved_notice {
             let sent = self.last_feedback_submitted && action.is_confirm();

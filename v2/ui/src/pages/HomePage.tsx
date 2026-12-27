@@ -711,9 +711,15 @@ export default function HomePage({
                       if (id) onGoBot(id);
                     }}
                     className="rounded-lg px-2 py-2 text-sm"
-                    options={[{ value: "", label: "切换模块…" }, ...modules.map((m) => ({
-                      value: m.id, label: m.display_name,
-                    }))]}
+                    options={[
+                      { value: "", label: "切换模块…" },
+                      ...modules
+                        .filter((m) => m.id !== "intlstudbuy" && m.id !== "intlstud")
+                        .map((m) => ({
+                          value: m.id,
+                          label: m.id === "intlstudtrain" ? "技巧工坊" : m.display_name,
+                        })),
+                    ]}
                   />
                   <GhostButton onClick={() => onGoBot(taskPlan ? "task-queue" : "prematch")}>{taskPlan ? "任务顺序" : "赛前设置"}</GhostButton>
                 </div>

@@ -1296,6 +1296,10 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::MyTeamHome => self.enter_submenu_tile(screen, obs, "球员", 1),
+            StudScreen::MainMenu => {
+                self.phase = Phase::TrainGoMyTeam;
+                BotAction::Wait(200)
+            }
             _ => self.wait(),
         }
     }

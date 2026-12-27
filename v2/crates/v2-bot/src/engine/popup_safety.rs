@@ -102,6 +102,86 @@ pub(crate) fn is_previous_match_abandoned_notice(obs: &Observation) -> bool {
     !tokens.iter().any(|t| t.contains("兑换") && t != "兑换积分")
 }
 
+/// 始终禁止通用弹窗自动确认的敏感英文词（按 ASCII 词边界匹配，避免误伤 `Replay`/`Display` 等词）。
+const ALWAYS_BLOCKED_EN: &[&str] = &[
+    "buy",
+    "purchase",
+    "pay",
+    "payment",
+    "spend",
+    "cost",
+    "coin",
+    "coins",
+    "cancel",
+    "delete",
+    "remove",
+    "reset",
+    "release",
+    "sell",
+    "abandon",
+    "forfeit",
+    "quit",
+    "exit",
+    "sign",
+    "exchange",
+    "redeem",
+    "discard",
+    "overwrite",
+];
+
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    for i in 0..=(h.len() - n.len()) {
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            let left_ok = i == 0 || !h[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + n.len() == h.len() || !h[i + n.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 检查给定 OCR 词集中是否包含英文敏感词（按词边界匹配，覆盖 `Buy now`、`Pay 100 GP`、`Exit match` 等短语）。
+pub(crate) fn has_sensitive_english_words<'a>(
+    words: impl Iterator<Item = &'a crate::Word>,
+) -> Option<&'static str> {
+    for w in words {
+        let t: String = w.text.chars().map(crate::ocr_norm::normalize_char).collect();
+        if t.is_empty() {
+            continue;
+        }
+        for &needle in ALWAYS_BLOCKED_EN {
+            if contains_ascii_word(&t, needle) {
+                return Some(needle);
+            }
+        }
+    }
+    None
+}
+
+/// 检查整帧 OCR 是否包含英文敏感词。
+pub(crate) fn has_sensitive_english(obs: &Observation) -> Option<&'static str> {
+    let merged = obs.merged_words();
+    has_sensitive_english_words(obs.words.iter().chain(merged.iter()))
+}
+
+/// 检查居中弹窗区域是否包含英文敏感词。
+pub(crate) fn has_sensitive_english_in_modal(obs: &Observation) -> Option<&'static str> {
+    let merged = obs.merged_words();
+    has_sensitive_english_words(
+        obs.words
+            .iter()
+            .chain(merged.iter())
+            .filter(|w| in_modal_band(w.x, w.y, w.w, w.h)),
+    )
+}
+
 /// 判断居中弹窗区域是否命中敏感词。
 /// 返回命中的词条用于诊断记录。
 pub(crate) fn sensitive_reason(obs: &Observation) -> Option<&'static str> {
@@ -118,6 +198,11 @@ pub(crate) fn sensitive_reason(obs: &Observation) -> Option<&'static str> {
         let n = needle.to_ascii_uppercase();
         if joined.contains(&n) {
             return Some(needle);
+        }
+    }
+    if let Some(en) = has_sensitive_english_in_modal(obs) {
+        if !(abandoned_notice && en == "abandon") {
+            return Some(en);
         }
     }
 
@@ -405,5 +490,35 @@ mod tests {
             classify_generic_popup(&use_coin),
             PopupSafety::SensitiveBlocked(_)
         ));
+    }
+
+    #[test]
+    fn blocks_english_sensitive_phrases_with_word_boundaries() {
+        for phrase in [
+            "Buy now",
+            "Purchase now",
+            "Pay 100 GP",
+            "Cancel order",
+            "Exit match",
+            "Delete save",
+            "Quit game",
+        ] {
+            let obs = centered(phrase);
+            assert!(
+                matches!(classify_generic_popup(&obs), PopupSafety::SensitiveBlocked(_)),
+                "expected SensitiveBlocked for {phrase:?}, got {:?}",
+                classify_generic_popup(&obs)
+            );
+            assert!(has_sensitive_english(&obs).is_some(), "expected hit for {phrase:?}");
+        }
+        for safe in ["Replay", "Display settings", "Next", "Continue", "OK"] {
+            let obs = centered(safe);
+            assert_eq!(
+                classify_generic_popup(&obs),
+                PopupSafety::Safe,
+                "expected Safe for {safe:?}"
+            );
+            assert!(has_sensitive_english(&obs).is_none(), "unexpected hit for {safe:?}");
+        }
     }
 }

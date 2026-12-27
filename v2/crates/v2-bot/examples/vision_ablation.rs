@@ -20,8 +20,8 @@ use v2_bot::{
 };
 use v2_core::config::OcrModelTier;
 use v2_vision::{
-    load_image_bgra, Ep, Frame, Vision, VisionOptions, YoloEngine, YOLO_CLASSES, YOLO_CLASSES_16,
-    YOLO_DEFAULT_IOU_THRESH, YOLO_DEFAULT_SCORE_THRESH,
+    load_image_bgra, Ep, Frame, Vision, VisionOptions, YoloEngine, YOLO_CLASSES, YOLO_CLASSES_11,
+    YOLO_CLASSES_16, YOLO_DEFAULT_IOU_THRESH, YOLO_DEFAULT_SCORE_THRESH,
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -59,9 +59,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let baseline = live.yolo.as_ref().ok_or("no baseline detector")?;
     let a = baseline.model_spec();
     let b = shadow.model_spec();
-    if baseline.classes != YOLO_CLASSES
-        || !(shadow.classes == YOLO_CLASSES_16 || shadow.classes == YOLO_CLASSES)
-        || (a.input_w, a.input_h, a.classes) != (640, 640, 9)
+    if !(baseline.classes == YOLO_CLASSES_11 || baseline.classes == YOLO_CLASSES)
+        || !(shadow.classes == YOLO_CLASSES_16 || shadow.classes == YOLO_CLASSES_11 || shadow.classes == YOLO_CLASSES)
+        || (a.input_w, a.input_h, a.classes) != (640, 640, baseline.classes.len())
         || (b.input_w, b.input_h, b.classes) != (640, 640, shadow.classes.len())
     {
         return Err("incompatible model profiles".into());
@@ -97,15 +97,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             // vision-core already returns normalized boxes, irrespective of frame
             // resolution. Applying a second division destroys their geometry.
             boxes.retain(v2_bot::perception::valid_live_detect);
-            let mut variants = vec![(model.to_owned(), 0x1ffu16)];
+            let mut variants = vec![(model.to_owned(), 0x7ffu16)];
             if ablate && model != "off" {
-                for c in 0..9 {
-                    variants.push((format!("{model}-drop{c}"), 0x1ff ^ (1 << c)));
+                for c in 0..11 {
+                    variants.push((format!("{model}-drop{c}"), 0x7ff ^ (1 << c)));
                 }
                 for (name, keep) in [
                     ("124", &[1, 2, 4][..]),
                     ("1245", &[1, 2, 4, 5]),
                     ("1245678", &[1, 2, 4, 5, 6, 7, 8]),
+                    ("1245678910", &[1, 2, 4, 5, 6, 7, 8, 9, 10]),
                 ] {
                     variants.push((
                         format!("{model}-keep{name}"),

@@ -383,7 +383,7 @@ pub(super) fn cached(root: &Path, sha: &str) -> Option<Value> {
         let base: Vec<Proposal> = serde_json::from_value(raw.clone()).ok()?;
         if base.len() > 300
             || base.iter().any(|p| {
-                !(0.0..9.0).contains(&p[0])
+                !(0.0..16.0).contains(&p[0])
                     || labels(&[[p[0], p[1], p[2], p[3], p[4]]], false).is_err()
             })
         {
@@ -391,6 +391,23 @@ pub(super) fn cached(root: &Path, sha: &str) -> Option<Value> {
         }
     }
     Some(v)
+}
+
+#[test]
+fn cached_accepts_16_class_mapped_baseline_ids() {
+    let dir = std::env::temp_dir().join(format!("v2-assist-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache_dir = dir.join("yolo16/proposals-v2");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let sha = "a".repeat(64);
+    let path = cache_dir.join(format!("{sha}.json"));
+    let v = serde_json::json!({
+        "suggestions": [[15.0, 0.5, 0.5, 0.1, 0.1, 0.9]],
+        "baseline": [[10.0, 0.5, 0.5, 0.1, 0.1, 0.9], [15.0, 0.8, 0.9, 0.1, 0.05, 0.85]],
+    });
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    assert!(cached(&dir, &sha).is_some());
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

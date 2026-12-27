@@ -36,3 +36,19 @@ test("queue next label and capture reason refresh even when all other status is 
   assert.equal(sameBotStatus(base, {...base, task_status: {...base.task_status,
     capture_reason: null}}), false);
 });
+
+test("decision, recent_input, and navigation subfield changes refresh UI state", () => {
+  const full = {
+    ...base,
+    decision: { code: "dialog_review", consecutive: 1, frame: 10, task: "intl", fresh: true, notice: null, detail: "等待确认" },
+    recent_input: { frame: 10, action: "Confirm", submitted: false, game_read: null, page_before: "HasConfirm", page_after: "HasConfirm", observed_frame: 11, delayed_frame: null, delayed_page: null },
+    navigation: { scenario: "intl", from: "MainMenu", expected: "MatchHub", observed: "MainMenu", focus_before: 0, focus_after: 0, fresh_ocr: true, frame: 10, observed_frame: 11 },
+  };
+  assert.equal(sameBotStatus(full, structuredClone(full)), true);
+  assert.equal(sameBotStatus(full, { ...full, decision: { ...full.decision, code: "campaign_review" } }), false);
+  assert.equal(sameBotStatus(full, { ...full, decision: { ...full.decision, consecutive: 2 } }), false);
+  assert.equal(sameBotStatus(full, { ...full, recent_input: { ...full.recent_input, submitted: true } }), false);
+  assert.equal(sameBotStatus(full, { ...full, recent_input: { ...full.recent_input, game_read: true } }), false);
+  assert.equal(sameBotStatus(full, { ...full, navigation: { ...full.navigation, focus_after: 1 } }), false);
+  assert.equal(sameBotStatus(full, { ...full, navigation: { ...full.navigation, observed: "MatchHub" } }), false);
+});

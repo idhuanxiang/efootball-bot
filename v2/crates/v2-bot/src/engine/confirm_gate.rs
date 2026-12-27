@@ -18,6 +18,7 @@ pub(super) struct ConfirmGate {
     max_attempts: u8,
     cooldown: Duration,
     last_press: Option<Instant>,
+    previous_press: Option<Instant>,
     require_fresh: bool,
 }
 
@@ -30,6 +31,7 @@ impl ConfirmGate {
             max_attempts: max_attempts.max(1),
             cooldown,
             last_press: None,
+            previous_press: None,
             require_fresh,
         }
     }
@@ -38,6 +40,15 @@ impl ConfirmGate {
         self.key = None;
         self.attempts = 0;
         self.last_press = None;
+        self.previous_press = None;
+    }
+
+    /// Roll back the most recent confirm decision when the input was not submitted.
+    pub(super) fn reject_last(&mut self) {
+        if self.last_press.is_some() {
+            self.attempts = self.attempts.saturating_sub(1);
+            self.last_press = self.previous_press.take();
+        }
     }
 
     #[must_use]
@@ -65,6 +76,7 @@ impl ConfirmGate {
             self.key = Some(fingerprint);
             self.attempts = 0;
             self.last_press = None;
+            self.previous_press = None;
         }
         if let Some(last) = self.last_press {
             let elapsed = now.saturating_duration_since(last);
@@ -77,6 +89,7 @@ impl ConfirmGate {
             return GateDecision::Exhausted;
         }
         self.attempts = self.attempts.saturating_add(1);
+        self.previous_press = self.last_press;
         self.last_press = Some(now);
         GateDecision::Confirm
     }
@@ -126,5 +139,27 @@ mod tests {
             gate.evaluate(1, false, t0 + Duration::from_millis(600)),
             GateDecision::Exhausted
         );
+    }
+
+    #[test]
+    fn reject_last_restores_attempt_budget_and_previous_press() {
+        let mut gate = ConfirmGate::new(2, Duration::from_millis(1000), true);
+        let t0 = Instant::now();
+        assert_eq!(gate.evaluate(42, true, t0), GateDecision::Confirm);
+        assert_eq!(gate.attempts(), 1);
+        assert_eq!(gate.last_press(), Some(t0));
+
+        // Second confirm gets rejected before submission: budget and last_press revert.
+        let t1 = t0 + Duration::from_millis(1500);
+        assert_eq!(gate.evaluate(42, true, t1), GateDecision::Confirm);
+        assert_eq!(gate.attempts(), 2);
+        gate.reject_last();
+        assert_eq!(gate.attempts(), 1);
+        assert_eq!(gate.last_press(), Some(t0));
+
+        // Retrying immediately succeeds because t1 was rolled back.
+        let t2 = t0 + Duration::from_millis(1600);
+        assert_eq!(gate.evaluate(42, true, t2), GateDecision::Confirm);
+        assert_eq!(gate.attempts(), 2);
     }
 }

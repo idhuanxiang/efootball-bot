@@ -955,6 +955,7 @@ mod runner {
                                     .seamless_completed
                                     .drain(..)
                                     .collect();
+                                let mut task_advanced = false;
                                 for done_id in trailing {
                                     match accept_completion(tasks, task_idx, &done_id) {
                                         Ok(true) => {}
@@ -965,6 +966,7 @@ mod runner {
                                         return Err("完成时账号已变化，未更新队列断点".into());
                                     }
                                     task_idx += 1;
+                                    task_advanced = true;
                                     saved
                                         .record(&self.data_dir, ids, target, task_idx, false)
                                         .map_err(|e| format!("写入队列进度失败，已停止，{e}"))?;
@@ -973,6 +975,22 @@ mod runner {
                                     break 'attempt false;
                                 }
                                 let active_task = &tasks[task_idx];
+                                let matches = if task_advanced {
+                                    title = super::super::find_module(active_task)
+                                        .map_or(active_task.as_str(), |m| m.display_name);
+                                    limits = super::super::find_module(active_task)
+                                        .and_then(|m| m.resume_limits(cfg));
+                                    retries = 0;
+                                    progress = format!(
+                                        "{account} · 第 {}/{} 项：{}",
+                                        task_idx + 1,
+                                        tasks.len(),
+                                        task_display_name(active_task)
+                                    );
+                                    None
+                                } else {
+                                    matches
+                                };
                                 let mut st = lock(&self.state);
                                 if st.running {
                                     st.transition(SessionEvent::Finished);

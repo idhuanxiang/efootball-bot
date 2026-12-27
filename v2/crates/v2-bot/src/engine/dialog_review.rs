@@ -3,6 +3,13 @@
 use super::*;
 use crate::popup_brain::PopupButton;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReservedConfirm {
+    Dialog,
+    Campaign,
+    Unknown,
+}
+
 pub(super) struct DialogReview {
     recoverable_stop: bool,
     current: Option<Notice>,
@@ -11,6 +18,7 @@ pub(super) struct DialogReview {
     track: Option<(Instant, u8)>,
     campaign_kind: Option<CampaignPage>,
     campaign_gate: super::confirm_gate::ConfirmGate,
+    pending_confirm: Option<ReservedConfirm>,
     inbox_pending: Option<Instant>,
     league_debit: Option<LeagueDebitReview>,
 }
@@ -25,6 +33,7 @@ impl Default for DialogReview {
             track: None,
             campaign_kind: None,
             campaign_gate: super::confirm_gate::ConfirmGate::new(3, Duration::from_secs(2), true),
+            pending_confirm: None,
             inbox_pending: None,
             league_debit: None,
         }
@@ -244,10 +253,60 @@ struct UnknownPage {
     refreshed: bool,
     confirms: u8,
     last_press: Option<Instant>,
+    previous_press: Option<Instant>,
     backed: bool,
     reopened: bool,
     page_sig: Vec<String>,
     page_transitions: u8,
+}
+
+/// Stable foreground fingerprint for post-match campaign reward/progress pages.
+/// Excludes low-confidence OCR, background noise outside the foreground band,
+/// and common static button captions so distinct consecutive rewards reset
+/// the per-reward retry budget while identical rewards remain strictly bounded.
+fn campaign_fingerprint(kind: CampaignPage, obs: &Observation) -> u64 {
+    let mut tokens: Vec<String> = obs
+        .words
+        .iter()
+        .filter(|w| w.score.is_finite() && w.score >= 0.85)
+        .filter(|w| {
+            let cx = crate::scenarios::cx(w);
+            let cy = crate::scenarios::cy(w);
+            (0.16..=0.84).contains(&cx) && (0.14..=0.82).contains(&cy)
+        })
+        .filter_map(|w| {
+            let norm: String = crate::ocr_norm::normalize_text(&w.text)
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(|c| c.to_lowercase())
+                .collect();
+            if norm.is_empty()
+                || matches!(
+                    norm.as_str(),
+                    "ok" | "next" | "continue" | "确定" | "确认" | "下一步" | "继续" | "活动中心奖励"
+                )
+            {
+                return None;
+            }
+            Some(norm)
+        })
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    // FNV-1a 64-bit hash over kind + sorted foreground tokens.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    feed(&mut h, &[kind as u8]);
+    for tok in tokens {
+        feed(&mut h, tok.as_bytes());
+        feed(&mut h, &[0xff]);
+    }
+    h
 }
 
 fn unknown_page_signature(obs: &Observation) -> Vec<String> {
@@ -381,14 +440,41 @@ impl DialogReview {
         "等待确认按钮或焦点清晰可见。"
     }
 
-    // A cancelled or rejected A press must not consume a receipt retry.
+    pub(super) fn clear_pending_confirm(&mut self) {
+        self.pending_confirm = None;
+    }
+
+    pub(super) fn has_pending_confirm(&self) -> bool {
+        self.pending_confirm.is_some()
+    }
+
+    pub(super) fn commit_confirmation(&mut self) {
+        self.pending_confirm = None;
+    }
+
+    // A cancelled or rejected A press must not consume a receipt, campaign, or unknown-page retry.
     // Keep the original deadline and the previous successful press time.
     pub(super) fn reject_confirmation(&mut self) {
-        if let Some(n) = &mut self.current {
-            if n.last_confirm.is_some() {
-                n.confirms = n.confirms.saturating_sub(1);
-                n.chain_confirms = n.chain_confirms.saturating_sub(1);
-                n.last_confirm = n.previous_confirm.take();
+        match self.pending_confirm.take() {
+            Some(ReservedConfirm::Campaign) => {
+                self.campaign_gate.reject_last();
+            }
+            Some(ReservedConfirm::Unknown) => {
+                if let Some(u) = &mut self.unknown {
+                    if u.last_press.is_some() {
+                        u.confirms = u.confirms.saturating_sub(1);
+                        u.last_press = u.previous_press.take();
+                    }
+                }
+            }
+            Some(ReservedConfirm::Dialog) | None => {
+                if let Some(n) = &mut self.current {
+                    if n.last_confirm.is_some() {
+                        n.confirms = n.confirms.saturating_sub(1);
+                        n.chain_confirms = n.chain_confirms.saturating_sub(1);
+                        n.last_confirm = n.previous_confirm.take();
+                    }
+                }
             }
         }
     }
@@ -444,6 +530,7 @@ pub(super) fn protected(obs: &Observation) -> bool {
         "退出比赛", "换人", "合约", "重新开始", "使用GP", "重试",
         "执行训练课", "选择要使用的物品", "解约", "出售", "重置", "离开比赛",
     ]) || (obs.contains_joined("放弃") && !super::popup_safety::is_previous_match_abandoned_notice(obs))
+        || super::popup_safety::has_sensitive_english(obs).is_some()
         || crate::match_brain::is_difficulty_choice(obs)
         || crate::match_brain::is_game_settings_dialog(obs)
         || crate::post_match::is_popup(obs) || crate::post_match::is_map(obs)
@@ -832,10 +919,14 @@ impl BotEngine {
         let verifying = state.last_press.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2));
         let wait = BotAction::Wait(if verifying { VERIFIED_POPUP_RECHECK_MS } else { 350 });
         if !fresh || obs.evidence_stale || protected(obs) || !obs.popup_buttons.is_empty()
-            || (shared && (obs.probes.corner_loading_spinner || super::popup_safety::sensitive_reason(obs).is_some()
-                || obs.contains_any(&["跳过", "跳過", "扣除", "签下", "抽取", "是否"])
-                || obs.words.iter().any(|w| matches!(w.text.trim().to_ascii_lowercase().as_str(),
-                    "skip" | "purchase" | "buy" | "pay" | "cancel" | "delete" | "sign" | "quit" | "reset"))))
+            || obs.probes.corner_loading_spinner
+            || super::popup_safety::sensitive_reason(obs).is_some()
+            || super::popup_safety::has_sensitive_english(obs).is_some()
+            || obs.contains_any(&["跳过", "跳過", "扣除", "签下", "抽取", "是否"])
+            || obs.words.iter().any(|w| {
+                let lower = w.text.trim().to_ascii_lowercase();
+                lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| tok == "skip")
+            })
             || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
             || obs.probes.dialog_panel_on_black || obs.contains_any(&["取消", "确认", "确定", "退出", "结束比赛"])
             || verifying
@@ -849,6 +940,8 @@ impl BotEngine {
         let action = if !state.backed && state.confirms < 2 && age < Duration::from_secs(8)
             && next {
             state.confirms += 1;
+            state.previous_press = state.last_press;
+            self.dialog_review.pending_confirm = Some(ReservedConfirm::Unknown);
             BotAction::Confirm
         } else if !state.backed && age >= Duration::from_secs(8) && back() {
             state.backed = true;
@@ -1052,7 +1145,8 @@ impl BotEngine {
             return None;
         };
         if !self.scenarios[self.active?].prepare_activity_reward() { return None; }
-        match self.dialog_review.campaign_gate.evaluate(kind as u64, fresh, now) {
+        let fp = campaign_fingerprint(kind, obs);
+        match self.dialog_review.campaign_gate.evaluate(fp, fresh, now) {
             super::confirm_gate::GateDecision::Wait(_) => return Some(wait),
             super::confirm_gate::GateDecision::Exhausted => {
                 self.dialog_review.recoverable_stop = !obs.contains_any(&["购买", "消耗", "付款", "取消", "删除"]);
@@ -1063,6 +1157,7 @@ impl BotEngine {
         let attempt = self.dialog_review.campaign_gate.attempts();
         self.dialog_review.current = None;
         self.dialog_review.campaign_kind = Some(kind);
+        self.dialog_review.pending_confirm = Some(ReservedConfirm::Campaign);
         self.match_brain.clear_sequence();
         self.popup.clear_regular_dialog();
         self.diag_logs.push(format!("[赛后活动] {}已核验，按 A（第 {} 次）", kind.label(), attempt));
@@ -1439,6 +1534,7 @@ impl BotEngine {
             prior.confirms += 1;
             prior.previous_confirm = prior.last_confirm;
             prior.last_confirm = Some(now);
+            self.dialog_review.pending_confirm = Some(ReservedConfirm::Dialog);
             self.popup.clear_regular_dialog();
             self.match_brain.clear_sequence();
             let confidence = score.map_or_else(|| "未知".into(), |s| format!("{:.0}%", s * 100.0));
@@ -2976,5 +3072,87 @@ mod tests {
         assert_eq!(run(&mut engine, 8), BotAction::Nothing);
         assert!(engine.is_stopped() && engine.session.failure_dump_requested);
         assert!(!engine.queue_navigation_stalled());
+    }
+
+    #[test]
+    fn unknown_menu_blocks_english_sensitive_phrases_for_all_scenarios() {
+        for task in ["intl", "intlweekly", "intlladder", "intlstudtrain", "intlstudbuy"] {
+            for phrase in ["Buy now", "Purchase now", "Pay 100 GP", "Cancel order", "Exit match"] {
+                let mut engine = BotEngine::new(AppConfig::default());
+                for scenario in crate::scenarios::all_scenarios() { engine.register(scenario); }
+                assert!(engine.set_active(task));
+                let mut obs = Observation::default();
+                obs.probes.has_pixels = true;
+                obs.probes.blue_advance_button = true;
+                obs.words.push(crate::Word {
+                    text: "下一步".into(), x: 0.84, y: 0.90, w: 0.08, h: 0.04, score: 0.98,
+                });
+                obs.words.push(crate::Word {
+                    text: phrase.into(), x: 0.35, y: 0.40, w: 0.30, h: 0.05, score: 0.98,
+                });
+                let action = engine.review_unknown_menu(&obs, true, Instant::now());
+                assert!(
+                    !action.as_ref().is_some_and(|a| a.is_confirm()),
+                    "task {task} must NOT confirm on {phrase:?}, got {action:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn campaign_distinct_rewards_reset_budget_and_rejected_confirm_rolls_back() {
+        let mut engine = BotEngine::new(AppConfig::default());
+        for scenario in crate::scenarios::all_scenarios() { engine.register(scenario); }
+        assert!(engine.set_active("intl"));
+        let t0 = Instant::now();
+        let make_reward = |body: &str| {
+            let mut obs = Observation::default();
+            obs.probes.has_pixels = true;
+            obs.words.push(crate::Word {
+                text: "活动中心奖励".into(), x: 0.40, y: 0.24, w: 0.20, h: 0.05, score: 0.98,
+            });
+            obs.words.push(crate::Word {
+                text: "奖励已发送至收件箱".into(), x: 0.38, y: 0.35, w: 0.24, h: 0.05, score: 0.98,
+            });
+            obs.words.push(crate::Word {
+                text: body.into(), x: 0.38, y: 0.50, w: 0.24, h: 0.05, score: 0.98,
+            });
+            obs.words.push(crate::Word {
+                text: "OK".into(), x: 0.47, y: 0.90, w: 0.06, h: 0.04, score: 0.98,
+            });
+            obs.popup_buttons.push(PopupButton {
+                label: "ok".into(), is_confirm: true, center_x: 0.50, center_y: 0.92,
+                w: 0.06, h: 0.04, luma: 240, accent: 0.8,
+            });
+            obs
+        };
+        // Four consecutive distinct rewards must all confirm without exhausting the 3-attempt cap.
+        for (i, body) in ["GP 5000", "GP 10000", "EXP 4000", "金币 50"].iter().enumerate() {
+            let obs = make_reward(body);
+            let now = t0 + Duration::from_secs(i as u64 * 3);
+            let action = engine.review_campaign(&obs, PageKind::HasConfirm, true, now);
+            assert!(
+                action.as_ref().is_some_and(|a| a.is_confirm()),
+                "distinct reward #{i} ({body}) should confirm, got {action:?}"
+            );
+            assert!(engine.dialog_review.has_pending_confirm());
+            engine.dialog_review.commit_confirmation();
+        }
+        // Rejected confirm on the 4th reward must not consume retry budget.
+        let obs4 = make_reward("金币 50");
+        assert_eq!(engine.dialog_review.campaign_gate.attempts(), 1);
+        let retry1 = engine.review_campaign(&obs4, PageKind::HasConfirm, true, t0 + Duration::from_secs(12));
+        assert!(retry1.is_some_and(|a| a.is_confirm()));
+        assert_eq!(engine.dialog_review.campaign_gate.attempts(), 2);
+        engine.dialog_review.reject_confirmation();
+        assert_eq!(engine.dialog_review.campaign_gate.attempts(), 1);
+        // Same reward confirms twice more (attempts 2, 3), then exhausts on the 4th.
+        assert!(engine.review_campaign(&obs4, PageKind::HasConfirm, true, t0 + Duration::from_secs(13)).is_some_and(|a| a.is_confirm()));
+        assert!(engine.review_campaign(&obs4, PageKind::HasConfirm, true, t0 + Duration::from_secs(16)).is_some_and(|a| a.is_confirm()));
+        assert_eq!(
+            engine.review_campaign(&obs4, PageKind::HasConfirm, true, t0 + Duration::from_secs(19)),
+            Some(BotAction::Nothing)
+        );
+        assert!(engine.is_stopped());
     }
 }

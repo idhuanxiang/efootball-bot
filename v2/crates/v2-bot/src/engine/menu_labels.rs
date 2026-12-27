@@ -124,8 +124,14 @@ fn dialog_price_word(words: &[Word]) -> Option<(u32, &Word)> {
     // Exclude the balance, underlying item rows and ambiguous multiple amounts.
     let mut prices = words.iter().filter(|w| in_band(w, (0.42, 0.58), (0.51, 0.60)))
         .filter_map(|w| {
-            let s = w.text.trim().trim_start_matches(['M', 'm']).trim();
-            let n = if let Some((left, right)) = s.split_once([',', '，']) {
+            let trimmed = w.text.trim();
+            let stripped = trimmed
+                .trim_start_matches([
+                    'M', 'm', 'O', 'o', '◎', '●', '○', '①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨',
+                ])
+                .trim();
+            let s = stripped.strip_prefix("0 ").map(str::trim).unwrap_or(stripped);
+            let n = if let Some((left, right)) = s.split_once([',', '，', '.']) {
                 if !(1..=3).contains(&left.len()) || right.len() != 3
                     || !left.bytes().chain(right.bytes()).all(|b| b.is_ascii_digit())
                 {
@@ -140,6 +146,105 @@ fn dialog_price_word(words: &[Word]) -> Option<(u32, &Word)> {
         });
     let price = prices.next()?;
     prices.next().is_none().then_some(price)
+}
+
+/// On a verified EXP purchase debit dialog running under Tiny OCR, re-read
+/// missing or misread price / Cancel button lines using the Small line reviewer
+/// so a single Tiny OCR glitch does not stall the dialog for 4 seconds and back out.
+pub(super) fn review_league_debit_labels(
+    frame: &v2_vision::Frame,
+    words: &mut Vec<Word>,
+    vision: &mut v2_vision::Vision,
+    repairs: &mut Vec<(&'static str, &'static str)>,
+) -> Option<std::time::Duration> {
+    use crate::match_numbers::Region;
+    if !spend_prompt(words) || vision.ocr_tier() != v2_core::config::OcrModelTier::Tiny {
+        return None;
+    }
+    let mut total = std::time::Duration::ZERO;
+    let mut did_reread = false;
+
+    if dialog_price_word(words).is_none() {
+        let region = words
+            .iter()
+            .find(|w| in_band(w, (0.42, 0.58), (0.51, 0.60)))
+            .map(|w| Region {
+                x0: (w.x - 0.015).max(0.0),
+                y0: (w.y - 0.012).max(0.0),
+                x1: (w.x + w.w + 0.015).min(1.0),
+                y1: (w.y + w.h + 0.012).min(1.0),
+            })
+            .unwrap_or(Region { x0: 0.42, y0: 0.515, x1: 0.58, y1: 0.595 });
+        if let Some(crop) = region.crop_line(frame) {
+            let start = std::time::Instant::now();
+            let reread = vision.review_tiny_line(&crop);
+            total += start.elapsed();
+            did_reread = true;
+            if let Some(read) = reread.filter(|r| r.score.is_finite() && r.score >= 0.85) {
+                let candidate = Word {
+                    text: read.text.trim().to_owned(),
+                    x: region.x0,
+                    y: region.y0,
+                    w: region.x1 - region.x0,
+                    h: region.y1 - region.y0,
+                    score: read.score,
+                };
+                if matches!(
+                    dialog_price_word(std::slice::from_ref(&candidate)),
+                    Some((3000 | 6000 | 9000, _))
+                ) {
+                    words.retain(|w| !in_band(w, (0.42, 0.58), (0.51, 0.60)));
+                    words.push(candidate);
+                    if repairs.len() < 8 {
+                        repairs.push(("局部复核", "扣分金额"));
+                    }
+                }
+            }
+        }
+    }
+
+    let has_cancel = words.iter().any(|w| {
+        in_band(w, (0.40, 0.60), (0.60, 0.76))
+            && crate::ocr_norm::normalize_text(&w.text) == "取消"
+    });
+    if !has_cancel {
+        let region = words
+            .iter()
+            .find(|w| in_band(w, (0.40, 0.60), (0.60, 0.76)))
+            .map(|w| Region {
+                x0: (w.x - 0.015).max(0.0),
+                y0: (w.y - 0.012).max(0.0),
+                x1: (w.x + w.w + 0.015).min(1.0),
+                y1: (w.y + w.h + 0.012).min(1.0),
+            })
+            .unwrap_or(Region { x0: 0.43, y0: 0.615, x1: 0.57, y1: 0.715 });
+        if let Some(crop) = region.crop_line(frame) {
+            let start = std::time::Instant::now();
+            let reread = vision.review_tiny_line(&crop);
+            total += start.elapsed();
+            did_reread = true;
+            if let Some(read) = reread.filter(|r| {
+                r.score.is_finite()
+                    && r.score >= 0.85
+                    && crate::ocr_norm::normalize_text(&r.text) == "取消"
+            }) {
+                words.retain(|w| !in_band(w, (0.40, 0.60), (0.60, 0.76)));
+                words.push(Word {
+                    text: "取消".into(),
+                    x: region.x0,
+                    y: region.y0,
+                    w: region.x1 - region.x0,
+                    h: region.y1 - region.y0,
+                    score: read.score,
+                });
+                if repairs.len() < 8 {
+                    repairs.push(("局部复核", "取消"));
+                }
+            }
+        }
+    }
+
+    did_reread.then_some(total)
 }
 
 /// The debit's amount is the upper button label, not a generic confirm word.
@@ -298,5 +403,20 @@ mod tests {
             word("OK", 0.48, 0.58), word("9,000", 0.76, 0.75)];
         assert!(!spend_prompt(&words));
         assert_eq!(dialog_price(&words), None);
+    }
+
+    #[test]
+    fn dialog_price_tolerates_coin_icon_prefixes_and_dot_separator_without_stripping_digits() {
+        for (raw, expected) in [
+            ("0 9,000", Some(9000)),
+            ("② 9,000", Some(9000)),
+            ("9.000", Some(9000)),
+            ("M 6,000", Some(6000)),
+            ("19,000", Some(19000)),
+            ("09,000", Some(9000)),
+        ] {
+            let words = vec![word(raw, 0.48, 0.53)];
+            assert_eq!(dialog_price(&words), expected, "raw={raw:?}");
+        }
     }
 }

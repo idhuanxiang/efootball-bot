@@ -328,14 +328,16 @@ export default function UpdatePage({
   }, []);
 
   // U1：默认选中当前版本对应的节（有才选，没有回落最新节）；用户手动选过后不再抢。
+  const manualVersionRef = useRef(false);
   useEffect(() => {
-    if (!changelog || changelog.versions.length === 0 || version) return;
-    const target = currentVersion !== null && changelog.versions.includes(currentVersion)
+    if (!changelog || changelog.versions.length === 0 || manualVersionRef.current) return;
+    const preferred = currentVersion !== null && changelog.versions.includes(currentVersion)
       ? currentVersion
       : changelog.versions[0];
-    setVersion(target);
-    if (target !== changelog.versions[0]) {
-      void loadChangelog(target);
+    if (version === preferred) return;
+    setVersion(preferred);
+    if (preferred !== changelog.versions[0]) {
+      void loadChangelog(preferred);
     }
   }, [changelog, currentVersion, version, loadChangelog]);
 
@@ -362,6 +364,7 @@ export default function UpdatePage({
   }, [view, doCheck, loadChangelog]);
 
   const onVersionChange = (v: string) => {
+    manualVersionRef.current = true;
     setVersion(v);
     void loadChangelog(v);
   };

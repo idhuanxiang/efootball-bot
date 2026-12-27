@@ -315,6 +315,7 @@ impl BotEngine {
                 && !crate::match_brain::has_live_match_hud(obs)
                 && stable == vote.vote.page && matches!(stable, Page::Hub | Page::Home)
             {
+                frame_page.veto_weak_in_match();
                 page = PageKind::Unknown;
             }
         }
@@ -625,6 +626,12 @@ impl BotEngine {
                 obs.probes.league_debit_focus
             } else { None };
             let action = self.dialog_review.review_league_debit(expected_price, focus, now);
+            if action.is_back() {
+                self.diag_logs.push(format!(
+                    "[我的联赛] 经验道具付款弹窗未核实焦点，超时返回：expected={expected_price} price={price:?} unlabelled={} debit_focus={:?}",
+                    obs.probes.unlabelled_popup_button, obs.probes.league_debit_focus
+                ));
+            }
             if action == BotAction::Nothing {
                 self.stop_for_fault("经验道具付款弹窗未能安全退出，已停止自动按键。".to_string());
             }

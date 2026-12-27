@@ -2,7 +2,7 @@
 //! Usage: yolo_loader_check <models_dir> <cpu|dml:index> <yolo|ocr> <score>
 //! Image paths on stdin. No game, input hooks, config or packaged models are modified.
 use std::{error::Error, io::{self, BufRead, Read}, path::Path};
-use v2_vision::{Bgra, Ep, Vision, VisionOptions, YOLO_CLASSES};
+use v2_vision::{Bgra, Ep, Vision, VisionOptions, YOLO_CLASSES_11};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
@@ -35,10 +35,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     if vision.yolo_ep != Some(ep) {
         return Err(format!("expected YOLO {ep:?}, got {:?}", vision.yolo_ep).into());
     }
-    for (id, expected) in YOLO_CLASSES.iter().enumerate() {
+    for (id, expected) in YOLO_CLASSES_11.iter().enumerate() {
         assert_eq!(vision.class_name(id as i32), *expected);
     }
-    assert_eq!(vision.class_name(YOLO_CLASSES.len() as i32), "<unk>");
+    assert_eq!(vision.class_name(YOLO_CLASSES_11.len() as i32), "<unk>");
     let mut count = 0;
     for path in io::stdin().lock().lines() {
         let path = path?;
@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let boxes = vision.detect(&frame, score, 0.45)?;
         print!("frame");
         for b in boxes {
-            assert!((0..YOLO_CLASSES.len() as i32).contains(&b.c));
+            assert!((0..YOLO_CLASSES_11.len() as i32).contains(&b.c));
             print!(" {} {} {} {} {} {}", b.c, b.s, b.x, b.y, b.w, b.h);
         }
         println!();

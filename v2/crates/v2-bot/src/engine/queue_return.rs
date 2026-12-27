@@ -172,7 +172,10 @@ impl BotEngine {
                     self.diag_logs.push(format!("[任务接力] 已在{hub_name}核实入口，无缝衔接下一项：{next_id}"));
                     return BotAction::Wait(400);
                 }
-                self.session.stopped = true;
+                self.session.task_completed = false;
+                self.return_after_goal = false;
+                self.queue_chain.clear();
+                self.stop_for_fault(format!("任务接力目标 {next_id} 未注册，已停止队列"));
                 self.diag_logs.push(format!("[任务接力] 下一项 {next_id} 未注册，停止队列"));
                 return BotAction::Nothing;
             }

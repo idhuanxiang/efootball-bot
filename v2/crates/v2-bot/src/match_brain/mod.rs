@@ -997,6 +997,14 @@ impl MatchBrain {
             && obs.word_count() > 0
             && !is_settlement_evidence(obs)
             && !is_watermark_page(obs)
+            && !has_cancel_words(obs)
+            && !is_difficulty_choice(obs)
+            && !is_game_settings_dialog(obs)
+            && obs.popup_buttons.is_empty()
+            && !probes.unlabelled_popup_button
+            && !probes.dialog_panel_on_black
+            && crate::engine::popup_safety::sensitive_reason(obs).is_none()
+            && crate::engine::popup_safety::has_sensitive_english(obs).is_none()
             && !text.contains("下一步")
             && !text.contains("继续")
             && !text.contains("确定")

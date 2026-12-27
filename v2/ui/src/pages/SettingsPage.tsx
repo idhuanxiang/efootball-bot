@@ -169,7 +169,7 @@ export default function SettingsPage({
         const id = MOTION_MODE_TO_ID[mm];
         if (id !== motionMode) setMotionMode(id);
       }
-      const vk = cfg.Hotkey?.VirtualKey;
+      const vk = next.Hotkey?.VirtualKey;
       if (typeof vk === "number") setHotkeyText(keyName(vk));
     } catch (err) {
       if (afterImport) setDraft(null);
@@ -213,9 +213,11 @@ export default function SettingsPage({
     }
   }, [selectedPadBackend]);
   const hasDraft = draft !== null;
-  const showPadSettings = (!onlyRowIds || onlyRowIds.includes("pad-backend"))
-    && !excludeRowIds?.includes("pad-backend")
-    && (!onlySections || onlySections.includes("手柄"));
+  const searchActive = debouncedQuery.trim().length > 0;
+  const showPadSettings = searchActive
+    || ((!onlyRowIds || onlyRowIds.includes("pad-backend"))
+      && !excludeRowIds?.includes("pad-backend")
+      && (!onlySections || onlySections.includes("手柄")));
   useLayoutEffect(() => {
     if (!hasDraft || !showPadSettings) return;
     setPadStatus(null);
@@ -578,7 +580,7 @@ export default function SettingsPage({
   }, []);
 
   const showDeveloperSection =
-    Boolean(onlySections?.includes("开发者")) || focusSection === "开发者";
+    searchActive || Boolean(onlySections?.includes("开发者")) || focusSection === "开发者";
 
   useEffect(() => {
     if (!showDeveloperSection) return;

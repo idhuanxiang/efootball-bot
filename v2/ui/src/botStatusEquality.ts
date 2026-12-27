@@ -71,6 +71,29 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.skipped_matches === b.skipped_matches &&
     a.last_action === b.last_action &&
     a.current_screen === b.current_screen &&
+    a.decision?.code === b.decision?.code &&
+    a.decision?.consecutive === b.decision?.consecutive &&
+    a.decision?.frame === b.decision?.frame &&
+    a.decision?.task === b.decision?.task &&
+    a.decision?.fresh === b.decision?.fresh &&
+    a.decision?.notice === b.decision?.notice &&
+    a.decision?.detail === b.decision?.detail &&
+    a.recent_input?.frame === b.recent_input?.frame &&
+    a.recent_input?.action === b.recent_input?.action &&
+    a.recent_input?.submitted === b.recent_input?.submitted &&
+    a.recent_input?.game_read === b.recent_input?.game_read &&
+    a.recent_input?.page_before === b.recent_input?.page_before &&
+    a.recent_input?.page_after === b.recent_input?.page_after &&
+    a.recent_input?.observed_frame === b.recent_input?.observed_frame &&
+    a.recent_input?.delayed_frame === b.recent_input?.delayed_frame &&
+    a.recent_input?.delayed_page === b.recent_input?.delayed_page &&
+    a.navigation?.scenario === b.navigation?.scenario &&
+    a.navigation?.from === b.navigation?.from &&
+    a.navigation?.expected === b.navigation?.expected &&
+    a.navigation?.observed === b.navigation?.observed &&
+    a.navigation?.focus_before === b.navigation?.focus_before &&
+    a.navigation?.focus_after === b.navigation?.focus_after &&
+    a.navigation?.fresh_ocr === b.navigation?.fresh_ocr &&
     a.navigation?.frame === b.navigation?.frame &&
     a.navigation?.observed_frame === b.navigation?.observed_frame &&
     a.match_id === b.match_id &&
