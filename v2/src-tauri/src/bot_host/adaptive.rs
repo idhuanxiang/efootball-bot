@@ -12,6 +12,45 @@ pub(super) struct Load {
     cool: u8,
     busy_since: Option<Instant>,
     dml: [GpuPressure; 2],
+    tails: [TailPressure; 2],
+}
+
+// With 100 successful samples the nearest-rank P95 crosses the limit at
+// six slow calls, P99 at two severe calls. Two bitsets avoid sorting per tick.
+#[derive(Default)]
+struct TailPressure {
+    slow: u128,
+    severe: u128,
+    count: u8,
+    last: Option<Instant>,
+    confirmed: Option<Instant>,
+}
+
+impl TailPressure {
+    const WINDOW: u128 = (1u128 << 100) - 1;
+
+    fn record(&mut self, now: Instant, elapsed: Duration, limit: Duration) {
+        if self.last.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(12)) {
+            *self = Self::default();
+        }
+        self.last = Some(now);
+        self.count = (self.count + 1).min(100);
+        self.slow = ((self.slow << 1) | u128::from(elapsed >= limit)) & Self::WINDOW;
+        self.severe = ((self.severe << 1) | u128::from(elapsed >= limit * 2)) & Self::WINDOW;
+        // Never trigger from an old spike on a new, fast sample. A clean
+        // sequence releases pressure before the window ages out.
+        if self.confirmed.is_some() && self.slow & 0xff == 0 {
+            *self = Self::default();
+        } else if elapsed >= limit && self.count == 100
+            && self.slow.count_ones() >= 6 && self.severe.count_ones() >= 2
+        {
+            self.confirmed = Some(now);
+        }
+    }
+
+    fn hot(&self, now: Instant) -> bool {
+        self.confirmed.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(12))
+    }
 }
 
 // Per engine, count two slow calls in three fresh samples. Once busy,
@@ -147,15 +186,24 @@ impl Load {
         }
     }
 
-    pub(super) fn record_gpu(&mut self, now: Instant, index: usize, elapsed: Duration, small_ocr: bool) {
+    #[cfg(test)]
+    fn record_gpu(&mut self, now: Instant, index: usize, elapsed: Duration, small_ocr: bool) {
+        self.record_gpu_sample(now, index, InferenceSample { elapsed, failed: false }, small_ocr);
+    }
+
+    pub(super) fn record_gpu_sample(&mut self, now: Instant, index: usize, sample: InferenceSample, small_ocr: bool) {
         // Full Small reads normally cost >100ms on some GPUs. Treat only
         // heavy tails as pressure in that tier; keep Tiny/YOLO sensitivity.
         let threshold = Duration::from_millis(if index == 1 && small_ocr { 400 } else { 100 });
-        self.dml[index].record(now, elapsed, threshold);
+        self.dml[index].record(now, sample.elapsed, threshold);
+        if !sample.failed {
+            self.tails[index].record(now, sample.elapsed, threshold);
+        }
     }
 
     pub(super) fn sources(&self, now: Instant) -> [bool; 3] {
-        [self.hot >= 2, self.dml[0].hot(now), self.dml[1].hot(now)]
+        let busy = |i: usize| self.dml[i].hot(now) || self.tails[i].hot(now);
+        [self.hot >= 2, busy(0), busy(1)]
     }
 
     pub(super) fn pressure_level(&self, now: Instant) -> u8 {
@@ -411,6 +459,95 @@ impl Adaptive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dml_tail_needs_both_percentiles_and_fresh_successful_samples() {
+        let now = Instant::now();
+        for (slow, severe, expected) in [(5, 2, false), (6, 1, false), (6, 2, true)] {
+            let mut load = Load::default();
+            for n in 0..100 {
+                let ms = if n % 15 != 9 || (99 - n) / 15 >= slow { 8 }
+                    else if (99 - n) / 15 < severe { 800 } else { 400 };
+                let at = now + Duration::from_millis(100 * n);
+                load.record_gpu(at, 1, Duration::from_millis(ms), true);
+                assert_eq!(load.sources(at), [false, false, expected && n == 99]);
+            }
+            assert_eq!(load.sources(now + Duration::from_secs(22)), [false; 3]);
+        }
+        let mut load = Load::default();
+        for n in 0..100 {
+            load.record_gpu_sample(now, 0, InferenceSample {
+                elapsed: Duration::from_millis(if n % 15 == 9 { 215 } else { 4 }),
+                failed: n == 1,
+            }, false);
+        }
+        assert_eq!(load.tails[0].count, 99);
+        assert!(!load.busy(now));
+        let later = now + Duration::from_secs(12);
+        load.record_gpu(later, 0, Duration::from_millis(220), false);
+        assert_eq!(load.tails[0].count, 1);
+        assert!(!load.busy(later));
+    }
+
+    // Accelerated clock exercises retention and expiry, not real-time GPU throughput.
+    #[test]
+    fn simulated_day_releases_pressure_and_keeps_bounded_history() {
+        use super::super::host_state::{DiagnosticTelemetry, InputTimelineEntry};
+        let start = Instant::now();
+        let mut load = Load::default();
+        let mut diag = DiagnosticTelemetry::default();
+        for n in 0..86_400u64 {
+            let now = start + Duration::from_secs(n);
+            let phase = n % 600;
+            load.record_gpu(now, 0, Duration::from_millis(if phase < 6 { 180 } else { 5 }), false);
+            load.record_gpu(now, 1, Duration::from_millis(45), true);
+            if phase == 5 { assert!(load.sources(now)[1]); }
+            if phase == 599 { assert!(!load.busy(now)); }
+            if n % 5 == 0 {
+                let name = if n % 1200 < 600 { "intl" } else { "intlweekly" };
+                diag.record_input(InputTimelineEntry { frame: n, task: Some(name.into()), submitted: true,
+                    page_before: "主菜单".into(), ..Default::default() });
+                diag.observe_current_input("主菜单", n + 1, Some(name));
+                diag.observe_current_input("比赛页", n + 2, Some(name));
+            }
+            if phase == 6 { diag.record_recovery("capture", true, "synthetic"); }
+        }
+        assert_eq!(diag.recovery_events.len(), 64);
+        assert_eq!(diag.recovery_counts["capture"].succeeded,144);
+        assert_eq!(diag.recent_inputs.len(), 64);
+        assert!(diag.recent_inputs.iter().all(|e| e.delayed_frame == Some(e.frame + 2)));
+    }
+
+    #[test]
+    fn background_load_replay_keeps_gpu_choices_and_recovers_after_cooldown() {
+        let mut load = Load::default();
+        let mut adaptive = Adaptive::default();
+        let now = Instant::now();
+        // Simulate sustained CPU contention plus dispersed DirectML stalls.
+        // Small OCR remains in its expected band. No hardware or sleeps.
+        for n in 0..=160 {
+            let at = now + Duration::from_millis(n * 100);
+            if n % 20 == 0 {
+                let idle = if n <= 100 { n / 4 } else { 25 + (n - 100) * 4 };
+                load.record_cpu_at(at, Some((idle, n * 5)));
+            }
+            let yolo = match n {
+                9 | 27 | 45 | 63 => 110,
+                81 | 99 => 230,
+                _ => 8,
+            };
+            let samples = [yolo, 155].map(|ms| InferenceSample {
+                elapsed: Duration::from_millis(ms), failed: false,
+            });
+            for (i, s) in samples.iter().enumerate() { load.record_gpu_sample(at, i, *s, true); }
+            adaptive.constrained = load.busy(at);
+            assert!(adaptive.observe(at, samples.map(Some), [true, false], true).is_none());
+            assert_eq!(load.sources(at), [(40..140).contains(&n), (99..107).contains(&n), false]);
+        }
+        assert!(!adaptive.constrained);
+        assert!(adaptive.switch_history().is_empty());
+        assert_eq!(adaptive.cpu, [false; 2]);
+    }
+
     #[test]
     fn retry_needs_new_evidence_and_survives_busy_frames() {
         let mut a = Adaptive::default();

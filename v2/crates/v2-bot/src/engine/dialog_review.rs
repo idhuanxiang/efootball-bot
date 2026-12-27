@@ -291,14 +291,39 @@ fn unknown_page_changed(prev: &[String], cur: &[String]) -> bool {
     shared * 100 < prev.len().min(cur.len()) * 35
 }
 
+// Short headings (e.g. two Chinese glyphs) on a dimmed hub used to lose
+// to the background. Require an independent, visibly focused acknowledgement.
+// A card caption, model box or button colour alone never authorizes a key.
+pub(super) fn compact_heading(obs: &Observation) -> Option<&crate::Word> {
+    let [ok] = obs.popup_buttons.as_slice() else { return None; };
+    if !ok.is_confirm || !matches!(ok.label.as_str(), "ok" | "确定" | "确认")
+        || !(0.44..=0.56).contains(&ok.center_x) || !(0.50..=0.90).contains(&ok.center_y)
+        || ok.luma < 120 || !(0.35..=1.).contains(&ok.accent)
+        || !obs.probes.has_pixels || obs.probes.pitch_like || obs.probes.corner_loading_spinner
+        || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
+        || obs.probes.blue_advance_button || obs.mostly_black || obs.evidence_stale
+        || !label_score(obs, ok).is_some_and(|s| (0.90..=1.).contains(&s))
+        || obs.contains_any(&["取消", "下单", "扣除", "签下", "签约", "抽取", "花费", "放弃", "是否", "不可撤销"])
+        || protected(obs) || !matches!(super::popup_safety::classify_generic_popup(obs),
+            super::popup_safety::PopupSafety::Safe)
+    { return None; }
+    obs.words.iter().filter(|w| {
+        let y = crate::scenarios::cy(w);
+        (0.90..=1.).contains(&w.score) && (0.40..=0.60).contains(&crate::scenarios::cx(w))
+            && (0.16..0.53).contains(&y) && y + 0.08 < ok.center_y
+            && (2..=3).contains(&w.text.chars().count()) && w.h >= 0.032
+            && w.text.chars().all(char::is_alphabetic)
+    }).max_by(|a, b| a.h.total_cmp(&b.h))
+}
+
 // A stable line inside the dialog distinguishes consecutive receipts with
 // identical headings. Ignore counters, low confidence and background labels.
 fn receipt_body(obs: &Observation, button: &PopupButton) -> Option<String> {
-    if button.label != "ok" || obs.popup_buttons.len() != 1 || button.luma < 190
+    if button.label != "ok" || obs.popup_buttons.len() != 1 || (button.luma < 190 && !(button.luma >= 120 && button.accent >= 0.35))
         || !label_score(obs, button).is_some_and(|s| s.is_finite() && s >= 0.85) {
         return None;
     }
-    let heading = title(obs, button)?;
+    let heading = receipt_heading(obs, button)?;
     let title_y = obs.words.iter().filter(|w| (0.28..=0.72).contains(&crate::scenarios::cx(w))
         && crate::ocr_norm::normalize_text(&w.text) == heading)
         .map(crate::scenarios::cy).min_by(f32::total_cmp)?;
@@ -308,6 +333,7 @@ fn receipt_body(obs: &Observation, button: &PopupButton) -> Option<String> {
 struct Notice {
     body: Option<String>,
     label: String,
+    compact: bool,
     title: Option<String>,
     center: (f32, f32),
     paired: bool,
@@ -320,6 +346,7 @@ struct Notice {
     weak_read: bool,
     last_move: Option<Instant>,
     last_confirm: Option<Instant>,
+    previous_confirm: Option<Instant>,
     moves: u8,
     confirms: u8,
     chain_confirms: u8,
@@ -352,6 +379,18 @@ impl DialogReview {
             if n.last_move.is_some() { return "已尝试移动焦点，尚未确认目标高亮。"; }
         }
         "等待确认按钮或焦点清晰可见。"
+    }
+
+    // A cancelled or rejected A press must not consume a receipt retry.
+    // Keep the original deadline and the previous successful press time.
+    pub(super) fn reject_confirmation(&mut self) {
+        if let Some(n) = &mut self.current {
+            if n.last_confirm.is_some() {
+                n.confirms = n.confirms.saturating_sub(1);
+                n.chain_confirms = n.chain_confirms.saturating_sub(1);
+                n.last_confirm = n.previous_confirm.take();
+            }
+        }
     }
 
     pub(super) fn clear_unknown(&mut self) { self.unknown = None; }
@@ -429,6 +468,10 @@ pub(super) fn title(obs: &Observation, button: &PopupButton) -> Option<String> {
         && crate::scenarios::cy(w) + 0.05 < button.center_y && w.text.chars().count() >= 4)
         .max_by(|a, b| a.h.total_cmp(&b.h))
         .map(|w| crate::ocr_norm::normalize_text(&w.text))
+}
+
+fn receipt_heading(obs: &Observation, button: &PopupButton) -> Option<String> {
+    title(obs, button).or_else(|| compact_heading(obs).map(|w| crate::ocr_norm::normalize_text(&w.text)))
 }
 
 // The background of this purple full-screen receipt can still contain a
@@ -730,6 +773,13 @@ impl BotEngine {
     // Called only after the active scenario and foreground dialogs decline a frame.
     pub(super) fn review_unknown_menu(&mut self, obs: &Observation, fresh: bool, now: Instant) -> Option<BotAction> {
         let next = DialogReview::has_next_footer(obs);
+        // Only extend navigation on the three shared tasks. A detector class
+        // or an ambiguous caption (including "skip") is never sufficient.
+        let shared = matches!(self.active_scenario_id(), Some("intl" | "intlweekly" | "intlladder"));
+        let next = next || (shared && obs.probes.blue_advance_button
+            && obs.words.iter().any(|w| (0.93..=1.).contains(&w.score)
+                && crate::scenarios::cx(w) >= 0.78 && crate::scenarios::cy(w) > 0.84
+                && matches!(w.text.trim().to_ascii_lowercase().as_str(), "next" | "continue" | "繼續")));
         if self.collection_guard || self.match_active || (!next && self.match_brain.in_match_recently())
             || !obs.probes.has_pixels || !matches!(self.active_scenario_id()?, "intl" | "intlweekly" | "intlladder" | "intlstudbuy" | "intlstudtrain" | "intlstud")
             || crate::match_brain::has_live_match_hud(obs) || (!next && crate::match_brain::is_settlement_evidence(obs))
@@ -782,13 +832,19 @@ impl BotEngine {
         let verifying = state.last_press.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2));
         let wait = BotAction::Wait(if verifying { VERIFIED_POPUP_RECHECK_MS } else { 350 });
         if !fresh || obs.evidence_stale || protected(obs) || !obs.popup_buttons.is_empty()
+            || (shared && (obs.probes.corner_loading_spinner || super::popup_safety::sensitive_reason(obs).is_some()
+                || obs.contains_any(&["跳过", "跳過", "扣除", "签下", "抽取", "是否"])
+                || obs.words.iter().any(|w| matches!(w.text.trim().to_ascii_lowercase().as_str(),
+                    "skip" | "purchase" | "buy" | "pay" | "cancel" | "delete" | "sign" | "quit" | "reset"))))
             || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
             || obs.probes.dialog_panel_on_black || obs.contains_any(&["取消", "确认", "确定", "退出", "结束比赛"])
             || verifying
         { return Some(wait); }
         let back = || obs.words.iter().any(|w| {
             let x = crate::scenarios::cx(w);
-            crate::scenarios::cy(w) > 0.84 && x < 0.28 && matches!(w.text.trim(), "返回" | "B返回")
+            crate::scenarios::cy(w) > 0.84 && x < 0.28 && (matches!(w.text.trim(), "返回" | "B返回")
+                || (shared && obs.probes.back_only_footer && (0.93..=1.).contains(&w.score)
+                    && w.text.trim().eq_ignore_ascii_case("back")))
         });
         let action = if !state.backed && state.confirms < 2 && age < Duration::from_secs(8)
             && next {
@@ -1098,7 +1154,9 @@ impl BotEngine {
         let wait = BotAction::Wait(VERIFIED_POPUP_RECHECK_MS);
         // A dimmed menu can outrank HasConfirm. Only a centered, titled
         // foreground control may preempt it. Scenario-owned dialogs still win.
-        let centered = obs.popup_buttons.iter().any(|button| ordinary(button)
+        let compact = matches!(active, "intl" | "intlweekly" | "intlladder")
+            && !self.match_active && !crate::match_brain::has_live_match_hud(obs) && compact_heading(obs).is_some();
+        let centered = compact || obs.popup_buttons.iter().any(|button| ordinary(button)
             && (0.46..=0.96).contains(&button.center_y)
             && (obs.popup_buttons.len() > 1 || (0.38..=0.62).contains(&button.center_x))
             && title(obs, button).is_some());
@@ -1138,7 +1196,15 @@ impl BotEngine {
             // purchase/training result. Never use an unrelated receipt there.
             if !self.scenarios[self.active?].prepare_activity_reward() { return None; }
         }
-        let overlay = shared_receipt || stud_receipt || (centered && matches!(page, PageKind::MainMenu | PageKind::MatchHub
+        // With the same foreground control still present, a missing short
+        // heading is neither a return to the hub nor a second confirmation.
+        // Keep the original timeout even if OCR alternates indefinitely.
+        let interrupted_compact = !centered && !stud_mode && safe_receipt_page
+            && self.dialog_review.current.as_ref().is_some_and(|n| n.compact && !n.paired
+                && matches!(obs.popup_buttons.as_slice(), [b] if b.label == n.label
+                    && (b.center_x - n.center.0).abs() < 0.04
+                    && (b.center_y - n.center.1).abs() < 0.04));
+        let overlay = shared_receipt || stud_receipt || ((centered || interrupted_compact) && matches!(page, PageKind::MainMenu | PageKind::MatchHub
             | PageKind::LeaguePage | PageKind::PointsPage | PageKind::FullTime));
         if !overlay && !matches!(page, PageKind::HasConfirm | PageKind::Unknown) {
             if fresh {
@@ -1183,6 +1249,7 @@ impl BotEngine {
             return Some(wait);
         }
         if !obs.probes.has_pixels || (protected(obs) && !activity_receipt)
+            || (shared && !shared_receipt && super::popup_safety::sensitive_reason(obs).is_some())
             || (suppressed && !((shared_receipt || late_result) && self.scenarios[self.active?].prepare_activity_reward()))
         {
             if fresh { self.dialog_review.current = None; }
@@ -1241,7 +1308,7 @@ impl BotEngine {
                 return Some(wait);
             }
             prior.missing = false;
-            if !fresh || buttons.is_empty() || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button {
+            if interrupted_compact || !fresh || buttons.is_empty() || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button {
                 prior.conflict = None;
                 prior.weak_read = false;
                 return Some(wait);
@@ -1278,6 +1345,7 @@ impl BotEngine {
         let heading = if stud_points { Some("获得的活动积分".to_owned()) }
             else if panel_receipt { Some("我的联赛奖励".to_owned()) }
             else if activity_receipt { Some("活动奖励".to_owned()) }
+            else if compact { receipt_heading(obs, target) }
             else { title(obs, target) };
         // The exact foreground receipt body is fixed; changing dimmed
         // background lines are not new copies of the same OK.
@@ -1336,8 +1404,8 @@ impl BotEngine {
             }
         }
         let prior = self.dialog_review.current.get_or_insert_with(|| Notice {
-            body, label: target.label.clone(), title: heading, center: (target.center_x, target.center_y),
-            paired: buttons.len() > 1, cancel: other.cloned(), cancel_review_at: None, since: now, last_move: None, last_confirm: None,
+            body, compact, label: target.label.clone(), title: heading, center: (target.center_x, target.center_y),
+            paired: buttons.len() > 1, cancel: other.cloned(), cancel_review_at: None, since: now, last_move: None, last_confirm: None, previous_confirm: None,
             blackout: None, loading: Duration::ZERO, missing: false, weak_read: false,
             last_pixels: self.last_ocr_frame, still_since: now, reopened: false,
             moves: 0, confirms: 0, chain_confirms, conflict: None, refreshed: false,
@@ -1369,6 +1437,7 @@ impl BotEngine {
             }
             prior.chain_confirms += 1;
             prior.confirms += 1;
+            prior.previous_confirm = prior.last_confirm;
             prior.last_confirm = Some(now);
             self.popup.clear_regular_dialog();
             self.match_brain.clear_sequence();
@@ -2257,6 +2326,70 @@ mod tests {
         assert!(e.session.stopped && e.task_completed() && e.queue_return.is_none());
         assert_eq!(e.last_page_kind(), PageKind::Unknown);
         assert!(e.take_failure_dump_request());
+    }
+
+    #[test]
+    fn release_replay_480_short_notice_chain_and_rejected_input() {
+        let mut e = BotEngine::new(AppConfig::default());
+        for s in crate::scenarios::all_scenarios() { e.register(s); }
+        assert!(e.set_active("intl"));
+        let start = Instant::now();
+        let sample = |body: &str| {
+            let mut o = league_residual_frame(&[("通知",0.48,0.31), (body,0.48,0.54), ("OK",0.48,0.7)]);
+            o.words[0].h = 0.05;
+            o.probes.back_only_footer = false;
+            o.popup_buttons = PopupBrain::find_buttons(&o);
+            o.popup_buttons[0].luma = 152;
+            o.popup_buttons[0].accent = 0.80;
+            o
+        };
+        let run = |e: &mut BotEngine, obs: &Observation, ms, fresh| {
+            let f = FramePage::for_scenario(obs, Some("intl"));
+            e.review_dialog(&f, PageKind::LeaguePage, fresh, start + Duration::from_millis(ms))
+        };
+        let old = sample("奖励数量：10");
+        assert!(run(&mut e,&old,0,true).unwrap().is_confirm());
+        e.dialog_review.reject_confirmation();
+        assert_eq!(e.dialog_review.current.as_ref().unwrap().chain_confirms, 0);
+        assert!(run(&mut e,&old,100,true).unwrap().is_confirm());
+        let mut missing = old.clone();
+        missing.replace_words(vec![old.words[2].clone()]);
+        assert!(matches!(run(&mut e,&missing,150,true), Some(BotAction::Wait(_))));
+        assert_eq!(e.dialog_review.current.as_ref().unwrap().confirms,1);
+        let next = sample("奖励数量：20");
+        for (ms, o, fresh) in [(210,&old,true),(310,&next,true),(400,&next,false),
+                (520,&next,true),(650,&old,true),(710,&next,true)] {
+            assert!(matches!(run(&mut e,o,ms,fresh), Some(BotAction::Wait(_))));
+        }
+        assert!(run(&mut e,&next,900,true).unwrap().is_confirm());
+        assert_eq!(e.dialog_review.current.as_ref().unwrap().chain_confirms, 2);
+        for danger in ["使用物品", "覆盖", "取消", "花费", "抽取", "付款", "签下", "扣除", "购买"] {
+            assert!(compact_heading(&sample(danger)).is_none());
+        }
+        let mut o = old.clone();
+        o.probes.unlabelled_popup_button = true;
+        assert!(compact_heading(&o).is_none());
+        o.probes.unlabelled_popup_button = false;
+        o.popup_buttons[0].accent = 0.;
+        assert!(compact_heading(&o).is_none());
+    }
+
+    #[test]
+    fn release_replay_480_unknown_footer_needs_fresh_safe_caption() {
+        let now = Instant::now();
+        for (caption, extra, blue, allowed) in [("Next","",true,true),("繼續","",true,true),
+            ("Next","",false,false),("Next","Buy",true,false),("下一步","跳过",true,false),
+            ("Continue","付款",true,false),("Skip","",true,false)] {
+            let mut e = BotEngine::new(AppConfig::default());
+            for s in crate::scenarios::all_scenarios() { e.register(s); }
+            assert!(e.set_active("intlweekly"));
+            let mut obs = league_residual_frame(&[(caption,0.87,0.91),(extra,0.39,0.5)]);
+            obs.probes.back_only_footer = false;
+            obs.probes.blue_advance_button = blue;
+            assert!(!e.review_unknown_menu(&obs,false,now).is_some_and(|a| a.is_confirm()));
+            assert_eq!(e.review_unknown_menu(&obs,true,now).is_some_and(|a| a.is_confirm()), allowed, "{caption}/{extra}");
+            assert!(!e.review_unknown_menu(&obs,true,now + Duration::from_millis(100)).is_some_and(|a| a.is_confirm()));
+        }
     }
 
     #[test]

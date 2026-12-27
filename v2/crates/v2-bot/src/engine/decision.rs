@@ -787,6 +787,9 @@ impl BotEngine {
 
         // Give reconnect and foreground notices priority over loop recovery.
         if let Some(action) = self.review_loop(page, obs, fresh_ocr, now) {
+            self.diagnostic_reason("navigation_loop", if self.session.stopped {
+                "复核后仍在重复同一路线，已停止输入。"
+            } else { "检测到重复路线，正在重新识别入口和焦点。" });
             self.note_hard_case(obs, page, true);
             return action;
         }
@@ -1106,6 +1109,7 @@ impl BotEngine {
                 }));
             let now = Instant::now();
             let timing = self.page_transition.menu_settle.as_ref().map(|r| r.timing_summary(now));
+            let route = self.page_transition.menu_settle.as_ref().and_then(|r| r.route());
             let settle_fresh = fresh_ocr
                 || (!obs.evidence_stale && obs.probes.has_pixels && !obs.words.is_empty());
             match input_review::MenuSettleReview::check(&mut self.page_transition.menu_settle,
@@ -1118,10 +1122,15 @@ impl BotEngine {
                         && !obs.probes.dialog_panel_on_black && obs.popup_buttons.is_empty()
                         && !obs.probes.unlabelled_popup_button && !self.collection_guard;
                     let delay = self.page_transition.menu_settle.as_ref()
-                        .map(|r| r.adaptive_poll_ms(now, self.costs.total(), eligible)).unwrap_or(120);
+                        .map(|r| r.next_poll(now, self.costs.total(), eligible && !obs.evidence_stale, &self.page_transition.cadence)).unwrap_or(120);
                     return BotAction::Wait(delay);
                 }
                 input_review::Outcome::Proceed => {
+                    if fresh_ocr && !obs.evidence_stale && obs.popup_buttons.is_empty() && self.inference_pressure == 0 {
+                        if let Some((elapsed, _, _)) = timing {
+                            self.page_transition.cadence.record(route, elapsed);
+                        }
+                    }
                     if let (Some(perf), Some((elapsed, _budget, saved))) = (self.session_performance.as_ref(), timing) {
                         perf.record_menu_settle(true, elapsed, saved);
                     }
@@ -1132,6 +1141,7 @@ impl BotEngine {
                     }
                 }
                 input_review::Outcome::Unexpected => {
+                    self.page_transition.cadence.record(route, u64::MAX);
                     if let (Some(perf), Some((elapsed, _budget, _))) = (self.session_performance.as_ref(), timing) {
                         perf.record_menu_settle(false, elapsed, 0);
                     }

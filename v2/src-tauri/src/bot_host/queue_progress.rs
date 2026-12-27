@@ -19,8 +19,18 @@ pub(super) struct Progress {
     saved: i64,
     // One prefix length per account, indexed by sorted ID, never by login order.
     counts: Vec<usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_details")]
     details: Vec<Detail>,
+}
+
+// Only the legacy format omitted this field. An explicitly empty array is
+// damaged progress, not permission to replay a partially completed task.
+fn read_details<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Detail>, D::Error> {
+    let details = Vec::<Detail>::deserialize(d)?;
+    if details.is_empty() {
+        return Err(serde::de::Error::custom("队列场次明细为空"));
+    }
+    Ok(details)
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -52,7 +62,7 @@ pub(crate) struct Preview {
     skipped_count: u32,
 }
 
-fn reached((played, key): (u32, u32), (games, keys): (i32, i32)) -> Result<bool, String> {
+pub(super) fn reached((played, key): (u32, u32), (games, keys): (i32, i32)) -> Result<bool, String> {
     if (games > 0 && played > games as u32) || (keys > 0 && key > keys as u32) {
         return Err("断点场次超出任务目标，请检查后重新开始。".into());
     }
@@ -206,9 +216,13 @@ impl Progress {
 
     fn persist(&mut self, dir: &Path) -> io::Result<()> {
         self.saved = chrono::Utc::now().timestamp();
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() as u64 > MAX {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "队列进度超过可读取大小，保留原断点"));
+        }
         let temp = dir.join("queue-progress.json.tmp");
         let mut file = fs::File::create(&temp)?;
-        file.write_all(&serde_json::to_vec(self)?)?;
+        file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(temp, dir.join(NAME))
@@ -225,6 +239,52 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corrupt_details_cannot_fall_back_to_legacy_or_erase_another_account() {
+        let dir = std::env::temp_dir().join(format!("efb-queue-details-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.my_league.stop_after_matches = 5;
+        let tasks = ["intl".into(), "intlweekly".into()];
+        for ids in [&[7u32][..], &[9, 7][..]] {
+            let mut p = Progress::new(&cfg, ids, &tasks);
+            p.save_matches(&dir, ids, 7, 0, (4, 2)).unwrap();
+            let mut bad = serde_json::to_value(&p).unwrap();
+            bad["counts"][0] = 1.into();
+            bad["details"] = serde_json::json!([]);
+            fs::write(dir.join(NAME), bad.to_string()).unwrap();
+            assert_eq!(Progress::offered(&dir), 0);
+            assert!(p.restore(&dir, 2).is_err());
+            assert_eq!(p.partial(ids, 7), (4, 2));
+            assert_eq!(p.completed(ids, 7), 0);
+            bad.as_object_mut().unwrap().remove("details");
+            fs::write(dir.join(NAME), bad.to_string()).unwrap();
+            p.restore(&dir, 2).unwrap();
+            assert_eq!(p.completed(ids, 7), 1);
+            assert_eq!(p.partial(ids, 7), (0, 0));
+        }
+        Progress::clear(&dir).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_checkpoint_preserves_the_last_readable_file() {
+        let dir = std::env::temp_dir().join(format!("efb-queue-size-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = AppConfig::default();
+        let tasks = ["intl".into(), "intlweekly".into()];
+        let mut p = Progress::new(&cfg, &[7], &tasks);
+        p.record(&dir, &[7], 7, 1, false).unwrap();
+        let ids: Vec<_> = (1..=1000).collect();
+        let mut big = Progress::new(&cfg, &ids, &tasks);
+        assert_eq!(big.record(&dir, &ids, 7, 1, false).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(big.completed(&ids, 7), 0);
+        p.restore(&dir, 2).unwrap();
+        assert_eq!(p.completed(&[7], 7), 1);
+        Progress::clear(&dir).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn stale_task_and_corrupt_terminal_state_cannot_replace_resume() {
         let cfg = AppConfig::default();

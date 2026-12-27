@@ -28,6 +28,10 @@ function Invoke-ReplaySuite {
 }
 
 $expectedLibReplays = @(
+    'engine::dialog_review::tests::release_replay_480_short_notice_chain_and_rejected_input',
+    'engine::dialog_review::tests::release_replay_480_unknown_footer_needs_fresh_safe_caption',
+    'engine::input_review::release_replay_480_cadence_is_route_local_and_backs_off',
+    'engine::loop_watch::release_replay_480_three_tile_shuttle_requires_real_reversals',
     'popup_brain::tests::release_replay_reward_labels_are_not_clocks_or_invalid_confidences',
     'popup_brain::tests::release_replay_challenge_failure_owns_single_ok_over_background',
     'popup_brain::tests::release_replay_challenge_season_end_requires_current_safe_single_ok',

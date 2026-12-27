@@ -432,6 +432,7 @@ struct PageTransition {
     focus_review: Option<input_review::FocusReview>,
     difficulty_review: Option<input_review::DifficultyReview>,
     menu_settle: Option<input_review::MenuSettleReview>,
+    cadence: input_review::MenuCadence,
     observation: Option<NavigationEvent>,
     trace: Option<ActionTiming>,
     capture_not_before: Option<Instant>,
@@ -1835,6 +1836,8 @@ impl BotEngine {
         self.foreground_notice_confirm_this_tick = false;
         let action = self.reviewed_decision(&frame_page, fresh_ocr, &mut reread);
         let reserved_notice = self.foreground_notice_confirm_this_tick;
+        let reserved_dialog = !self.cfg.dry_run && action.is_confirm()
+            && self.last_decision_reason.as_ref().is_some_and(|r| r.code == "dialog_review");
         let requested_input = !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap);
         if let Some(cost) = fragment_cost { self.add_roi_ocr_cost(cost); }
         if let Some(perf) = &self.session_performance {
@@ -1864,6 +1867,7 @@ impl BotEngine {
         // 停机信号不应再花按键保持时间才退出。
         if self.step_interrupted() {
             if reserved_notice { self.popup.finish_notice_input(false); }
+            if reserved_dialog { self.dialog_review.reject_confirmation(); }
             return Ok(BotAction::Nothing);
         }
         self.phase_probe.mark(EnginePhase::Input);
@@ -1879,6 +1883,11 @@ impl BotEngine {
         let execute_cost = t_exec.elapsed();
         let delivery = pad.submission_evidence();
         self.last_feedback_submitted &= delivery.is_none_or(|(sent, _)| sent);
+        if reserved_dialog && !(self.last_feedback_submitted && action.is_confirm()) {
+            self.dialog_review.reject_confirmation();
+            self.wait_watch.force_read = true;
+            self.diagnostic_reason("dialog_not_submitted", "确认未提交，保留弹窗重试次数并重新识别。");
+        }
         if reserved_notice {
             let sent = self.last_feedback_submitted && action.is_confirm();
             self.popup.finish_notice_input(sent);

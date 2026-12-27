@@ -36,14 +36,31 @@ pub(super) fn maybe_rebuild_capture(
         && lock(engine)
             .as_mut()
             .is_some_and(BotEngine::take_capture_reopen_request);
-    let probe_only = menu_stall && !no_frames && !persistent_black && !tick.rebind_required;
     if !(ready && (no_frames || persistent_black || tick.rebind_required || menu_stall)) {
         return None;
     }
     tick.capture_retry.begin(now);
     let recover_black = persistent_black && !no_frames;
-    if !probe_only {
-        // Do not hold a previous input while opening a replacement session.
+    // Release before enumeration for a known outage, or immediately upon
+    // discovering a different window during a menu-only probe.
+    let probing = menu_stall && !no_frames && !persistent_black && !tick.rebind_required;
+    if !probing {
+        pad.publish(&v2_input::PadState::neutral());
+        tick.resize_sample = None;
+    }
+    let window = crate::tools::find_game_window().or_else(|| {
+        if tick.rebind_required || !matches!(tick.capturer.backend_name(), "wgc" | "gdi") {
+            return None;
+        }
+        let original = crate::window720::verified_capture_window(tick.hwnd)?;
+        lock(state).push_log("info", "窗口枚举未命中，已核实原游戏窗口，尝试恢复捕获");
+        Some(original)
+    });
+    tick.rebind_required = capture_recovery::requires_rebind(
+        tick.rebind_required, tick.hwnd, window.map(|h| h.0 as isize),
+    );
+    let probe_only = probing && !tick.rebind_required;
+    if probing && tick.rebind_required {
         pad.publish(&v2_input::PadState::neutral());
         tick.resize_sample = None;
     }
@@ -61,14 +78,6 @@ pub(super) fn maybe_rebuild_capture(
         st.task_status.begin_capture();
         st.task_status.capture_reason = Some(cause);
     }
-    let window = crate::tools::find_game_window().or_else(|| {
-        if tick.rebind_required || !matches!(tick.capturer.backend_name(), "wgc" | "gdi") {
-            return None;
-        }
-        let original = crate::window720::verified_capture_window(tick.hwnd)?;
-        lock(state).push_log("info", "窗口枚举未命中，已核实原游戏窗口，尝试恢复捕获");
-        Some(original)
-    });
     let rebuilt = match window {
         Some(h) => {
             let hwnd = h.0 as isize;
@@ -102,7 +111,13 @@ pub(super) fn maybe_rebuild_capture(
                         },
                     )
                 })
-                .map(|session| (session, hwnd));
+                .and_then(|session| {
+                    if tick.rebind_required && crate::window720::verified_capture_window(hwnd).is_none() {
+                        return Err(std::io::Error::new(std::io::ErrorKind::NotFound,
+                            "首帧验证期间游戏窗口已失效，等待重新绑定"));
+                    }
+                    Ok((session, hwnd))
+                });
             Some(result)
         }
         None if tick.rebind_required => Some(Err(std::io::Error::new(

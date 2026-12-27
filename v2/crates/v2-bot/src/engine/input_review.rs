@@ -37,6 +37,7 @@ fn fresh_dialog(page: PageKind, obs: &Observation, fresh: bool) -> bool {
     if !fresh || !obs.probes.has_pixels || obs.evidence_stale || obs.mostly_black {
         return false;
     }
+    if super::dialog_review::compact_heading(obs).is_some() { return true; }
     if page == PageKind::HasConfirm && !obs.probes.pitch_like && !obs.popup_buttons.is_empty() {
         return true;
     }
@@ -465,7 +466,7 @@ mod tests {
 // not permission to send another input. A verified destination releases it
 // early; unknown/same-page frames retain the old budget and original recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MenuIdentity {
+pub(super) enum MenuIdentity {
     Main, Hub, LeagueHome, LeaguePoints, LeagueItems, LeagueInfo, LeagueSquad,
     Weekly(crate::scenarios::weekly::WkScreen),
     Ladder(crate::scenarios::ai_ladder::AlScreen),
@@ -533,7 +534,35 @@ fn menu_identity(mode: &str, page: PageKind, obs: &Observation) -> Option<MenuId
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MenuKey { Confirm, Back, X, Y }
+pub(super) enum MenuKey { Confirm, Back, X, Y }
+
+// Route-local history only affects when to observe, never which key to send.
+type Route = (&'static str, MenuIdentity, MenuKey);
+#[derive(Default)]
+pub(super) struct MenuCadence {
+    samples: [Option<(Route, u64)>; 8],
+    cursor: usize,
+}
+
+impl MenuCadence {
+    pub(super) fn record(&mut self, route: Option<Route>, elapsed: u64) {
+        if let Some(route) = route {
+            self.samples[self.cursor] = Some((route, elapsed));
+            self.cursor = (self.cursor + 1) % self.samples.len();
+        }
+    }
+
+    fn fast(&self, route: Route) -> bool {
+        let mut count = 0;
+        for (key, ms) in self.samples.iter().flatten() {
+            if *key == route {
+                if *ms > 410 || *ms < 100 { return false; }
+                count += 1;
+            }
+        }
+        count >= 3
+    }
+}
 
 pub(super) struct MenuSettleReview {
     mode: &'static str,
@@ -601,6 +630,23 @@ impl MenuSettleReview {
             || self.label.is_some() || now.saturating_duration_since(self.started) >= Duration::from_millis(600)
         { return normal; }
         normal.min(if cost <= Duration::from_millis(30) { 75 } else { 95 })
+    }
+
+    pub(super) fn route(&self) -> Option<Route> {
+        if self.label.is_some() || !matches!(self.mode, "intl" | "intlweekly" | "intlladder") {
+            return None;
+        }
+        match self.from? {
+            from @ (MenuIdentity::Main | MenuIdentity::Hub) => Some((self.mode, from, self.key)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn next_poll(&self, now: Instant, cost: Duration, eligible: bool, history: &MenuCadence) -> u64 {
+        let normal = self.adaptive_poll_ms(now, cost, eligible);
+        if normal == 75 && now.saturating_duration_since(self.started) < Duration::from_millis(410)
+            && self.route().is_some_and(|r| history.fast(r))
+        { 55 } else { normal }
     }
 
     pub(super) fn timing_summary(&self, now: Instant) -> (u64, u64, u64) {
@@ -877,4 +923,29 @@ fn menu_settle_popup_interrupt_backoff_stud_edges_and_timing() {
     let mut short = short.unwrap();
     short.arm(now + Duration::from_millis(50), now + Duration::from_millis(650));
     assert_eq!(short.timing_summary(now + Duration::from_millis(250)), (200, 600, 400));
+}
+
+#[test]
+fn release_replay_480_cadence_is_route_local_and_backs_off() {
+    let mut history = MenuCadence::default();
+    let now = Instant::now();
+    let mut r = MenuSettleReview { mode:"intl", from:Some(MenuIdentity::Hub), key: MenuKey::Confirm,
+        started:now, until:now + Duration::from_secs(1), budget_ms:1000, label:None };
+    let cost = Duration::from_millis(18);
+    for _ in 0..3 {
+        assert_eq!(r.next_poll(now, cost, true, &history), 75);
+        history.record(r.route(), 285);
+    }
+    assert_eq!(r.next_poll(now, cost, true, &history), 55);
+    assert_eq!(r.next_poll(now, cost, false, &history), 120);
+    assert_eq!(r.next_poll(now, Duration::from_millis(60), true, &history), 120);
+    assert_eq!(r.next_poll(now + Duration::from_millis(978),cost,true,&history),22);
+    r.key = MenuKey::Back;
+    assert_eq!(r.next_poll(now, cost, true, &history), 75);
+    r.key = MenuKey::Confirm;
+    history.record(r.route(), 1000);
+    assert_eq!(r.next_poll(now, cost, true, &history), 75);
+    r.mode = "intlstudbuy";
+    assert!(r.route().is_none());
+    assert_eq!(r.next_poll(now,cost,true,&history),120);
 }

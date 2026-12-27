@@ -88,6 +88,10 @@ impl BotEngine {
         (self.last_live_observation, reason.and_then(|r| r.page), reason.map(|r| r.detail), self.observation_sequence)
     }
 
+    pub fn decision_code(&self) -> Option<&'static str> {
+        self.last_decision_reason.as_ref().map(|r| r.code)
+    }
+
     pub fn note_pad_delivery(&mut self, submitted: bool, proxy_read_advanced: Option<bool>) {
         if !submitted {
             self.diag.last_pad_submit_failed_at = Some(Instant::now());

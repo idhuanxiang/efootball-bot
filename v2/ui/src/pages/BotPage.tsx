@@ -1,3 +1,4 @@
+import { decisionHint } from "../decisionHint";
 import { useQueueProgress } from "../useQueueProgress";
 import { resumeLabel } from "../steamQueuePlan";
 import "./botWorkspace.css";
@@ -778,6 +779,7 @@ export default function BotPage({
   const stateLabel = viewingOtherTask ? "查看设置" : statusError ? "连接异常" : status?.stop_pending ? "停止中" :
     pausePending ? "切换中" : paused ? "已暂停" : recovery ? "恢复中" :
     running ? "运行中" : status?.steam_rotation_active ? "队列切换中" : busy === "start" ? "启动中" : "待机";
+  const evidence = status && !paused && !transition ? decisionHint(status) : null;
   const statsBlock = (() => {
     if (!status) return <Muted>{error ?? statusError ?? "读取中…"}</Muted>;
     if (statCells.length === 0 && !status.stop_reason && !status.last_error && status.matches_done === 0) {
@@ -1002,14 +1004,18 @@ export default function BotPage({
                       </div>
                       {running && !viewingOtherTask && !statusError && !status?.stop_pending && status?.decision && (
                         <details className="text-sm min-w-0">
-                          <summary className="cursor-pointer">执行详情 · {status.decision.notice || status.current_screen || "正在识别"}</summary>
+                          <summary className="cursor-pointer">执行详情 · {evidence?.hint || status.decision.notice || status.current_screen || "正在识别"}</summary>
                           <div className="mt-2 space-y-1 break-words" style={{ color: "var(--text-secondary)" }}>
                             <p>第 {status.decision.frame} 帧 · {status.decision.fresh ? "本帧已识别" : "等待新识别结果"}</p>
-                            {status.decision.detail && <p>{status.decision.detail}</p>}
+                            {status.decision.detail && <p>{status.decision.detail}
+                              {(status.decision.consecutive ?? 0) >= 3 && <span>（连续 {status.decision.consecutive} 帧）</span>}
+                            </p>}
                             {status.recent_input && <>
                               <p>最近输入 · 第 {status.recent_input.frame} 帧 · {status.recent_input.action} · {
-                                !status.recent_input.submitted ? "提交失败" : status.recent_input.game_read ? "代理已读取" : "已提交，读取状态未知"}</p>
+                                !status.recent_input.submitted ? "提交失败" : status.recent_input.game_read ? "代理已读取" :
+                                status.recent_input.game_read === false ? "已提交，暂未观察到代理读取" : "已提交，读取状态未知"}</p>
                               <p>{status.recent_input.page_before} → {status.recent_input.page_after || (status.recent_input.submitted ? "等待新画面" : "未提交")}</p>
+                              {evidence?.focus && <p>{evidence.focus}</p>}
                               {status.recent_input.delayed_page && <p>首帧同页，第 {status.recent_input.delayed_frame} 帧切换至{status.recent_input.delayed_page}</p>}
                             </>}
                           </div>

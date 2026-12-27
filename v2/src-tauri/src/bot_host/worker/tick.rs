@@ -228,7 +228,7 @@ pub(super) fn worker_loop_windows_tick(
         let mut reload_requested = false;
         let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut sample = None;
-            let (input, observed, popup, fault, live);
+            let (input, observed, popup, fault, live, decision_code);
             let ocr_miss;
             let hard_case;
             let (action_desc, error_desc, outcome, stopped, counters, park_restore, dump, stop_note, manual_ticket) = {
@@ -292,6 +292,7 @@ pub(super) fn worker_loop_windows_tick(
                 });
                 observed = seq != e.observed_page_seq();
                 live = e.live_decision();
+                decision_code = e.decision_code();
                 popup = e.last_popup_basis().cloned();
                 fault = e.last_fault_cause().map(|f| f.code());
                 let samples = e.take_inference_samples();
@@ -303,7 +304,7 @@ pub(super) fn worker_loop_windows_tick(
                     for (i, sample) in samples.iter().enumerate() {
                         if actual[i] == Some(v2_vision::Ep::Dml) {
                             if let Some(s) = sample.as_ref() {
-                                load.record_gpu(now, i, s.elapsed, vision.ocr_tier() == v2_core::config::OcrModelTier::Small);
+                                load.record_gpu_sample(now, i, *s, vision.ocr_tier() == v2_core::config::OcrModelTier::Small);
                             }
                         }
                     }
@@ -418,8 +419,9 @@ pub(super) fn worker_loop_windows_tick(
                     if live.0 {
                         telemetry.observe_current_input(counters.10, live.3, counters.5.as_deref());
                     }
-                    telemetry.decision = Some(super::super::host_state::LiveDecision {
+                    telemetry.record_decision(super::super::host_state::LiveDecision {
                         frame: live.3, task: counters.5.clone(), fresh: live.0, notice: live.1, detail: live.2,
+                        code: decision_code, consecutive: 1,
                     });
                 } else if had_error { telemetry.decision = None; }
                 if let Some((at_ms, submitted, game_read)) = input {

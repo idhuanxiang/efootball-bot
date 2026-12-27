@@ -311,10 +311,24 @@ pub struct LiveDecision {
     pub task: Option<String>,
     pub fresh: bool,
     pub notice: Option<&'static str>,
+    pub code: Option<&'static str>,
+    pub consecutive: u32,
     pub detail: Option<&'static str>,
 }
 
 impl DiagnosticTelemetry {
+    pub(crate) fn record_decision(&mut self, mut current: LiveDecision) {
+        if let Some(last) = &self.decision {
+            if current.code.is_some() && last.code == current.code && last.task == current.task
+                && last.notice == current.notice && last.detail == current.detail
+                && last.frame.checked_add(1) == Some(current.frame)
+            {
+                current.consecutive = last.consecutive.saturating_add(1);
+            }
+        }
+        self.decision = Some(current);
+    }
+
     // A new frame can only close the latest input of its own task. A late
     // observation must not make an earlier missed action look successful.
     pub(crate) fn observe_current_input(&mut self, page: &str, frame: u64, task: Option<&str>) {
@@ -368,6 +382,22 @@ impl DiagnosticTelemetry {
     pub(crate) fn to_json(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn decision_run_requires_adjacent_frames_and_identical_task_and_reason() {
+    let mut t = DiagnosticTelemetry::default();
+    let mut record = |frame, task: &str, code| {
+        t.record_decision(LiveDecision { frame, task: Some(task.into()), code: Some(code),
+            notice: None, detail: None, fresh: true, consecutive: 1 });
+        t.decision.as_ref().unwrap().consecutive
+    };
+    assert_eq!(record(1,"intl","dialog_review"),1);
+    assert_eq!(record(2,"intl","dialog_review"),2);
+    assert_eq!(record(3,"intlweekly","dialog_review"),1);
+    assert_eq!(record(4,"intlweekly","black_frame"),1);
+    assert_eq!(record(6,"intlweekly","black_frame"),1);
 }
 
 #[cfg(test)]

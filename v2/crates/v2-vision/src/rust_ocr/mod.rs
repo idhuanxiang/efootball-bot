@@ -19,7 +19,7 @@ pub struct OcrCacheStats {
     pub invalidations_pixel: u64,
     pub invalidations_mode: u64,
     pub invalidations_idle: u64,
-    /// Exact packed-menu hits for successful postprocessing line reads;
+    /// Exact menu or crop hits for successful postprocessing line reads;
     /// separate from the raw OCR hit-rate denominator.
     pub reread_hits: u64,
 }
@@ -263,6 +263,7 @@ pub(crate) struct RustOcr {
     menu_detector_input: Vec<f32>,
     menu_idle: u8,
     menu_words: Option<MenuResult>,
+    rereads: reuse::Rereads,
     menu_pixels: Vec<u8>,
     menu_layout: Option<(u32, u32)>,
     tensor: Vec<f32>,
@@ -408,6 +409,7 @@ impl RustOcr {
             menu_detector_input: Vec::new(),
             menu_idle: 0,
             menu_words: None,
+            rereads: reuse::Rereads::default(),
             menu_pixels: Vec::new(),
             menu_layout: None,
             tensor: Vec::new(),
@@ -499,6 +501,9 @@ impl RustOcr {
         let pixels = incremental.then_some(frame).filter(|f| {
             f.stride as usize == image.w * 4 && image.w * image.h <= 1920 * 1080
         }).map(|f| &f.data[..image.w * image.h * 4]);
+        if pixels.is_none() || previous != Some(layout) {
+            self.rereads = reuse::Rereads::default();
+        }
         let identical = previous == Some(layout)
             && pixels.is_some_and(|p| p == self.menu_pixels);
         // A full pixel match includes all text crops and their padding. Never
@@ -541,6 +546,12 @@ impl RustOcr {
         let retain = incremental && len <= 3 * 1024 * 1024;
         let unchanged = retain && previous == Some(layout)
             && (identical || self.menu_detector_input.get(..len).is_some_and(|old| same_input(old, tensor)));
+        // A change lost in downsampling (or an alpha-only update) gives us no
+        // new detector pass. Invalidate rereads rather than combining old boxes
+        // and old line decisions on a changed native frame.
+        if unchanged && !identical {
+            self.rereads = reuse::Rereads::default();
+        }
         times.preprocess = start.elapsed();
         if !unchanged {
             let input = TensorRef::from_array_view(([1, 3, ih, iw], &*tensor))?;
@@ -778,45 +789,52 @@ impl RustOcr {
         Some(word)
     }
 
-    // Called only by postprocessing of the just-recognized frame. The packed
-    // snapshot is published after a successful raw read and its byte-for-byte
-    // identity is checked by recognize(), including when a prior menu returns.
-    fn reread_key(&self, frame: &Bgra<'_>, bounds: [f32; 4], small: bool, incremental: bool) -> Option<RereadKey> {
-        let saved = self.menu_words.as_ref()?;
-        (incremental && !saved.interrupted
-            && self.menu_layout == Some((frame.w, frame.h))
-            && frame.stride == frame.w * 4)
-            .then_some(RereadKey { bounds: bounds.map(f32::to_bits), small })
+    // Only called after a successful base read of this exact frame. The
+    // original packed snapshot remains the fast path for unchanged menus.
+    fn cached_reread(
+        &mut self, frame: &Bgra<'_>, bounds: [f32; 4], small: bool, incremental: bool,
+        read: impl FnOnce(&mut Self) -> Result<Option<Word>, Box<dyn Error>>,
+    ) -> Result<Option<Word>, Box<dyn Error>> {
+        if !incremental || self.menu_layout != Some((frame.w, frame.h))
+            || frame.stride != frame.w * 4 || u64::from(frame.w) * u64::from(frame.h) > 1920 * 1080
+        {
+            return read(self);
+        }
+        let key = RereadKey { bounds: bounds.map(f32::to_bits), small };
+        if let Some(word) = self.menu_words.as_ref().and_then(|s| s.reread(key)) {
+            self.cache_stats.reread_hits = self.cache_stats.reread_hits.saturating_add(1);
+            return Ok(Some(word));
+        }
+        let [x0, y0, x1, y1] = bounds;
+        let Some(line) = Line::new(TextBox { x0, y0, x1, y1 }, Region::full(frame), REREAD_MAX_W as usize, 16) else {
+            return read(self);
+        };
+        let word = if let Some(hit) = self.rereads.get(frame, key, &line) {
+            self.cache_stats.reread_hits = self.cache_stats.reread_hits.saturating_add(1);
+            hit
+        } else {
+            let Some(word) = read(self)? else { return Ok(None); };
+            self.rereads.remember(frame, key, &line, &word);
+            word
+        };
+        if let Some(saved) = &mut self.menu_words {
+            saved.remember_reread(key, &word);
+        }
+        Ok(Some(word))
     }
 
     pub(super) fn postprocess_line(
         &mut self, frame: &Bgra<'_>, bounds: [f32; 4], incremental: bool,
     ) -> Result<Option<Word>, Box<dyn Error>> {
-        let key = self.reread_key(frame, bounds, false, incremental);
-        if let Some(word) = key.and_then(|key| self.menu_words.as_ref()?.reread(key)) {
-            self.cache_stats.reread_hits = self.cache_stats.reread_hits.saturating_add(1);
-            return Ok(Some(word));
-        }
-        let result = self.recognize_line(frame, bounds)?;
-        if let (Some(key), Some(word), Some(saved)) = (key, &result, &mut self.menu_words) {
-            saved.remember_reread(key, word);
-        }
-        Ok(result)
+        self.cached_reread(frame, bounds, false, incremental, |s| s.recognize_line(frame, bounds))
     }
 
     pub(super) fn postprocess_review(
         &mut self, dir: &Path, frame: &Bgra<'_>, bounds: [f32; 4], incremental: bool,
     ) -> Option<Word> {
-        let key = self.reread_key(frame, bounds, true, incremental);
-        if let Some(word) = key.and_then(|key| self.menu_words.as_ref()?.reread(key)) {
-            self.cache_stats.reread_hits = self.cache_stats.reread_hits.saturating_add(1);
-            return Some(word);
-        }
-        let word = self.review_region(dir, frame, bounds)?;
-        if let (Some(key), Some(saved)) = (key, &mut self.menu_words) {
-            saved.remember_reread(key, &word);
-        }
-        Some(word)
+        self.cached_reread(frame, bounds, true, incremental, |s| {
+            Ok(s.review_region(dir, frame, bounds))
+        }).ok().flatten()
     }
 
     pub(crate) fn recognize_number(&mut self, frame: &Bgra<'_>) -> Result<Option<Word>, Box<dyn Error>> {

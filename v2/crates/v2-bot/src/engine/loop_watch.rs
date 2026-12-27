@@ -102,6 +102,20 @@ impl LoopWatch {
                     _ => continue,
                 }
             }
+            // A three-tile shuttle A→B→C→B→A visits B twice. Verify
+            // both direction and exact adjacent slots, including wrap-around
+            // in the recorded sequence. Never infer a cycle from page names.
+            if width == 4 && (0..width).all(|i| {
+                let Some((a, _)) = &at(i).0.tile else { return false; };
+                let Some((b, _)) = &at((i + 1) % width).0.tile else { return false; };
+                match at(i).1 {
+                    Left => b.checked_add(1) == Some(*a),
+                    Right => a.checked_add(1) == Some(*b),
+                    _ => false,
+                }
+            }) && (0..width).any(|i| at(i).0 == at(i + 2).0 && at(i).1 != at(i + 2).1) {
+                return Some(width);
+            }
             // Never treat scrolling through three cards or a forward-only route as a loop.
             if (0..width).all(|i| (0..i).all(|j| at(i).0 != at(j).0))
                 && (0..width).any(|i| at(i).1 == Back) && (0..width).any(|i| at(i).1 == Enter)
@@ -256,4 +270,23 @@ mod tests {
         }
         assert!(!watch.needs_review());
     }
+}
+
+#[test]
+fn release_replay_480_three_tile_shuttle_requires_real_reversals() {
+    use Key::{Left, Right};
+    let mut watch = LoopWatch::default();
+    let now = Instant::now();
+    for _ in 0..3 {
+        for (slot, key) in [(1,Right),(2,Right),(3,Left),(2,Left)] {
+            watch.moves.push_back((Position {page:PageKind::MatchHub, tile:Some((slot,format!("入口{slot}")))}, key, now));
+        }
+    }
+    assert_eq!(watch.period(), Some(4));
+    for _ in 0..4 {
+        watch.moves.rotate_left(1);
+        assert_eq!(watch.period(), Some(4));
+    }
+    for step in &mut watch.moves { step.1 = Right; }
+    assert!(!watch.needs_review());
 }

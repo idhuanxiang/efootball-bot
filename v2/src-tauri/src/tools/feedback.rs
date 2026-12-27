@@ -182,6 +182,20 @@ fn current_visit<T>(
 // Restrict the conclusion to what the current visit actually proves.
 fn input_summary(telemetry: &serde_json::Value) -> String {
     let mut summary = input_counts(telemetry);
+    let decision = &telemetry["decision"];
+    let count = decision["consecutive"].as_u64().unwrap_or(0);
+    if let Some(reason) = decision["code"].as_str().and_then(|code| match code {
+        "navigation_loop" => Some("检测到重复导航，请对照入口和焦点"),
+        "black_frame" => Some("捕获黑帧，检查游戏画面是否恢复"),
+        "stale_evidence" => Some("识别结果与当前帧不同步，等待新的识别结果"),
+        "dialog_not_submitted" | "notice_not_submitted" => Some("弹窗确认未提交，检查输入记录"),
+        "popup_option_unread" => Some("弹窗文字未读全，等待完整选项"),
+        "menu_transition_review" => Some("正在复核切页，暂不重复按键"),
+        "dangerous_popup_guard" => Some("已拦截敏感操作，请核对画面"),
+        _ => None,
+    }) {
+        summary.push_str(&format!(" 最近决策连续 {count} 帧。{reason}。"));
+    }
     let pad = &telemetry["pad_health"];
     let seq = |i: usize| pad["dll_read_seq"][i].as_u64().filter(|&n| n > 0)
         .map(|n| n.to_string()).unwrap_or_else(|| "未知".into());
@@ -215,13 +229,21 @@ fn input_counts(telemetry: &serde_json::Value) -> String {
         && e["delayed_frame"].is_u64() && e["delayed_page"].as_str().is_some_and(|s| !s.is_empty())).count();
     let changed = entries.iter().filter(|e| {
         matches!((e["page_before"].as_str(), e["page_after"].as_str()),
-            (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() && a != b)
+            (Some(a), Some(b)) if e["submitted"] == true && !a.is_empty() && !b.is_empty()
+                && !matches!(b, "未知" | "未知页" | "识别中") && a != b)
     }).count();
     let pending = entries.iter().filter(|e| e["submitted"] == true && e["game_read"].is_null()).count();
     let failed = entries.iter().filter(|e| e["submitted"] == false).count();
     let same = entries.iter().filter(|e| e["submitted"] == true && e["game_read"] == true
         && e["page_before"].as_str().is_some_and(|s| !s.is_empty()) && e["page_before"] == e["page_after"]).count();
     format!("最近 {} 次输入，提交成功 {submitted} 次，确认代理读取 {read} 次，后续页面变化 {changed} 次。另有 {delayed} 次首帧同页后切页。未提交 {failed} 次，读取状态未知 {pending} 次，已读且首帧同页 {same} 次。焦点移动可能保持同页，缺少回报不能判定按键失败。", entries.len())
+}
+
+#[test]
+fn diagnostic_decision_uses_only_known_labels() {
+    let report = input_summary(&json!({"decision":{"code":"black_frame","consecutive":5,"detail":"private"}}));
+    assert!(report.contains("连续 5 帧") && report.contains("黑帧") && !report.contains("private"));
+    assert_eq!(input_summary(&json!({"decision":{"code":"other","consecutive":20}})), "无按键采样");
 }
 
 #[test]

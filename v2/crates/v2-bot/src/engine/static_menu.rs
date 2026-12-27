@@ -1,6 +1,6 @@
 //! A single validated menu snapshot. Reuse the hash only after exact equality
 //! so the main loop doesn't hash and then compare a full BGRA buffer on every poll.
-use super::Frame;
+use super::{Detect, Frame, Word};
 use crate::probes::ScreenProbes;
 
 pub(super) struct Snapshot {
@@ -50,6 +50,37 @@ impl Snapshot {
         self.repeats = self.repeats.saturating_add(1);
         Some(self.key)
     }
+    // A scheduling hint only. A negative result never validates a frame key,
+    // an OCR result, or a control. Any repaint still needs new evidence.
+    pub(super) fn ui_changed(&self, frame: &Frame, words: &[Word], detects: &[Detect]) -> bool {
+        let (w, h, stride) = (frame.w as usize, frame.h as usize, frame.stride as usize);
+        if self.layout != (frame.w, frame.h, frame.stride) || self.pixels.len() != frame.bgra.len()
+            || w == 0 || h == 0 || stride < w * 4 || frame.bgra.len() < stride.saturating_mul(h)
+        {
+            return true;
+        }
+        let changed = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            let left = (x0.clamp(0., 1.) * w as f32).floor() as usize * 4;
+            let right = (x1.clamp(0., 1.) * w as f32).ceil() as usize * 4;
+            let top = (y0.clamp(0., 1.) * h as f32).floor() as usize;
+            let bottom = (y1.clamp(0., 1.) * h as f32).ceil() as usize;
+            left >= right || top >= bottom || (top..bottom).any(|row| {
+                let range = row * stride + left..row * stride + right;
+                self.pixels[range.clone()] != frame.bgra[range]
+            })
+        };
+        // Back/confirm, dialog panel, focused button, skip prompt. Only
+        // boxes belonging to this snapshot are passed by the caller.
+        detects.iter().filter(|d| matches!(d.c, 1 | 2 | 5 | 6 | 10))
+            .any(|d| changed(d.x, d.y, d.x + d.w, d.y + d.h))
+            || words.iter().any(|word| {
+                let pad = word.h * 0.35;
+                changed(word.x - pad, word.y - pad, word.x + word.w + pad, word.y + word.h + pad)
+            })
+            // A new central modal or footer may have no previous boxes.
+            || changed(0.20, 0.28, 0.80, 0.78)
+            || changed(0., 0.85, 1., 1.)
+    }
     // A successful refresh of a byte-identical menu already owns the pixels.
     // Keep the newly computed probes, never the old interpretation.
     pub(super) fn refreshed(mut self, probes: ScreenProbes) -> Self {
@@ -84,6 +115,30 @@ impl Snapshot {
     pub(super) fn settled(&self) -> bool {
         self.repeats >= 2
     }
+}
+
+#[test]
+fn dynamic_menu_checks_labels_controls_and_modal_without_accepting_changed_frames() {
+    let mut f = Frame { dbg: String::new(), w: 100, h: 100, stride: 408, bgra: vec![0; 40800] };
+    let words = [Word { text: "进入".into(), x: 0.05, y: 0.10, w: 0.10, h: 0.05, score: 0.95 }];
+    let buttons = [Detect { c: 6, s: 0.95, x: 0.85, y: 0.12, w: 0.10, h: 0.04 }];
+    let mut snapshot = Snapshot::capture(&f, 1, Default::default(), None);
+    f.bgra[0] = 1;
+    assert!(!snapshot.ui_changed(&f, &words, &buttons));
+    assert!(snapshot.exact_key(&f).is_none());
+    for (x, y) in [(6, 12), (94, 15), (50, 45), (3, 99)] {
+        let index = y * 408 + x * 4 + 2;
+        f.bgra[index] = 1;
+        assert!(snapshot.ui_changed(&f, &words, &buttons), "{x}, {y}");
+        assert!(snapshot.exact_key(&f).is_none());
+        f.bgra[index] = 0;
+    }
+    assert!(!snapshot.settled());
+    f.stride = 400;
+    assert!(snapshot.ui_changed(&f, &words, &buttons));
+    f.stride = 408;
+    f.bgra.pop();
+    assert!(snapshot.ui_changed(&f, &words, &buttons));
 }
 
 #[test]

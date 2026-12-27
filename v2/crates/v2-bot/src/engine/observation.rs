@@ -217,8 +217,8 @@ impl BotEngine {
             && self
                 .last_ocr_attempt_at
                 .is_none_or(|t| t.elapsed().as_millis() >= POPUP_REREAD_MIN_MS);
-        let early = Self::early_ui_refresh_due(
-            self.pending_ui_refresh || (menu_woke && !mostly_black && !self.collection_guard),
+        let cooldown_elapsed = Self::early_ui_refresh_due(
+            true,
             ocr_changed,
             // Only accelerate a requested read on a changed, verified menu.
             // Forced reads, retries, collection and popup handling stay independent.
@@ -227,6 +227,26 @@ impl BotEngine {
             } else { interval },
             self.last_ocr_attempt_at,
         );
+        // While the background animates, two identical polls may never
+        // occur. Wake on a control, text, or focus change at the existing
+        // menu cooldown. Reuse only the focus computed on THIS capture.
+        let mut current_focus = None;
+        let passive_menu = cooldown_elapsed && !self.pending_ui_refresh && !mostly_black
+            && !self.collection_guard && !popup_or_transition && !force_ocr
+            && !self.session.step_once && self.ocr_stale_failures == 0;
+        let ui_changed = passive_menu && (!periodic || menu_woke)
+            && self.static_ocr_pixels.as_ref().is_some_and(|snapshot| {
+                let detects = if self.last_detect_frame == self.last_ocr_frame {
+                    self.last_detects.as_slice()
+                } else { &[] };
+                if snapshot.ui_changed(frame, &self.last_words, detects) { return true; }
+                if self.last_page != PageKind::MatchHub { return false; }
+                let (slot, _, retry) = inspect_hub_focus(frame);
+                current_focus = Some((slot, retry));
+                snapshot.hub_focus != current_focus
+            });
+        let early = cooldown_elapsed && (self.pending_ui_refresh
+            || (menu_woke && !mostly_black && !self.collection_guard) || ui_changed);
         // A failed early/popup read must not wait for the normal OCR period.
         // Use the existing popup reread floor; do not busy-loop on short polls.
         let retry_due = self.ocr_stale_failures > 0
@@ -259,14 +279,40 @@ impl BotEngine {
             && !ocr_changed
             && exact.is_some();
         let retry_menu = reuse_static && self.progress.refresh_due(Instant::now());
-        // Never delay a changed focus. Only an unsolicited menu repaint can
-        // opt into exact crop reuse under sustained inference pressure.
+        // A peripheral repaint still gets a current detector pass and exact
+        // line checks. User requests and forced reads bypass all OCR reuse.
         let low_cost_wake = early && menu_woke && !urgent && !self.pending_ui_refresh
-            && (self.inference_pressure >= 2
+            && ((passive_menu && !ui_changed) || self.inference_pressure >= 2
                 || self.static_ocr_pixels.as_ref().is_some_and(|s| s.under_pressure()));
         let ocr_due_for_input = (ocr_due && !low_cost_wake) || retry_menu || input_due || self.pending_ui_refresh;
         let reuse_static = reuse_static && !retry_menu;
         let ocr_due = ocr_due || (periodic && !reuse_static);
+        let review_pending = self.consecutive_yolo_timeouts > 0 || self.dialog_review.needs_read()
+            || self.popup.foreground_notice_pending() || self.loop_watch.needs_review()
+            || self.queue_return.is_some();
+        let defer_menu = detect_enabled && !ocr_due && vision.has_ocr() && self.last_ocr_frame.is_some()
+            && self.last_detect_frame != Some(frame_key)
+            && policy.defer_menu_detection(self.last_page, ocr_changed,
+                self.pending_ui_refresh || self.collection_guard || self.match_active || review_pending);
+        // A discarded, changed menu poll cannot supply evidence for an
+        // action. Keep motion history, but don't scan every scenario's
+        // probes, focus and dialog buttons against outdated OCR labels.
+        if defer_menu && !match_popup_context && !mostly_black && self.ocr_stale_failures == 0
+            && self.page_transition.menu_settle.is_none() && self.page_transition.focus_review.is_none()
+        {
+            if let Some(perf) = &self.session_performance { perf.defer_yolo(); }
+            if let Some(grid) = crate::probes::frame_luma_grid(frame) {
+                self.last_luma_grid = Some(grid);
+            }
+            return Ok(ObservedFrame {
+                observation: Observation {
+                    evidence_stale: true, width: frame.w, height: frame.h,
+                    ..Observation::default()
+                },
+                fresh_ocr: false,
+                fresh_yolo: false,
+            });
+        }
         let mut previous_menu = None;
         if ocr_due {
             previous_menu = self.static_ocr_pixels.take();
@@ -378,10 +424,6 @@ impl BotEngine {
             None
         };
         let active_mode = self.active.map(|i| self.scenarios[i].id());
-        // A deferred detector must not delay a same-frame retry or a pending receipt.
-        let review_pending = self.consecutive_yolo_timeouts > 0 || self.dialog_review.needs_read()
-            || self.popup.foreground_notice_pending() || self.loop_watch.needs_review()
-            || self.queue_return.is_some();
         let defer_menu_settle_yolo = detect_enabled && !review_pending
             && self.last_detect_frame != Some(frame_key) && self.page_transition.menu_settle.as_ref().is_some_and(|review| {
             !self.collection_guard
@@ -402,12 +444,7 @@ impl BotEngine {
             self.last_detect_frame = None;
             self.last_detects.clear();
             DetectionRead::Skipped
-        } else if defer_menu_settle_yolo || (detect_enabled && !ocr_due && vision.has_ocr() && self.last_ocr_frame.is_some()
-            && self.last_detect_frame != Some(frame_key)
-            && policy.defer_menu_detection(self.last_page, ocr_changed,
-                self.pending_ui_refresh || self.collection_guard || self.match_active
-                    || review_pending))
-        {
+        } else if defer_menu_settle_yolo || defer_menu {
             if let Some(perf) = &self.session_performance { perf.defer_yolo(); }
             DetectionRead::Skipped
         } else {
@@ -448,7 +485,7 @@ impl BotEngine {
         let cached_focus = exact.and_then(|_| {
             previous_menu.as_ref().or(self.static_ocr_pixels.as_ref())?.hub_focus
         });
-        let (focused_hub_slot, hub_focus_needs_retry) = cached_focus.unwrap_or_else(|| {
+        let (focused_hub_slot, hub_focus_needs_retry) = current_focus.or(cached_focus).unwrap_or_else(|| {
             let (slot, _, retry) = inspect_hub_focus(frame);
             (slot, retry)
         });

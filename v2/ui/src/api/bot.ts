@@ -70,12 +70,18 @@ export interface BotStatus {
   matches_done: number;
   key_matches: number;
   skipped_matches: number;
-  decision?: { frame: number; task: string | null; fresh: boolean; notice: string | null; detail: string | null } | null;
+  decision?: { code?: string | null; consecutive?: number; frame: number; task: string | null; fresh: boolean; notice: string | null; detail: string | null } | null;
   recent_input?: { frame: number; action: string; submitted: boolean; game_read: boolean | null; page_before: string; page_after: string; observed_frame: number | null; delayed_frame?: number | null; delayed_page?: string | null } | null;
   last_action: string | null;
   current_screen?: string | null;
   recent_issue?: LogEntry | null;
   navigation?: {
+    scenario?: string;
+    from?: string;
+    observed?: string | null;
+    focus_before?: number | null;
+    focus_after?: number | null;
+    fresh_ocr?: boolean;
     frame: number;
     expected: string;
     observed_frame: number | null;

@@ -928,8 +928,12 @@ mod runner {
                             let matches = sampled_status.and_then(|sample|
                                 sample.counts_for(tasks.get(task_idx).map(String::as_str)));
                             if let (Some((games, key)), Some(matches)) = (limits, matches) {
-                                let reached = (games > 0 && matches.0 >= games as u32)
-                                    || (key > 0 && matches.1 >= key as u32);
+                                // Do not replace a valid checkpoint with a sample
+                                // the explicit resume path would have to reject.
+                                let reached = match super::super::queue_progress::reached(matches, (games, key)) {
+                                    Ok(reached) => reached,
+                                    Err(reason) => { self.stop(); return Err(reason); }
+                                };
                                 if matches != saved.partial(ids, target) {
                                     if steam::active_user().ok().flatten() != Some(target) {
                                         self.stop();

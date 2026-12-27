@@ -1,6 +1,6 @@
 //! Reuse exact crops only. Unverified models and fallback paths require whole batches.
 //! Store even blank results to preserve alignment.
-use super::{Bgra, Line, Word};
+use super::{Bgra, Line, RereadKey, Word};
 const LIMIT: usize = 2 * 1024 * 1024;
 const MAX_LINES: usize = 128;
 
@@ -56,6 +56,43 @@ fn rows<'a>(frame: &'a Bgra<'_>, line: &Line) -> impl Iterator<Item = &'a [u8]> 
         &frame.data[start..start + r.w * 4]
     })
 }
+
+// Post-processing can ask for the same label even while the detector is
+// updating other parts of the menu. Check the entire padded crop, including
+// subpixel bounds and reviewer identity. Never match on the text alone.
+#[derive(Default)]
+pub(super) struct Rereads(Vec<(RereadKey, Vec<u8>, Word)>);
+
+impl Rereads {
+    pub(super) fn get(&self, frame: &Bgra<'_>, key: RereadKey, line: &Line) -> Option<Word> {
+        let (_, pixels, word) = self.0.iter().find(|entry| entry.0 == key)?;
+        let width = line.crop.w * 4;
+        (pixels.len() == width * line.crop.h
+            && rows(frame, line).eq(pixels.chunks_exact(width))).then(|| word.clone())
+    }
+
+    pub(super) fn remember(&mut self, frame: &Bgra<'_>, key: RereadKey, line: &Line, word: &Word) {
+        // Keep a FIFO of at most eight successful crops, 1 MiB overall.
+        let size = line.crop.w * line.crop.h * 4;
+        if size > 128 * 1024 || word.text.len() > 4096 || word.text.trim().is_empty() {
+            return;
+        }
+        let mut pixels = if let Some(i) = self.0.iter().position(|e| e.0 == key) {
+            self.0.remove(i).1
+        } else if self.0.len() == 8 {
+            self.0.remove(0).1
+        } else {
+            Vec::new()
+        };
+        pixels.clear();
+        pixels.reserve_exact(size);
+        for row in rows(frame, line) {
+            pixels.extend_from_slice(row);
+        }
+        self.0.push((key, pixels, word.clone()));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Hit {
     Latest(usize),
@@ -256,6 +293,39 @@ impl MenuCache {
             }
         }
     }
+}
+
+#[test]
+fn rereads_require_exact_crop_pixels_bounds_and_model() {
+    use super::{Region, TextBox};
+    let mut data = vec![0; 64 * 8];
+    fn frame(data: &[u8]) -> Bgra<'_> { Bgra { w: 16, h: 8, stride: 64, data } }
+    let line = Line::new(TextBox { x0: 1.2, y0: 2.1, x1: 4.8, y1: 6.9 },
+        Region::full(&frame(&data)), 320, 16).unwrap();
+    let key = RereadKey { bounds: bounds(&line), small: false };
+    let mut cache = Rereads::default();
+    let mut word = Word { text: "进入".into(), x: 0., y: 0., w: 0.25, h: 0.5, score: 0.95 };
+    cache.remember(&frame(&data), key, &line, &word);
+    data[0] = 1;
+    assert_eq!(cache.get(&frame(&data), key, &line).unwrap().text, "进入");
+    assert!(cache.get(&frame(&data), RereadKey { small: true, ..key }, &line).is_none());
+    assert!(cache.get(&frame(&data), RereadKey { bounds: [0; 4], ..key }, &line).is_none());
+    for index in [2 * 64 + 4, 4 * 64 + 10, 6 * 64 + 19] {
+        data[index] ^= 1;
+        assert!(cache.get(&frame(&data), key, &line).is_none());
+        data[index] ^= 1;
+    }
+    word.text.clear();
+    cache.remember(&frame(&data), key, &line, &word);
+    assert_eq!(cache.get(&frame(&data), key, &line).unwrap().text, "进入");
+    word.text = "退出".into();
+    cache.remember(&frame(&data), key, &line, &word);
+    assert_eq!(cache.get(&frame(&data), key, &line).unwrap().text, "退出");
+    for n in 0..10 {
+        cache.remember(&frame(&data), RereadKey { bounds: [n; 4], ..key }, &line, &word);
+    }
+    assert_eq!(cache.0.len(), 8);
+    assert!(cache.get(&frame(&data), key, &line).is_none());
 }
 
 #[test]

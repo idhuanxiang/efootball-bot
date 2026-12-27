@@ -50,6 +50,27 @@ pub const SAMPLE_MAX_WIDTH: u32 = 2560;
 /// 保存预览快照的最短间隔。
 pub const ENCODE_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
+// A still menu can have identical pixels for minutes. Only a native presentation
+// clock proves a duplicate or out-of-order frame. GDI records copy completion.
+pub(crate) fn fresh_capture(
+    frame: &v2_vision::Frame,
+    stamp: Option<v2_vision::FrameCaptureStamp>,
+    previous_native: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if frame.w == 0 || frame.h == 0
+        || frame.w.checked_mul(4).is_none_or(|row| row > frame.stride)
+        || (frame.stride as usize).checked_mul(frame.h as usize)
+            .is_none_or(|size| size > frame.bgra.len())
+    { return false; }
+    let Some(stamp) = stamp.filter(|s| s.source == v2_vision::FrameCaptureSource::Native) else {
+        return true;
+    };
+    // The conversion from the presentation clock to Instant has sub-ms jitter.
+    now.checked_duration_since(stamp.at).is_some_and(|age| age < STALE_AFTER)
+        && previous_native.is_none_or(|last| stamp.at.saturating_duration_since(last) >= Duration::from_millis(1))
+}
+
 /// 最新一帧，按需编码并缓存 PNG。
 #[derive(Debug, Clone)]
 pub struct LatestFrame {
@@ -178,7 +199,12 @@ impl FrameBuffer {
         }
     }
 
-    pub fn record(&mut self, mut frame: Arc<LatestFrame>) {
+    pub fn record(&mut self, frame: Arc<LatestFrame>) {
+        let _ = self.record_recycling(frame);
+    }
+
+    fn record_recycling(&mut self, mut frame: Arc<LatestFrame>) -> Vec<u8> {
+        let mut spare = None;
         // Reuse only immutable pixels. Each capture keeps its own time and quality.
         if self.history_enabled || self.preview_requested {
             if let (Some(previous), Some(next)) = (&self.latest, Arc::get_mut(&mut frame)) {
@@ -186,22 +212,27 @@ impl FrameBuffer {
                 // most one extra buffer and always require full pixel equality.
                 let same = |p: &LatestFrame| (next.width, next.height) == (p.width, p.height)
                     && next.pixels.rgb == p.pixels.rgb;
-                if same(previous) {
-                    next.pixels = Arc::clone(&previous.pixels);
-                } else if let Some(older) = self.history.iter().rev().nth(1) {
-                    if !Arc::ptr_eq(&older.pixels, &previous.pixels) && same(older) {
-                        next.pixels = Arc::clone(&older.pixels);
-                    }
+                let identical = if same(previous) { Some(previous) } else {
+                    self.history.iter().rev().nth(1)
+                        .filter(|older| !Arc::ptr_eq(&older.pixels, &previous.pixels) && same(older))
+                };
+                if let Some(prior) = identical {
+                    spare = Some(std::mem::replace(&mut next.pixels, Arc::clone(&prior.pixels)));
                 }
             }
         }
-        if self.history_enabled {
-            if self.history.len() == 8 {
-                self.history.pop_front();
-            }
+        let evicted = if self.history_enabled {
+            let old = if self.history.len() == 8 { self.history.pop_front() } else { None };
             self.history.push_back(Arc::clone(&frame));
-        }
-        self.latest = Some(frame);
+            self.latest = Some(frame);
+            old
+        } else {
+            self.latest.replace(frame)
+        };
+        // Both the frame and its pixels can be shared with a PNG reader,
+        // feedback or history. Recycle only after the last owner releases them.
+        spare.or_else(|| evicted.and_then(|f| Arc::try_unwrap(f).ok()).map(|f| f.pixels))
+            .and_then(|p| Arc::try_unwrap(p).ok()).map(|p| p.rgb).unwrap_or_default()
     }
 
     fn feedback_roles(&self, hint: v2_vision::FeedbackFrameHint, sampled: bool) -> [bool; 4] {
@@ -308,6 +339,12 @@ fn downsample_rgb(
     stride: u32,
     max_edge: u32,
 ) -> Option<(Vec<u8>, u32, u32)> {
+    downsample_rgb_into(bgra, w, h, stride, max_edge, Vec::new())
+}
+
+fn downsample_rgb_into(
+    bgra: &[u8], w: u32, h: u32, stride: u32, max_edge: u32, mut rgb: Vec<u8>,
+) -> Option<(Vec<u8>, u32, u32)> {
     if w == 0 || h == 0 || bgra.is_empty() || max_edge == 0 {
         return None;
     }
@@ -325,7 +362,12 @@ fn downsample_rgb(
     };
     let out_w = ((f64::from(w) * scale).round() as u32).max(1);
     let out_h = ((f64::from(h) * scale).round() as u32).max(1);
-    let mut rgb = Vec::with_capacity((out_w as usize).checked_mul(out_h as usize)?.checked_mul(3)?);
+    let size = (out_w as usize).checked_mul(out_h as usize)?.checked_mul(3)?;
+    if rgb.capacity() < size || rgb.capacity() > size.saturating_mul(2) {
+        rgb = Vec::with_capacity(size);
+    } else {
+        rgb.clear();
+    }
     if (out_w, out_h) == (w, h) {
         for y in 0..h as usize {
             for pixel in bgra[y*pitch..y*pitch+row_bytes].chunks_exact(4) {
@@ -503,10 +545,12 @@ pub struct TappingCapturer {
     ring: FrameRing,
     stale: Arc<Mutex<StaleTracker>>,
     last_snapshot: Instant,
+    preview_rgb: Vec<u8>,
     pending_preview: std::sync::Weak<LatestFrame>,
     session_generation: u64,
     polled: bool,
     fresh_frame_black: Option<bool>,
+    last_native: Option<Instant>,
     diagnostic_source: bool,
     last_gdi_poll: Option<Instant>,
     synchronous_readbacks: Option<Arc<std::sync::atomic::AtomicU64>>,
@@ -545,15 +589,21 @@ impl TappingCapturer {
             counter.filter(|count| !inner.set_readback_counter(Arc::clone(count)))
         } else { None };
         let session_generation = ring.lock().unwrap_or_else(|e| e.into_inner()).session_generation;
+        // A replacement may already have returned a frame to validate_session.
+        // Never compare timestamps across sessions or re-use its validation frame.
+        let last_native = inner.last_capture_stamp()
+            .filter(|s| s.source == v2_vision::FrameCaptureSource::Native).map(|s| s.at);
         Self {
             inner,
             ring,
             stale,
             last_snapshot: Instant::now() - ENCODE_MIN_INTERVAL,
+            preview_rgb: Vec::new(),
             pending_preview: Default::default(),
             session_generation,
             polled: false,
             fresh_frame_black: None,
+            last_native,
             diagnostic_source,
             last_gdi_poll: None,
             synchronous_readbacks,
@@ -607,11 +657,19 @@ impl v2_vision::Capturer for TappingCapturer {
                 self.last_gdi_poll = Some(Instant::now());
             }
         }
-        let frame = self.inner.next_frame(timeout_ms)?;
+        let Some(f) = self.inner.next_frame(timeout_ms)? else { return Ok(None); };
         let now = Instant::now();
-        if let Some(f) = frame.as_ref() {
+        {
             if let Some(count) = &self.synchronous_readbacks {
                 count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let stamp = self.inner.last_capture_stamp();
+            if !fresh_capture(&f, stamp, self.last_native, now) {
+                self.inner.recycle(f.bgra);
+                return Ok(None);
+            }
+            if let Some(stamp) = stamp.filter(|s| s.source == v2_vision::FrameCaptureSource::Native) {
+                self.last_native = Some(stamp.at);
             }
             let black = f.mostly_black();
             self.fresh_frame_black = Some(black);
@@ -622,15 +680,16 @@ impl v2_vision::Capturer for TappingCapturer {
             if now.duration_since(self.last_snapshot) >= ENCODE_MIN_INTERVAL {
                 self.last_snapshot = now;
                 if let Some((rgb, w, h)) =
-                    downsample_rgb(&f.bgra, f.w, f.h, f.stride, PREVIEW_MAX_WIDTH)
+                    downsample_rgb_into(&f.bgra, f.w, f.h, f.stride, PREVIEW_MAX_WIDTH,
+                        std::mem::take(&mut self.preview_rgb))
                 {
                     if let Ok(mut ring) = self.ring.lock() {
-                        if ring.session_generation != self.session_generation { return Ok(frame); }
+                        if ring.session_generation != self.session_generation { return Ok(Some(f)); }
                         let mut frame = LatestFrame::new(rgb, w, h, black, SystemTime::now());
                         frame.feedback_window_only = self.inner.backend_name() == "wgc";
                         let frame = Arc::new(frame);
                         if self.diagnostic_source {
-                            ring.record(frame);
+                            self.preview_rgb = ring.record_recycling(frame);
                             if let Some(latest) = &ring.latest {
                                 self.pending_preview = Arc::downgrade(latest);
                             }
@@ -641,7 +700,7 @@ impl v2_vision::Capturer for TappingCapturer {
                 }
             }
         }
-        Ok(frame)
+        Ok(Some(f))
     }
 
     fn annotate_preview(&self, build: &dyn Fn() -> String) {
@@ -700,7 +759,7 @@ impl v2_vision::Capturer for TappingCapturer {
     }
 
     fn last_capture_stamp(&self) -> Option<v2_vision::FrameCaptureStamp> {
-        self.inner.last_capture_stamp()
+        self.fresh_frame_black.and_then(|_| self.inner.last_capture_stamp())
     }
 
     fn backend_name(&self) -> &'static str {
@@ -813,6 +872,59 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "windows")]
+    fn frozen_native_stream_does_not_refresh_health_or_replay_a_decision() {
+        use v2_vision::{Capturer, Frame, FrameCaptureSource::*, FrameCaptureStamp};
+        struct Fixture {
+            stamps: std::vec::IntoIter<Option<FrameCaptureStamp>>,
+            current: Option<FrameCaptureStamp>,
+            recycled: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Capturer for Fixture {
+            fn next_frame(&mut self, _: u32) -> std::io::Result<Option<Frame>> {
+                self.current = self.stamps.next().unwrap();
+                Ok(Some(Frame { bgra: vec![127; 64], w: 4, h: 4, stride: 16, dbg: String::new() }))
+            }
+            fn last_capture_stamp(&self) -> Option<FrameCaptureStamp> { self.current }
+            fn backend_name(&self) -> &'static str { "fixture" }
+            fn recycle(&mut self, _: Vec<u8>) {
+                self.recycled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let now = Instant::now();
+        let native = |at| Some(FrameCaptureStamp { at, source: Native });
+        let a = now - Duration::from_millis(120);
+        let gdi = Some(FrameCaptureStamp { at: a, source: GdiCopyComplete });
+        let recycled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fixture = |stamps: Vec<_>| Box::new(Fixture {
+            stamps: stamps.into_iter(), current: None, recycled: Arc::clone(&recycled),
+        });
+        let ring = new_frame_ring();
+        let mut tap = TappingCapturer::new(fixture(vec![
+            native(now - STALE_AFTER), native(now + Duration::from_secs(60)), native(a),
+            native(a), native(a - Duration::from_millis(1)),
+            native(a + Duration::from_micros(5)), native(now), None, gdi, gdi,
+        ]), Arc::clone(&ring));
+        assert!(tap.next_frame(0).unwrap().is_none());
+        assert!(tap.next_frame(0).unwrap().is_none());
+        assert!(tap.next_frame(0).unwrap().is_some());
+        let tracker = tap.stale();
+        let last = tracker.lock().unwrap().last_frame_at;
+        for _ in 0..3 {
+            assert!(tap.next_frame(0).unwrap().is_none());
+            assert_eq!(tap.last_capture_stamp(), None);
+            assert_eq!(tap.take_poll_attempt(), (true, None));
+            assert_eq!(tracker.lock().unwrap().last_frame_at, last);
+            tap.annotate_preview(&|| panic!("stale capture must not annotate"));
+        }
+        assert!(tracker.lock().unwrap().is_stale(last.unwrap() + STALE_AFTER));
+        assert_eq!(recycled.load(std::sync::atomic::Ordering::Relaxed), 5);
+        for _ in 0..4 { assert!(tap.next_frame(0).unwrap().is_some()); }
+        let mut rebound = TappingCapturer::with_tracker(fixture(vec![native(a)]), ring, tracker);
+        assert!(rebound.next_frame(0).unwrap().is_some());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
     fn decision_metadata_never_follows_a_later_poll_or_session() {
         use v2_vision::{Capturer, Frame};
         struct Input;
@@ -881,6 +993,36 @@ mod tests {
         ring.record(capture(1, 11));
         assert_eq!(ring.history().len(), 1);
         assert!(!Arc::ptr_eq(&history[0].pixels, &ring.history()[0].pixels));
+    }
+
+    #[test]
+    fn preview_reuses_only_unique_storage_and_releases_oversize_buffers() {
+        let mut ring = FrameBuffer::default();
+        let frame = |v| Arc::new(LatestFrame::new(vec![v; 12], 2, 2, false, SystemTime::now()));
+        let initial = frame(1);
+        let held = Arc::clone(&initial);
+        let png = held.png().unwrap().to_vec();
+        assert!(ring.record_recycling(initial).is_empty());
+        assert!(ring.record_recycling(frame(2)).is_empty());
+        let old = ring.latest.as_ref().unwrap().pixels.rgb.as_ptr();
+        let spare = ring.record_recycling(frame(3));
+        assert_eq!(spare.as_ptr(), old);
+        let (filled, _, _) = downsample_rgb_into(&[42; 16], 2, 2, 8, 640, spare).unwrap();
+        assert_eq!(filled.as_ptr(), old);
+        assert_eq!(filled, vec![42; 12]);
+        assert_eq!(held.png().unwrap(), png);
+        let (small, _, _) = downsample_rgb_into(&[9; 4], 1, 1, 4, 640, filled).unwrap();
+        assert!(small.capacity() <= 6);
+        assert_eq!(small, vec![9; 3]);
+        ring.configure_history(true);
+        let repeated = frame(3);
+        let dropped = repeated.pixels.rgb.as_ptr();
+        let dedup_spare = ring.record_recycling(repeated);
+        assert_eq!(dedup_spare.as_ptr(), dropped);
+        let snapshot = ring.history();
+        for value in 4..=12 { ring.record(frame(value)); }
+        assert_eq!(ring.history().len(), 8);
+        assert_eq!(snapshot[0].pixels.rgb, vec![3; 12]);
     }
 
     #[test]

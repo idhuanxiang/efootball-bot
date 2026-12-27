@@ -29,6 +29,12 @@ pub(super) fn capture_health(
 // recreate the stability baseline using a different live window size.
 pub(super) type ResizeSample = Option<(u64, Option<(i32, i32)>)>;
 
+// Once the target changes, the old session may no longer feed controller
+// decisions, even if this attempt began as a non-destructive menu probe.
+pub(super) fn requires_rebind(pending: bool, current: isize, found: Option<isize>) -> bool {
+    pending || found.is_some_and(|hwnd| hwnd != current)
+}
+
 pub(super) fn ready_to_resize(sample: &mut ResizeSample, seq: u64, page: v2_bot::match_brain::PageKind, size: Option<(i32, i32)>) -> bool {
     use v2_bot::match_brain::PageKind::*;
     let size = size.filter(|&(w,h)| w > 100 && h > 100);
@@ -141,13 +147,6 @@ fn candidate(current: &str, black: bool, failure: usize, allow_screen: bool) -> 
     order[failure % order.len()]
 }
 
-pub(super) fn valid_layout(frame: &v2_vision::Frame) -> bool {
-    frame.w > 0 && frame.h > 0
-        && frame.w.checked_mul(4).is_some_and(|row| row <= frame.stride)
-        && (frame.stride as usize).checked_mul(frame.h as usize)
-            .is_some_and(|size| size <= frame.bgra.len())
-}
-
 // A menu probe keeps the current session. Only a real rebind may need
 // extra time for a low-end GPU to produce its first usable frame.
 pub(super) fn first_frame_budget(compat: bool, probe: bool) -> Duration {
@@ -164,7 +163,9 @@ pub(super) fn validate_session(
         let Some((frame, black)) = session.next_frame_with_quality(timeout)? else {
             return Ok(None);
         };
-        let usable = !black && valid_layout(&frame);
+        let usable = !black && crate::frame_ring::fresh_capture(
+            &frame, session.last_capture_stamp(), None, Instant::now(),
+        );
         session.recycle(frame.bgra);
         Ok(Some(usable))
     })?;
@@ -318,7 +319,18 @@ mod tests {
     }
 
     #[test]
+    fn window_change_promotes_probe_and_failed_rebind_stays_blocked() {
+        assert!(!requires_rebind(false, 7, Some(7)));
+        assert!(!requires_rebind(false, 7, None));
+        let blocked = requires_rebind(false, 7, Some(8));
+        assert!(blocked && requires_rebind(blocked, 7, None));
+        assert!(requires_rebind(blocked, 7, Some(7)));
+        assert!(!requires_rebind(false, 8, Some(8)));
+    }
+
+    #[test]
     fn reject_truncated_or_overflowing_capture() {
+        let valid_layout = |f: &v2_vision::Frame| crate::frame_ring::fresh_capture(f, None, None, Instant::now());
         let mut f = v2_vision::Frame { w: 2, h: 2, stride: 12, bgra: vec![0; 24], dbg: String::new() };
         assert!(valid_layout(&f));
         f.bgra.pop();
