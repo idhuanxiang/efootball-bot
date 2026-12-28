@@ -675,6 +675,17 @@ impl BotEngine {
             | PageKind::LeaguePage | PageKind::MatchHub | PageKind::MainMenu)
             && dialog_review::DialogReview::has_next_footer(obs);
         if fresh_ocr && page != PageKind::Unknown && !next_footer { self.dialog_review.clear_unknown(); }
+        // 赛后统计/回放页的右下角「下一步」属于比赛收尾推进，不走未知页
+        // 的普通菜单重试。这样同一张回放帧不会被当成普通未知页反复确认。
+        if page == PageKind::FullTime
+            && next_footer
+            && (crate::match_brain::is_replay_cutscene(obs)
+                || obs.contains_any(&["比赛统计", "比赛回放", "精彩回放"]))
+            && obs.popup_buttons.is_empty()
+        {
+            self.diagnostic_reason("post_match_replay_footer", "赛后回放或统计页检测到下一步底栏，按 A 推进。");
+            return BotAction::Confirm.with_wait(800);
+        }
         // These exact foreground league receipts own the input even before
         // background menu/submenu classification catches up.
         if PopupBrain::is_challenge_notice(obs) || self.popup.challenge_notice_pending()
