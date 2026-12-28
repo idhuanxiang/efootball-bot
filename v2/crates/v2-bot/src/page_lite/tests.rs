@@ -393,7 +393,7 @@ fn classify_offline(o: &Observation) -> DiagnosticVote {
         (OfflinePage::Difficulty, difficulty.min(100)),
     ];
     let mut sorted = candidates;
-    sorted.sort_by(|a, b| b.1.cmp(&a.1));
+    sorted.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     let (top_page, top_score) = sorted[0];
     let (runner_up, runner_up_score) = sorted[1];
     let margin = top_score.saturating_sub(runner_up_score);

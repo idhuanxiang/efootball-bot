@@ -88,7 +88,9 @@ fn portable_pe_resource() -> Result<Option<&'static [u8]>, String> {
             let code = GetLastError();
             // ERROR_RESOURCE_TYPE_NOT_FOUND, NAME_NOT_FOUND, LANG_NOT_FOUND:
             // ordinary NSIS-installed binary has no embedded resource.
-            if matches!(code, 1812 | 1813 | 1814 | 1815) { return Ok(None); }
+            if matches!(code, 1812..=1815) {
+                return Ok(None);
+            }
             return Err(format!("FindResourceW: {code}"));
         }
         let size = SizeofResource(module, resource) as usize;

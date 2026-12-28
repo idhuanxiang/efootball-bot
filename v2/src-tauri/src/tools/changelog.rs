@@ -150,7 +150,18 @@ mod resource_selection_tests {
         } else {
             "## v4.0.4\nold\n".into()
         });
-        assert_eq!(load_changelog_sections(None, Some(install), &[fallback.clone()], "4.0.5", read).unwrap()[0].0, "4.0.5");
+        assert_eq!(
+            load_changelog_sections(
+                None,
+                Some(install),
+                std::slice::from_ref(&fallback),
+                "4.0.5",
+                read,
+            )
+            .unwrap()[0]
+                .0,
+            "4.0.5"
+        );
         assert_eq!(load_changelog_sections(None, Some(install), &[], "4.0.4", read).unwrap()[0].0, "4.0.4");
     }
 

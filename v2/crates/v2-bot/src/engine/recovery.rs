@@ -286,8 +286,10 @@ mod tests {
             fn heartbeat(&mut self, _: u64) {}
             fn panic_release(&mut self) {}
         }
-        let mut cfg = AppConfig::default();
-        cfg.dry_run = false;
+        let mut cfg = AppConfig {
+            dry_run: false,
+            ..Default::default()
+        };
         cfg.timing.tap_gap_ms = 10;
         cfg.timing.dpad_hold_ms = 10;
         let mut e = BotEngine::new(cfg);

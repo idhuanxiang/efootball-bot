@@ -12,8 +12,10 @@ fn annotated_local_replay() {
     let data = std::path::PathBuf::from(std::env::var_os("EFB_DATA").expect("EFB_DATA"));
     let cases: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(dir.join("cases.json")).unwrap()).unwrap();
     assert!(!cases.is_empty());
-    let mut cfg = AppConfig::default();
-    cfg.dry_run = true;
+    let mut cfg = AppConfig {
+        dry_run: true,
+        ..Default::default()
+    };
     cfg.my_league.buy_exp_boost = true;
     cfg.my_league.exp_boost_level = "4x".into();
     cfg.my_league.buy_condition_boost = false;

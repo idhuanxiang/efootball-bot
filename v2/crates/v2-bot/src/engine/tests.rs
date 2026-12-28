@@ -639,7 +639,7 @@ fn cutscene_wait_releases_only_on_fresh_real_destination() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for tier in [v2_core::config::OcrModelTier::Tiny, v2_core::config::OcrModelTier::Small] {
         let mut vision = Vision::from_models_dir(
-            &repo.join("src/EfootballBot/models"),
+            repo.join("src/EfootballBot/models"),
             v2_vision::Ep::Cpu,
             v2_vision::VisionOptions { tier, ..Default::default() },
         ).expect("shipping models");
@@ -795,7 +795,7 @@ fn release_replay_real_frames_match_uncached_decisions() {
     let mut prepared = Vec::new();
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         let mut vision = Vision::from_models_dir(
-            &repo.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
+            repo.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
             v2_vision::VisionOptions { tier, ..Default::default() },
         ).expect("load shipped OCR and YOLO");
         for (file, mode) in fixtures {
@@ -1023,8 +1023,10 @@ fn release_replay_dialog_never_confirms_old_focus_or_repeats_while_waiting() {
         fn panic_release(&mut self) {}
     }
 
-    let mut cfg = AppConfig::default();
-    cfg.dry_run = false;
+    let mut cfg = AppConfig {
+        dry_run: false,
+        ..Default::default()
+    };
     cfg.timing.human_pacing_enabled = false;
     cfg.timing.tap_hold_ms = 30;
     cfg.timing.tap_gap_ms = 40;
@@ -1819,7 +1821,7 @@ fn running_match_wakes_real_replay_before_interval_and_rechecks_current_frame() 
     let live = match_wake_fixture("inmatch_user_1.png");
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let mut vision = Vision::from_models_dir(
-        &repo.join("src/EfootballBot/models"),
+        repo.join("src/EfootballBot/models"),
         v2_vision::Ep::Cpu,
         v2_vision::VisionOptions::default(),
     )
@@ -1927,7 +1929,7 @@ fn match_wake_replay_title_rereads_real_crop_and_rejects_unsafe_contexts() {
     use crate::match_transition_ocr::recover_replay_title;
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let mut vision = Vision::from_models_dir(
-        &repo.join("src/EfootballBot/models"),
+        repo.join("src/EfootballBot/models"),
         v2_vision::Ep::Cpu,
         v2_vision::VisionOptions::default(),
     )
@@ -2020,15 +2022,17 @@ fn startup_pitch_without_hud_does_not_block_weekly_queue() {
 #[test]
 fn steady_in_match_streak_activates_and_resets_on_non_pitch() {
     let mut engine = test_engine();
-    let mut pitch_obs = Observation::default();
-    pitch_obs.words = vec![Word {
-        text: "35:10".to_string(),
-        x: 0.05,
-        y: 0.05,
-        w: 0.05,
-        h: 0.03,
-        score: 0.9,
-    }];
+    let mut pitch_obs = Observation {
+        words: vec![Word {
+            text: "35:10".to_string(),
+            x: 0.05,
+            y: 0.05,
+            w: 0.05,
+            h: 0.03,
+            score: 0.9,
+        }],
+        ..Default::default()
+    };
     pitch_obs.probes.has_pixels = true;
     pitch_obs.probes.pitch_like = true;
     for _ in 0..STEADY_IN_MATCH_MIN_STREAK {
@@ -2036,15 +2040,17 @@ fn steady_in_match_streak_activates_and_resets_on_non_pitch() {
     }
     assert_eq!(engine.steady_in_match_streak, STEADY_IN_MATCH_MIN_STREAK);
 
-    let mut popup_obs = Observation::default();
-    popup_obs.words = vec![Word {
-        text: "确定".to_string(),
-        x: 0.45,
-        y: 0.6,
-        w: 0.1,
-        h: 0.04,
-        score: 0.9,
-    }];
+    let mut popup_obs = Observation {
+        words: vec![Word {
+            text: "确定".to_string(),
+            x: 0.45,
+            y: 0.6,
+            w: 0.1,
+            h: 0.04,
+            score: 0.9,
+        }],
+        ..Default::default()
+    };
     popup_obs.probes.has_pixels = true;
     popup_obs.probes.mostly_light_page = true;
     let _ = engine.tick(&popup_obs);
@@ -2144,15 +2150,17 @@ fn rebound_preserves_checkpoint_and_discards_perception() {
 #[test]
 fn same_page_no_response_attributes_static_vs_changed_visual() {
     let mut engine = test_engine();
-    let mut obs = Observation::default();
-    obs.words = vec![Word {
-        text: "前往比赛设置查看详情当前不可用请重试确认".to_string(),
-        x: 0.3,
-        y: 0.5,
-        w: 0.3,
-        h: 0.04,
-        score: 0.9,
-    }];
+    let mut obs = Observation {
+        words: vec![Word {
+            text: "前往比赛设置查看详情当前不可用请重试确认".to_string(),
+            x: 0.3,
+            y: 0.5,
+            w: 0.3,
+            h: 0.04,
+            score: 0.9,
+        }],
+        ..Default::default()
+    };
     obs.probes.light_share = 0.2;
     let _ = engine.tick(&obs);
     engine.progress.since = Some(Instant::now() - Duration::from_secs(25));
@@ -2256,8 +2264,10 @@ fn navigation_faults_monitor_only_recognized_non_transactional_menus() {
 fn verified_points_loop_can_skip_only_an_unsubmitted_optional_task() {
     use BotAction::*;
     use PageKind::*;
-    let mut cfg = AppConfig::default();
-    cfg.dry_run = false;
+    let mut cfg = AppConfig {
+        dry_run: false,
+        ..Default::default()
+    };
     cfg.my_league.buy_exp_boost = true;
     cfg.my_league.exp_boost_level = "4x".into();
     let mut home = words_obs(&["比赛记录", "前往比赛", "赛程表", "赛季纪录", "兑换积分", "使用的物品", "没有正在使用的物品"]);
@@ -2552,15 +2562,19 @@ fn fulltime_incremental_ocr_reuses_exact_lines_without_text_drift() {
 
 #[test]
 fn dangerous_generic_popup_rejects_centered_destructive_word_and_ignores_edge() {
-    let mut cfg = AppConfig::default();
-    cfg.dry_run = false;
+    let cfg = AppConfig {
+        dry_run: false,
+        ..Default::default()
+    };
     let mut engine = BotEngine::new(cfg);
-    let mut obs = Observation::default();
-    obs.words = vec![
-        Word { text: "确定要解约这名球员吗？".into(), x: 0.35, y: 0.35, w: 0.30, h: 0.05, score: 0.99 },
-        Word { text: "确认".into(), x: 0.35, y: 0.62, w: 0.12, h: 0.05, score: 0.99 },
-        Word { text: "取消".into(), x: 0.55, y: 0.62, w: 0.12, h: 0.05, score: 0.99 },
-    ];
+    let mut obs = Observation {
+        words: vec![
+            Word { text: "确定要解约这名球员吗？".into(), x: 0.35, y: 0.35, w: 0.30, h: 0.05, score: 0.99 },
+            Word { text: "确认".into(), x: 0.35, y: 0.62, w: 0.12, h: 0.05, score: 0.99 },
+            Word { text: "取消".into(), x: 0.55, y: 0.62, w: 0.12, h: 0.05, score: 0.99 },
+        ],
+        ..Default::default()
+    };
     obs.popup_buttons = vec![
         crate::popup_brain::PopupButton {
             label: "确认".into(),
@@ -2596,26 +2610,32 @@ fn dangerous_generic_popup_rejects_centered_destructive_word_and_ignores_edge() 
 
     // 3) Predicate detects centered destructive words and ignores edge words.
     assert!(super::popup_safety::is_sensitive_generic_popup(&obs));
-    let mut edge = Observation::default();
-    edge.words = vec![
-        Word { text: "解约".into(), x: 0.02, y: 0.02, w: 0.06, h: 0.03, score: 0.99 },
-    ];
+    let edge = Observation {
+        words: vec![
+            Word { text: "解约".into(), x: 0.02, y: 0.02, w: 0.06, h: 0.03, score: 0.99 },
+        ],
+        ..Default::default()
+    };
     assert!(!super::popup_safety::is_sensitive_generic_popup(&edge));
 }
 
 #[test]
 fn previous_match_abandoned_single_ok_notice_confirms_instead_of_backing_out() {
-    let mut cfg = AppConfig::default();
-    cfg.dry_run = false;
+    let cfg = AppConfig {
+        dry_run: false,
+        ..Default::default()
+    };
     let mut engine = BotEngine::new(cfg);
-    let mut obs = Observation::default();
-    obs.words = vec![
-        Word { text: "上一场比赛被放弃".into(), x: 0.36, y: 0.37, w: 0.28, h: 0.06, score: 0.99 },
-        Word { text: "无法返回比赛。你败北了。".into(), x: 0.39, y: 0.49, w: 0.22, h: 0.03, score: 0.99 },
-        Word { text: "OK".into(), x: 0.47, y: 0.59, w: 0.06, h: 0.04, score: 0.99 },
-        Word { text: "按“确认”按钮".into(), x: 0.42, y: 0.80, w: 0.16, h: 0.04, score: 0.95 },
-        Word { text: "法律及隐私政策".into(), x: 0.43, y: 0.89, w: 0.14, h: 0.03, score: 0.90 },
-    ];
+    let mut obs = Observation {
+        words: vec![
+            Word { text: "上一场比赛被放弃".into(), x: 0.36, y: 0.37, w: 0.28, h: 0.06, score: 0.99 },
+            Word { text: "无法返回比赛。你败北了。".into(), x: 0.39, y: 0.49, w: 0.22, h: 0.03, score: 0.99 },
+            Word { text: "OK".into(), x: 0.47, y: 0.59, w: 0.06, h: 0.04, score: 0.99 },
+            Word { text: "按“确认”按钮".into(), x: 0.42, y: 0.80, w: 0.16, h: 0.04, score: 0.95 },
+            Word { text: "法律及隐私政策".into(), x: 0.43, y: 0.89, w: 0.14, h: 0.03, score: 0.90 },
+        ],
+        ..Default::default()
+    };
     obs.detects = vec![v2_vision::Detect {
         c: crate::match_brain::CLASS_BTN_CONFIRM,
         s: 0.95,
@@ -2646,18 +2666,22 @@ fn previous_match_abandoned_single_ok_notice_confirms_instead_of_backing_out() {
 
 #[test]
 fn daily_login_reward_with_coins_and_inbox_coin_receipt_confirm() {
-    let mut cfg = AppConfig::default();
-    cfg.dry_run = false;
+    let cfg = AppConfig {
+        dry_run: false,
+        ..Default::default()
+    };
     let mut engine = BotEngine::new(cfg.clone());
 
-    let mut login_reward = Observation::default();
-    login_reward.words = vec![
-        Word { text: "游戏主菜单".into(), x: 0.08, y: 0.08, w: 0.12, h: 0.04, score: 0.99 },
-        Word { text: "商店".into(), x: 0.40, y: 0.08, w: 0.06, h: 0.04, score: 0.99 },
-        Word { text: "学院".into(), x: 0.60, y: 0.08, w: 0.06, h: 0.04, score: 0.99 },
-        Word { text: "登录奖励".into(), x: 0.42, y: 0.28, w: 0.16, h: 0.05, score: 0.99 },
-        Word { text: "50 金币".into(), x: 0.44, y: 0.50, w: 0.12, h: 0.04, score: 0.99 },
-    ];
+    let mut login_reward = Observation {
+        words: vec![
+            Word { text: "游戏主菜单".into(), x: 0.08, y: 0.08, w: 0.12, h: 0.04, score: 0.99 },
+            Word { text: "商店".into(), x: 0.40, y: 0.08, w: 0.06, h: 0.04, score: 0.99 },
+            Word { text: "学院".into(), x: 0.60, y: 0.08, w: 0.06, h: 0.04, score: 0.99 },
+            Word { text: "登录奖励".into(), x: 0.42, y: 0.28, w: 0.16, h: 0.05, score: 0.99 },
+            Word { text: "50 金币".into(), x: 0.44, y: 0.50, w: 0.12, h: 0.04, score: 0.99 },
+        ],
+        ..Default::default()
+    };
     login_reward.probes.has_pixels = true;
     login_reward.evidence_stale = false;
     let action = engine.tick(&login_reward);
@@ -2667,12 +2691,14 @@ fn daily_login_reward_with_coins_and_inbox_coin_receipt_confirm() {
     );
 
     let mut engine2 = BotEngine::new(cfg);
-    let mut inbox_receipt = Observation::default();
-    inbox_receipt.words = vec![
-        Word { text: "奖励已发送至收件箱。".into(), x: 0.40, y: 0.34, w: 0.20, h: 0.04, score: 0.99 },
-        Word { text: "50 金币".into(), x: 0.44, y: 0.48, w: 0.12, h: 0.04, score: 0.99 },
-        Word { text: "OK".into(), x: 0.47, y: 0.62, w: 0.06, h: 0.04, score: 0.99 },
-    ];
+    let mut inbox_receipt = Observation {
+        words: vec![
+            Word { text: "奖励已发送至收件箱。".into(), x: 0.40, y: 0.34, w: 0.20, h: 0.04, score: 0.99 },
+            Word { text: "50 金币".into(), x: 0.44, y: 0.48, w: 0.12, h: 0.04, score: 0.99 },
+            Word { text: "OK".into(), x: 0.47, y: 0.62, w: 0.06, h: 0.04, score: 0.99 },
+        ],
+        ..Default::default()
+    };
     inbox_receipt.detects = vec![v2_vision::Detect {
         c: crate::match_brain::CLASS_BTN_CONFIRM,
         s: 0.95,
@@ -2709,16 +2735,20 @@ fn pad_tick_ms_matches_win32_tick_clock_not_unix_epoch() {
         now >= hb && now - hb <= 1000,
         "expected pad_tick_ms ({hb}) to match Win32 GetTickCount64 ({now})"
     );
-    let mut snap = v2_input::pad::PadSharedV1::default();
-    snap.heartbeat_ms = hb as i64;
+    let snap = v2_input::pad::PadSharedV1 {
+        heartbeat_ms: hb as i64,
+        ..Default::default()
+    };
     assert!(snap.heartbeat_fresh(now, v2_input::pad::HEARTBEAT_TIMEOUT_MS));
 }
 
 #[cfg(windows)]
 #[test]
 fn engine_execute_publishes_fresh_win32_heartbeat_to_shared_mapping() {
-    let mut cfg = AppConfig::default();
-    cfg.dry_run = false;
+    let cfg = AppConfig {
+        dry_run: false,
+        ..Default::default()
+    };
     let mut engine = BotEngine::new(cfg);
 
     let mut buf = [0u8; v2_input::pad::STRUCT_SIZE];
@@ -2841,8 +2871,10 @@ fn release_replay_adaptive_menu_wait_sends_one_key_and_rechecks_until_destinatio
         fn heartbeat(&mut self, _: u64) {}
         fn panic_release(&mut self) {}
     }
-    let mut cfg = AppConfig::default();
-    cfg.dry_run = false;
+    let mut cfg = AppConfig {
+        dry_run: false,
+        ..Default::default()
+    };
     cfg.timing.human_pacing_enabled = false;
     cfg.timing.tap_hold_ms = 30;
     cfg.timing.tap_gap_ms = 40;
@@ -2934,7 +2966,7 @@ fn local_challenge_receipts_confirm_once_over_league_home() {
     let mut errors = 0;
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         let mut vision = Vision::from_models_dir(
-            &root.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
+            root.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
             v2_vision::VisionOptions { tier, ..Default::default() },
         ).unwrap();
         for file in std::env::split_paths(&samples) {
@@ -3006,7 +3038,7 @@ fn release_replay_stud_unmodified_public_transaction_frames_use_real_ocr() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         let mut vision = Vision::from_models_dir(
-            &root.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
+            root.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
             v2_vision::VisionOptions { tier, ..Default::default() },
         ).unwrap();
         for name in ["stud_09_payment.png", "stud_32_skill_confirm.png"] {
@@ -3051,8 +3083,10 @@ fn stud_buy_on_contract_list_misclassified_as_league_page_never_freezes() {
 
 #[test]
 fn finish_current_worker_request_targets_match_and_handles_late_settlement() {
-    let mut cfg = AppConfig::default();
-    cfg.dry_run = false;
+    let mut cfg = AppConfig {
+        dry_run: false,
+        ..Default::default()
+    };
     cfg.my_league.stop_after_matches = 1;
     let mut e = BotEngine::new(cfg);
     e.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));

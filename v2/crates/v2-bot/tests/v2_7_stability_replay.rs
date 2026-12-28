@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use v2_bot::engine::BotEngine;
-use v2_bot::probes::LeagueItemFocus;
+use v2_bot::probes::{LeagueItemFocus, ScreenProbes};
 use v2_bot::scenarios::{
     AiLadderScenario, MyLeagueScenario, StudScenario, WeeklyScenario,
 };
@@ -23,12 +23,16 @@ fn word(text: &str, x: f32, y: f32) -> Word {
 }
 
 fn words_obs(items: &[(&str, f32, f32)]) -> Observation {
-    let mut o = Observation::default();
-    o.width = 1280;
-    o.height = 720;
-    o.probes.has_pixels = true;
-    o.words = items.iter().map(|&(t, x, y)| word(t, x, y)).collect();
-    o
+    Observation {
+        width: 1280,
+        height: 720,
+        probes: ScreenProbes {
+            has_pixels: true,
+            ..Default::default()
+        },
+        words: items.iter().map(|&(t, x, y)| word(t, x, y)).collect(),
+        ..Default::default()
+    }
 }
 
 #[derive(Default)]
@@ -49,7 +53,8 @@ impl ReplayMetrics {
         }
         let mut sorted = self.latencies_us.clone();
         sorted.sort_unstable();
-        let idx = ((sorted.len() * pct + 99) / 100)
+        let idx = (sorted.len() * pct)
+            .div_ceil(100)
             .saturating_sub(1)
             .min(sorted.len() - 1);
         sorted[idx]
@@ -106,8 +111,10 @@ fn run_my_league_paths(metrics: &mut ReplayMetrics) {
         let a = step_with_timing(&mut rec, &stale, &cfg, metrics);
         assert_step("my_league/recoverable/stale", i, &a, |x| *x != BotAction::Confirm, "零 Confirm");
     }
-    let mut black = Observation::default();
-    black.mostly_black = true;
+    let black = Observation {
+        mostly_black: true,
+        ..Default::default()
+    };
     let ab = step_with_timing(&mut rec, &black, &cfg, metrics);
     assert_step("my_league/recoverable/black", 2, &ab, |x| *x != BotAction::Confirm, "零 Confirm");
     let mut popup = words_obs(&[("确定", 0.50, 0.70), ("取消", 0.35, 0.70)]);

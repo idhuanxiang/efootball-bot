@@ -222,8 +222,10 @@ fn pause_and_hot_config_acknowledge_without_waiting_for_blocked_engine() {
 fn finish_current_request_works_with_worker_owned_engine_and_is_idempotent() {
     use v2_bot::{Observation, Word};
     let host = BotHost::new();
-    let mut cfg = AppConfig::default();
-    cfg.dry_run = false;
+    let cfg = AppConfig {
+        dry_run: false,
+        ..Default::default()
+    };
     let mut engine = BotEngine::new(cfg);
     for scenario in all_scenarios() { engine.register(scenario); }
     assert!(engine.set_active("intl"));
@@ -582,8 +584,10 @@ fn start_stop_cycle_updates_state_and_records_events() {
 
 #[test]
 fn session_terminal_reports_the_engine_trigger_without_reusing_an_old_error() {
-    let mut st = HostState::default();
-    st.last_error = Some("较早的捕获失败".into());
+    let mut st = HostState {
+        last_error: Some("较早的捕获失败".into()),
+        ..Default::default()
+    };
     let (_, unknown) = session_terminal_line(&st, StopReason::EngineStop);
     assert!(unknown.contains("停机触发条件：未记录具体触发条件"));
     assert!(!unknown.contains("较早的捕获失败"));
@@ -1371,15 +1375,14 @@ fn r3_host_startup_upgrades_legacy_config_once_and_guards_readonly_corrupt_and_f
     fs::create_dir_all(&ro_dir).unwrap();
     let ro_path = config_path(&ro_dir);
     fs::write(&ro_path, legacy_raw).unwrap();
-    let mut perms = fs::metadata(&ro_path).unwrap().permissions();
+    let original_permissions = fs::metadata(&ro_path).unwrap().permissions();
+    let mut perms = original_permissions.clone();
     perms.set_readonly(true);
     fs::set_permissions(&ro_path, perms).unwrap();
     let host_ro = BotHost::with_data_dir(ro_dir.clone());
     assert_eq!(fs::read_to_string(&ro_path).unwrap(), legacy_raw);
     assert!(host_ro.logs(100).into_iter().any(|l| l.message.contains("启动迁移失败")));
-    let mut rw = fs::metadata(&ro_path).unwrap().permissions();
-    rw.set_readonly(false);
-    fs::set_permissions(&ro_path, rw).unwrap();
+    fs::set_permissions(&ro_path, original_permissions).unwrap();
 
     let _ = fs::remove_dir_all(&base);
 }

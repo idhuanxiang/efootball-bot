@@ -282,7 +282,6 @@ pub(super) fn worker_loop_windows_tick(
                 let probe_at = probe.at;
                 let probe_failed = probe.failed || steam_blocked;
                 let probe_read = if probe_failed { None } else { probe.read };
-                drop(probe);
                 input = probe_at.map(|at| {
                     e.note_pad_delivery(!probe_failed, probe_read);
                     if let Some((reply, now_ms)) = pad.timed_proxy_reply() {

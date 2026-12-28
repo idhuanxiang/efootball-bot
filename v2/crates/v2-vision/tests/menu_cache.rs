@@ -46,7 +46,8 @@ fn incremental_input_requires_pixel_checks_and_full_reads_invalidate_layout(
         assert!(v.ocr_timings().unwrap().cached > 0);
         // Alpha is not fed to the RGB detector. Its tensor remains equal,
         // while the raw crop cache must miss on every line.
-        for pixel in pixels.chunks_exact_mut(4) {
+        let (bgra, _) = pixels.as_chunks_mut::<4>();
+        for pixel in bgra {
             pixel[3] ^= 1;
         }
         let changed = Bgra {

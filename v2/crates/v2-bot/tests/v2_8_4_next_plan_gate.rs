@@ -1,7 +1,7 @@
 use std::time::Instant;
 use v2_bot::{
     engine::BotEngine,
-    probes::LeagueItemFocus,
+    probes::{LeagueItemFocus, ScreenProbes},
     scenarios::{my_league::MyLeagueScenario, weekly::WeeklyScenario},
     BotAction, Detect, Observation, Scenario, Word,
 };
@@ -19,18 +19,24 @@ fn word_at(text: &str, x: f32, y: f32) -> Word {
 }
 
 fn obs_from(words: &[(&str, f32, f32)]) -> Observation {
-    let mut o = Observation::default();
-    o.width = 1280;
-    o.height = 720;
-    o.probes.has_pixels = true;
-    o.words = words.iter().map(|(t, x, y)| word_at(t, *x, *y)).collect();
-    o
+    Observation {
+        width: 1280,
+        height: 720,
+        probes: ScreenProbes {
+            has_pixels: true,
+            ..Default::default()
+        },
+        words: words.iter().map(|(t, x, y)| word_at(t, *x, *y)).collect(),
+        ..Default::default()
+    }
 }
 
 #[test]
 fn gate_a_stop_conditions_duplicate_fulltime_and_popup_at_boundary() {
-    let mut cfg = AppConfig::default();
-    cfg.dry_run = true;
+    let mut cfg = AppConfig {
+        dry_run: true,
+        ..Default::default()
+    };
     cfg.my_league.stop_after_matches = 1;
     let mut engine = BotEngine::new(cfg);
     engine.register(Box::new(MyLeagueScenario::new()));
@@ -164,8 +170,10 @@ fn gate_b_navigation_2x_to_3x_to_4x_zero_misconfirm_and_metrics() {
 
 #[test]
 fn gate_c_vision_coordination_blocks_stale_black_and_popup_conflict() {
-    let mut cfg = AppConfig::default();
-    cfg.dry_run = true;
+    let cfg = AppConfig {
+        dry_run: true,
+        ..Default::default()
+    };
     let mut engine = BotEngine::new(cfg);
     engine.register(Box::new(MyLeagueScenario::new()));
     assert!(engine.set_active("intl"));
@@ -181,8 +189,10 @@ fn gate_c_vision_coordination_blocks_stale_black_and_popup_conflict() {
     let a_stale = engine.tick(&stale);
     assert!(!a_stale.is_confirm(), "stale frame must not confirm: {a_stale:?}");
 
-    let mut black = Observation::default();
-    black.mostly_black = true;
+    let black = Observation {
+        mostly_black: true,
+        ..Default::default()
+    };
     let a_black = engine.tick(&black);
     assert!(!a_black.is_confirm(), "black frame must not confirm: {a_black:?}");
 

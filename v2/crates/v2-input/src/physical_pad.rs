@@ -1450,8 +1450,9 @@ mod tests {
     #[test]
     fn only_missing_nodes_with_preserved_retry_records_are_routine() {
         let missing = ("pad".into(), "定位", 0x0D);
-        assert!(restore_deferred_missing_devices(&[missing.clone()], true));
-        assert!(!restore_deferred_missing_devices(&[missing.clone()], false));
+        let missing_only = std::slice::from_ref(&missing);
+        assert!(restore_deferred_missing_devices(missing_only, true));
+        assert!(!restore_deferred_missing_devices(missing_only, false));
         assert!(!restore_deferred_missing_devices(&[missing, ("pad2".into(), "启用", 0x0D)], true));
         assert!(!restore_deferred_missing_devices(&[("pad".into(), "定位", 0x33)], true));
         assert!(!restore_deferred_missing_devices(&[], true));

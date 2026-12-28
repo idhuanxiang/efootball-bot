@@ -9,7 +9,7 @@ fn restricted_five_row_key_match() {
     let (bgra, w, h) = load_image_bgra(Path::new(&path)).unwrap();
     let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
-        let mut vision = Vision::from_models_dir(&root.join("src/EfootballBot/models"), Ep::Cpu,
+        let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), Ep::Cpu,
             VisionOptions { tier, ..Default::default() }).unwrap();
         let words = vision.recognize(&frame.as_bgra()).unwrap();
         let probes = compute_screen_probes(&frame, &words);
@@ -42,7 +42,7 @@ fn league_difficulty_real_frames_separate_cursor_from_check() {
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         crate::common::ensure_ort_dylib();
         let mut vision = Vision::from_models_dir(
-            &root.join("src/EfootballBot/models"), Ep::Cpu,
+            root.join("src/EfootballBot/models"), Ep::Cpu,
             VisionOptions { tier, ..Default::default() },
         ).unwrap();
         for (name, focus, checked) in [

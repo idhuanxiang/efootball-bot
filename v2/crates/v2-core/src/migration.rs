@@ -368,7 +368,8 @@ mod tests {
         let path = temp_config_path("readonly");
         let raw_v2 = r#"{"SchemaVersion":2,"Theme":"Dark"}"#;
         fs::write(&path, raw_v2).unwrap();
-        let mut perms = fs::metadata(&path).unwrap().permissions();
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut perms = original.clone();
         perms.set_readonly(true);
         fs::set_permissions(&path, perms).unwrap();
 
@@ -376,9 +377,7 @@ mod tests {
         assert!(res.is_err(), "read-only file should fail migration");
         assert_eq!(fs::read_to_string(&path).unwrap(), raw_v2);
 
-        let mut rw = fs::metadata(&path).unwrap().permissions();
-        rw.set_readonly(false);
-        fs::set_permissions(&path, rw).unwrap();
+        fs::set_permissions(&path, original).unwrap();
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

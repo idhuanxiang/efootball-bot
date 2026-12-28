@@ -917,7 +917,7 @@ pub fn frame_luma_grid(frame: &Frame) -> Option<[u8; 16]> {
                 }
                 y += step_y;
             }
-            grid[gy * 4 + gx] = if n > 0 { (sum / n) as u8 } else { 0 };
+            grid[gy * 4 + gx] = sum.checked_div(n).unwrap_or_default() as u8;
         }
     }
     Some(grid)

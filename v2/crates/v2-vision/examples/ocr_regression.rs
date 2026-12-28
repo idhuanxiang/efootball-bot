@@ -51,7 +51,7 @@ fn soak(seconds: u64) -> Result<(), Box<dyn Error>> {
             return Err(format!("frame {n}: {:?} {}", engine.ocr_tier(), CASES[i].0).into());
         }
         n += 1;
-        if n == 1 || n % 60 == 0 {
+        if n == 1 || n.is_multiple_of(60) {
             window.sort_unstable();
             println!("{},{n},{},{},{},running", start.elapsed().as_secs(), window[window.len()/2],
                 window[(window.len()*95).div_ceil(100)-1], window.last().unwrap());

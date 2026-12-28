@@ -255,8 +255,10 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn records_only_changed_progress_and_drops_completed_targets() {
-        let mut cfg = AppConfig::default();
-        cfg.dry_run = false;
+        let mut cfg = AppConfig {
+            dry_run: false,
+            ..Default::default()
+        };
         cfg.weekly.stop_after_matches = 2;
         let mut engine = BotEngine::new(cfg);
         for s in super::super::all_scenarios() {
@@ -336,8 +338,10 @@ mod tests {
 
     #[test]
     fn key_match_limit_is_independent_and_purchase_is_never_eligible() {
-        let mut cfg = AppConfig::default();
-        cfg.dry_run = false;
+        let mut cfg = AppConfig {
+            dry_run: false,
+            ..Default::default()
+        };
         cfg.my_league.stop_after_matches = 0;
         cfg.my_league.stop_after_key_matches = 3;
         let mut cp = Checkpoint {
@@ -364,8 +368,10 @@ mod tests {
 
     #[test]
     fn requires_same_account_goals_and_unfinished_match_task() {
-        let mut cfg = AppConfig::default();
-        cfg.dry_run = false;
+        let mut cfg = AppConfig {
+            dry_run: false,
+            ..Default::default()
+        };
         cfg.weekly.stop_after_matches = 5;
         let mut cp = Checkpoint {
             scenario: "intlweekly".into(),

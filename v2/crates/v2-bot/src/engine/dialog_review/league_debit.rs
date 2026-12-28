@@ -56,9 +56,17 @@ impl DialogReview {
         if self.league_debit.as_ref().is_some_and(|review| review.price != price) {
             self.clear_league_debit();
         }
-        self.league_debit.get_or_insert_with(|| LeagueDebitReview {
-            price, started: now, moved: None, moves: 0, submitted: None, backed: None, backs: 0,
-        }).step(focus, now)
+        self.league_debit
+            .get_or_insert(LeagueDebitReview {
+                price,
+                started: now,
+                moved: None,
+                moves: 0,
+                submitted: None,
+                backed: None,
+                backs: 0,
+            })
+            .step(focus, now)
     }
 }
 

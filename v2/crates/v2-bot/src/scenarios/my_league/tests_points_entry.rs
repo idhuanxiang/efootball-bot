@@ -92,12 +92,14 @@
     #[test]
     fn home_purchase_help_text_is_not_a_use_item_dialog() {
         let home = |extra: &str| {
-            let mut obs = Observation::default();
-            obs.words = ["前往比赛","比赛记录","赛程表","兑换积分","赛季纪录","使用的物品",
-                "没有正在使用的物品","使用物品","来增强你的球队。",extra]
-                .iter().map(|text| crate::Word {
-                    text: text.to_string(), x:0.25, y:0.4, w:0.15, h:0.03, score:1.0
-                }).collect();
+            let mut obs = Observation {
+                words: ["前往比赛","比赛记录","赛程表","兑换积分","赛季纪录","使用的物品",
+                    "没有正在使用的物品","使用物品","来增强你的球队。",extra]
+                    .iter().map(|text| crate::Word {
+                        text: text.to_string(), x:0.25, y:0.4, w:0.15, h:0.03, score:1.0
+                    }).collect(),
+                ..Default::default()
+            };
             obs.probes.has_pixels = true;
             obs.probes.league_purchase_focus = Some(crate::probes::LeaguePurchaseFocus::Points);
             obs
@@ -500,8 +502,10 @@
             assert_eq!(scenario.step(&list, &cfg), BotAction::Wait(100));
         }
         assert!(matches!(scenario.step(&Observation::default(), &cfg), BotAction::Wait(_)));
-        let mut dialog = Observation::default();
-        dialog.evidence_stale = true;
+        let mut dialog = Observation {
+            evidence_stale: true,
+            ..Default::default()
+        };
         assert_eq!(
             scenario.handle_purchase(MenuScreen::PurchaseDialog, &dialog, &cfg),
             Some(BotAction::Wait(100))
@@ -730,8 +734,10 @@
     #[test]
     fn item_aim_never_confirms_on_stale_popup_missing_multiplier_or_insufficient_points() {
         use crate::probes::LeagueItemFocus;
-        let mut stale = Observation::default();
-        stale.evidence_stale = true;
+        let mut stale = Observation {
+            evidence_stale: true,
+            ..Default::default()
+        };
         stale.probes.has_pixels = true;
         stale.probes.league_item_focus = Some(LeagueItemFocus { row: 6, in_use: false });
         let mut aim = ItemAim::default();

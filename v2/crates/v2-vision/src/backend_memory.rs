@@ -265,9 +265,7 @@ fn json_string_field(text: &str, key: &str) -> Option<String> {
         let after = after.trim_start();
         let after = after.strip_prefix(':')?.trim_start();
         if !after.starts_with('"') {
-            let Some(ch) = after.chars().next() else {
-                return None;
-            };
+            let ch = after.chars().next()?;
             rest = &after[ch.len_utf8()..];
             continue;
         }
@@ -307,9 +305,7 @@ fn json_number_field(text: &str, key: &str) -> Option<u32> {
         let after = after.strip_prefix(':')?.trim_start();
         let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
         if digits.is_empty() {
-            let Some(ch) = after.chars().next() else {
-                return None;
-            };
+            let ch = after.chars().next()?;
             rest = &after[ch.len_utf8()..];
             continue;
         }
@@ -363,7 +359,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load(&dir), None);
-        // Malformed UTF-8 immediately after colon must not panic on char boundary.
+        assert_eq!(json_string_field(r#"{"kind": "#, "kind"), None);
+        assert_eq!(json_number_field(r#"{"hits": "#, "hits"), None);
+        // A non-ASCII value immediately after the colon must not panic on a char boundary.
         std::fs::write(dir.join(BACKEND_MEMORY_FILE), "{\"kind\": 测试}").unwrap();
         assert_eq!(load(&dir), None);
         std::fs::write(

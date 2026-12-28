@@ -370,20 +370,23 @@ fn downsample_rgb_into(
     }
     if (out_w, out_h) == (w, h) {
         for y in 0..h as usize {
-            for pixel in bgra[y*pitch..y*pitch+row_bytes].chunks_exact(4) {
-                rgb.extend_from_slice(&[pixel[2],pixel[1],pixel[0]]);
+            for pixel in bgra[y * pitch..y * pitch + row_bytes].as_chunks::<4>().0 {
+                rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
             }
         }
         return Some((rgb, w, h));
     }
     let stride = stride as usize;
     // Exact integer steps also cover 1080p and 4K without a column lookup allocation.
-    if longest == w && matches!(w / out_w, 2 | 3 | 4 | 6) && w % out_w == 0 {
+    if longest == w && matches!(w / out_w, 2 | 3 | 4 | 6) && w.is_multiple_of(out_w) {
         let step = (w / out_w) as usize;
         rgb.resize(out_w as usize * out_h as usize * 3, 0);
         for (y, dest) in rgb.chunks_exact_mut(out_w as usize * 3).enumerate() {
             let row = (y * step).min(h as usize - 1) * stride;
-            for (src, dst) in bgra[row..row + row_bytes].chunks_exact(4 * step).zip(dest.chunks_exact_mut(3)) {
+            for (src, dst) in bgra[row..row + row_bytes]
+                .chunks_exact(4 * step)
+                .zip(dest.as_chunks_mut::<3>().0)
+            {
                 dst.copy_from_slice(&[src[2], src[1], src[0]]);
             }
         }

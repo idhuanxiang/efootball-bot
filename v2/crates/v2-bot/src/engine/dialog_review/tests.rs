@@ -266,8 +266,10 @@
         let now=Instant::now();
         let wrong=p0_wrong_roster();
         let home=p0_league_home();
-        let mut black=Observation::default();
-        black.mostly_black=true;
+        let black = Observation {
+            mostly_black: true,
+            ..Default::default()
+        };
         let unknown=league_residual_frame(&[("加载",0.40,0.40)]);
         let mut low=home.clone();
         let mut words=low.words.clone();
@@ -1103,7 +1105,7 @@
         }
         assert_eq!(e.dialog_review.unknown.as_ref().unwrap().page_transitions, UNKNOWN_FOOTER_PAGE_TRANSITION_LIMIT);
         // After hitting transition cap, alternating pages must NOT reset budget anymore.
-        let extra_cur = if (UNKNOWN_FOOTER_PAGE_TRANSITION_LIMIT + 1) % 2 == 0 { &a } else { &b };
+        let extra_cur = if (UNKNOWN_FOOTER_PAGE_TRANSITION_LIMIT + 1).is_multiple_of(2) { &a } else { &b };
         assert!(e.review_unknown_menu(extra_cur, true, start + Duration::from_secs(t)).unwrap().is_confirm());
         assert!(!e.review_unknown_menu(extra_cur, true, start + Duration::from_secs(t + 3)).unwrap().is_confirm());
         let stop_at = t + 30;

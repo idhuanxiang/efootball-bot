@@ -67,8 +67,10 @@ fn weekly_reward_and_intro_screen_regression_in_both_shipping_tiers() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let models = root.join("src/EfootballBot/models");
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
-        let mut config = AppConfig::default();
-        config.ocr_tier = tier;
+        let config = AppConfig {
+            ocr_tier: tier,
+            ..AppConfig::default()
+        };
         crate::common::ensure_ort_dylib();
         let mut vision = Vision::from_models_dir(
             &models,
@@ -182,7 +184,7 @@ fn sampling_consumer_gets_exact_capture_and_rejects_cached_evidence() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     crate::common::ensure_ort_dylib();
     let mut vision = Vision::from_models_dir(
-        &root.join("src/EfootballBot/models"),
+        root.join("src/EfootballBot/models"),
         default_ep(),
         VisionOptions::default(),
     )
@@ -291,7 +293,7 @@ fn weekly_challenge_unreadable_first_card_replays_visual_focus_and_bounded_recov
     let with_title = |title: &str| {
         let mut words = o.words.clone();
         words[0].text = title.into();
-        Observation { words, probes: o.probes.clone(), ..Default::default() }
+        Observation { words, probes: o.probes, ..Default::default() }
     };
     let partial = with_title("挑战清");
     assert_eq!(classify_weekly(&partial), WkScreen::ChallengeList);
@@ -307,7 +309,7 @@ fn weekly_challenge_unreadable_first_card_replays_visual_focus_and_bounded_recov
     words.drain(1..3);
     words.push(word("01", 0.10, 0.22, 0.11));
     // Build a new observation so cached joined text cannot influence the fixture.
-    let known = Observation { words, probes: o.probes.clone(), ..Default::default() };
+    let known = Observation { words, probes: o.probes, ..Default::default() };
     assert_eq!(recovered.step(&known, &c), BotAction::Confirm, "already aligned: no second six-left sequence");
 
     let mut locked = begin(&o);
@@ -477,8 +479,10 @@ fn weekly_difficulty_modal_follows_real_highlight_in_both_tiers() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let models = root.join("src/EfootballBot/models");
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
-        let mut cfg = AppConfig::default();
-        cfg.ocr_tier = tier;
+        let cfg = AppConfig {
+            ocr_tier: tier,
+            ..AppConfig::default()
+        };
         crate::common::ensure_ort_dylib();
         let mut vis = Vision::from_models_dir(&models, default_ep(), VisionOptions { tier, ..Default::default() })
             .expect("load bundled OCR");
@@ -512,7 +516,7 @@ fn weekly_intro_and_next_screen_replay_without_back_or_second_confirm() {
         let cfg = AppConfig { ocr_tier: tier, ..AppConfig::default() };
         crate::common::ensure_ort_dylib();
         let mut vision = Vision::from_models_dir(
-            &root.join("src/EfootballBot/models"),
+            root.join("src/EfootballBot/models"),
             default_ep(),
             VisionOptions { tier, line_reread: false, ..VisionOptions::default() },
         ).unwrap();
@@ -566,7 +570,7 @@ fn weekly_team_confirmation_rechecks_real_dialog_focus_in_both_tiers() {
         let cfg = AppConfig { ocr_tier: tier, ..AppConfig::default() };
         crate::common::ensure_ort_dylib();
         let mut vision = Vision::from_models_dir(
-            &root.join("src/EfootballBot/models"), default_ep(),
+            root.join("src/EfootballBot/models"), default_ep(),
             VisionOptions { tier, ..VisionOptions::default() },
         ).unwrap();
         let source = observe(&mut vision, &cfg, &root, "wk_teampick_confirm.png");
@@ -597,7 +601,7 @@ fn real_fulltime_with_missing_score_advances_only_on_current_evidence() {
         let cfg = AppConfig { ocr_tier: tier, ..AppConfig::default() };
         crate::common::ensure_ort_dylib();
         let mut vision = Vision::from_models_dir(
-            &root.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
+            root.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
             VisionOptions { tier, ..Default::default() },
         ).expect("load shipped model tier");
         assert_eq!(vision.ocr_tier(), tier);
@@ -664,8 +668,10 @@ fn local_weekly_reward_chain() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     common::ensure_ort_dylib();
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
-        let mut config = AppConfig::default();
-        config.ocr_tier = tier;
+        let config = AppConfig {
+            ocr_tier: tier,
+            ..AppConfig::default()
+        };
         let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), default_ep(), VisionOptions { tier, ..Default::default() }).unwrap();
         let mut engine = BotEngine::new(config.clone());
         engine.register(Box::new(WeeklyScenario::new()));
@@ -749,8 +755,10 @@ fn local_plan_notice() {
     let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
     let mut ok = true;
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
-        let mut config = AppConfig::default();
-        config.ocr_tier = tier;
+        let config = AppConfig {
+            ocr_tier: tier,
+            ..AppConfig::default()
+        };
         let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), default_ep(), VisionOptions { tier, ..Default::default() }).unwrap();
         let mut engine = BotEngine::new(config);
         engine.register(Box::new(WeeklyScenario::new()));
@@ -785,8 +793,10 @@ fn local_weekly_settings() {
     common::ensure_ort_dylib();
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), default_ep(), VisionOptions { tier, ..Default::default() }).unwrap();
-        let mut config = AppConfig::default();
-        config.ocr_tier = tier;
+        let mut config = AppConfig {
+            ocr_tier: tier,
+            ..AppConfig::default()
+        };
         config.weekly.event_level = "超级球星".into();
         let mut engine = BotEngine::new(config.clone());
         engine.register(Box::new(WeeklyScenario::new()));
@@ -849,8 +859,10 @@ fn local_weekly_routes() {
     common::ensure_ort_dylib();
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), default_ep(), VisionOptions { tier, ..Default::default() }).unwrap();
-        let mut config = AppConfig::default();
-        config.ocr_tier = tier;
+        let config = AppConfig {
+            ocr_tier: tier,
+            ..AppConfig::default()
+        };
         let paths: Vec<_> = std::env::split_paths(&std::env::var_os("WEEKLY_FRAMES").unwrap()).collect();
         assert_eq!(paths.len(), 4);
         for (idx, path) in paths.iter().enumerate() {
@@ -882,8 +894,10 @@ fn local_next_footer() {
     assert_eq!((w, h), (1280, 759));
     let frame = Frame { bgra: bgra[38*5120..758*5120].to_vec(), w, h: 720, stride: 5120, dbg: String::new() };
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
-        let mut config = AppConfig::default();
-        config.ocr_tier = tier;
+        let config = AppConfig {
+            ocr_tier: tier,
+            ..AppConfig::default()
+        };
         let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), default_ep(), VisionOptions { tier, ..Default::default() }).unwrap();
         let o = BotEngine::new(config.clone()).observe(&frame, &mut vision).unwrap();
         let footer = Observation {
@@ -914,8 +928,10 @@ fn local_inbox_fullscreen() {
     let (pixels, width, height) = load_image_bgra(Path::new(&path)).unwrap();
     let mut misses = Vec::new();
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
-        let mut cfg = AppConfig::default();
-        cfg.ocr_tier = tier;
+        let cfg = AppConfig {
+            ocr_tier: tier,
+            ..AppConfig::default()
+        };
         let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"),
             default_ep(), VisionOptions { tier, ..Default::default() }).unwrap();
         for w in [1280, 1600, 1920, 2240, 2560] {

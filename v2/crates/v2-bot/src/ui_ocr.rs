@@ -539,7 +539,7 @@ mod tests {
         let fixtures = repo.join("tests/EfootballBot.Tests/TestData");
         for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
             let mut vision = Vision::from_models_dir(
-                &repo.join("src/EfootballBot/models"),
+                repo.join("src/EfootballBot/models"),
                 Ep::Cpu,
                 VisionOptions {
                     tier,

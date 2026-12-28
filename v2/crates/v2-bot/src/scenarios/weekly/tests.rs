@@ -254,7 +254,7 @@
             }
             let mut danger = obs(page.words.clone());
             danger.words.push(w("购买", 0.4, 0.4));
-            danger.probes = page.probes.clone();
+            danger.probes = page.probes;
             danger.popup_buttons = page.popup_buttons.clone();
             assert!(WeeklyScenario::unknown_exit(&danger, s.popup_submitted.unwrap()).is_none());
             assert_eq!(s.step(&page, &cfg), BotAction::Wait(220), "{label}");
@@ -713,7 +713,7 @@
             frame.words[1].clone(), frame.words[2].clone(),
         ]);
         changed.popup_buttons = frame.popup_buttons.clone();
-        changed.probes = frame.probes.clone();
+        changed.probes = frame.probes;
         changed.popup_buttons[0].luma = 60;
         changed.popup_buttons[1].luma = 255;
         assert_eq!(s.step(&changed, &cfg), BotAction::Wait(220));

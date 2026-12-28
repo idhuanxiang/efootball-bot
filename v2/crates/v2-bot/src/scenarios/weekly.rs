@@ -1667,7 +1667,7 @@ impl Scenario for WeeklyScenario {
             let fast = verified_footer_notice(obs) && obs.popup_buttons.len() == 1
                 && !obs.contains_any(&["支付", "花费", "签约", "抽取", "重置", "出售", "取消"]);
             let delay = if fast { crate::popup_brain::VERIFIED_POPUP_RECHECK_MS } else { 1000 };
-            if since.elapsed() < Duration::from_millis(delay as u64)
+            if since.elapsed() < Duration::from_millis(delay)
                 || !Self::ordinary_popup_choice(obs, false).0.is_confirm()
             {
                 return wait;

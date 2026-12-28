@@ -82,7 +82,7 @@ fn resolve_ep_is_cpu_by_default_and_dml_is_windows_only() {
 #[test]
 fn ocr_tier_fallback_only_loads_an_installed_small_after_tiny_failure() {
     use OcrModelTier::{Small, Tiny};
-    let (tier, got) = load_ocr_tier(Tiny, || panic!("successful Tiny cannot check Small"), |t| Some(t));
+    let (tier, got) = load_ocr_tier(Tiny, || panic!("successful Tiny cannot check Small"), Some);
     assert_eq!((tier, got), (Tiny, Some(Tiny)));
 
     let mut attempts = Vec::new();

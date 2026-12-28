@@ -38,7 +38,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             for level in [32, 112, 192] {
                 let mut data = variants[0].clone();
                 for row in data.chunks_exact_mut(w as usize * 4).take(24) {
-                    for pixel in row.chunks_exact_mut(4).take(32) {
+                    let (pixels, _) = row.as_chunks_mut::<4>();
+                    for pixel in pixels.iter_mut().take(32) {
                         pixel[..3].fill(level);
                     }
                 }

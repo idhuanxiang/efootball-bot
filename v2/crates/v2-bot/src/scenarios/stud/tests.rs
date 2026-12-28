@@ -673,8 +673,10 @@ fn actual_free_payment_focus_for_both_tiers() {
     );
     let mut errors = 0;
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
-        let mut cfg = v2_core::AppConfig::default();
-        cfg.ocr_tier = tier;
+        let cfg = v2_core::AppConfig {
+            ocr_tier: tier,
+            ..Default::default()
+        };
         for sample in &samples {
             let (bgra, w, h) = load_image_bgra(sample).unwrap();
             let mut cases = Vec::new();
@@ -704,7 +706,7 @@ fn actual_free_payment_focus_for_both_tiers() {
                 e.register(Box::new(StudScenario::buy()));
                 assert!(e.set_active("intlstudbuy"));
                 let mut vision = Vision::from_models_dir(
-                    &root.join("src/EfootballBot/models"),
+                    root.join("src/EfootballBot/models"),
                     Ep::Cpu,
                     VisionOptions {
                         tier,
@@ -772,8 +774,10 @@ fn actual_filter_frames_use_current_highlight_for_both_tiers() {
     let model = root.join("src/EfootballBot/models");
     let samples = root.join("tests/EfootballBot.Tests/TestData/stud");
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
-        let mut cfg = v2_core::AppConfig::default();
-        cfg.ocr_tier = tier;
+        let cfg = v2_core::AppConfig {
+            ocr_tier: tier,
+            ..Default::default()
+        };
         let mut vision = Vision::from_models_dir(&model, Ep::Cpu, VisionOptions { tier, ..Default::default() }).unwrap();
         for (sample, target, expected) in [
             ("stud_17_filter_top.png", "最佳位置", BotAction::DpadDown),

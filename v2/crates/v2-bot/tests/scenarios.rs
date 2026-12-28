@@ -2035,7 +2035,7 @@ fn league_home_advances_only_when_the_go_card_is_visually_focused() {
     let fixtures = root.join("tests/EfootballBot.Tests/TestData");
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         let mut vision = v2_vision::Vision::from_models_dir(
-            &root.join("src/EfootballBot/models"),
+            root.join("src/EfootballBot/models"),
             v2_vision::Ep::Cpu,
             v2_vision::VisionOptions { tier, ..Default::default() },
         ).expect("模型加载失败");

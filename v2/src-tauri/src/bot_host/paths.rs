@@ -263,38 +263,6 @@ pub(crate) fn setup_ort_dylib() -> OrtSource {
     source
 }
 
-#[cfg(test)]
-mod ort_tests {
-    use super::*;
-
-    #[test]
-    fn bundled_ort_is_preferred_to_system_only_and_selection_is_idempotent() {
-        let root = std::env::temp_dir().join(format!("efb-ort-policy-{}", std::process::id()));
-        let windows = root.join("Windows");
-        let dll = |folder: &Path| {
-            fs::create_dir_all(folder).unwrap();
-            let path = folder.join("onnxruntime.dll");
-            fs::write(&path, b"fixture").unwrap();
-            path
-        };
-        let bundle = dll(&root.join("app"));
-        let custom = dll(&root.join("custom/Windows/System32"));
-        let cases = [root.clone(), bundle.clone(), custom.clone()];
-        let resolve = |current: Option<&Path>| select_ort(current, &cases, Some(&windows));
-        for dir in ["System32", "SysWOW64"] {
-            let system = dll(&windows.join(dir));
-            assert_eq!(resolve(Some(&system)), (OrtSource::Bundled, Some(bundle.clone())));
-            assert_eq!(select_ort(Some(&system), &[], Some(&windows)).0, OrtSource::System);
-        }
-        assert_eq!(resolve(Some(&custom)), (OrtSource::Custom, Some(custom.clone())));
-        for path in [None, Some(root.as_path()), Some(bundle.as_path()), Some(root.join("absent").as_path())] {
-            assert_eq!(resolve(path), (OrtSource::Bundled, Some(bundle.clone())));
-        }
-        assert_eq!(select_ort(Some(&root), &[], None), (OrtSource::Missing, None));
-        fs::remove_dir_all(root).unwrap();
-    }
-}
-
 /// 本地时区相对 UTC 的秒数（如东八区 28800），供每日统计的日期键换算。
 /// v2-core 的 `DailyStatsStore` 默认用 UTC 键；这里按本机时区设置，
 /// 否则跨午夜附近的天数归属会差一天。
@@ -374,4 +342,36 @@ pub(crate) fn bundled_viiper_path() -> Option<PathBuf> {
     let dir = exe.parent()?;
     [dir.join("viiper.exe"), dir.join("resources").join("viiper.exe")]
         .into_iter().find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod ort_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_ort_is_preferred_to_system_only_and_selection_is_idempotent() {
+        let root = std::env::temp_dir().join(format!("efb-ort-policy-{}", std::process::id()));
+        let windows = root.join("Windows");
+        let dll = |folder: &Path| {
+            fs::create_dir_all(folder).unwrap();
+            let path = folder.join("onnxruntime.dll");
+            fs::write(&path, b"fixture").unwrap();
+            path
+        };
+        let bundle = dll(&root.join("app"));
+        let custom = dll(&root.join("custom/Windows/System32"));
+        let cases = [root.clone(), bundle.clone(), custom.clone()];
+        let resolve = |current: Option<&Path>| select_ort(current, &cases, Some(&windows));
+        for dir in ["System32", "SysWOW64"] {
+            let system = dll(&windows.join(dir));
+            assert_eq!(resolve(Some(&system)), (OrtSource::Bundled, Some(bundle.clone())));
+            assert_eq!(select_ort(Some(&system), &[], Some(&windows)).0, OrtSource::System);
+        }
+        assert_eq!(resolve(Some(&custom)), (OrtSource::Custom, Some(custom.clone())));
+        for path in [None, Some(root.as_path()), Some(bundle.as_path()), Some(root.join("absent").as_path())] {
+            assert_eq!(resolve(path), (OrtSource::Bundled, Some(bundle.clone())));
+        }
+        assert_eq!(select_ort(Some(&root), &[], None), (OrtSource::Missing, None));
+        fs::remove_dir_all(root).unwrap();
+    }
 }

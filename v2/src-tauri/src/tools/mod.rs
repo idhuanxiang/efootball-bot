@@ -455,8 +455,11 @@ pub fn get_changelog(app: AppHandle, version: Option<String>) -> Result<Changelo
         fallback.push(cwd.join("CHANGELOG.md"));
     }
     let sections = changelog::load_changelog_sections(
-        embedded.as_deref(), resources.as_deref(), &fallback,
-        crate::app_version::current(), |path| fs::read_to_string(path),
+        embedded,
+        resources.as_deref(),
+        &fallback,
+        crate::app_version::current(),
+        |path| fs::read_to_string(path),
     )?;
     let versions: Vec<String> = sections.iter().map(|(v, _)| v.clone()).collect();
     let body = match version.as_deref() {

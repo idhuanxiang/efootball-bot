@@ -480,14 +480,14 @@ impl WeeklyScenario {
         let confirm = choice.is_confirm();
         // A single OK has no directional focus to repair. Allow one delayed
         // retry while the same notice remains, then use the normal timeout.
-        if previous.id.screen == WkScreen::TeamConfirm && !previous.requires_multiple
+        if previous.id.screen == WkScreen::TeamConfirm
+            && !previous.requires_multiple
             && obs.contains_joined("选择活动球队")
+            && (!matches!(previous.stage, PopupRetryStage::FirstA)
+                || age < Duration::from_secs(2)
+                || !confirm)
         {
-            if !matches!(previous.stage, PopupRetryStage::FirstA)
-                || age < Duration::from_secs(2) || !confirm
-            {
-                return Some(wait);
-            }
+            return Some(wait);
         }
         let direction = Self::popup_direction(&choice);
         let (stage, action) = match previous.stage {

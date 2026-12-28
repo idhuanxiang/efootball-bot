@@ -3,6 +3,10 @@
 正式版每次发版的内容写在这里，CI 发 Release 时自动把对应版本段落贴进 GitHub Release 正文。
 格式约定：`## v<版本号>` 开头的段落，段内可用 `-` 列点；CI 按 tag 名精确匹配段落。
 
+## v4.9.6
+
+清理手柄输入、画面识别、任务调度和诊断工具中的 Rust 静态检查告警。补充 VIIPER 端口检测的边界测试。按键顺序、识别阈值、周活动弹窗重试间隔和联赛积分消费条件保持不变。
+
 ## v4.9.5
 
 本版本一次性修复全库三路审查确认的 10 项真实缺陷并补充回归用例。判页与弹窗链路方面，`PopupBrain::find_buttons` 不再将右下角推进底栏「下一步 / 继续 / Next / Continue」误扫为弹窗按钮，避免赛后页、奖励进度页和任务接力在 YOLO 漏检时因 `popup_buttons` 非空而停等 30 秒（同时在 `queue_return` 的底栏确认分支补入 `PageKind::Unknown`）；前景通知核验（`arbitrate_notice_scoped`）豁免我的联赛主页背景词「兑换积分」（同时保留 `protected` 对原始 `"兑换"` 的严格保护），避免半透明通知透出主页时被误拦 12 秒停机；「活动中心奖励」在背景词超过 12 个时正确交回 `review_dialog_controls` 核验居中 `OK` 而非 8 秒停机；像素核验仅见「取消」按钮时 `MatchBrain::decide_has_confirm` 改为安全等待而非盲按 `Confirm`；切换至非 `ordinary` 确认按钮时清理旧的 `dialog_review.current` 状态。

@@ -103,10 +103,14 @@ fn measure<T: Eq>(
     // Interleave different frames, forcing actual OCR rather than a cached menu.
     // Compare per-frame results to warmup and CPU, not just aggregate timings.
     for _ in 0..TIMED_ROUNDS {
-        for scene in 0..scenes {
-            if !active() { return None; }
+        for (scene, expected_result) in expected.iter().enumerate() {
+            if !active() {
+                return None;
+            }
             let t = Instant::now();
-            if run(scene)? != expected[scene] { return None; }
+            if run(scene)? != *expected_result {
+                return None;
+            }
             costs.push(t.elapsed().as_secs_f64() * 1000.);
         }
     }

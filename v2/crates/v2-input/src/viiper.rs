@@ -157,12 +157,8 @@ fn loopback_listeners(table: &[u32]) -> (bool, bool) {
     let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
     let mut api = false;
     let mut usb = false;
-    for row in table
-        .get(1..)
-        .unwrap_or_default()
-        .chunks_exact(5)
-        .take(count)
-    {
+    let (rows, _) = table.get(1..).unwrap_or_default().as_chunks::<5>();
+    for row in rows.iter().take(count) {
         if row[0] != 2 || (row[1] != 0 && row[1] != loopback) {
             continue; // MIB_TCP_STATE_LISTEN
         }
@@ -182,12 +178,8 @@ fn loopback_v6_listeners(table: &[u32]) -> [(bool, bool); 2] {
     // Per port: possible dual stack (wildcard or mapped address), IPv6-only (::1).
     let count = table.first().copied().unwrap_or_default() as usize;
     let mut result = [(false, false); 2];
-    for row in table
-        .get(1..)
-        .unwrap_or_default()
-        .chunks_exact(13)
-        .take(count)
-    {
+    let (rows, _) = table.get(1..).unwrap_or_default().as_chunks::<13>();
+    for row in rows.iter().take(count) {
         if row[0] != 2 {
             continue;
         }
@@ -486,12 +478,9 @@ fn report(state: &PadState) -> [u8; 20] {
     out[..4].copy_from_slice(&u32::from(state.buttons).to_le_bytes());
     out[4] = state.left_trigger;
     out[5] = state.right_trigger;
-    for (dst, value) in out[6..14].chunks_exact_mut(2).zip([
-        state.thumb_lx,
-        state.thumb_ly,
-        state.thumb_rx,
-        state.thumb_ry,
-    ]) {
+    let (axes, _) = out[6..14].as_chunks_mut::<2>();
+    let values = [state.thumb_lx, state.thumb_ly, state.thumb_rx, state.thumb_ry];
+    for (dst, value) in axes.iter_mut().zip(values) {
         dst.copy_from_slice(&value.to_le_bytes());
     }
     out
@@ -597,9 +586,7 @@ impl ViiperPad {
                                         | io::ErrorKind::WouldBlock
                                         | io::ErrorKind::Interrupted
                                 ) =>
-                            {
-                                ()
-                            }
+                            {}
                             Err(_) => break,
                         }
                     }
@@ -932,8 +919,13 @@ mod tests {
             0,
         ];
         assert_eq!(loopback_listeners(&table[..16]), (true, false));
+        // Even when the state, address and port are present, ignore a truncated row.
+        assert_eq!(loopback_listeners(&table[..20]), (true, false));
         assert_eq!(loopback_listeners(&table), (true, true));
         assert_eq!(loopback_listeners(&[]), (false, false));
+        let mut limited = table;
+        limited[0] = 3;
+        assert_eq!(loopback_listeners(&limited), (true, false));
     }
     #[test]
     fn ipv6_listener_requires_verified_ipv4_reachability() {
@@ -955,7 +947,11 @@ mod tests {
             0,
             0,
         ]);
+        let partial = loopback_v6_listeners(&table[..table.len() - 1]);
+        assert_eq!(partial, [(true, false), (false, false)]);
         let [api, usb] = loopback_v6_listeners(&table);
+        table[0] = 1;
+        assert_eq!(loopback_v6_listeners(&table), partial);
         assert_eq!(api, (true, false));
         assert_eq!(usb, (false, true));
         assert_eq!(

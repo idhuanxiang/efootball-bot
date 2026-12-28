@@ -1021,7 +1021,7 @@ fn real_popup_frames_use_current_focus_for_both_ocr_tiers() {
     for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
         crate::common::ensure_ort_dylib();
         let mut vision = Vision::from_models_dir(
-            &root.join("src/EfootballBot/models"),
+            root.join("src/EfootballBot/models"),
             Ep::Cpu,
             VisionOptions { tier, ..Default::default() },
         ).unwrap();

@@ -81,10 +81,10 @@ pub(super) fn update_repo(cfg: &AppConfig) -> String {
     }
 }
 
+type R2Manifest = (String, String, Option<u64>, Option<String>, Option<String>);
+
 /// R2 清单解析（`latest.json` / `latest-pre.json`：`version` / `file` / `size` / `sha256` / 可选 `notes`）。
-pub(super) fn parse_r2_manifest(
-    body: &str,
-) -> Option<(String, String, Option<u64>, Option<String>, Option<String>)> {
+pub(super) fn parse_r2_manifest(body: &str) -> Option<R2Manifest> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let (version, _) = published_v2_version(v["version"].as_str()?)?;
     let file = v["file"].as_str().unwrap_or("").to_string();

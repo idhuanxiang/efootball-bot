@@ -11,9 +11,11 @@
         let word = |text: &str, x: f32, y: f32| crate::Word {
             text: text.into(), x, y, w: 0.05, h: 0.02, score: 0.9,
         };
-        let mut obs = Observation::default();
-        obs.words = vec![word("Club A", 0.28, 0.10), word("Club B", 0.28, 0.18),
-            word("Estadio", 0.28, 0.24), word("设置", 0.28, 0.92), word("下-", 0.88, 0.92)];
+        let mut obs = Observation {
+            words: vec![word("Club A", 0.28, 0.10), word("Club B", 0.28, 0.18),
+                word("Estadio", 0.28, 0.24), word("设置", 0.28, 0.92), word("下-", 0.88, 0.92)],
+            ..Default::default()
+        };
         obs.probes.has_pixels = true;
         obs.probes.blue_advance_button = true;
         obs
@@ -69,13 +71,15 @@
         let word = |text: &str, x: f32, y: f32| crate::Word {
             text: text.into(), x, y, w: 0.08, h: 0.02, score: 0.9,
         };
-        let mut home = Observation::default();
-        home.words = vec![
-            word("任务", 0.10, 0.10), word("排名", 0.20, 0.10),
-            word("比赛记录", 0.30, 0.10), word("最近5场比赛", 0.10, 0.30),
-            word("前往比赛", 0.10, 0.24), word("积分", 0.30, 0.30),
-            word("挑战", 0.50, 0.50),
-        ];
+        let home = Observation {
+            words: vec![
+                word("任务", 0.10, 0.10), word("排名", 0.20, 0.10),
+                word("比赛记录", 0.30, 0.10), word("最近5场比赛", 0.10, 0.30),
+                word("前往比赛", 0.10, 0.24), word("积分", 0.30, 0.30),
+                word("挑战", 0.50, 0.50),
+            ],
+            ..Default::default()
+        };
         assert_eq!(classify_menu(&home), MenuScreen::LeaguePage);
         let _ = s.step(&home, &AppConfig::default());
         assert!(s.difficulty_launch_deadline.is_none());
