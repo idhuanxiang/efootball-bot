@@ -900,6 +900,14 @@ pub fn corner_loading_spinner(frame: &Frame, blue_advance: bool, back_only: bool
         || (!back_only && check_corner(0.02, 0.12, 0.84, 0.96))
 }
 
+// Keep the payment meaning even if OCR drops filler words or punctuation.
+fn gp_signing_intent(text: &str) -> bool {
+    let text = text.to_ascii_uppercase();
+    text.split_once("GP")
+        .and_then(|(_, rest)| rest.split_once("签下"))
+        .is_some_and(|(_, rest)| rest.contains("球员"))
+}
+
 /// Recover a missing single digit only in the free GP player dialog. Check
 /// the full amount row before cropping so a suffix of a price cannot be used.
 pub(crate) fn recover_free_gp_focus(
@@ -912,17 +920,18 @@ pub(crate) fn recover_free_gp_focus(
     let in_row = |w: &Word| {
         (0.35..=0.65).contains(&(w.x + w.w * 0.5)) && (0.51..0.60).contains(&(w.y + w.h * 0.5))
     };
+
+    let mut seen_zero = false;
+    for word in words.iter().filter(|w| in_row(w)) {
+        match word.text.trim().to_ascii_lowercase().as_str() {
+            "g" | "gp" | "go" | "o" => {}
+            "0" | "g0" | "gp0" if !seen_zero => seen_zero = true,
+            _ => return None,
+        }
+    }
     if !words.iter().any(|w| w.text.contains("付款确认"))
-        || !words
-            .iter()
-            .any(|w| w.text.to_ascii_uppercase().contains("GP"))
-        || words.iter().filter(|w| in_row(w)).any(|w| {
-            !matches!(
-                w.text.trim().to_ascii_lowercase().as_str(),
-                "g" | "gp" | "go" | "o"
-            )
-        })
-    {
+        || words.iter().any(|w| w.text.contains("无法执行") || w.text.contains("物品不足")
+            || w.text.contains("执行训练课") || w.text.contains("金币")) {
         return None;
     }
     // The GP icon precedes one centred character. With a wider price the
@@ -960,17 +969,39 @@ pub(crate) fn recover_free_gp_focus(
         return None;
     }
     let x0 = left as f32 / v.w as f32 - 0.002;
-    let region = Region {
-        x0,
-        x1: x0 + 0.021,
-        y0: 0.531,
-        y1: 0.565,
+    // Small frames need enough padding around the glyph for the line recognizer.
+    let region = if v.w < 1100 {
+        Region { x0: 0.505, x1: 0.534, y0: 0.523, y1: 0.571 }
+    } else {
+        Region { x0, x1: x0 + 0.021, y0: 0.531, y1: 0.565 }
     };
-    let digit = read(&region.crop_line(frame)?)?;
+    let digit = read(&region.crop_digit(frame)?)?;
     if digit.text.trim() != "0" || !(0.85..=1.0).contains(&digit.score) {
         return None;
     }
-    let mut augmented = words.to_vec();
+    // Recheck the intent and Cancel on this same frame. Never convert
+    // an ambiguous or non-zero price to zero with a text substitution.
+    let mut augmented: Vec<_> = words.iter().filter(|w| !in_row(w)).cloned().collect();
+    for (region, is_body) in [
+        (Region { x0: 0.426, x1: 0.574, y0: 0.426, y1: 0.464 }, true),
+        (Region { x0: 0.475, x1: 0.525, y0: 0.625, y1: 0.672 }, false),
+    ] {
+        let matches_field = |raw: &str| {
+            let text = crate::ocr_norm::normalize_text(raw);
+            if is_body { gp_signing_intent(&text) } else { text == "取消" }
+        };
+        if words.iter().any(|w| (region.x0..=region.x1).contains(&(w.x + w.w * 0.5))
+            && (region.y0..=region.y1).contains(&(w.y + w.h * 0.5))
+            && matches_field(&w.text)) {
+            continue;
+        }
+        let line = read(&region.crop_line(frame)?)?;
+        if !(0.90..=1.0).contains(&line.score) || !matches_field(&line.text) {
+            return None;
+        }
+        augmented.push(Word { x: region.x0, y: region.y0, w: region.x1 - region.x0,
+            h: region.y1 - region.y0, ..line });
+    }
     augmented.push(Word {
         x: region.x0,
         y: region.y0,
@@ -1000,8 +1031,7 @@ fn stud_transaction_focus(frame: &Frame, words: &[Word]) -> Option<bool> {
     let heading = text(0.29, 0.41);
     if !heading.contains("付款确认") && !heading.contains("执行训练课") { return None; }
     let body = text(0.41, 0.49).to_ascii_uppercase();
-    let payment = heading.contains("付款确认") && body.contains("使用GP签下")
-        && body.contains("球员");
+    let payment = heading.contains("付款确认") && gp_signing_intent(&body);
     let training = heading.contains("执行训练课") && body.contains("随机技巧代币")
         && !body.contains("选择技巧代币");
     if payment == training || heading.contains("无法执行动作") || body.contains("物品不足") {

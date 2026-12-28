@@ -390,6 +390,42 @@ fn release_replay_stud_public_transactions_require_intent_and_current_focus() {
             assert_eq!(s.outfield_left,0);
             let _=s.step(&receipt,&cfg);
             assert_eq!(s.outfield_left,0);
+            // Three purchases on the same controller. The last frame has an
+            // unreadable body and Cancel label, but the actual pixels are unchanged.
+            cfg.stud_training.buy_outfield_count = 3;
+            let mut chain = StudScenario::buy();
+            chain.ensure_cfg(&cfg);
+            chain.phase = super::Phase::BuyPick;
+            let list = obs(&["普通球员", "排序", "筛选"]);
+            for remaining in (0..3).rev() {
+                if remaining < 2 {
+                    chain.step(&list, &cfg);
+                    chain.step(&list, &cfg);
+                }
+                for _ in 0..4 { chain.step(&list, &cfg); }
+                assert!(matches!(chain.phase, super::Phase::BuyDetail));
+                chain.step(&first, &cfg);
+                let mut current = first.clone();
+                if remaining == 0 {
+                    let mut damaged = words.clone();
+                    damaged[1].text = "使用GP整下这名球员".into();
+                    damaged[3].text = "取洲".into();
+                    current.replace_words(damaged);
+                    current.probes = compute_screen_probes(&frame, &current.words);
+                    assert_eq!(current.probes.stud_transaction_focus, None);
+                    assert_eq!(crate::probes::recover_free_gp_focus(&frame, &current.words,
+                        |_| Some(zero.clone())), None);
+                    let brief = Word { text: "gp 签下 球员".into(), ..words[1].clone() };
+                    let mut lines = [zero.clone(), brief, words[3].clone()].into_iter();
+                    current.probes.stud_transaction_focus =
+                        crate::probes::recover_free_gp_focus(&frame, &current.words, |_| lines.next());
+                }
+                assert_eq!(chain.step(&current, &cfg), crate::BotAction::DpadUp.with_wait(500));
+                assert!(chain.step(&after, &cfg).is_confirm());
+                assert!(!chain.step(&after, &cfg).is_confirm());
+                assert!(chain.step(&receipt, &cfg).is_confirm());
+                assert_eq!(chain.outfield_left, remaining);
+            }
             let mut paid_pixels = Frame { bgra: frame.bgra.clone(), w, h, stride: w * 4, dbg: String::new() };
             for y in h*54/100..h*55/100 {
                 let offset = (y * w + w*53/100) as usize * 4;
@@ -1114,4 +1150,100 @@ fn sort_arrow_uses_pixel_probe_and_ignores_reassigned_yolo_classes() {
         h: 0.06,
     });
     assert_eq!(super::sort_arrow_up(&reassigned_only), None);
+}
+
+#[test]
+fn release_replay_stud_result_overlay_after_early_confirm_counts_once() {
+    let cfg = v2_core::AppConfig::default();
+    let mut s = StudScenario::train();
+    s.ensure_cfg(&cfg);
+    s.phase = super::Phase::TrainSkillResult;
+    s.transaction_sent_at = Some(std::time::Instant::now());
+    let mut o = obs(&[]);
+    o.probes.has_pixels = true;
+    for (label, y, h) in [("压迫", 0.535, 0.069), ("使球员能够向持球者施压", 0.668, 0.035),
+        ("OK", 0.784, 0.032), ("技巧训练", 0.10, 0.04)] {
+        o.words.push(Word { text: label.into(), x: 0.46, y, w: 0.08, h, score: 0.98 });
+    }
+    assert!(s.step(&o, &cfg).is_confirm());
+    o.replace_words(o.words[..3].to_vec());
+    assert!(!o.contains_joined("技巧训练"));
+    assert_eq!(s.step(&o, &cfg), crate::BotAction::Wait(300));
+    assert!(s.step(&o, &cfg).is_confirm());
+    assert_eq!(s.skill_results.values().sum::<i32>(), 1);
+    assert!(s.transaction_sent_at.is_none());
+    for label in ["取消", "付款确认", "执行训练课", "使用物品"] {
+        let bad = o.with_additional_words([w(label)]);
+        assert!(!super::verified_skill_receipt(&bad));
+    }
+    o.evidence_stale = true;
+    assert!(!super::verified_skill_receipt(&o));
+    o.evidence_stale = false;
+    o.words[2].x = 0.88;
+    assert!(!super::verified_skill_receipt(&o));
+}
+
+#[test]
+fn release_replay_stud_restart_on_free_payment_reselects_without_signing() {
+    let cfg = v2_core::AppConfig::default();
+    let mut s = StudScenario::buy();
+    s.ensure_cfg(&cfg);
+    let before = s.remaining();
+    let mut o = Observation { words: transaction_words(false), ..Default::default() };
+    o.probes.has_pixels = true;
+    assert_eq!(s.step(&o, &cfg), s.wait());
+    for selected in [false, true] {
+        o.probes.stud_transaction_focus = Some(selected);
+        o.evidence_stale = true;
+        assert_eq!(s.step(&o, &cfg), s.wait());
+        o.evidence_stale = false;
+        assert_eq!(s.step(&o, &cfg), crate::BotAction::Back.with_wait(800));
+    }
+    assert!(s.transaction_sent_at.is_none());
+    assert_eq!(s.remaining(), before);
+}
+
+
+#[test]
+fn release_replay_stud_two_cards_late_ok_does_not_spend_twice() {
+    use super::{Phase, StudScreen};
+    let mut cfg = v2_core::AppConfig::default();
+    cfg.stud_training.skill_card_count = 2;
+    cfg.stud_training.skill_card_all = false;
+    let mut s = StudScenario::train();
+    s.ensure_cfg(&cfg);
+    s.train_remaining = 2;
+    s.list_player_count = 4;
+    let mut confirm = Observation { words: transaction_words(true), ..Default::default() };
+    confirm.probes.has_pixels = true;
+    for run in 1..=2 {
+        s.train_pick_player(StudScreen::SquadList, &obs(&[]));
+        s.phase = Phase::TrainSkillConfirm;
+        confirm.probes.stud_transaction_focus = Some(false);
+        assert_eq!(s.step(&confirm, &cfg), crate::BotAction::DpadUp.with_wait(500));
+        confirm.probes.stud_transaction_focus = Some(true);
+        assert!(s.step(&confirm, &cfg).is_confirm());
+        assert!(!s.step(&confirm, &cfg).is_confirm());
+        let mut result = obs(&["技巧训练", "压迫", "使球员能够施压", "OK"]);
+        result.probes.has_pixels = true;
+        for (word, y) in result.words[1..].iter_mut().zip([0.54, 0.66, 0.78]) {
+            word.x = 0.4;
+            word.y = y;
+        }
+        let opening = result.with_additional_words([w("技巧槽")]);
+        assert_eq!(s.step(&opening, &cfg), crate::BotAction::Wait(180));
+        assert!(s.transaction_sent_at.is_some());
+        assert_eq!(s.skill_results.values().sum::<i32>(), run - 1);
+        assert!(s.wants_fresh_ocr());
+        assert!(s.step(&result, &cfg).is_confirm());
+        if run == 2 {
+            result.replace_words(result.words[1..].to_vec());
+            assert_eq!(s.step(&result, &cfg), crate::BotAction::Wait(300));
+            assert!(s.step(&result, &cfg).is_confirm());
+        }
+        assert_eq!(s.skill_results.values().sum::<i32>(), run);
+        s.train_skill_back_list(StudScreen::SquadList, &obs(&[]));
+        assert_eq!(s.trained_runs, run);
+        assert_eq!(s.train_remaining, 2 - run);
+    }
 }

@@ -454,9 +454,22 @@ pub fn is_skill_result(obs: &Observation) -> bool {
         && !obs.contains_joined("付款确认")
 }
 
+// The result panel can hide both background labels after the fade-in.
+fn skill_overlay_visible(obs: &Observation) -> bool {
+    let centered = |w: &crate::Word| (0.43..=0.57).contains(&(w.x + w.w * 0.5));
+    let in_band = |lo, hi, check: fn(&crate::Word) -> bool| {
+        obs.words.iter().any(|w| centered(w) && (lo..=hi).contains(&cy(w)) && check(w))
+    };
+    in_band(0.52, 0.62, |w| w.h >= 0.03 && w.text.chars().count() >= 2)
+        && in_band(0.64, 0.74, |w| w.text.contains("使") && w.text.contains("能够"))
+        && in_band(0.76, 0.85, |w| w.text.trim().eq_ignore_ascii_case("OK"))
+}
+
 fn verified_skill_receipt(obs: &Observation) -> bool {
     !obs.evidence_stale && !obs.mostly_black && obs.probes.has_pixels
-        && is_skill_result(obs) && obs.contains_any(&["技巧训练", "技巧列表"])
+        && is_skill_result(obs)
+        && !obs.contains_any(&["取消", "购买", "支付", "覆盖", "解约"])
+        && (obs.contains_any(&["技巧训练", "技巧列表"]) || skill_overlay_visible(obs))
         && read_skill_result_name(obs).is_some()
 }
 
@@ -638,6 +651,7 @@ pub struct StudScenario {
     consecutive_skips: i32,
     skill_completed: bool,
     skill_result_recorded: bool,
+    skill_overlay_rechecked: bool,
     skill_slot_empty: bool,
     slot_probe_tries: i32,
     skill_results: HashMap<String, i32>,
@@ -715,6 +729,7 @@ impl StudScenario {
             consecutive_skips: 0,
             skill_completed: false,
             skill_result_recorded: false,
+            skill_overlay_rechecked: false,
             skill_slot_empty: false,
             slot_probe_tries: 0,
             skill_results: HashMap::new(),
@@ -907,12 +922,28 @@ impl StudScenario {
         BotAction::Wait(900)
     }
 
+    fn abort_transaction_review(&mut self, obs: &Observation) -> BotAction {
+        let reason = if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels {
+            "缺少当前有效画面"
+        } else if obs.probes.stud_transaction_focus == Some(false) {
+            "焦点仍在取消"
+        } else if !obs.contains_joined("取消") {
+            "未读到取消按钮"
+        } else if !obs.words.iter().any(|w| (0.51..0.60).contains(&cy(w))
+            && (0.35..=0.65).contains(&(w.x + w.w * 0.5)) && w.text.chars().any(char::is_numeric)) {
+            "未读到按钮上的金额或数量"
+        } else {
+            "交易文字、金额或按钮高亮未通过核验"
+        };
+        self.abort(&format!("未能确认技巧工坊付款或随机技能卡焦点（{reason}），已停止以避免误操作"))
+    }
+
     /// No queued A for a sensitive operation: each movement needs new pixels
     /// proving the exact intended transaction and current focus. Allow a slow
     /// game to render, then stop with an actionable error rather than guess.
     fn verify_transaction(&mut self, obs: &Observation, next: Phase) -> BotAction {
         if self.transaction_review_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(12) {
-            return self.abort("未能确认技巧工坊付款或随机技能卡焦点，已停止以避免误操作");
+            return self.abort_transaction_review(obs);
         }
         if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels {
             return BotAction::Wait(350);
@@ -941,6 +972,10 @@ impl StudScenario {
 
     fn buy_go_contract(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
+            // Never approve a player selected before this run. Back out and reselect.
+            StudScreen::PaymentConfirm if !obs.evidence_stale && !obs.mostly_black
+                && obs.probes.has_pixels && obs.probes.stud_transaction_focus.is_some()
+                && self.transaction_sent_at.is_none() => BotAction::Back.with_wait(800),
             // Exit a verified prior receipt/detail on restart without counting it.
             StudScreen::AcquiredPopup if verified_player_receipt(obs) => BotAction::Confirm,
             StudScreen::PostAcquireDetail => BotAction::Confirm,
@@ -1671,6 +1706,7 @@ impl StudScenario {
             StudScreen::SquadList => {
                 self.transaction_review_since = None;
                 self.skill_result_recorded = false;
+                self.skill_overlay_rechecked = false;
                 self.skill_slot_empty = false;
                 self.skill_completed = false;
                 self.slot_probe_tries = 0;
@@ -1822,6 +1858,14 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::SkillResult => {
+                // Slot text can bleed through the opening result animation.
+                // Re-read once before dismissing or recording this card.
+                if self.transaction_sent_at.is_some() && !self.skill_overlay_rechecked
+                    && obs.contains_joined("技巧槽") && is_skill_result(obs)
+                {
+                    self.skill_overlay_rechecked = true;
+                    return BotAction::Wait(180);
+                }
                 if !verified_skill_receipt(obs) {
                     return self.await_transaction_receipt();
                 }
@@ -2024,7 +2068,7 @@ impl Scenario for StudScenario {
         if self.transaction_sent_at.is_none() && self.transaction_review_since
             .is_some_and(|t| t.elapsed() >= Duration::from_secs(12)) {
             self.clear_dialog_navigation();
-            return self.abort("未能确认技巧工坊付款或随机技能卡焦点，已停止以避免误操作");
+            return self.abort_transaction_review(obs);
         }
         if (obs.evidence_stale || obs.mostly_black)
             && matches!(self.phase, Phase::BuyPayment | Phase::BuyAcquired

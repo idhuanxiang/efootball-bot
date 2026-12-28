@@ -72,6 +72,11 @@ impl Region {
         self.crop_checked(frame, 24, 14).map(|(img, _, _)| img)
     }
 
+    // Only for a single glyph whose pixel extent has already been verified.
+    pub(crate) fn crop_digit(self, frame: &Frame) -> Option<Bgra<'_>> {
+        self.crop_checked(frame, 12, 10).map(|(img, _, _)| img)
+    }
+
     fn crop_checked(self, frame: &Frame, min_w: u32, min_h: u32) -> Option<(Bgra<'_>, u32, u32)> {
         let x0 = (self.x0 * frame.w as f32).floor() as u32;
         let x1 = (self.x1 * frame.w as f32).ceil() as u32;
