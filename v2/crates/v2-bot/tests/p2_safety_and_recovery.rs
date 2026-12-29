@@ -86,7 +86,7 @@ fn low_risk_single_button_confirms_once_and_respects_reread_guards() {
     let competing = Observation {
         words: comp_words,
         popup_buttons: clean.popup_buttons.clone(),
-        probes: clean.probes.clone(),
+        probes: clean.probes,
         ..Default::default()
     };
     let mut comp_eng = make_engine("intl");
