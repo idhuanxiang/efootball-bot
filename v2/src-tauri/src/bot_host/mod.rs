@@ -1436,8 +1436,5 @@ fn finish_worker(state: &Arc<Mutex<HostState>>, stop: &Arc<AtomicBool>, reason: 
 /// - VIIPER 预检本地服务；实际连通和玩家 1 由 Worker 验证。
 /// - 游戏目录定位不到时不硬拦：游戏可能装在自定义位置，门禁无法核实；
 ///   此时只警告，启动后另有工作循环里的 `proxy_seen` 看门狗兜底。
-/// 模块清单（`id / display_name / summary / handoff_eligible`）。
-
-
 #[cfg(test)]
 mod tests;

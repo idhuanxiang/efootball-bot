@@ -301,9 +301,6 @@ impl<'a> FramePage<'a> {
     }
 }
 
-/// This policy controls only timing after an already authorized A. It does not
-/// select buttons, bypass focus checks, or change ordinary-dialog decisions.
-
 pub struct BotEngine {
     cfg: AppConfig,
     collection_guard: bool,
