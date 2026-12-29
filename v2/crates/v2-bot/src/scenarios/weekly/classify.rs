@@ -115,76 +115,13 @@ pub fn is_team_effort_home(obs: &Observation) -> bool {
 }
 
 
-/// 阵容挑战入场弹窗「球员卡限制 / OK」（C# `IsPlayerCardRestrictPopup`）。
-#[must_use]
-pub fn is_player_card_restrict_popup(obs: &Observation) -> bool {
-    obs.contains_joined("球员卡限制")
-        || (obs.contains_joined("将无法在后续比赛中使用") && has_ocr_ok_button(obs))
-}
-
-/// 赛后「无法进行比赛」弹窗（C# `IsMatchPlanInvalidPopup`）。
-#[must_use]
-pub fn is_match_plan_invalid_popup(obs: &Observation) -> bool {
-    obs.contains_joined("无法进行比赛")
-        || (obs.contains_joined("不能在后续比赛中使用") && has_ocr_ok_button(obs))
-}
-
-/// 比赛计划编辑页左列侧边栏是否有「自动配置球员」（`x < 0.30` 限定在侧边栏列）。
-pub(super) fn has_squad_sidebar(obs: &Observation) -> bool {
-    obs.words
-        .iter()
-        .any(|w| cx(w) < 0.30 && word_contains(w, "自动配置球员"))
-}
-
-/// 比赛计划编辑页（C# `IsSquadLineupEdit`）。
-#[must_use]
-pub fn is_squad_lineup_edit(obs: &Observation) -> bool {
-    has_squad_sidebar(obs)
-        && (obs.contains_joined("实时更新评价") || obs.contains_joined("球员详细数据"))
-}
-
-/// 「自动配置球员」选项弹窗（C# `IsAutoConfigOptionsPopup`）。
-#[must_use]
-pub fn is_auto_config_options_popup(obs: &Observation) -> bool {
-    has_squad_sidebar(obs) && obs.words.iter().any(|w| word_contains(w, "重视"))
-}
-
-/// 挑战解锁弹窗（C# `IsChallengeUnlockPopup`）。
-#[must_use]
-pub fn is_challenge_unlock_popup(obs: &Observation) -> bool {
-    if obs.contains_joined("已解锁")
-        && (has_ocr_ok_button(obs) || obs.contains_joined("测试自己的技巧"))
-    {
-        return true;
-    }
-    // 兜底：盖在挑战清单上的其它单按钮 OK 弹窗（排除活动积分回执）。
-    has_ocr_ok_button(obs)
-        && !obs.contains_joined("获得的活动积分")
-        && (obs.contains_joined("挑战清单") || has_challenge_list_card_numbers(obs))
-}
-
-/// 挑战清单卡号兜底特征（C# `HasChallengeListCardNumbers`）：
-/// 卡号带（y 0.15~0.40、x<0.72）左右两卡位各一枚 H≥0.08 的两位数字大字 + 底栏「返回」。
-#[must_use]
-pub fn has_challenge_list_card_numbers(obs: &Observation) -> bool {
-    let mut left = false;
-    let mut right = false;
-    for w in &obs.words {
-        if w.h < 0.08 || cy(w) < 0.15 || cy(w) > 0.40 || cx(w) >= 0.72 {
-            continue;
-        }
-        let t: String = norm(&w.text).to_ascii_uppercase().replace('O', "0");
-        if t.len() != 2 || !t.chars().all(|c| c.is_ascii_digit()) || t == "00" {
-            continue;
-        }
-        if cx(w) < 0.33 {
-            left = true;
-        } else {
-            right = true;
-        }
-    }
-    left && right && obs.contains_joined("返回")
-}
+pub use crate::screen_predicates::{
+    has_challenge_list_card_numbers, is_auto_config_options_popup, is_challenge_unlock_popup,
+    is_match_plan_invalid_popup, is_player_card_restrict_popup, is_squad_lineup_edit,
+    is_tournament_page,
+};
+pub(crate) use crate::screen_predicates::verified_footer_notice;
+pub(super) use crate::screen_predicates::has_squad_sidebar;
 
 /// 建议面板（C# `IsAdvicePanel`）。
 #[must_use]
@@ -272,17 +209,6 @@ pub fn is_region_select_page(obs: &Observation) -> bool {
 #[must_use]
 pub fn is_team_select_page(obs: &Observation) -> bool {
     has_random_chip(obs) && obs.words.iter().any(|w| word_contains(w, "选择球队"))
-}
-
-/// 误入锦标赛页（C# `WeeklyBrain.IsTournamentPage`）。
-#[must_use]
-pub fn is_tournament_page(obs: &Observation) -> bool {
-    obs.contains_joined("参加锦标赛")
-        || (obs.contains_joined("自定义锦标赛")
-            && obs
-                .words
-                .iter()
-                .any(|w| cy(w) < 0.25 && word_contains(w, "锦标赛")))
 }
 
 pub(super) fn challenge_list_visual_evidence(obs: &Observation) -> bool {
@@ -423,44 +349,6 @@ pub(super) fn activity_points_receipt_title(obs: &Observation) -> Option<crate::
     crate::perception::find_local_label(&obs.words, "获得的活动积分", |w| {
         (0.35..=0.65).contains(&cx(w)) && (0.46..=0.61).contains(&cy(w))
     }).filter(|label| label.right - label.left >= 0.10)
-}
-
-/// Full-screen notices can place their only confirm button in the footer.
-/// The title is layout evidence, not a keyword; the actual button supplies the action.
-pub(crate) fn verified_footer_notice(obs: &Observation) -> bool {
-    if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
-        || obs.probes.pitch_like || obs.probes.unlabelled_popup_button
-        || obs.probes.weekly_footer_unlabelled_button
-        || obs.contains_any(&["选择要使用的物品", "购买", "付款", "覆盖", "消耗", "兑换", "放弃", "删除", "退出比赛", "换人"])
-        || obs.words.len() > 12
-    {
-        return false;
-    }
-    let buttons = obs.popup_buttons.as_slice();
-    let is_confirm = |button: &crate::popup_brain::PopupButton|
-        button.is_confirm && matches!(button.label.as_str(),
-            "ok" | "确定" | "確定" | "确认" | "confirm" | "下一步" | "next");
-    if !obs.words.iter().any(|w| (0.35..=0.65).contains(&cx(w))
-        && (0.17..=0.65).contains(&cy(w)) && w.w >= 0.08 && w.h >= 0.045)
-    {
-        return false;
-    }
-    match buttons {
-        [button] => is_confirm(button)
-            && (0.43..=0.57).contains(&button.center_x)
-            && (0.88..=0.96).contains(&button.center_y)
-            && (button.luma >= crate::popup_brain::FOCUSED_BUTTON_LUMA
-                || button.accent >= crate::popup_brain::FOCUSED_ACCENT_SHARE)
-            // Footer Cancel/Back hints can be excluded from the ordinary OCR buttons.
-            && !obs.words.iter().any(|w| cy(w) >= 0.75 && cx(w) >= 0.12
-                && cx(w) <= 0.88 && (cy(w) - button.center_y).abs() <= 0.065
-                && (cx(w) - button.center_x).abs() >= 0.06),
-        [a, b] => (is_confirm(a) || is_confirm(b))
-            && buttons.iter().all(|b| b.luma >= 0 && (0.25..=0.75).contains(&b.center_x)
-                && (0.64..=0.96).contains(&b.center_y))
-            && a.center_y.max(b.center_y) >= 0.88,
-        _ => false,
-    }
 }
 
 /// 周活动界面分类（C# `WeeklyBrain.Classify` 的 OCR+YOLO 移植；

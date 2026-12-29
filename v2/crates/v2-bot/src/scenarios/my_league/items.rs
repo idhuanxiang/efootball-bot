@@ -121,31 +121,7 @@ pub fn is_owned(obs: &Observation, target: &MlItemTarget) -> bool {
     }
 }
 
-/// 联赛主页固定特征词（C# `MyLeagueBrain.LeagueHomeFixedWords`）。
-pub const LEAGUE_HOME_FIXED_WORDS: [&str; 11] = [
-    "前往比赛",
-    "下个赛季",
-    "排名",
-    "比赛记录",
-    "最近5场比赛",
-    "兑换积分",
-    "赛季纪录",
-    "赛季记录",
-    "赛事信息",
-    "建议",
-    "赛程表",
-];
 
-/// 主页专有强词（C# `MyLeagueBrain.LeagueHomeStrongWords`）。
-pub const LEAGUE_HOME_STRONG_WORDS: [&str; 7] = [
-    "比赛记录",
-    "最近5场比赛",
-    "兑换积分",
-    "赛季纪录",
-    "赛季记录",
-    "赛事信息",
-    "赛程表",
-];
 
 
 /// 购买流程阶段（C# `MyLeagueScenario.PurchasePhase`）。

@@ -581,6 +581,15 @@ impl<'a> FramePage<'a> {
         }
     }
 
+    fn for_active(obs: &'a Observation, scenario: Option<&dyn Scenario>) -> Self {
+        Self {
+            weekly_pause_without_skip: scenario.is_some_and(|s| s.is_pause_without_skip(obs)),
+            ladder_rating_receipt: scenario.is_some_and(|s| s.is_rating_receipt_override(obs)),
+            ..Self::new(obs)
+        }
+    }
+
+    #[cfg(test)]
     fn for_scenario(obs: &'a Observation, scenario: Option<&str>) -> Self {
         Self {
             weekly_pause_without_skip: scenario == Some("intlweekly")
@@ -1296,57 +1305,11 @@ impl BotEngine {
         if obs.evidence_stale || obs.mostly_black {
             return None;
         }
-        let id = self.active_scenario_id()?;
-        if matches!(id, "intlstud" | "intlstudbuy" | "intlstudtrain") {
-            let allow = matches!(
-                page,
-                PageKind::LeaguePage
-                    | PageKind::Unknown
-                    | PageKind::ItemList
-                    | PageKind::DifficultyPage
-                    | PageKind::PointsPage
-                    | PageKind::LeagueInfoPage
-                    | PageKind::LeagueSquadPage
-                    | PageKind::MainMenu
-                    | PageKind::HasConfirm
-                    | PageKind::PaymentConfirmDialog
-            );
-            return if allow {
-                crate::scenarios::stud::describe_stud_screen(id, obs)
-            } else {
-                None
-            };
-        }
-        let allow_non_stud = matches!(
-            page,
-            PageKind::LeaguePage
-                | PageKind::Unknown
-                | PageKind::ItemList
-                | PageKind::DifficultyPage
-                | PageKind::PointsPage
-                | PageKind::LeagueInfoPage
-                | PageKind::LeagueSquadPage
-        );
-        match id {
-            "intlweekly" if matches!(page, PageKind::HasConfirm) => {
-                use crate::scenarios::weekly::WkScreen;
-                match crate::scenarios::weekly::classify_weekly(obs) {
-                    WkScreen::EntryPopup
-                    | WkScreen::ChallengeUnlockPopup
-                    | WkScreen::TeamConfirm
-                    | WkScreen::PlayerCardRestrictPopup
-                    | WkScreen::MatchPlanInvalidPopup
-                    | WkScreen::AutoConfigOptions => {
-                        crate::scenarios::weekly::describe_weekly_screen(obs)
-                    }
-                    _ => None,
-                }
-            }
-            "intlweekly" if allow_non_stud => crate::scenarios::weekly::describe_weekly_screen(obs),
-            "intlladder" if allow_non_stud => crate::scenarios::ai_ladder::describe_ai_ladder_screen(obs),
-            "intl" if allow_non_stud => crate::max_level::describe_swap_screen(obs),
-            _ => None,
-        }
+        self.scenarios.get(self.active?)?.describe_screen(page, obs)
+    }
+
+    fn frame_page<'a>(&self, obs: &'a Observation) -> FramePage<'a> {
+        FramePage::for_active(obs, self.active.and_then(|i| self.scenarios.get(i).map(|s| s.as_ref())))
     }
 
     pub(super) fn resolve_screen_label(&self, page: PageKind, obs: &Observation) -> &'static str {
@@ -1786,7 +1749,7 @@ impl BotEngine {
         self.review_frame_health(&mut obs, mostly_black, dequeued_at.elapsed());
         self.last_live_observation = fresh_ocr && !obs.evidence_stale && !obs.mostly_black;
         self.observed_live_frame(fresh_ocr, mostly_black);
-        let frame_page = FramePage::for_scenario(&obs, self.active_scenario_id());
+        let frame_page = self.frame_page(&obs);
         let evidence = FrameEvidence::from_observation(
             &obs, fresh_ocr, fresh_yolo, self.cfg.yolo.enabled && vision.yolo.is_some(),
         );

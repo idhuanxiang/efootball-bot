@@ -39,9 +39,9 @@ pub use weekly::WeeklyScenario;
 mod navigation;
 use navigation::Seq;
 
-use crate::{Detect, Observation, Scenario, Word};
+use crate::{Detect, Observation, Scenario};
 #[cfg(test)]
-use crate::BotAction;
+use crate::{BotAction, Word};
 
 /// Only tasks with a count-based stopping condition can resume a completed tally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,35 +187,12 @@ pub fn is_scenario_mode(id: &str) -> bool {
 // 词几何 / 按钮探针（OCR+YOLO 子集）
 // ---------------------------------------------------------------------------
 
-/// 词中心 x（归一化）。
-#[must_use]
-pub fn cx(w: &Word) -> f32 {
-    w.x + w.w / 2.0
-}
-
-/// 词中心 y（归一化）。
-#[must_use]
-pub fn cy(w: &Word) -> f32 {
-    w.y + w.h / 2.0
-}
+pub use crate::screen_predicates::{cx, cy, has_ocr_ok_button, norm, word_contains};
 
 /// 检测框中心 y（归一化；`Detect` 的 x/y 是左上角）。
 #[must_use]
 pub fn dcy(d: &Detect) -> f32 {
     d.y + d.h / 2.0
-}
-
-/// 去空格后的词文本（与 C# `NormText` 同语义）。
-#[must_use]
-pub fn norm(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
-/// 词文本（繁简归一、去空白与标点）是否包含 `needle`。
-#[must_use]
-pub fn word_contains(w: &Word, needle: &str) -> bool {
-    crate::ocr_norm::normalize_text(&w.text)
-        .contains(&crate::ocr_norm::normalize_text(needle))
 }
 
 /// 某 YOLO 类别的检出数（`score >= 0.45`，与 C# `MatchBrain.MinScore` 同值）。
@@ -244,15 +221,6 @@ pub fn has_ok_button(obs: &Observation) -> bool {
         .iter()
         .any(|d| d.c == 2 && d.s >= 0.45 && dcy(d) < 0.85);
     ocr_ok || yolo_ok
-}
-
-/// 仅 OCR 的 `OK` 整词（`cy < 0.85`），不含 YOLO 证据。
-/// 用于周活动/种马里「标题漏读时靠副标题 + OK 兜底」的判定。
-#[must_use]
-pub fn has_ocr_ok_button(obs: &Observation) -> bool {
-    obs.words
-        .iter()
-        .any(|w| cy(w) < 0.85 && norm(&w.text).replace('0', "O").eq_ignore_ascii_case("OK"))
 }
 
 /// 左上比分板时钟词（`HasScoreboard` 的 OCR 部分）：左上区

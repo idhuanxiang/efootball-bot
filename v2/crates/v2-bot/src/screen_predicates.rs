@@ -3,7 +3,40 @@
 //! 同时服务 `match_brain::classify_page` 与 `scenarios::classify_menu`，避免两处
 //! 各自维护弹窗/排除/难度词表而发生漂移。
 
-use crate::Observation;
+use crate::{Observation, Word};
+
+/// 词中心 x（归一化）。
+#[must_use]
+pub fn cx(w: &Word) -> f32 {
+    w.x + w.w / 2.0
+}
+
+/// 词中心 y（归一化）。
+#[must_use]
+pub fn cy(w: &Word) -> f32 {
+    w.y + w.h / 2.0
+}
+
+/// 去空格后的词文本（与 C# `NormText` 同语义）。
+#[must_use]
+pub fn norm(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// 词文本（繁简归一、去空白与标点）是否包含 `needle`。
+#[must_use]
+pub fn word_contains(w: &Word, needle: &str) -> bool {
+    crate::ocr_norm::normalize_text(&w.text)
+        .contains(&crate::ocr_norm::normalize_text(needle))
+}
+
+/// 仅 OCR 的 `OK` 整词（`cy < 0.85`），不含 YOLO 证据。
+#[must_use]
+pub fn has_ocr_ok_button(obs: &Observation) -> bool {
+    obs.words
+        .iter()
+        .any(|w| cy(w) < 0.85 && norm(&w.text).replace('0', "O").eq_ignore_ascii_case("OK"))
+}
 
 /// 7 档难度名（顺序从易到难）。
 pub const DIFFICULTIES: [&str; 7] = [
@@ -204,4 +237,193 @@ pub(crate) fn is_full_time_header(obs: &Observation) -> bool {
                     || lower.contains("fulltime")
             })
     })
+}
+
+/// 联赛主页固定特征词（C# `MyLeagueBrain.LeagueHomeFixedWords`）。
+pub const LEAGUE_HOME_FIXED_WORDS: [&str; 11] = [
+    "前往比赛",
+    "下个赛季",
+    "排名",
+    "比赛记录",
+    "最近5场比赛",
+    "兑换积分",
+    "赛季纪录",
+    "赛季记录",
+    "赛事信息",
+    "建议",
+    "赛程表",
+];
+
+/// 主页专有强词（C# `MyLeagueBrain.LeagueHomeStrongWords`）。
+pub const LEAGUE_HOME_STRONG_WORDS: [&str; 7] = [
+    "比赛记录",
+    "最近5场比赛",
+    "兑换积分",
+    "赛季纪录",
+    "赛季记录",
+    "赛事信息",
+    "赛程表",
+];
+
+/// 「差不多就是我的联赛主页」：命中 ≥2 个固定特征词，且至少一个是主页专有强词。
+/// 对应 C# `MyLeagueBrain.LooksLikeLeagueHome`。
+#[must_use]
+pub fn looks_like_league_home(obs: &Observation) -> bool {
+    let hits = LEAGUE_HOME_FIXED_WORDS
+        .iter()
+        .filter(|w| obs.contains_joined(w))
+        .count();
+    hits >= 2
+        && LEAGUE_HOME_STRONG_WORDS
+            .iter()
+            .any(|w| obs.contains_joined(w))
+}
+
+/// AI 天梯「组别主页」/类别页的 OCR 证据（判「别家残留页」用）。
+#[must_use]
+pub fn has_ai_ladder_evidence(obs: &Observation) -> bool {
+    let home_words = obs.contains_joined("前往比赛")
+        && (obs.contains_joined("组别分布")
+            || obs.contains_joined("当前实力评分")
+            || obs.contains_joined("比赛历史")
+            || obs.contains_joined("升级不再提供奖励"));
+    home_words
+        || obs.contains_joined("对阵AI类别")
+        || obs.contains_joined("对阵玩家类别")
+        || obs.contains_joined("AI类别")
+        || obs.contains_joined("玩家类别")
+        || obs.contains_joined("组别分布")
+        || obs.contains_joined("当前实力评分")
+}
+
+/// 误入锦标赛页（C# `WeeklyBrain.IsTournamentPage`）。
+#[must_use]
+pub fn is_tournament_page(obs: &Observation) -> bool {
+    obs.contains_joined("参加锦标赛")
+        || (obs.contains_joined("自定义锦标赛")
+            && obs
+                .words
+                .iter()
+                .any(|w| cy(w) < 0.25 && word_contains(w, "锦标赛")))
+}
+
+/// Full-screen notices can place their only confirm button in the footer.
+/// The title is layout evidence, not a keyword; the actual button supplies the action.
+pub(crate) fn verified_footer_notice(obs: &Observation) -> bool {
+    if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
+        || obs.probes.pitch_like || obs.probes.unlabelled_popup_button
+        || obs.probes.weekly_footer_unlabelled_button
+        || obs.contains_any(&["选择要使用的物品", "购买", "付款", "覆盖", "消耗", "兑换", "放弃", "删除", "退出比赛", "换人"])
+        || obs.words.len() > 12
+    {
+        return false;
+    }
+    let buttons = obs.popup_buttons.as_slice();
+    let is_confirm = |button: &crate::contracts::PopupButton|
+        button.is_confirm && matches!(button.label.as_str(),
+            "ok" | "确定" | "確定" | "确认" | "confirm" | "下一步" | "next");
+    if !obs.words.iter().any(|w| (0.35..=0.65).contains(&cx(w))
+        && (0.17..=0.65).contains(&cy(w)) && w.w >= 0.08 && w.h >= 0.045)
+    {
+        return false;
+    }
+    match buttons {
+        [button] => is_confirm(button)
+            && (0.43..=0.57).contains(&button.center_x)
+            && (0.88..=0.96).contains(&button.center_y)
+            && (button.luma >= crate::popup_brain::FOCUSED_BUTTON_LUMA
+                || button.accent >= crate::popup_brain::FOCUSED_ACCENT_SHARE)
+            // Footer Cancel/Back hints can be excluded from the ordinary OCR buttons.
+            && !obs.words.iter().any(|w| cy(w) >= 0.75 && cx(w) >= 0.12
+                && cx(w) <= 0.88 && (cy(w) - button.center_y).abs() <= 0.065
+                && (cx(w) - button.center_x).abs() >= 0.06),
+        [a, b] => (is_confirm(a) || is_confirm(b))
+            && buttons.iter().all(|b| b.luma >= 0 && (0.25..=0.75).contains(&b.center_x)
+                && (0.64..=0.96).contains(&b.center_y))
+            && a.center_y.max(b.center_y) >= 0.88,
+        _ => false,
+    }
+}
+
+/// 阵容挑战入场弹窗「球员卡限制 / OK」（C# `IsPlayerCardRestrictPopup`）。
+#[must_use]
+pub fn is_player_card_restrict_popup(obs: &Observation) -> bool {
+    obs.contains_joined("球员卡限制")
+        || (obs.contains_joined("将无法在后续比赛中使用") && has_ocr_ok_button(obs))
+}
+
+/// 赛后「无法进行比赛」弹窗（C# `IsMatchPlanInvalidPopup`）。
+#[must_use]
+pub fn is_match_plan_invalid_popup(obs: &Observation) -> bool {
+    obs.contains_joined("无法进行比赛")
+        || (obs.contains_joined("不能在后续比赛中使用") && has_ocr_ok_button(obs))
+}
+
+/// 比赛计划编辑页左列侧边栏是否有「自动配置球员」（`x < 0.30` 限定在侧边栏列）。
+pub(crate) fn has_squad_sidebar(obs: &Observation) -> bool {
+    obs.words
+        .iter()
+        .any(|w| cx(w) < 0.30 && word_contains(w, "自动配置球员"))
+}
+
+/// 比赛计划编辑页（C# `IsSquadLineupEdit`）。
+#[must_use]
+pub fn is_squad_lineup_edit(obs: &Observation) -> bool {
+    has_squad_sidebar(obs)
+        && (obs.contains_joined("实时更新评价") || obs.contains_joined("球员详细数据"))
+}
+
+/// 「自动配置球员」选项弹窗（C# `IsAutoConfigOptionsPopup`）。
+#[must_use]
+pub fn is_auto_config_options_popup(obs: &Observation) -> bool {
+    has_squad_sidebar(obs) && obs.words.iter().any(|w| word_contains(w, "重视"))
+}
+
+/// 挑战清单卡号兜底特征（C# `HasChallengeListCardNumbers`）。
+#[must_use]
+pub fn has_challenge_list_card_numbers(obs: &Observation) -> bool {
+    let mut left = false;
+    let mut right = false;
+    for w in &obs.words {
+        if w.h < 0.08 || cy(w) < 0.15 || cy(w) > 0.40
+            || cx(w) >= 0.72
+        {
+            continue;
+        }
+        let t: String = norm(&w.text).to_ascii_uppercase().replace('O', "0");
+        if t.len() != 2 || !t.chars().all(|c| c.is_ascii_digit()) || t == "00" {
+            continue;
+        }
+        if cx(w) < 0.33 {
+            left = true;
+        } else {
+            right = true;
+        }
+    }
+    left && right && obs.contains_joined("返回")
+}
+
+/// 挑战解锁弹窗（C# `IsChallengeUnlockPopup`）。
+#[must_use]
+pub fn is_challenge_unlock_popup(obs: &Observation) -> bool {
+    if obs.contains_joined("已解锁")
+        && (has_ocr_ok_button(obs) || obs.contains_joined("测试自己的技巧"))
+    {
+        return true;
+    }
+    has_ocr_ok_button(obs)
+        && !obs.contains_joined("获得的活动积分")
+        && (obs.contains_joined("挑战清单") || has_challenge_list_card_numbers(obs))
+}
+
+/// Shared pure predicate matching `classify_weekly(obs) == WkScreen::RewardTrack`
+/// without requiring callers outside `scenarios::weekly` to depend on weekly internals.
+#[must_use]
+pub(crate) fn is_weekly_reward_track(obs: &Observation) -> bool {
+    !is_player_card_restrict_popup(obs)
+        && !is_match_plan_invalid_popup(obs)
+        && !is_auto_config_options_popup(obs)
+        && !is_squad_lineup_edit(obs)
+        && !is_challenge_unlock_popup(obs)
+        && crate::post_match::is_reward_track(obs)
 }

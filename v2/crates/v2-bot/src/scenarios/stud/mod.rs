@@ -2167,6 +2167,28 @@ impl Scenario for StudScenario {
         Self::stop_reason(self)
     }
 
+    fn describe_screen(
+        &self,
+        page: crate::match_brain::PageKind,
+        obs: &Observation,
+    ) -> Option<&'static str> {
+        use crate::match_brain::PageKind;
+        let allow = matches!(
+            page,
+            PageKind::LeaguePage
+                | PageKind::Unknown
+                | PageKind::ItemList
+                | PageKind::DifficultyPage
+                | PageKind::PointsPage
+                | PageKind::LeagueInfoPage
+                | PageKind::LeagueSquadPage
+                | PageKind::MainMenu
+                | PageKind::HasConfirm
+                | PageKind::PaymentConfirmDialog
+        );
+        allow.then(|| describe_stud_screen(self.id(), obs)).flatten()
+    }
+
     fn goal_completed(&self) -> bool {
         self.aborted.is_none() && match self.phase {
             Phase::BuyDone => self.gk_left <= 0 && self.outfield_left <= 0,

@@ -101,23 +101,11 @@ use points_entry::PointsEntry;
 
 pub use difficulty::{difficulty_leg_plan, respect_game_difficulty};
 pub use items::{expected_item_row, is_owned, sort_by_item_row, MlItemKind, MlItemTarget};
-use items::{LEAGUE_HOME_FIXED_WORDS, LEAGUE_HOME_STRONG_WORDS, HomePurchaseEntry, ItemAim, PanelReview, PurchasePhase};
+use items::{HomePurchaseEntry, ItemAim, PanelReview, PurchasePhase};
 #[cfg(test)]
 use items::{ItemSkipReason, ItemStep};
 
-/// 「差不多就是我的联赛主页」：命中 ≥2 个固定特征词，且至少一个是主页专有强词。
-/// 对应 C# `MyLeagueBrain.LooksLikeLeagueHome`。
-#[must_use]
-pub fn looks_like_league_home(obs: &Observation) -> bool {
-    let hits = LEAGUE_HOME_FIXED_WORDS
-        .iter()
-        .filter(|w| obs.contains_joined(w))
-        .count();
-    hits >= 2
-        && LEAGUE_HOME_STRONG_WORDS
-            .iter()
-            .any(|w| obs.contains_joined(w))
-}
+pub use crate::screen_predicates::{has_ai_ladder_evidence, looks_like_league_home};
 
 /// 本场是否「可以确定是普通比赛」（纯函数，可单测，C# `IsNormalMatchForSkip` 原样移植）。
 ///
@@ -160,26 +148,6 @@ pub fn is_weekly_residual(obs: &Observation) -> bool {
     // 命中，OCR 少读一个词就整条失效——用户实机停在活动页启动天梯，页签读到了、
     // 卡名读残一字，于是被当成“不是残留页”，一路按 A 不动。
     crate::match_brain::has_weekly_evidence(obs)
-}
-
-/// AI 天梯「组别主页」/类别页的 OCR 证据（判「别家残留页」用）。
-///
-/// 组别主页与我的联赛主页几乎同版式（都有「前往比赛/组别」），只有这组统计行
-/// 是它独有的；而且页面上根本没有「天梯」二字，只按字面词会漏判。
-#[must_use]
-pub fn has_ai_ladder_evidence(obs: &Observation) -> bool {
-    let home_words = obs.contains_joined("前往比赛")
-        && (obs.contains_joined("组别分布")
-            || obs.contains_joined("当前实力评分")
-            || obs.contains_joined("比赛历史")
-            || obs.contains_joined("升级不再提供奖励"));
-    home_words
-        || obs.contains_joined("对阵AI类别")
-        || obs.contains_joined("对阵玩家类别")
-        || obs.contains_joined("AI类别")
-        || obs.contains_joined("玩家类别")
-        || obs.contains_joined("组别分布")
-        || obs.contains_joined("当前实力评分")
 }
 
 #[must_use]
@@ -985,6 +953,28 @@ impl Scenario for MyLeagueScenario {
 
     fn take_ocr_miss(&mut self) -> Option<&'static str> {
         std::mem::take(&mut self.item_miss).then_some("联赛物品高亮行连续复核失败")
+    }
+
+    fn describe_screen(
+        &self,
+        page: crate::match_brain::PageKind,
+        obs: &Observation,
+    ) -> Option<&'static str> {
+        use crate::match_brain::PageKind;
+        if self.mode_id != "intl" {
+            return None;
+        }
+        let allow_non_stud = matches!(
+            page,
+            PageKind::LeaguePage
+                | PageKind::Unknown
+                | PageKind::ItemList
+                | PageKind::DifficultyPage
+                | PageKind::PointsPage
+                | PageKind::LeagueInfoPage
+                | PageKind::LeagueSquadPage
+        );
+        allow_non_stud.then(|| crate::max_level::describe_swap_screen(obs)).flatten()
     }
 
     fn pre_match_status(&self, cfg: &AppConfig) -> Option<&'static str> {

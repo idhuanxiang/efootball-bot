@@ -193,7 +193,7 @@ impl BotEngine {
         &mut self, obs: &Observation, fresh_ocr: bool,
         reread: &mut crate::scenario::FragmentReread<'_>,
     ) -> BotAction {
-        self.tick_frame(&FramePage::for_scenario(obs, self.active_scenario_id()), fresh_ocr, reread)
+        self.tick_frame(&self.frame_page(obs), fresh_ocr, reread)
     }
 
     pub(super) fn diagnostic_reason(&mut self, code: &'static str, detail: &'static str) {

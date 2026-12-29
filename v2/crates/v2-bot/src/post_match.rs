@@ -104,7 +104,7 @@ pub(crate) fn advance_reward_track(
 }
 
 pub(crate) fn verified_activity_center_reward(obs: &Observation) -> bool {
-    if !crate::scenarios::weekly::verified_footer_notice(obs)
+    if !crate::screen_predicates::verified_footer_notice(obs)
         || !matches!(obs.popup_buttons.as_slice(), [ok] if ok.is_confirm && ok.label == "ok")
         || obs.contains_joined("取消")
     {
@@ -123,8 +123,7 @@ pub(crate) fn verified_activity_center_reward(obs: &Observation) -> bool {
 pub(crate) fn verified_campaign_progress(obs: &Observation) -> bool {
     obs.contains_joined("奖励")
         && obs.contains_joined("下一步")
-        && crate::scenarios::weekly::classify_weekly(obs)
-            == crate::scenarios::weekly::WkScreen::RewardTrack
+        && crate::screen_predicates::is_weekly_reward_track(obs)
 }
 
 /// 赛后活动任务页界面类型（`PmScreen`，None = 非该模块界面）。

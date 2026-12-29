@@ -52,7 +52,7 @@ fn fresh_dialog(page: PageKind, obs: &Observation, fresh: bool) -> bool {
     }
     // A late reward can overlay the hub before the page classifier changes.
     // Release the old wait, leaving authorization to the scenario.
-    if !obs.popup_buttons.is_empty() && crate::scenarios::weekly::verified_footer_notice(obs) {
+    if !obs.popup_buttons.is_empty() && crate::screen_predicates::verified_footer_notice(obs) {
         return true;
     }
     super::outage_watch::OutageWatch::classify(page, obs).is_some()

@@ -34,7 +34,7 @@ use v2_core::AppConfig;
 use crate::home_guide::ReturnToHomeGuide;
 use crate::match_brain::VisualSignature;
 use crate::scenarios::ai_ladder::{classify_ai_ladder, AlScreen};
-use crate::scenarios::my_league::looks_like_league_home;
+use crate::screen_predicates::{has_ai_ladder_evidence, looks_like_league_home};
 use crate::post_match::{is_reward_track, PostMatchActivityController};
 use crate::scenarios::{
     classify_menu, cx, cy, detect_difficulty_options,
@@ -1491,10 +1491,48 @@ impl Scenario for WeeklyScenario {
             || obs.contains_joined("我的联赛物品")
             || obs.contains_joined("种马")
             || obs.contains_joined("我的联赛积分");
-        let ai_ladder = crate::scenarios::my_league::has_ai_ladder_evidence(obs)
+        let ai_ladder = has_ai_ladder_evidence(obs)
             || crate::scenarios::ai_ladder::classify_ai_ladder(obs)
                 != crate::scenarios::ai_ladder::AlScreen::None;
         my_league || ai_ladder
+    }
+
+    fn is_pause_without_skip(&self, obs: &Observation) -> bool {
+        is_pause_without_skip(obs)
+    }
+
+    fn describe_screen(
+        &self,
+        page: crate::match_brain::PageKind,
+        obs: &Observation,
+    ) -> Option<&'static str> {
+        use crate::match_brain::PageKind;
+        if page == PageKind::HasConfirm {
+            return match classify_weekly(obs) {
+                WkScreen::EntryPopup
+                | WkScreen::ChallengeUnlockPopup
+                | WkScreen::TeamConfirm
+                | WkScreen::PlayerCardRestrictPopup
+                | WkScreen::MatchPlanInvalidPopup
+                | WkScreen::AutoConfigOptions => describe_weekly_screen(obs),
+                _ => None,
+            };
+        }
+        let allow_non_stud = matches!(
+            page,
+            PageKind::LeaguePage
+                | PageKind::Unknown
+                | PageKind::ItemList
+                | PageKind::DifficultyPage
+                | PageKind::PointsPage
+                | PageKind::LeagueInfoPage
+                | PageKind::LeagueSquadPage
+        );
+        allow_non_stud.then(|| describe_weekly_screen(obs)).flatten()
+    }
+
+    fn goal_completed(&self) -> bool {
+        self.stop_reason.as_deref() == Some(WEEKLY_COMPLETED_STOP_REASON)
     }
 
     fn take_decision_reason(&mut self) -> Option<crate::scenario::DecisionReason> {

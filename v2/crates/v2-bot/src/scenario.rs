@@ -174,6 +174,21 @@ pub trait Scenario: Send {
     /// 仅返回当前场景核实过的状态，供界面及诊断使用。
     fn pre_match_status(&self, _cfg: &AppConfig) -> Option<&'static str> { None }
 
+    /// 暂停菜单无跳过命令时的场景专属判据（默认 false）。
+    fn is_pause_without_skip(&self, _obs: &Observation) -> bool { false }
+
+    /// 评分结算回执覆盖判定（默认 false）。
+    fn is_rating_receipt_override(&self, _obs: &Observation) -> bool { false }
+
+    /// 场景感知的界面覆盖标签（共享关键页/弹窗保持 `PageKind::describe()` 稳定口径）。
+    fn describe_screen(
+        &self,
+        _page: crate::match_brain::PageKind,
+        _obs: &Observation,
+    ) -> Option<&'static str> {
+        None
+    }
+
     /// 已完成菜单归零操作时，要求引擎从新采集的一帧重读 OCR。
     /// 强制重读失败不推进场景，因此不会用旧的磁贴位置发送按键。
     fn wants_fresh_ocr(&self) -> bool {

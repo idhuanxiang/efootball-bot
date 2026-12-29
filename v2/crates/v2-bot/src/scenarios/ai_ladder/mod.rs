@@ -29,7 +29,7 @@ use v2_core::AppConfig;
 use std::time::{Duration, Instant};
 
 use crate::home_guide::ReturnToHomeGuide;
-use crate::scenarios::my_league::looks_like_league_home;
+use crate::screen_predicates::{is_tournament_page, looks_like_league_home};
 use crate::post_match::PostMatchActivityController;
 use crate::scenarios::{
     classify_menu, cx, cy, has_ok_button, norm, word_contains, MenuScreen, Seq,
@@ -848,6 +848,29 @@ impl Scenario for AiLadderScenario {
         Self::stop_reason(self)
     }
 
+    fn is_rating_receipt_override(&self, obs: &Observation) -> bool {
+        crate::popup_brain::PopupBrain::verified_ladder_rating_layout(obs)
+    }
+
+    fn describe_screen(
+        &self,
+        page: crate::match_brain::PageKind,
+        obs: &Observation,
+    ) -> Option<&'static str> {
+        use crate::match_brain::PageKind;
+        let allow_non_stud = matches!(
+            page,
+            PageKind::LeaguePage
+                | PageKind::Unknown
+                | PageKind::ItemList
+                | PageKind::DifficultyPage
+                | PageKind::PointsPage
+                | PageKind::LeagueInfoPage
+                | PageKind::LeagueSquadPage
+        );
+        allow_non_stud.then(|| describe_ai_ladder_screen(obs)).flatten()
+    }
+
     fn goal_completed(&self) -> bool {
         self.stop_requested && self.goal_reached
     }
@@ -937,7 +960,7 @@ impl Scenario for AiLadderScenario {
             let destination = ml == MenuScreen::MainMenu || al != AlScreen::None;
             let wrong_page = !destination && (wk_here
                     || looks_like_league_home(obs)
-                    || super::weekly::is_tournament_page(obs)
+                    || is_tournament_page(obs)
                     || matches!(
                         ml,
                         MenuScreen::LeaguePage | MenuScreen::PointsPage | MenuScreen::ItemList

@@ -118,7 +118,7 @@ pub(super) fn verified_shared_inbox_receipt(obs: &Observation) -> bool {
     // The older generic footer verifier rejects extra side text and a busy
     // whole frame. Only this exact visual overlay may relax those two
     // generic layout restrictions, never the independent sibling/safety guards.
-    crate::scenarios::weekly::verified_footer_notice(obs) || obs.probes.activity_inbox_overlay
+    crate::screen_predicates::verified_footer_notice(obs) || obs.probes.activity_inbox_overlay
 }
 
 // Older My League receipt has a center modal with a blue OK, not a
@@ -305,7 +305,7 @@ impl BotEngine {
         // even when OCR only found one highlighted caption.
         let shared_receipt = (matches!(active, "intl" | "intlladder" | "intlweekly")
             && shared_inbox_heading(frame.obs)
-            && (active != "intlweekly" || !crate::scenarios::weekly::verified_footer_notice(frame.obs)))
+            && (active != "intlweekly" || !crate::screen_predicates::verified_footer_notice(frame.obs)))
             || verified_league_inbox_panel(frame.obs);
         if !shared_receipt && (matches!(frame.scenario.weekly_page(), WkScreen::EventsList | WkScreen::EventIntro)
             || (active == "intlweekly" && crate::scenarios::weekly::is_intro_detail_panel(frame.obs)))
@@ -337,7 +337,7 @@ impl BotEngine {
             && !crate::match_brain::has_live_match_hud(obs);
         let panel_receipt = verified_league_inbox_panel(obs) && safe_receipt_page;
         let shared_activity = matches!(active, "intl" | "intlladder" | "intlweekly")
-            && (active != "intlweekly" || !crate::scenarios::weekly::verified_footer_notice(obs))
+            && (active != "intlweekly" || !crate::screen_predicates::verified_footer_notice(obs))
             && safe_receipt_page && shared_inbox_heading(obs);
         let activity_receipt = shared_activity && verified_shared_inbox_receipt(obs);
         if shared_activity && !activity_receipt
@@ -488,7 +488,7 @@ impl BotEngine {
             }
         }
         if league_receipt && (!fresh || obs.contains_joined("取消")
-            || !crate::scenarios::weekly::verified_footer_notice(obs)
+            || !crate::screen_predicates::verified_footer_notice(obs)
             || !matches!(buttons.as_slice(), [ok] if ok.label == "ok" && ok.is_confirm))
         {
             return Some(wait);
