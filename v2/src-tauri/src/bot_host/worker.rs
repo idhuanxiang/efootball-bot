@@ -470,7 +470,6 @@ fn worker_loop_windows(deps: LoopDeps) {
     let resize_started_at = Instant::now();
     if resize_pending && !stop.load(Ordering::Acquire) {
         let target_pid = crate::window720::window_pid(hwnd);
-        let monitor = crate::window720::monitor_size_of(hwnd);
         let mut tracker = capture_recovery::StartupWindowTracker::new(
             hwnd, target_pid, target, resize_started_at,
         );
@@ -493,12 +492,13 @@ fn worker_loop_windows(deps: LoopDeps) {
             let in_match = frame_looks_like_live_pitch(&frame);
             capturer.recycle(frame.bgra);
             let framed = crate::window720::is_framed_window(hwnd);
+            let monitor_bounds = crate::window720::monitor_bounds_of(hwnd);
             let action = tracker.observe(
                 hwnd,
                 crate::window720::window_pid(hwnd),
                 client,
                 framed,
-                monitor,
+                monitor_bounds,
                 health,
                 in_match,
                 loading,

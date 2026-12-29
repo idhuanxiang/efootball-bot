@@ -107,7 +107,7 @@ pub(crate) fn window_pid(raw: isize) -> u32 {
     pid(HWND(raw as _))
 }
 
-pub(crate) fn monitor_size_of(raw: isize) -> Option<(i32, i32)> {
+pub(crate) fn monitor_bounds_of(raw: isize) -> Option<((i32, i32), (i32, i32))> {
     let h = HWND(raw as _);
     if raw == 0 {
         return None;
@@ -119,8 +119,14 @@ pub(crate) fn monitor_size_of(raw: isize) -> Option<(i32, i32)> {
     };
     unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool().then(|| {
         (
-            mi.rcMonitor.right - mi.rcMonitor.left,
-            mi.rcMonitor.bottom - mi.rcMonitor.top,
+            (
+                mi.rcMonitor.right - mi.rcMonitor.left,
+                mi.rcMonitor.bottom - mi.rcMonitor.top,
+            ),
+            (
+                mi.rcWork.right - mi.rcWork.left,
+                mi.rcWork.bottom - mi.rcWork.top,
+            ),
         )
     })
 }

@@ -512,59 +512,117 @@ mod tests {
         let at = |ms| t0 + Duration::from_millis(ms);
 
         // Already matching target + framed + 2 complete frames -> ReuseAlreadyMatched.
+        let mon_2k = Some(((2560, 1440), (2560, 1392)));
         let mut reuse = StartupWindowTracker::new(100, 200, (1280, 720), t0);
         assert_eq!(
-            reuse.observe(100, 200, (1280, 720), true, Some((2560, 1440)), RenderHealth::Complete, false, false, at(0)),
+            reuse.observe(100, 200, (1280, 720), true, mon_2k, RenderHealth::Complete, false, false, at(0)),
             StartupWindowAction::WaitBounded
         );
         assert_eq!(
-            reuse.observe(100, 200, (1280, 720), true, Some((2560, 1440)), RenderHealth::Complete, false, false, at(50)),
+            reuse.observe(100, 200, (1280, 720), true, mon_2k, RenderHealth::Complete, false, false, at(50)),
             StartupWindowAction::ReuseAlreadyMatched
         );
 
         // Native 2560x1440 + 2 complete frames -> immediate SwitchNow (no fixed sleep!).
         let mut native = StartupWindowTracker::new(100, 200, (1280, 720), t0);
         assert_eq!(
-            native.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Complete, false, false, at(0)),
+            native.observe(100, 200, (2560, 1440), false, mon_2k, RenderHealth::Complete, false, false, at(0)),
             StartupWindowAction::WaitBounded
         );
         assert_eq!(
-            native.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Complete, false, false, at(40)),
+            native.observe(100, 200, (2560, 1440), false, mon_2k, RenderHealth::Complete, false, false, at(40)),
             StartupWindowAction::SwitchNow
         );
 
         // InMatch always defers.
         assert_eq!(
-            native.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Complete, true, false, at(80)),
+            native.observe(100, 200, (2560, 1440), false, mon_2k, RenderHealth::Complete, true, false, at(80)),
             StartupWindowAction::DeferInMatch
         );
 
         // Cropped / Black resets stability and times out cleanly after 15s.
         let mut stuck = StartupWindowTracker::new(100, 200, (1280, 720), t0);
         assert_eq!(
-            stuck.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::TopLeftCropped { active_w_ratio: 0.5, active_h_ratio: 0.5 }, false, false, at(1000)),
+            stuck.observe(100, 200, (2560, 1440), false, mon_2k, RenderHealth::TopLeftCropped { active_w_ratio: 0.5, active_h_ratio: 0.5 }, false, false, at(1000)),
             StartupWindowAction::WaitBounded
         );
         assert!(matches!(
-            stuck.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Black, false, false, at(15_000)),
+            stuck.observe(100, 200, (2560, 1440), false, mon_2k, RenderHealth::Black, false, false, at(15_000)),
             StartupWindowAction::GiveUpKeepCurrent(_)
         ));
 
         // PID/HWND mismatch resets stability.
         let mut mismatch = StartupWindowTracker::new(100, 200, (1280, 720), t0);
-        mismatch.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Complete, false, false, at(0));
+        mismatch.observe(100, 200, (2560, 1440), false, mon_2k, RenderHealth::Complete, false, false, at(0));
         assert_eq!(
-            mismatch.observe(100, 999, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Complete, false, false, at(50)),
+            mismatch.observe(100, 999, (2560, 1440), false, mon_2k, RenderHealth::Complete, false, false, at(50)),
             StartupWindowAction::WaitBounded
         );
         assert_eq!(
-            mismatch.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Complete, false, false, at(100)),
+            mismatch.observe(100, 200, (2560, 1440), false, mon_2k, RenderHealth::Complete, false, false, at(100)),
             StartupWindowAction::WaitBounded
         );
         assert_eq!(
-            mismatch.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Complete, false, false, at(150)),
+            mismatch.observe(100, 200, (2560, 1440), false, mon_2k, RenderHealth::Complete, false, false, at(150)),
             StartupWindowAction::SwitchNow
         );
+    }
+
+    #[test]
+    fn non_2k_borderless_monitors_and_work_areas_switch_immediately_and_keep_ultrawide_safe() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+
+        // Full monitor & taskbar work-area sizes across common non-2560x1440 PCs.
+        let cases = [
+            ((1920, 1080), (1920, 1040), (1920, 1080)),
+            ((1920, 1080), (1920, 1040), (1920, 1040)),
+            ((1366, 768), (1366, 728), (1366, 768)),
+            ((1920, 1200), (1920, 1152), (1920, 1200)),
+            ((2560, 1600), (2560, 1540), (2560, 1600)),
+            ((2560, 1600), (2560, 1540), (2560, 1540)),
+            ((3440, 1440), (3440, 1392), (3440, 1440)),
+        ];
+        for (monitor, work, client) in cases {
+            let mut tr = StartupWindowTracker::new(10, 20, (1280, 720), t0);
+            assert_eq!(
+                tr.observe(10, 20, client, false, Some((monitor, work)), RenderHealth::Complete, false, false, at(0)),
+                StartupWindowAction::WaitBounded,
+                "case {client:?}"
+            );
+            assert_eq!(
+                tr.observe(10, 20, client, false, Some((monitor, work)), RenderHealth::Complete, false, false, at(40)),
+                StartupWindowAction::SwitchNow,
+                "case {client:?}"
+            );
+        }
+
+        // Transient small boot window on a 16:10 monitor must keep waiting.
+        let mut boot = StartupWindowTracker::new(10, 20, (1280, 720), t0);
+        boot.observe(10, 20, (640, 360), false, Some(((2560, 1600), (2560, 1540))), RenderHealth::Complete, false, false, at(0));
+        assert_eq!(
+            boot.observe(10, 20, (640, 360), false, Some(((2560, 1600), (2560, 1540))), RenderHealth::Complete, false, false, at(40)),
+            StartupWindowAction::WaitBounded
+        );
+
+        // Ultrawide 21:9 pillarbox (black left/right bars) & 16:10 letterbox (top/bottom bars) are Complete.
+        let make = |w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1: u32| {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * w + x) * 4) as usize;
+                    buf[i] = 90;
+                    buf[i + 1] = 90;
+                    buf[i + 2] = 90;
+                    buf[i + 3] = 255;
+                }
+            }
+            buf
+        };
+        let pillar = make(344, 144, 44, 0, 300, 144);
+        assert_eq!(analyze_frame_render_completeness(&pillar, 344, 144, 344 * 4, Some((344, 144))), RenderHealth::Complete);
+        let letter16x10 = make(256, 160, 0, 8, 256, 152);
+        assert_eq!(analyze_frame_render_completeness(&letter16x10, 256, 160, 256 * 4, Some((256, 160))), RenderHealth::Complete);
     }
 }
 
@@ -675,7 +733,10 @@ pub(crate) fn analyze_frame_render_completeness(
     RenderHealth::Complete
 }
 
-pub(crate) fn is_native_game_resolution(client: (i32, i32), monitor: Option<(i32, i32)>) -> bool {
+pub(crate) fn is_native_game_resolution(
+    client: (i32, i32),
+    monitor_bounds: Option<((i32, i32), (i32, i32))>,
+) -> bool {
     const NATIVE_PRESETS: &[(i32, i32)] = &[
         (1280, 720),
         (1600, 900),
@@ -684,8 +745,9 @@ pub(crate) fn is_native_game_resolution(client: (i32, i32), monitor: Option<(i32
         (2560, 1440),
         (3840, 2160),
     ];
-    let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 2 && (a.1 - b.1).abs() <= 2;
-    NATIVE_PRESETS.iter().any(|&p| near(client, p)) || monitor.is_some_and(|m| near(client, m))
+    let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 4 && (a.1 - b.1).abs() <= 4;
+    NATIVE_PRESETS.iter().any(|&p| near(client, p))
+        || monitor_bounds.is_some_and(|(full, work)| near(client, full) || near(client, work))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -727,7 +789,7 @@ impl StartupWindowTracker {
         pid: u32,
         client_size: (i32, i32),
         is_framed: bool,
-        monitor_size: Option<(i32, i32)>,
+        monitor_bounds: Option<((i32, i32), (i32, i32))>,
         render_health: RenderHealth,
         in_match: bool,
         loading: bool,
@@ -762,7 +824,7 @@ impl StartupWindowTracker {
         if client_size == self.target_size && is_framed {
             return StartupWindowAction::ReuseAlreadyMatched;
         }
-        if is_native_game_resolution(client_size, monitor_size) {
+        if is_native_game_resolution(client_size, monitor_bounds) {
             return StartupWindowAction::SwitchNow;
         }
         if now.saturating_duration_since(self.started_at) >= Self::MAX_WAIT {
