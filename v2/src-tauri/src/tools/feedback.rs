@@ -346,10 +346,22 @@ impl Snapshot {
                 }
                 let path = dir.join(member);
                 std::fs::write(&path, bytes).map_err(|e| format!("写入反馈截图失败：{e}"))?;
+                let mut control_member = None;
+                if let Some(crop) = frame.control_png() {
+                    if spend_image_budget(&mut image_bytes, crop.len() as u64, max_image_bytes) {
+                        let name = format!("control-{}.png", self.images.len());
+                        let file = dir.join(&name);
+                        std::fs::write(&file, crop).map_err(|e| format!("写入按钮区域失败：{e}"))?;
+                        files.push(file);
+                        control_member = Some(name);
+                    } else {
+                        omitted_by_size += 1;
+                    }
+                }
                 let at = DateTime::<Utc>::from(frame.at);
                 let capture_ms = decision.as_ref().and_then(|d| d["captured_at_ms"].as_i64());
                 self.images.push(redactor.config(json!({
-                    "member":member,
+                    "member":member, "native_control":control_member,
                     "source":if frame.feedback_role.is_some() { "decision_capture" } else { "cached_preview" },
                     "role":frame.feedback_role, "roles":frame.feedback_role.into_iter().collect::<Vec<_>>(),
                     "preview_frame_at":at.to_rfc3339(), "frame":frame_no,
@@ -879,6 +891,37 @@ mod tests {
         assert_eq!(current_visit(&rows, Some(4), key), &rows[3..]);
         assert!(current_visit(&rows, Some(5), key).is_empty());
         assert!(current_visit(&rows[..0], None, key).is_empty());
+    }
+
+    #[test]
+    fn workshop_crop_requires_window_consent_and_budget() {
+        let base = std::env::temp_dir().join(format!("control-{}-{}", std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()));
+        fs::create_dir_all(&base).unwrap();
+        let host = BotHost::with_report_test_frame(base.clone(), None);
+        let mut snap = Snapshot::capture(&host);
+        let source = v2_vision::Frame { bgra: vec![20; 412 * 80], w: 100, h: 80,
+            stride: 412, dbg: String::new() };
+        let pct = [30, 25, 70, 75];
+        let mut frame = LatestFrame::new(vec![1; 12], 2, 2, false, std::time::SystemTime::now());
+        assert!(frame.clone().with_control(&source, pct).control_png().is_none());
+        frame.feedback_window_only = true;
+        frame.feedback_role = Some("before_input");
+        let frame = Arc::new(frame.with_control(&source, pct));
+        let bytes = frame.png().unwrap().len() as u64;
+        snap.history = vec![frame.clone()];
+        let mask = Redactor::new(&json!({}));
+        let mut files = vec![];
+        snap.attach_images(&base, &mask, &mut files, false).unwrap();
+        assert!(!base.join("control-0.png").exists());
+        snap.attach_images_with_budget(&base, &mask, &mut files, true, bytes).unwrap();
+        assert!(!base.join("control-0.png").exists());
+        snap.images.clear();
+        snap.attach_images(&base, &mask, &mut files, true).unwrap();
+        assert_eq!(snap.images[0]["native_control"], "control-0.png");
+        let png = fs::read(base.join("control-0.png")).unwrap();
+        assert_eq!(&png[16..24], &[0,0,0,40,0,0,0,40]);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

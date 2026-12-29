@@ -9,6 +9,30 @@
 //! 场景里不做场次记账，比赛相关记账只走引擎（C# `ARCH-MATCHPLAY-OWNED`
 //! 同款约束）。
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct StudProgress {
+    pub player: i32,
+    pub card: i32,
+    pub delivery: &'static str,
+    pub close_attempts: u8,
+    pub bought: i32,
+    pub target: i32,
+    pub trained: i32,
+    pub training: bool,
+    pub expected: &'static str,
+    pub status: &'static str,
+    pub skills: String,
+}
+
+/// Evidence from this decision's hardware boundary, never a game receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StudDelivery {
+    BlockedBeforePress,
+    Unknown,
+    Submitted,
+    ProxyRead,
+}
+
 use v2_core::AppConfig;
 
 use crate::{BotAction, Observation};
@@ -84,8 +108,20 @@ pub trait Scenario: Send {
     /// Clear optional work without emitting an input. Unsafe screens must decline.
     fn skip_optional_navigation(&mut self, _obs: &Observation) -> bool { false }
 
+    /// Only a pending training action can request a local result reread.
+    fn expects_skill_receipt(&self) -> bool { false }
     /// The sign footer was submitted. Prefer a current-frame amount reread.
     fn expects_free_payment(&self) -> bool { false }
+
+    /// Display only. Never feed workshop counters into match or queue accounting.
+    fn stud_progress(&self) -> Option<StudProgress> { None }
+
+    fn stud_debit_requested(&self) -> bool { false }
+    fn finish_stud_debit(&mut self, _delivery: StudDelivery) {}
+    fn on_pause_changed(&mut self, _paused: bool, _at: std::time::Instant) {}
+
+    /// Expected panel before the decision and its bounds in client percentages.
+    fn stud_review(&self) -> Option<(&'static str, [u8; 4])> { None }
 
     /// Opt in to a same-frame focused-row reread in the league item list.
     fn wants_league_exp_reread(&self, _cfg: &AppConfig) -> bool { false }

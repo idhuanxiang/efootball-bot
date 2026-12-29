@@ -2,6 +2,17 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { sameBotStatus } from "../src/botStatusEquality.ts";
 
+test("workshop progress refreshes without changing match counters", () => {
+  const progress = { bought: 1, target: 2, trained: 0, training: false,
+    expected: "签约结果", status: "等待结果", skills: "" };
+  const snapshot = update => ({ ...base, stud_progress: { ...progress, ...update } });
+  assert.equal(sameBotStatus(snapshot(), snapshot()), true);
+  for (const [key, value] of Object.entries({ bought: 2, target: 3, trained: 1, training: true,
+    expected: "技巧结果", status: "等待焦点切换", skills: "假摔 ×1" })) {
+    assert.equal(sameBotStatus(snapshot(), snapshot({ [key]: value })), false, key);
+  }
+});
+
 const base = {
   running: true, paused: false, stopped: false, steam_rotation_active: true,
   active_scenario: "intl", matches_done: 2, key_matches: 0, skipped_matches: 0,

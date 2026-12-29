@@ -71,6 +71,10 @@ export interface BotStatus {
     error?: string | null;
   } | null;
   stopped: boolean;
+  stud_progress?: {
+    bought: number; target: number; trained: number; training: boolean;
+    expected: string; status: string; skills: string;
+  } | null;
   active_scenario: string | null;
   matches_done: number;
   key_matches: number;

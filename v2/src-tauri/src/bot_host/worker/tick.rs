@@ -359,6 +359,7 @@ pub(super) fn worker_loop_windows_tick(
                     task_status::TaskSample::read(e, samples.map(|sample| sample
                         .filter(|s| !s.failed).map_or(0, |s| s.elapsed.as_millis() as u64))),
                     (e.observed_page_seq(), e.last_page_kind()),
+                    e.stud_progress(),
                 );
                 ocr_miss = e.take_ocr_miss();
                 hard_case = e.take_hard_case();
@@ -503,6 +504,7 @@ pub(super) fn worker_loop_windows_tick(
                 st.current_match_id = counters.8;
                 st.last_screen = Some(counters.10.to_string());
                 st.last_page_kind = Some(counters.12.1.code());
+                st.stud_progress = counters.13;
                 st.task_status.update(counters.11, counters.4);
                 st.task_status.pressure_sources = sources.filter(|_| !counters.4);
                 capture_pending = st.task_status.capture_attempts > 0;

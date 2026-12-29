@@ -23,6 +23,12 @@ impl BotEngine {
 
     // ---- 热键 / 暂停（Ctrl+T 语义走 v2_input::HotkeyState）----
 
+    fn notify_pause(&mut self, paused: bool) {
+        if let Some(i) = self.active {
+            self.scenarios[i].on_pause_changed(paused, Instant::now());
+        }
+    }
+
     pub(super) fn clear_liveness(&mut self) {
         if self.session.paused { self.dialog_review.pause_reset(); }
         self.clear_black_transition_liveness();
@@ -49,6 +55,7 @@ impl BotEngine {
     pub fn on_main_hotkey(&mut self) -> MainPressOutcome {
         match self.hotkey.on_main_press() {
             MainPressOutcome::Pause => {
+                self.notify_pause(true);
                 self.session.paused = true;
                 self.clear_liveness();
                 MainPressOutcome::Pause
@@ -63,6 +70,7 @@ impl BotEngine {
     /// 恢复热键按下：仅暂停中有效，成功恢复返回 `true`。
     pub fn on_resume_hotkey(&mut self) -> bool {
         if self.hotkey.on_resume_press() {
+            self.notify_pause(false);
             self.session.paused = false;
             self.clear_liveness();
             true
@@ -73,6 +81,7 @@ impl BotEngine {
 
     /// 直接置暂停/恢复（GUI 按钮等非热键入口用）。
     pub fn set_paused(&mut self, on: bool) {
+        if self.session.paused != on { self.notify_pause(on); }
         self.session.paused = on;
         // N17/C20：同步热键状态机，否则 GUI 恢复后下一次 Ctrl+T 会直接 Stop 而非 Pause。
         self.hotkey.sync_paused(on);

@@ -1023,6 +1023,70 @@
     }
 
     #[test]
+    fn release_replay_league_exp_footer_ignores_false_left_spinner_and_late_first_read() {
+        let make_engine = |scenario: &str| {
+            let mut e = BotEngine::new(AppConfig::default());
+            e.cfg.dry_run = false;
+            for s in crate::scenarios::all_scenarios() { e.register(s); }
+            assert!(e.set_active(scenario));
+            e
+        };
+        // Reconstructed from the 4.9.9 feedback's verified 640x360 layout.
+        // The left footer decoration was measured inside the spinner ROI.
+        let mut exp = Observation::default();
+        exp.probes.has_pixels = true;
+        exp.probes.blue_advance_button = true;
+        exp.probes.corner_loading_spinner = true;
+        exp.replace_words(vec![
+            crate::Word { text: "经验值".into(), x: 0.08, y: 0.09, w: 0.11, h: 0.05, score: 0.98 },
+            crate::Word { text: "下一步".into(), x: 0.88, y: 0.92, w: 0.07, h: 0.03, score: 0.98 },
+        ]);
+        // Full dispatch: also reproduce entering directly on the results page,
+        // not only the internal review function or an established match chain.
+        let mut cold = make_engine("intl");
+        let mut loading = exp.clone();
+        loading.probes.corner_loading_verified = true;
+        assert!(!make_engine("intl").tick(&loading).is_confirm());
+        let cold_action = cold.tick(&exp);
+        assert!(cold_action.is_confirm(), "cold experience results: {cold_action:?}");
+        let start = Instant::now();
+        let run = |e: &mut BotEngine, obs: &Observation, fresh, secs| {
+            e.review_unknown_menu(obs, fresh, start + Duration::from_secs(secs)).unwrap()
+        };
+        let mut e = make_engine("intl");
+        assert!(run(&mut e, &exp, true, 0).is_confirm());
+        assert!(!run(&mut e, &exp, true, 1).is_confirm());
+        assert!(run(&mut e, &exp, true, 3).is_confirm());
+        assert!(!run(&mut e, &exp, true, 8).is_confirm());
+        assert_eq!(run(&mut e, &exp, true, 30), BotAction::Nothing);
+        let mut e = make_engine("intl");
+        assert!(!run(&mut e, &exp, false, 0).is_confirm());
+        let mut stale = exp.clone();
+        stale.evidence_stale = true;
+        assert!(!run(&mut e, &stale, true, 8).is_confirm());
+        assert!(run(&mut e, &exp, true, 9).is_confirm());
+        assert!(!run(&mut e, &exp, true, 12).is_confirm());
+        assert_eq!(run(&mut e, &exp, true, 30), BotAction::Nothing);
+        for forbidden in ["购买", "使用物品", "取消", "付款确认", "返回"] {
+            let mut e = make_engine("intl");
+            let unsafe_obs = exp.with_additional_words([crate::Word { text: forbidden.into(), x: 0.05, y: 0.93, w: 0.10, h: 0.03, score: 0.98 }]);
+            assert!(!run(&mut e, &unsafe_obs, true, 0).is_confirm(), "{forbidden}");
+        }
+        let mut e = make_engine("intl");
+        let mut other = exp.clone();
+        let mut words = other.words.clone();
+        words[0].text = "比赛报告".into();
+        other.replace_words(words);
+        assert!(!run(&mut e, &other, true, 0).is_confirm());
+        let mut e = make_engine("intlweekly");
+        assert!(!run(&mut e, &exp, true, 0).is_confirm());
+        let mut e = make_engine("intl");
+        let mut modal = exp.clone();
+        modal.probes.dialog_panel_on_black = true;
+        assert!(!run(&mut e, &modal, true, 0).is_confirm());
+    }
+
+    #[test]
     fn unknown_footer_resets_budget_on_verified_next_page_after_confirm() {
         let mut e = BotEngine::new(AppConfig::default());
         e.cfg.dry_run = false;
@@ -1845,4 +1909,36 @@
         });
         assert!(e.review_campaign(&crowded, PageKind::HasConfirm, true, Instant::now()).is_none());
         assert!(e.dialog_review.campaign_kind.is_none());
+    }
+
+    #[test]
+    fn release_replay_campaign_weak_corner_alternation_does_not_block_verified_receipts() {
+        for mode in ["intl", "intlladder"] {
+            let (reward, track) = campaign_samples();
+            for (sample,page) in [(reward,PageKind::HasConfirm),(track,PageKind::Unknown)] {
+                for initial in [false,true] {
+                    let mut e = BotEngine::new(AppConfig::default());
+                    for s in crate::scenarios::all_scenarios() { e.register(s); }
+                    assert!(e.set_active(mode));
+                    let mut o = sample.clone();
+                    let now = Instant::now();
+                    o.probes.corner_loading_spinner = true;
+                    o.probes.corner_loading_verified = true;
+                    assert!(!e.review_campaign(&o,page,true,now).unwrap().is_confirm());
+                    o.probes.corner_loading_verified = false;
+                    o.probes.corner_loading_spinner = initial;
+                    assert!(e.review_campaign(&o,page,true,now+Duration::from_millis(300)).unwrap().is_confirm());
+                    for i in 1..=5 {
+                        o.probes.corner_loading_spinner = i%2==0;
+                        assert!(!e.review_campaign(&o,page,true,now+Duration::from_millis(300+i*100)).unwrap().is_confirm());
+                    }
+                    o.probes.corner_loading_spinner = true;
+                    o.probes.corner_loading_verified = true;
+                    assert!(!e.review_campaign(&o,page,true,now+Duration::from_secs(3)).unwrap().is_confirm());
+                    o.probes.corner_loading_verified = false;
+                    assert!(!e.review_campaign(&o,page,false,now+Duration::from_secs(4)).unwrap().is_confirm());
+                    assert!(e.review_campaign(&o,PageKind::PaymentConfirmDialog,true,now+Duration::from_secs(5)).is_none());
+                }
+            }
+        }
     }

@@ -871,41 +871,67 @@ fn activity_inbox_overlay(v: &BgraView<'_>, words: &[Word]) -> (bool, bool) {
     (overlay,dim_points)
 }
 
-/// Detect a compact bright loading spinner sitting in a dark bottom corner.
-/// Skips the right corner when a blue advance button is visible and skips the
-/// left corner when a back-only footer button occupies it.
+/// Keep the historical brightness check as a weak cue, and separately
+/// verify the hollow white ring. A real 72×72 reference-pixel ring can exceed
+/// the old 900-pixel ceiling, while ordinary text/decorations can meet it.
+/// Neither cue authorizes input. Verified page routes may ignore only the weak cue.
+fn corner_loading_evidence(frame: &Frame, blue_advance: bool, back_only: bool) -> (bool, bool) {
+    let Some(v) = BgraView::from_frame(frame) else { return (false, false); };
+    let white_pixel = |x: usize, y: usize| {
+        let (b,g,r) = v.px(x,y);
+        let lo=b.min(g).min(r); let hi=b.max(g).max(r);
+        lo >= 170 && hi-lo <= 35
+    };
+    let check_corner = |x0: f64, x1: f64| -> (bool, bool) {
+        let (y0,y1)=(0.84,0.96);
+        if median_luma(frame,x0,x1,y0,y1)>=45 { return (false,false); }
+        let (xa,xb,ya,yb)=v.rect(x0,x1,y0,y1);
+        let mut bright=0usize; let mut white=0usize;
+        let (mut l,mut r,mut t,mut b)=(xb,xa,yb,ya);
+        for y in ya..yb { for x in xa..xb {
+            let (bb,g,rr)=v.px(x,y);
+            let hi=bb.max(g).max(rr); let lo=bb.min(g).min(rr);
+            bright+=usize::from(hi>=170);
+            if lo>=170 && hi-lo<=35 { white+=1; l=l.min(x);r=r.max(x);t=t.min(y);b=b.max(y); }
+        }}
+        let hint=(15..=900).contains(&to_reference(bright,v.w as u32,v.h as u32));
+        if white==0 || r<=l || b<=t || to_reference(white,v.w as u32,v.h as u32)<180 {return (hint,false);}
+        let w=r-l+1; let h=b-t+1;
+        let rw=w as f32*1280.0/v.w as f32; let rh=h as f32*720.0/v.h as f32;
+        let density=white as f32/(w*h) as f32;
+        if !(40.0..=92.0).contains(&rw) || !(40.0..=92.0).contains(&rh)
+            || !(0.65..=1.55).contains(&(rw/rh)) || !(0.10..=0.45).contains(&density) {return (hint,false);}
+        // A hollow ring has a near-empty center and distributed arc pixels.
+        // Inspect only a plausible compact white bounding box, not the frame.
+        let cx=(l+r) as f32*0.5; let cy=(t+b) as f32*0.5;
+        let rx=w as f32*0.5; let ry=h as f32*0.5;
+        let (mut arc,mut center,mut sectors)=(0usize,0usize,0u16);
+        for y in t..=b { for x in l..=r {
+            if !white_pixel(x,y) {continue;}
+            let nx=(x as f32-cx)/rx;let ny=(y as f32-cy)/ry;let radius2=nx*nx+ny*ny;
+            arc+=usize::from((0.2704..=1.5625).contains(&radius2));
+            center+=usize::from(radius2<0.1764);
+            let s=((ny.atan2(nx)*8.0/std::f32::consts::PI) as i32).rem_euclid(16);
+            sectors|=1u16<<s;
+        }}
+        let verified=arc*100>=86*white && center*1000<=35*white && sectors.count_ones()>=8;
+        (hint,verified)
+    };
+    let left=check_corner(0.02,0.12);let right=check_corner(0.88,0.98);
+    ((!back_only && left.0)||(!blue_advance && right.0),left.1||right.1)
+}
+
 #[must_use]
 pub fn corner_loading_spinner(frame: &Frame, blue_advance: bool, back_only: bool) -> bool {
-    let Some(v) = BgraView::from_frame(frame) else {
-        return false;
-    };
-    let check_corner = |x0: f64, x1: f64, y0: f64, y1: f64| -> bool {
-        if median_luma(frame, x0, x1, y0, y1) >= 45 {
-            return false;
-        }
-        let (xa, xb, ya, yb) = v.rect(x0, x1, y0, y1);
-        let mut bright = 0usize;
-        for y in ya..yb {
-            for x in xa..xb {
-                let (b, g, r) = v.px(x, y);
-                if b >= 170 || g >= 170 || r >= 170 {
-                    bright += 1;
-                }
-            }
-        }
-        let ref_bright = to_reference(bright, v.w as u32, v.h as u32);
-        (15..=900).contains(&ref_bright)
-    };
-    (!blue_advance && check_corner(0.88, 0.98, 0.84, 0.96))
-        || (!back_only && check_corner(0.02, 0.12, 0.84, 0.96))
+    let (hint,verified)=corner_loading_evidence(frame,blue_advance,back_only);
+    hint||verified
 }
 
 // Keep the payment meaning even if OCR drops filler words or punctuation.
 fn gp_signing_intent(text: &str) -> bool {
     let text = text.to_ascii_uppercase();
-    text.split_once("GP")
-        .and_then(|(_, rest)| rest.split_once("签下"))
-        .is_some_and(|(_, rest)| rest.contains("球员"))
+    !text.contains("金币") && !text.contains("续约") && !text.contains("解约")
+        && text.split_once("GP").is_some_and(|(_, rest)| rest.contains("签下"))
 }
 
 /// Recover a missing single digit only in the free GP player dialog. Check
@@ -921,6 +947,11 @@ pub(crate) fn recover_free_gp_focus(
         (0.35..=0.65).contains(&(w.x + w.w * 0.5)) && (0.51..0.60).contains(&(w.y + w.h * 0.5))
     };
 
+    if !words.iter().any(|w| w.text.contains("付款"))
+        || words.iter().any(|w| w.text.contains("无法执行") || w.text.contains("物品不足")
+            || w.text.contains("执行训练课") || w.text.contains("金币")) {
+        return None;
+    }
     let mut seen_zero = false;
     for word in words.iter().filter(|w| in_row(w)) {
         match word.text.trim().to_ascii_lowercase().as_str() {
@@ -928,11 +959,6 @@ pub(crate) fn recover_free_gp_focus(
             "0" | "g0" | "gp0" if !seen_zero => seen_zero = true,
             _ => return None,
         }
-    }
-    if !words.iter().any(|w| w.text.contains("付款确认"))
-        || words.iter().any(|w| w.text.contains("无法执行") || w.text.contains("物品不足")
-            || w.text.contains("执行训练课") || w.text.contains("金币")) {
-        return None;
     }
     // The GP icon precedes one centred character. With a wider price the
     // icon shifts left. Reject extra ink on either side, even if OCR missed it.
@@ -986,7 +1012,12 @@ pub(crate) fn recover_free_gp_focus(
     }
     // Recheck the intent and Cancel on this same frame. Never convert
     // an ambiguous or non-zero price to zero with a text substitution.
-    let mut augmented: Vec<_> = words.iter().filter(|w| !in_row(w)).cloned().collect();
+    // Only the title, intent and Cancel bands participate in the final check.
+    // Never copy the player profile or balance into the local review.
+    let mut augmented: Vec<_> = words.iter().filter(|w| {
+        (0.25..=0.75).contains(&(w.x + w.w * 0.5))
+            && (0.29..=0.72).contains(&(w.y + w.h * 0.5)) && !in_row(w)
+    }).cloned().collect();
     for (region, is_body) in [
         (Region { x0: 0.426, x1: 0.574, y0: 0.426, y1: 0.464 }, true),
         (Region { x0: 0.475, x1: 0.525, y0: 0.625, y1: 0.672 }, false),
@@ -1014,13 +1045,19 @@ pub(crate) fn recover_free_gp_focus(
         h: region.y1 - region.y0,
         ..digit
     });
-    stud_transaction_focus(frame, &augmented)
+    // A clipped heading is only recoverable after the GP icon, one-digit
+    // geometry and the isolated 0 have all been validated on this frame.
+    transaction_focus(frame, &augmented, true)
 }
 
 /// Numeric stud transaction controls are not ordinary text buttons. Require
 /// the exact 0GP / random-x1 transaction intent and a unique current fill,
 /// never infer confirmation from a previous directional press.
 fn stud_transaction_focus(frame: &Frame, words: &[Word]) -> Option<bool> {
+    transaction_focus(frame, words, false)
+}
+
+fn transaction_focus(frame: &Frame, words: &[Word], isolated_zero: bool) -> Option<bool> {
     let band = |w: &Word, x0: f32, x1: f32, y0: f32, y1: f32| {
         let x = w.x + w.w * 0.5;
         let y = w.y + w.h * 0.5;
@@ -1034,9 +1071,11 @@ fn stud_transaction_focus(frame: &Frame, words: &[Word]) -> Option<bool> {
         return None;
     }
     let heading = text(0.29, 0.41);
-    if !heading.contains("付款确认") && !heading.contains("执行训练课") { return None; }
+    if !heading.contains("付款") && !heading.contains("执行训练课") { return None; }
     let body = text(0.41, 0.49).to_ascii_uppercase();
-    let payment = heading.contains("付款确认") && gp_signing_intent(&body);
+    let payment = (heading.contains("付款确认") || (isolated_zero && heading.contains("付款")))
+        && gp_signing_intent(&body);
+    if isolated_zero && !payment { return None; }
     let training = heading.contains("执行训练课") && body.contains("随机技巧代币")
         && !body.contains("选择技巧代币");
     if payment == training || heading.contains("无法执行动作") || body.contains("物品不足") {
@@ -1105,6 +1144,31 @@ fn skill_result_panel(frame: &Frame, v: &BgraView<'_>, words: &[Word]) -> bool {
         && ((left + right) as f32 / v.w as f32 - 1.0).abs() < 0.023
 }
 
+// A hollow O beside the stem and two arms of a K. Use relative positions
+// within the ink bounds so window scale and a small crop offset do not matter.
+fn skill_ok_shape(v: &BgraView<'_>) -> bool {
+    let (x0, x1, y0, y1) = v.rect(0.47, 0.53, 0.78, 0.835);
+    let dark = |x, y| {
+        let (b,g,r) = v.px(x,y);
+        b.max(g).max(r) < 135
+    };
+    let (mut l, mut r, mut t, mut b) = (x1, x0, y1, y0);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if dark(x,y) {
+                l = l.min(x); r = r.max(x);
+                t = t.min(y); b = b.max(y);
+            }
+        }
+    }
+    if r <= l || b <= t || !(0.014..0.029).contains(&((b-t+1) as f32 / v.h as f32))
+        || !(1.30..1.95).contains(&((r-l+1) as f32 / (b-t+1) as f32)) { return false; }
+    let ink = |x: usize, y: usize| dark(l + ((r-l)*x+50)/100, t + ((b-t)*y+50)/100);
+    [(20,7),(20,92),(5,50),(38,50),(60,10),(60,90),(70,50),(90,8),(91,90)]
+        .into_iter().all(|(x,y)| ink(x,y))
+        && [(20,40),(20,60),(49,50),(94,50)].into_iter().all(|(x,y)| !ink(x,y))
+}
+
 /// 对一帧算出全部探针（引擎 `observe()` 每帧调用）。
 ///
 /// 判定阈值（内容角 0.10、草地绿 0.30、暗场兜底 0.60、亮色页 0.60、
@@ -1122,12 +1186,14 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         let text = crate::ocr_norm::normalize_text(&w.text);
         text.contains("挑战") || text.contains("战清单") || text.contains("比赛次数上限")
     });
+    let stud_skill_panel = skill_result_panel(frame, &v, words);
     let (stud_player_actions_panel, stud_player_actions_first_focused) =
         stud_player_actions_probes(frame, words);
     let weekly_focus = weekly_list_focus(&v, frame);
     let (activity_inbox_overlay,activity_inbox_dim_points)=activity_inbox_overlay(&v,words);
     let blue_advance = blue >= 0.12;
     let back_only = back_only_footer(&v);
+    let (loading_hint,loading_verified)=corner_loading_evidence(frame,blue_advance,back_only);
     ScreenProbes {
         has_pixels: true,
         ladder_skip_focus: ladder_skip_focus(frame, words),
@@ -1146,7 +1212,8 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         activity_inbox_overlay,
         activity_inbox_dim_points,
         back_only_footer: back_only,
-        corner_loading_spinner: corner_loading_spinner(frame, blue_advance, back_only),
+        corner_loading_spinner: loading_hint||loading_verified,
+        corner_loading_verified: loading_verified,
         cutscene_motion_mad: 0.0,
         pre_match_cutscene_motion: false,
         corner_content_share: corner,
@@ -1171,7 +1238,8 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         weekly_intro_focus: detect_weekly_intro_focus(frame, words),
         weekly_plan_badge: detect_weekly_plan_badge(frame, words),
         weekly_sidebar_focus: detect_weekly_sidebar_focus(frame, words),
-        stud_skill_panel: skill_result_panel(frame, &v, words),
+        stud_skill_panel,
+        stud_skill_ok_shape: stud_skill_panel && skill_ok_shape(&v),
         weekly_difficulty_focus: detect_weekly_difficulty_focus(&v, words),
         weekly_difficulty_layout: weekly_difficulty_header(words, "赛事等级") && weekly_difficulty_grid(&v),
         league_difficulty: detect_league_difficulty(&v, words),
@@ -1187,6 +1255,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         league_item_directional_row: None,
         stud_empty_skill_slot: stud_has_empty_skill_slot_pixels(frame),
         stud_transaction_focus: stud_transaction_focus(frame, words),
+        stud_amount_review: None,
         stud_player_actions_panel,
         stud_player_actions_first_focused,
         stud_filter_focus_y: stud_filter_focus_y(&v, words),

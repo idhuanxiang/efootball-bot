@@ -40,7 +40,10 @@ pub(crate) fn read_footer(
         || !o.popup_buttons.is_empty()
         || o.probes.dialog_panel_on_black
         || o.probes.unlabelled_popup_button
-        || o.probes.corner_loading_spinner
+        // Reading a caption is evidence collection, not input authorization.
+        // Weak decoration must not prevent a local read on an isolated blue
+        // control. A verified loader or competing modal still blocks it.
+        || o.probes.loading_veto(true)
         || o.detects
             .iter()
             .any(|d| matches!(d.c, CLASS_POPUP_PANEL | CLASS_LOADING_INDICATOR) && d.s >= 0.45)
@@ -170,6 +173,12 @@ mod tests {
             o.replace_words(vec![]);
             assert_eq!(read_footer(&o, |_| Some(word("Skip"))), Some("跳过"));
             assert_eq!(read_footer(&o, |_| Some(word("购买"))), None);
+            o.probes.corner_loading_spinner = true;
+            assert_eq!(read_footer(&o, |_| Some(word("下一步"))), Some("下一步"));
+            o.probes.corner_loading_verified = true;
+            assert_eq!(read_footer(&o, |_| panic!()), None);
+            o.probes.corner_loading_verified = false;
+            o.probes.corner_loading_spinner = false;
             o.evidence_stale = true;
             assert_eq!(read_footer(&o, |_| panic!()), None);
             o.evidence_stale = false;

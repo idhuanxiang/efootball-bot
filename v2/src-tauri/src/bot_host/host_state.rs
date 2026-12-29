@@ -102,6 +102,7 @@ pub(crate) struct HostState {
     pub(super) config_applied: Option<ConfigApplyStatus>,
     pub(super) session_generation: u64,
     pub(super) worker_activity: WorkerActivity,
+    pub(super) stud_progress: Option<v2_bot::scenario::StudProgress>,
     pub(super) task_status: task_status::TaskStatus,
     pub(super) capture_active: Option<&'static str>,
     pub(super) ocr_tier_active: Option<&'static str>,
@@ -633,6 +634,7 @@ impl Default for HostState {
             config_applied: None,
             session_generation: 0,
             worker_activity: WorkerActivity::Waiting,
+            stud_progress: None,
             task_status: Default::default(),
             capture_active: None,
             ocr_tier_active: None,
@@ -763,6 +765,7 @@ impl HostState {
 
     pub(super) fn confirm_scenario_switch(&mut self, next: &str, from: Option<&str>) {
         self.active_scenario = Some(next.to_string());
+        self.stud_progress = None;
         self.task_status = Default::default();
         self.matches_done = 0;
         self.key_matches = 0;

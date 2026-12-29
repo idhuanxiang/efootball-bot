@@ -75,6 +75,7 @@ pub(crate) fn fresh_capture(
 #[derive(Debug, Clone)]
 pub struct LatestFrame {
     pixels: Arc<PreviewPixels>,
+    native_control: Option<Arc<NativeControl>>,
     pub decision: std::sync::OnceLock<String>,
     pub width: u32,
     pub height: u32,
@@ -83,6 +84,13 @@ pub struct LatestFrame {
     // Only the worker's game-window WGC source can set this.
     pub(crate) feedback_window_only: bool,
     pub(crate) feedback_role: Option<&'static str>,
+}
+
+#[derive(Debug)]
+struct NativeControl {
+    rgb: Vec<u8>,
+    width: u32,
+    height: u32,
 }
 
 #[derive(Debug)]
@@ -95,6 +103,7 @@ impl LatestFrame {
     pub fn new(rgb: Vec<u8>, width: u32, height: u32, black: bool, at: SystemTime) -> Self {
         Self {
             decision: Default::default(),
+            native_control: None,
             pixels: Arc::new(PreviewPixels { rgb, png: Default::default() }),
             width,
             height,
@@ -136,10 +145,41 @@ impl LatestFrame {
     #[cfg(test)]
     pub(crate) fn feedback_test_window(&self) -> Self {
         Self {
+            native_control: None,
             pixels: Arc::clone(&self.pixels), decision: self.decision.clone(), width: self.width,
             height: self.height, black: self.black, at: self.at, feedback_window_only: true,
             feedback_role: self.feedback_role,
         }
+    }
+
+    // Retain bounded, raw pixels only from a game-window capture. Compression
+    // happens only on an opt-in feedback export, never on the input path.
+    pub(crate) fn with_control(mut self, frame: &v2_vision::Frame, pct: [u8; 4]) -> Self {
+        let [l, t, r, b] = pct;
+        if !self.feedback_window_only || self.black || l >= r || t >= b || r > 100 || b > 100
+            || frame.w > 8192 || frame.h > 8192 || frame.stride < frame.w * 4
+            || frame.stride as u64 * frame.h as u64 > frame.bgra.len() as u64 {
+            return self;
+        }
+        let x = frame.w * u32::from(l) / 100;
+        let y = frame.h * u32::from(t) / 100;
+        let width = frame.w * u32::from(r) / 100 - x;
+        let height = frame.h * u32::from(b) / 100 - y;
+        if width == 0 || height == 0 || width * height > 1_500_000 { return self; }
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        for row in y..y + height {
+            let start = row as usize * frame.stride as usize + x as usize * 4;
+            for px in frame.bgra[start..start + width as usize * 4].as_chunks::<4>().0 {
+                rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+            }
+        }
+        self.native_control = Some(Arc::new(NativeControl { rgb, width, height }));
+        self
+    }
+
+    pub(crate) fn control_png(&self) -> Option<Vec<u8>> {
+        let crop = self.native_control.as_ref()?;
+        encode_rgb_png(&crop.rgb, crop.width, crop.height)
     }
 
     pub fn png(&self) -> Option<&[u8]> {
@@ -242,7 +282,8 @@ impl FrameBuffer {
             hint.observed_input.is_some_and(|sequence| {
                 self.feedback.pending.as_ref().is_some_and(|(frame, _)| *frame == sequence)
             }),
-            sampled || self.feedback.latest.is_none() || hint.inference_fault || hint.notice_fault,
+            sampled || self.feedback.latest.is_none() || hint.inference_fault || hint.notice_fault
+                || hint.native_region_pct.is_some(),
         ]
     }
 
@@ -261,6 +302,7 @@ impl FrameBuffer {
             let decision_cell = std::sync::OnceLock::new();
             let _ = decision_cell.set(decision.to_owned());
             Arc::new(LatestFrame {
+                native_control: image.native_control.clone(),
                 pixels: Arc::clone(&pixels), decision: decision_cell,
                 width: image.width, height: image.height, black: image.black, at: image.at,
                 feedback_window_only: true, feedback_role: Some(role),
@@ -722,7 +764,9 @@ impl v2_vision::Capturer for TappingCapturer {
         let keep_image = self.ring.lock().ok().and_then(|ring| {
             (ring.session_generation == self.session_generation).then(|| {
                 let roles = ring.feedback_roles(hint, recent);
-                (window_only && !hint.black && roles.into_iter().any(|role| role), roles[1] || roles[2] || hint.inference_fault || hint.notice_fault)
+                let detail = roles[1] || roles[2] || hint.inference_fault || hint.notice_fault
+                    || hint.native_region_pct.is_some();
+                (window_only && !hint.black && roles.into_iter().any(|role| role), detail)
             })
         });
         let Some((keep_image, critical)) = keep_image else { return; };
@@ -734,7 +778,10 @@ impl v2_vision::Capturer for TappingCapturer {
         // Reuse sampled pixels from this exact capture; otherwise shrink only
         // critical frames, without any additional capture or PNG encoding.
         let image = keep_image.then(|| LatestFrame::feedback_detail(frame, window_only, critical, hint.black)
-            .map(Arc::new).or_else(|| sampled.as_ref().cloned()).or_else(|| {
+            .map(|image| Arc::new(match hint.native_region_pct {
+                Some(region) => image.with_control(frame, region),
+                None => image,
+            })).or_else(|| sampled.as_ref().cloned()).or_else(|| {
             let mut image = LatestFrame::from_capture(frame, false)?;
             image.feedback_window_only = true;
             Some(Arc::new(image))

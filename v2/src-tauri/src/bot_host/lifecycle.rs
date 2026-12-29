@@ -344,6 +344,7 @@ impl BotHost {
             if st.rotation_owner.is_none() { st.rotation_view.previous_task = None; }
             st.diagnostic_telemetry = Default::default();
             st.last_screen = None;
+            st.stud_progress = None;
             st.task_status = Default::default();
             st.current_match_id = None;
             st.navigation.clear();

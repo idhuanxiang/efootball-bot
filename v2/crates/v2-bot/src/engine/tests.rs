@@ -3129,3 +3129,14 @@ fn finish_current_worker_request_rejects_wrong_match_and_stops_after_clean_bound
     assert!(e.is_stopped() && e.finish_current_match_stopped());
     assert!(!e.task_completed());
 }
+
+#[test]
+fn stud_delivery_distinguishes_press_from_read_and_release_failure() {
+    use crate::scenario::StudDelivery::*;
+    assert_eq!(BotEngine::stud_delivery(false, Some((true, Some(true)))), BlockedBeforePress);
+    assert_eq!(BotEngine::stud_delivery(true, None), Unknown);
+    assert_eq!(BotEngine::stud_delivery(true, Some((false, None))), Unknown);
+    assert_eq!(BotEngine::stud_delivery(true, Some((true, None))), Submitted);
+    assert_eq!(BotEngine::stud_delivery(true, Some((true, Some(false)))), Submitted);
+    assert_eq!(BotEngine::stud_delivery(true, Some((true, Some(true)))), ProxyRead);
+}

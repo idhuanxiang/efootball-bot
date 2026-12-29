@@ -330,7 +330,9 @@ impl BotEngine {
             if let Some(i) = self.active {
                 self.sync_observed_page(page, obs);
                 let action = self.scenarios[i].step_on_frame(&frame_page.scenario, &self.cfg, reread);
-                self.diagnostic_reason("stud_skill_cards_insufficient", "技能卡数量不足，已停止本次培训。");
+                if self.scenarios[i].should_stop() && !self.scenarios[i].goal_completed() {
+                    self.diagnostic_reason("stud_skill_cards_insufficient", "技能卡数量不足，已停止本次培训。");
+                }
                 return action;
             }
         }

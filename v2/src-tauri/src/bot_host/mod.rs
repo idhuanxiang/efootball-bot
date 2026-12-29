@@ -296,6 +296,7 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
         finish_current_pending: st.running && st.finish_current_pending,
         session_phase: st.session_phase(),
         session_generation: st.session_generation,
+        stud_progress: st.stud_progress.clone(),
         task_status: st.running.then_some(st.task_status),
         hotkey_active: st.hotkey_active.clone(),
         resume_hotkey_active: st.resume_hotkey_active.clone(),

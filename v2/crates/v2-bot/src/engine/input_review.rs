@@ -734,7 +734,7 @@ impl MenuSettleReview {
             || probes.unlabelled_popup_button
             || probes.activity_inbox_overlay
             || probes.weekly_footer_unlabelled_button
-            || probes.corner_loading_spinner
+            || probes.loading_veto(false)
         {
             return false;
         }

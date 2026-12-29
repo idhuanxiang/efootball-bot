@@ -686,3 +686,38 @@ use super::weekly::*;
         let light = solid_frame(1280, 720, 200, 200, 200);
         assert!(!corner_loading_spinner(&light, false, false));
     }
+
+    #[test]
+    fn release_replay_loading_ring_separates_weak_decorations_and_real_spinner() {
+        let mut decoration = solid_frame(1280, 720, 10, 10, 10);
+        paint_rect(&mut decoration, 0.92, 0.935, 0.89, 0.915, 220, 220, 220);
+        let probes = compute_screen_probes(&decoration, &[]);
+        assert!(probes.corner_loading_spinner);
+        assert!(!probes.corner_loading_verified);
+        for (w, h) in [(640, 360), (1280, 720), (1920, 1080)] {
+            for side in [0.06_f32, 0.94] {
+                for angle in [0.0_f32, 0.8, 1.6, 2.4] {
+                    let mut f = solid_frame(w, h, 10, 10, 10);
+                    let cx = (w as f32 * side) as i32;
+                    let cy = (h as f32 * 0.894) as i32;
+                    let r = 36.0 * h as f32 / 720.0;
+                    let span = r.ceil() as i32;
+                    for y in cy-span..=cy+span {
+                        for x in cx-span..=cx+span {
+                            let dx = (x-cx) as f32/r;
+                            let dy = (y-cy) as f32/r;
+                            let radius = dx*dx+dy*dy;
+                            let phase = (dy.atan2(dx)+angle).rem_euclid(std::f32::consts::PI);
+                            if (0.50..=1.0).contains(&radius) && phase < 2.42 {
+                                let i = y as usize*f.stride as usize+x as usize*4;
+                                f.bgra[i..i+3].fill(255);
+                            }
+                        }
+                    }
+                    let p = compute_screen_probes(&f, &[]);
+                    assert!(p.corner_loading_verified, "{w}x{h} {side} {angle}");
+                    assert!(corner_loading_spinner(&f,true,true));
+                }
+            }
+        }
+    }

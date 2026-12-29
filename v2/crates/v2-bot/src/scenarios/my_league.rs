@@ -1432,7 +1432,7 @@ impl Scenario for MyLeagueScenario {
                 && !obs.evidence_stale
                 && !obs.probes.dialog_panel_on_black
                 && !obs.probes.unlabelled_popup_button
-                && !obs.probes.corner_loading_spinner
+                && !obs.probes.loading_veto(false)
                 && obs.popup_buttons.is_empty();
             if pre_kickoff_cutscene {
                 self.logs.push(format!(

@@ -1310,6 +1310,19 @@ export default function BotPage({
               {railTab === "overview" && <BotStatsGrid cells={statCells} />}
               {railTab === "overview" && (
                 <>
+                  {status?.stud_progress && (running ? status.active_scenario?.startsWith("intlstud") : selected === "stud") && (
+                    <section className="bot-issue" aria-label="技巧工坊进度">
+                      <h3 className="text-sm font-semibold">{running ? "技巧工坊进度" : "上次工坊记录"}</h3>
+                      <p className="mt-1 text-sm tabular-nums">
+                        {status.stud_progress.target > 0 && `已签约 ${status.stud_progress.bought}/${status.stud_progress.target} 人`}
+                        {status.stud_progress.training && `${status.stud_progress.target ? " · " : ""}已训练 ${status.stud_progress.trained} 人`}
+                      </p>
+                      {running && <p className="mt-1 text-sm" role="status">
+                        {status.stud_progress.expected} · {status.stud_progress.status}
+                      </p>}
+                      {status.stud_progress.skills && <p className="mt-1 text-sm break-words">{status.stud_progress.skills}</p>}
+                    </section>
+                  )}
                   {running && status?.task_status?.pre_match && (
                     <section className="bot-issue" aria-label="赛前检查">
                       <h3 className="text-sm font-semibold">赛前检查</h3>

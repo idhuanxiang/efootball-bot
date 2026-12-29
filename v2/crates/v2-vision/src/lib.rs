@@ -262,6 +262,8 @@ pub enum FrameCaptureSource {
 /// Metadata only: the host may keep the exact input capture for a feedback package.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FeedbackFrameHint {
+    /// Optional native control crop for diagnostics, never for training.
+    pub native_region_pct: Option<[u8; 4]>,
     pub frame: u64,
     pub input_submitted: bool,
     pub observed_input: Option<u64>,

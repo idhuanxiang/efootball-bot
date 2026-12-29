@@ -74,7 +74,10 @@ impl BotEngine {
         } else {
             None
         };
-        if !fresh || obs.evidence_stale || obs.mostly_black || obs.probes.corner_loading_spinner {
+        // A verified receipt/track already has independent foreground and
+        // button evidence. Weak corner decoration must not freeze it; a real
+        // loading ring or unverified transition still interrupts the review.
+        if !fresh || obs.evidence_stale || obs.mostly_black || obs.probes.loading_veto(kind.is_some()) {
             self.dialog_review.campaign_evidence.interrupt();
             return (kind.is_some() || self.dialog_review.campaign_kind.is_some()).then_some(wait);
         }

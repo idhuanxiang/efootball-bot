@@ -275,7 +275,7 @@ pub(crate) fn refine_my_league_navigation(
         || obs.probes.dialog_panel_on_black
         || obs.probes.unlabelled_popup_button
         || obs.probes.activity_inbox_overlay
-        || (obs.probes.corner_loading_spinner && obs.words.len() <= 3)
+        || obs.probes.loading_veto(obs.words.len() > 3)
     {
         return original;
     }
@@ -472,7 +472,7 @@ fn classify_detailed_with_evidence(o: &Observation, ev: &Evidence<'_>) -> Detail
         VetoReason::UnlabelledPopup
     } else if o.probes.activity_inbox_overlay {
         VetoReason::InboxOverlay
-    } else if (o.probes.corner_loading_spinner || has_yolo_loading) && o.words.len() <= 3 {
+    } else if o.probes.loading_veto(o.words.len() > 3) || (has_yolo_loading && o.words.len() <= 3) {
         VetoReason::LoadingSpinner
     } else {
         VetoReason::None

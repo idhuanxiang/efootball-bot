@@ -10,6 +10,12 @@ pub(super) struct ReviewRequest {
 }
 
 impl BotEngine {
+    /// The full pass has already missed a control. On Tiny, review just
+    /// that crop with Small first. Never overwrite a conflicting numeric read.
+    pub(crate) fn stud_line(vision: &mut Vision, crop: &v2_vision::Bgra<'_>) -> Option<crate::Word> {
+        vision.review_tiny_line(crop).or_else(|| vision.recognize_text_line(crop).ok().flatten())
+    }
+
     pub(super) fn review_observation(
         &mut self, frame: &Frame, vision: &mut Vision, mut obs: Observation, request: ReviewRequest,
     ) -> (Observation, bool) {
@@ -24,16 +30,39 @@ impl BotEngine {
             let page = self.match_brain.classify_with_probes(&obs, &obs.probes);
             let expecting_payment = self.active.is_some_and(|i| self.scenarios[i].expects_free_payment());
             if (page == PageKind::PaymentConfirmDialog
-                || (expecting_payment && obs.contains_joined("付款确认")))
+                || (expecting_payment && obs.contains_joined("付款")))
                 && matches!(self.active_scenario_id(), Some("intlstud" | "intlstudbuy"))
                 && obs.probes.stud_transaction_focus.is_none()
             {
                 let start = Instant::now();
+                let mut amount = None;
                 obs.probes.stud_transaction_focus =
                     crate::probes::recover_free_gp_focus(frame, &obs.words, |crop| {
-                        vision.review_tiny_line(crop).or_else(|| vision.recognize_text_line(crop).ok().flatten())
+                        let line = Self::stud_line(vision, crop);
+                        // The first crop is always the isolated amount, never the balance.
+                        amount.get_or_insert_with(|| match line.as_ref() {
+                            Some(w) if w.text.trim() == "0" && (0.85..=1.0).contains(&w.score) => "0",
+                            Some(w) if w.text.chars().any(|c| matches!(c, '1'..='9')) => "nonzero",
+                            _ => "unclear",
+                        });
+                        line
                     });
-                self.add_roi_ocr_cost(start.elapsed());
+                if amount.is_some() {
+                    obs.probes.stud_amount_review = amount;
+                    self.add_roi_ocr_cost(start.elapsed());
+                }
+            }
+            if obs.probes.stud_skill_panel && self.active.is_some_and(|i| self.scenarios[i].expects_skill_receipt()) {
+                let mut cost = None;
+                let recovered = crate::scenarios::stud::recover_skill_ok(&obs, |region| {
+                    let crop = region.crop_line(frame)?;
+                    let start = Instant::now();
+                    let word = Self::stud_line(vision, &crop);
+                    cost = Some(start.elapsed());
+                    word
+                });
+                if let Some(duration) = cost { self.add_roi_ocr_cost(duration); }
+                if let Some(word) = recovered { obs = obs.with_additional_words([word]); }
             }
             if page == PageKind::ItemList && obs.probes.league_item_focus.is_none()
                 && !obs.probes.dialog_panel_on_black && !obs.probes.unlabelled_popup_button

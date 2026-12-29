@@ -60,9 +60,15 @@ fn unknown_page_changed(prev: &[String], cur: &[String]) -> bool {
 // Use the same veto for pressing, granting a fresh page budget and declaring
 // a timeout recoverable. A blocked page must never inherit a previous OK.
 pub(super) fn safe_navigation_frame(obs: &Observation) -> bool {
+    safe_navigation_frame_with_verified_footer(obs, false)
+}
+
+fn safe_navigation_frame_with_verified_footer(obs: &Observation, verified_footer: bool) -> bool {
     obs.probes.has_pixels && !obs.evidence_stale && !obs.mostly_black
         && obs.popup_buttons.is_empty()
-        && !obs.probes.corner_loading_spinner
+        // The post-match experience screen contains bright decorative pixels
+        // in the left spinner ROI, while its blue A footer is already visible.
+        && !obs.probes.loading_veto(verified_footer)
         && !obs.probes.unlabelled_popup_button
         && !obs.probes.weekly_footer_unlabelled_button
         && !obs.probes.dialog_panel_on_black
@@ -94,7 +100,50 @@ impl BotEngine {
             || crate::match_brain::has_live_match_hud(obs) || (!next && crate::match_brain::is_settlement_evidence(obs))
             || obs.probes.pitch_like || obs.mostly_black
         { return None; }
-        let safe = fresh && safe_navigation_frame(obs);
+        // Only the exact MyLeague experience results layout gets this exception.
+        // An experience purchase/item page, competing modal, stale frame, or
+        // any other unknown menu still uses the existing safety checks.
+        let league_exp_footer = self.active_scenario_id() == Some("intl")
+            && next && obs.probes.blue_advance_button
+            && obs.words.iter().any(|w| {
+                (0.05..=0.30).contains(&crate::scenarios::cy(w))
+                    && crate::scenarios::cx(w) < 0.38
+                    && matches!(crate::ocr_norm::normalize_text(&w.text).as_str(), "经验值" | "經驗值")
+            })
+            && obs.words.iter().any(|w| {
+                crate::scenarios::cx(w) >= 0.78 && crate::scenarios::cy(w) > 0.84
+                    && matches!(w.text.trim(), "下一步" | "下一步A" | "下一步a")
+            })
+            && !obs.words.iter().any(|w| {
+                crate::scenarios::cx(w) < 0.28 && crate::scenarios::cy(w) > 0.84
+                    && matches!(w.text.trim(), "返回" | "B返回" | "Back" | "back")
+            });
+        // Preserve the existing bounded footer retry for a signed-player
+        // detail when training starts there; bypass only a weak brightness cue.
+        let stud_training_footer = self.active_scenario_id() == Some("intlstudtrain")
+            && next && obs.probes.blue_advance_button
+            && (crate::scenarios::stud::verified_post_acquire_footer(obs)
+                || {
+                    // At 640x360 Small reads all three footer controls with
+                    // >0.99 confidence but drops small body headings. This
+                    // exception is navigation only, never a purchase receipt.
+                    let footer = |label: &str, lo: f32, hi: f32| {
+                        obs.words.iter().any(|w| w.score >= 0.93
+                            && crate::scenarios::cy(w) > 0.86
+                            && (lo..hi).contains(&crate::scenarios::cx(w))
+                            && crate::ocr_norm::normalize_text(&w.text) == label)
+                    };
+                    crate::scenarios::stud::classify_stud(obs) == crate::scenarios::stud::StudScreen::PostAcquireDetail
+                        && footer("球员动作",0.22,0.50)
+                        && footer("切换显示",0.50,0.77)
+                        && footer("下一步",0.78,0.99)
+                        && !obs.probes.back_only_footer
+                        && !footer("返回",0.0,0.22)
+                        && !footer("B返回",0.0,0.22)
+                        && !footer("Back",0.0,0.22)
+                });
+        let verified_footer = league_exp_footer || stud_training_footer;
+        let safe = fresh && safe_navigation_frame_with_verified_footer(obs, verified_footer);
         let state = self.dialog_review.unknown.get_or_insert_with(Default::default);
         if safe && next {
             let cur_sig = unknown_page_signature(obs);
@@ -145,7 +194,10 @@ impl BotEngine {
                 || (shared && obs.probes.back_only_footer && (0.93..=1.).contains(&w.score)
                     && w.text.trim().eq_ignore_ascii_case("back")))
         });
-        let action = if !state.backed && state.confirms < 2 && age < Duration::from_secs(8)
+        // A late first trustworthy verified footer may arrive after the normal
+        // eight-second retry window. Grant one initial press, never a new epoch.
+        let action = if !state.backed && state.confirms < 2
+            && (age < Duration::from_secs(8) || (verified_footer && state.confirms == 0))
             && next {
             state.confirms += 1;
             state.previous_press = state.last_press;

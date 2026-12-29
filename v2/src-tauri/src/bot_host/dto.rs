@@ -36,6 +36,7 @@ pub struct BotStatus {
     pub finish_current_pending: bool,
     pub session_phase: &'static str,
     pub session_generation: u64,
+    pub stud_progress: Option<v2_bot::scenario::StudProgress>,
     pub task_status: Option<task_status::TaskStatus>,
     pub hotkey_active: Option<String>,
     pub resume_hotkey_active: Option<String>,

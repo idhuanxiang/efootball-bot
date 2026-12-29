@@ -681,3 +681,24 @@ fn multi_signal_fusion_vetoes_and_stabilizer() {
     assert_eq!(stab.observe(classify_detailed(&inbox)), Page::Unknown);
     assert_eq!(stab.stable(), Page::Unknown);
 }
+
+#[test]
+fn release_replay_loading_evidence_rich_background_cannot_override_real_loader() {
+    let mut home=obs(&[("前往比赛",0.22),("赛程表",0.40),("兑换积分",0.55),("积分",0.68)]);
+    home.probes.league_go_match_focused=true;
+    let real=classify_detailed(&home);
+    assert_eq!(real.vote.page,Page::Home);
+    let mut stable=PageStabilizer::new(2);
+    stable.observe(real);
+    assert_eq!(stable.observe(real),Page::Home);
+    home.probes.corner_loading_spinner=true;
+    let weak=classify_detailed(&home);
+    assert_eq!(weak.veto,VetoReason::None);
+    assert_eq!(stable.observe(weak),Page::Home);
+    home.probes.corner_loading_verified=true;
+    assert_eq!(classify_detailed(&home).veto,VetoReason::LoadingSpinner);
+    assert_eq!(stable.observe(classify_detailed(&home)),Page::Unknown);
+    home.probes.corner_loading_verified=false;
+    assert_eq!(stable.observe(classify_detailed(&home)),Page::Unknown);
+    assert_eq!(stable.observe(classify_detailed(&home)),Page::Home);
+}

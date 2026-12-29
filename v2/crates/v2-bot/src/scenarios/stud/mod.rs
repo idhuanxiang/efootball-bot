@@ -36,6 +36,7 @@ use crate::home_guide::ReturnToHomeGuide;
 use crate::post_match::PostMatchActivityController;
 use crate::scenarios::{cx, cy, norm, word_contains, Seq};
 use crate::{BotAction, Observation, Scenario};
+use crate::scenario::StudDelivery;
 
 /// 种马流程涉及的界面（C# `StudScreen`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +98,7 @@ fn has_filter_done_button(obs: &Observation) -> bool {
 /// Player details share two footer controls. A signed-player detail has a blue
 /// right A control, whereas an owned player has a left B return. Tiny can split
 /// "下一步" into "下-" and "步"; only accept this in the purchased-player layout.
-fn verified_post_acquire_footer(obs: &Observation) -> bool {
+pub(crate) fn verified_post_acquire_footer(obs: &Observation) -> bool {
     if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
         || !obs.probes.blue_advance_button || obs.probes.dialog_panel_on_black
         || obs.contains_joined("商品详情") || obs.contains_joined("付款确认")
@@ -465,26 +466,55 @@ fn skill_overlay_visible(obs: &Observation) -> bool {
         && in_band(0.76, 0.85, |w| w.text.trim().eq_ignore_ascii_case("OK"))
 }
 
-fn expected_skill_ok(obs: &Observation) -> bool {
+fn safe_skill_panel(obs: &Observation) -> bool {
     obs.probes.has_pixels && obs.probes.stud_skill_panel && !obs.evidence_stale && !obs.mostly_black
         && !obs.probes.unlabelled_popup_button
         && !obs.contains_any(&["取消", "付款", "购买", "支付", "覆盖", "解约", "执行训练课",
             "物品不足", "无法执行", "选择要使用", "发生错误", "连接失败", "奖励", "获得"])
-        && (obs.words.iter().any(|w| (0.43..=0.57).contains(&cx(w)) && (0.76..=0.85).contains(&cy(w))
+        && obs.popup_buttons.len() <= 1
+        && obs.popup_buttons.iter().all(|b| b.is_confirm && b.label.eq_ignore_ascii_case("ok"))
+}
+
+fn expected_skill_ok(obs: &Observation) -> bool {
+    safe_skill_panel(obs)
+        && (obs.probes.stud_skill_ok_shape
+            || obs.words.iter().any(|w| (0.43..=0.57).contains(&cx(w)) && (0.76..=0.85).contains(&cy(w))
             && w.text.trim().eq_ignore_ascii_case("OK"))
             || (obs.words.iter().any(|w| (0.43..=0.57).contains(&cx(w)) && (0.52..0.62).contains(&cy(w))
                 && w.h >= 0.03 && w.text.chars().count() >= 2)
                 && obs.words.iter().any(|w| (0.43..=0.57).contains(&cx(w)) && (0.64..0.74).contains(&cy(w))
                     && w.text.chars().count() >= 6)))
-        && obs.popup_buttons.iter().all(|b| b.is_confirm && b.label.eq_ignore_ascii_case("ok"))
+}
+
+// Only when the current transaction, green panel and title agree, and the
+// normal pass has no usable receipt. Never overwrite another button label.
+pub(crate) fn recover_skill_ok(
+    obs: &Observation, read: impl FnOnce(crate::match_numbers::Region) -> Option<crate::Word>,
+) -> Option<crate::Word> {
+    if !safe_skill_panel(obs) || expected_skill_ok(obs) || verified_skill_receipt(obs)
+        || !skill_title(obs).is_some_and(|w| (0.43..=0.57).contains(&cx(w))
+            && (0.52..0.62).contains(&cy(w)) && w.text.chars().count() >= 2)
+        || obs.words.iter().any(|w| (0.34..0.66).contains(&cx(w))
+            && (0.76..=0.85).contains(&cy(w)) && !w.text.trim().is_empty())
+    { return None; }
+    let mut word = read(crate::match_numbers::Region { x0: 0.47, y0: 0.78, x1: 0.53, y1: 0.83 })?;
+    if !(0.90..=1.0).contains(&word.score) || !word.text.trim().eq_ignore_ascii_case("OK") {
+        return None;
+    }
+    word.text = "OK".to_owned();
+    (word.x, word.y, word.w, word.h) = (0.48, 0.785, 0.04, 0.035);
+    Some(word)
 }
 
 fn verified_skill_receipt(obs: &Observation) -> bool {
     !obs.evidence_stale && !obs.mostly_black && obs.probes.has_pixels
         && is_skill_result(obs)
+        && !obs.probes.unlabelled_popup_button
+        && obs.popup_buttons.len() <= 1
+        && obs.popup_buttons.iter().all(|b| b.is_confirm && b.label.eq_ignore_ascii_case("ok"))
         && !obs.contains_any(&["取消", "购买", "支付", "覆盖", "解约"])
         && (obs.contains_any(&["技巧训练", "技巧列表"]) || skill_overlay_visible(obs))
-        && read_skill_result_name(obs).is_some()
+        && skill_title(obs).is_some()
 }
 
 /// 排序箭头方向（11 类 YOLO 已移除 7/8 箭头类别，完全使用确定性像素探针）。
@@ -500,10 +530,13 @@ pub fn has_empty_skill_slot(obs: &Observation) -> bool {
     obs.probes.stud_empty_skill_slot
 }
 
-/// 读训练结果大字技巧名（C# `ReadSkillResultName` 的词级近似：
-/// y 0.46~0.70 间最大最宽的词，排除 OK/技巧列表）。
+/// 优先取结果卡标题，避免同高度的说明文字被统计为技巧名。
 #[must_use]
 pub fn read_skill_result_name(obs: &Observation) -> Option<String> {
+    skill_title(obs).map(|w| norm(&w.text))
+}
+
+fn skill_title(obs: &Observation) -> Option<&crate::Word> {
     obs.words
         .iter()
         .filter(|w| {
@@ -513,8 +546,10 @@ pub fn read_skill_result_name(obs: &Observation) -> Option<String> {
                 && !word_contains(w, "OK")
                 && !word_contains(w, "技巧列表")
         })
-        .max_by(|a, b| a.h.total_cmp(&b.h).then(a.w.total_cmp(&b.w)))
-        .map(|w| norm(&w.text))
+        .max_by(|a, b| {
+            let title = |w: &crate::Word| (0.52..0.62).contains(&cy(w)) && (0.4..=0.6).contains(&cx(w));
+            title(a).cmp(&title(b)).then(a.h.total_cmp(&b.h)).then(a.w.total_cmp(&b.w))
+        })
 }
 
 /// 读筛选后列表可见人数（C# `ReadVisiblePlayerCount` 的词级移植：
@@ -645,6 +680,16 @@ pub struct StudScenario {
     /// One authorized submission awaits positive receipt; never re-submit on an unchanged modal.
     transaction_sent_at: Option<Instant>,
     transaction_review_since: Option<Instant>,
+    focus_moves: u8,
+    debit_requested: bool,
+    debit_delivery: Option<StudDelivery>,
+    blocked_presses: u8,
+    close_attempts: u8,
+    result_identity: (Option<String>, Option<u32>),
+    paused_at: Option<Instant>,
+    resume_review: bool,
+    review_reason: Option<&'static str>,
+    skill_summary: String,
     sort_flips: i32,
     filter_reset: bool,
     training_entry_retries: u8,
@@ -723,6 +768,16 @@ impl StudScenario {
             acquired_counted: false,
             transaction_sent_at: None,
             transaction_review_since: None,
+            focus_moves: 0,
+            debit_requested: false,
+            debit_delivery: None,
+            blocked_presses: 0,
+            close_attempts: 0,
+            result_identity: (None, None),
+            paused_at: None,
+            resume_review: false,
+            review_reason: None,
+            skill_summary: String::new(),
             sort_flips: 0,
             filter_reset: false,
             training_entry_retries: 0,
@@ -824,7 +879,7 @@ impl StudScenario {
             cfg.stud_training.skill_card_count,
             cfg.stud_training.skill_card_all,
         );
-        if self.cfg_snapshot == Some(key) {
+        if self.cfg_snapshot.is_some() {
             return;
         }
         self.cfg_snapshot = Some(key);
@@ -936,20 +991,47 @@ impl StudScenario {
         BotAction::Wait(900)
     }
 
-    fn abort_transaction_review(&mut self, obs: &Observation) -> BotAction {
-        let reason = if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels {
-            "缺少当前有效画面"
+    fn begin_card(&mut self) {
+        // A pending debit must be reconciled before we can ever pick another card.
+        debug_assert!(self.transaction_sent_at.is_none());
+        self.transaction_review_since = None;
+        self.focus_moves = 0;
+        self.debit_requested = false;
+        self.debit_delivery = None;
+        self.blocked_presses = 0;
+        self.close_attempts = 0;
+        self.result_identity = (None, None);
+        self.review_reason = None;
+    }
+
+    fn review_problem(&self, obs: &Observation) -> &'static str {
+        if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels {
+            "等待加载完成后的新画面"
+        } else if !obs.contains_joined(if self.training { "执行训练课" } else { "付款确认" }) {
+            "等待确认窗口加载"
+        } else if obs.probes.stud_transaction_focus == Some(false) && self.focus_moves >= 3 {
+            "上移三次后仍停在取消，等待焦点变化"
         } else if obs.probes.stud_transaction_focus == Some(false) {
             "焦点仍在取消"
+        } else if !self.training && (obs.probes.stud_amount_review == Some("nonzero")
+            || obs.words.iter().any(|w| (0.51..0.60).contains(&cy(w))
+                && (0.35..=0.65).contains(&cx(w)) && w.text.chars().any(|c| matches!(c, '1'..='9')))) {
+            "读到非零金额，已拦截付款"
         } else if !obs.contains_joined("取消") {
             "未读到取消按钮"
-        } else if !obs.words.iter().any(|w| (0.51..0.60).contains(&cy(w))
+        } else if obs.probes.stud_amount_review != Some("0")
+            && !obs.words.iter().any(|w| (0.51..0.60).contains(&cy(w))
             && (0.35..=0.65).contains(&(w.x + w.w * 0.5)) && w.text.chars().any(char::is_numeric)) {
             "未读到按钮上的金额或数量"
         } else {
             "交易文字、金额或按钮高亮未通过核验"
-        };
-        self.abort(&format!("未能确认技巧工坊付款或随机技能卡焦点（{reason}），已停止以避免误操作"))
+        }
+    }
+
+    fn abort_transaction_review(&mut self, obs: &Observation) -> BotAction {
+        let reason = self.review_problem(obs);
+        let target = if self.training { "随机技能卡 ×1" } else { "0 GP 付款" };
+        self.abort(&format!("未能确认{target}（{reason}），已停止以避免误操作"))
     }
 
     /// No queued A for a sensitive operation: each movement needs new pixels
@@ -966,17 +1048,32 @@ impl StudScenario {
             Some(true) => {
                 self.phase = next;
                 self.transaction_review_since = None;
+                self.review_reason = None;
+                // Lock the transaction before returning A. Only a proven pre-press
+                // suppression can reopen it. Offline step() callers remain locked too.
+                self.debit_requested = true;
+                self.debit_delivery = None;
                 self.transaction_sent_at = Some(Instant::now());
                 BotAction::Confirm
             }
-            Some(false) => BotAction::DpadUp.with_wait(500),
+            Some(false) if self.focus_moves < 3 => {
+                self.focus_moves += 1;
+                self.review_reason = Some("已请求上移，等待焦点切换");
+                BotAction::DpadUp.with_wait(500)
+            }
+            Some(false) => {
+                self.review_reason = Some(self.review_problem(obs));
+                BotAction::Wait(350)
+            }
             None => BotAction::Wait(350),
         }
     }
 
     fn await_transaction_receipt(&mut self) -> BotAction {
         if self.transaction_sent_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(12)) {
-            self.abort("技巧工坊已提交操作但未确认结果，请核对球员或技能卡数量后再启动")
+            let target = if self.training { "随机技能卡" } else { "0 GP 签约" };
+            let reason = self.review_reason.unwrap_or("没有收到可核实的回执");
+            self.abort(&format!("{target}已请求提交但未确认结果（{reason}），请核对数量后再启动"))
         } else {
             BotAction::Wait(500)
         }
@@ -1166,7 +1263,7 @@ impl StudScenario {
                 }
                 self.seq.push(BotAction::Confirm);
                 self.acquired_counted = false;
-                self.transaction_review_since = None;
+                self.begin_card();
                 self.phase = Phase::BuyDetail;
                 self.seq.next().unwrap_or(BotAction::Nothing)
             }
@@ -1233,6 +1330,9 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::PostAcquireDetail => {
+                if obs.probes.loading_veto(true) {
+                    return self.await_transaction_receipt();
+                }
                 if self.transaction_sent_at.is_some() {
                     // The distinctive signed-player next footer can confirm a
                     // missed receipt, but a partially read detail cannot.
@@ -1692,10 +1792,10 @@ impl StudScenario {
                     return self.finish_training(TrainingEnd::QuotaMet);
                 }
                 if self.train_all {
-                    let visible = read_visible_player_count(obs).unwrap_or(50);
-                    self.train_remaining = visible.clamp(0, 50);
+                    let visible = read_visible_player_count(obs);
+                    self.train_remaining = visible.unwrap_or(50).clamp(0, 50);
                     self.list_player_count = self.train_remaining;
-                    self.list_count_exact = read_visible_player_count(obs).is_some();
+                    self.list_count_exact = visible.is_some();
                     if self.train_remaining == 0 {
                         return self.finish_training(TrainingEnd::ListExhausted);
                     }
@@ -1726,7 +1826,7 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::SquadList => {
-                self.transaction_review_since = None;
+                self.begin_card();
                 self.skill_result_recorded = false;
                 self.skill_overlay_rechecked = false;
                 self.skill_slot_empty = false;
@@ -1863,6 +1963,9 @@ impl StudScenario {
     }
 
     fn train_skill_result(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
+        if self.skill_result_recorded && matches!(screen, StudScreen::SkillConfirm | StudScreen::SkillItemSelect) {
+            return self.abort("技巧已记录，返回途中再次出现消耗窗口，已停止以免重复训练");
+        }
         if self.transaction_sent_at.is_some() && screen != StudScreen::SkillResult {
             return self.await_transaction_receipt();
         }
@@ -1893,13 +1996,31 @@ impl StudScenario {
                     return self.await_transaction_receipt();
                 }
                 self.transaction_review_since = None;
-                if self.transaction_sent_at.take().is_some() && !self.skill_result_recorded {
+                let identity = (read_skill_result_name(obs), random_skill_stock(obs));
+                if self.skill_result_recorded {
+                    if self.close_attempts >= 3 {
+                        return self.abort("技巧已记录，三次确认后结果页仍未关闭，请手动关闭后核对进度");
+                    }
+                    let changed = self.result_identity.0.as_ref().zip(identity.0.as_ref()).is_some_and(|(a,b)| a != b)
+                        || self.result_identity.1.zip(identity.1).is_some_and(|(a,b)| a != b);
+                    if changed {
+                        self.result_identity = identity;
+                        return BotAction::Wait(180);
+                    }
+                } else if self.transaction_sent_at.take().is_some() {
+                    self.result_identity = identity;
                     self.skill_result_recorded = true;
                     self.skill_completed = true;
                     let name =
-                        read_skill_result_name(obs).unwrap_or_else(|| "未知技巧".to_string());
+                        self.result_identity.0.clone().unwrap_or_else(|| "未知技巧".to_string());
                     *self.skill_results.entry(name).or_insert(0) += 1;
+                    // Only format when a new receipt arrives, never per frame.
+                    let mut skills: Vec<_> = self.skill_results.iter().collect();
+                    skills.sort_unstable_by_key(|(name, _)| *name);
+                    self.skill_summary = skills.into_iter().map(|(name, count)| format!("{name} ×{count}"))
+                        .collect::<Vec<_>>().join(" · ");
                 }
+                if self.skill_result_recorded { self.close_attempts += 1; }
                 self.phase = Phase::TrainSkillBackPage;
                 BotAction::Confirm
             }
@@ -1935,6 +2056,15 @@ impl StudScenario {
         }
     }
 
+    fn credit_training(&mut self) {
+        self.skill_completed = false;
+        self.trained_runs += 1;
+        self.consecutive_skips = 0;
+        if self.train_remaining > 0 {
+            self.train_remaining -= 1;
+        }
+    }
+
     fn train_skill_back_list(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::TrainingPlayerDetail => {
@@ -1952,11 +2082,7 @@ impl StudScenario {
                     self.list_count_exact = true;
                 }
                 if self.skill_completed {
-                    self.trained_runs += 1;
-                    self.consecutive_skips = 0;
-                    if self.train_remaining > 0 {
-                        self.train_remaining -= 1;
-                    }
+                    self.credit_training();
                     // Trained player leaves the filtered "未完成培育" list, so the
                     // next card shifts into the same slot (normally index 0).
                     if visible.is_none() && self.list_player_count > 0 {
@@ -1967,7 +2093,6 @@ impl StudScenario {
                     self.player_index += 1;
                     self.consecutive_skips += 1;
                 }
-                self.skill_completed = false;
                 if self.train_remaining <= 0 {
                     let outcome = if !self.train_all { TrainingEnd::QuotaMet }
                         else if self.list_count_exact { TrainingEnd::ListExhausted }
@@ -2069,6 +2194,101 @@ impl Scenario for StudScenario {
         self.seq_screen = None;
     }
 
+    fn on_pause_changed(&mut self, paused: bool, at: Instant) {
+        if paused {
+            self.paused_at.get_or_insert(at);
+        } else if let Some(start) = self.paused_at.take() {
+            for timer in [&mut self.transaction_review_since, &mut self.transaction_sent_at,
+                &mut self.started_at, &mut self.screen_since, &mut self.last_progress_at]
+                .into_iter().flatten()
+            {
+                // A single step while paused may have armed a newer timer.
+                *timer += at.saturating_duration_since(start.max(*timer));
+            }
+            self.resume_review = true;
+        }
+    }
+
+    fn stud_debit_requested(&self) -> bool { self.debit_requested }
+
+    fn finish_stud_debit(&mut self, delivery: StudDelivery) {
+        if !std::mem::take(&mut self.debit_requested) { return; }
+        self.debit_delivery = Some(delivery);
+        if delivery == StudDelivery::BlockedBeforePress {
+            self.transaction_sent_at = None;
+            self.phase = if self.training { Phase::TrainSkillConfirm } else { Phase::BuyPayment };
+            self.blocked_presses += 1;
+            self.transaction_review_since = Some(Instant::now());
+            self.review_reason = Some("确认未发送，正在重新核对焦点");
+            if self.blocked_presses >= 3 {
+                self.abort("工坊确认连续三次在按下前被拦截，请检查输入状态后再启动");
+            }
+        } else {
+            self.transaction_sent_at = Some(Instant::now());
+            self.review_reason = Some("等待游戏显示结果");
+        }
+    }
+
+    fn stud_review(&self) -> Option<(&'static str, [u8; 4])> {
+        if self.transaction_sent_at.is_some() {
+            return Some(if self.training { ("技巧结果", [32, 50, 68, 86]) }
+                else { ("签约结果", [32, 28, 68, 74]) });
+        }
+        match self.phase {
+            Phase::TrainSkillBackPage | Phase::TrainSkillResult if self.skill_result_recorded =>
+                Some(("技巧结果关闭", [32, 50, 68, 86])),
+            Phase::BuyPayment => Some(("0 GP 付款", [32, 30, 68, 72])),
+            Phase::TrainSkillConfirm if self.seq.is_empty() => Some(("随机技巧代币 ×1", [32, 30, 68, 72])),
+            _ => None,
+        }
+    }
+
+    fn stud_progress(&self) -> Option<crate::scenario::StudProgress> {
+        let (gk, outfield, _, _, _) = self.cfg_snapshot?;
+        let target = if self.training && !self.chain_to_train { 0 }
+            else { gk.clamp(0, 999) + outfield.clamp(0, 999) };
+        let (expected, status) = if self.transaction_sent_at.is_some() {
+            (if self.training { "技巧结果" } else { "签约结果" },
+                self.review_reason.unwrap_or("已请求提交，等待结果"))
+        } else if self.transaction_review_since.is_some()
+            || matches!(self.phase, Phase::BuyPayment | Phase::TrainSkillConfirm) {
+            (if self.training { "随机技巧代币 ×1" } else { "0 GP 付款" },
+                self.review_reason.unwrap_or("等待确认窗口加载"))
+        } else if self.training && self.skill_result_recorded
+            && matches!(self.phase, Phase::TrainSkillBackPage | Phase::TrainSkillBackDetail
+                | Phase::TrainSkillResult | Phase::TrainSkillBackList) {
+            ("球员列表", "已核实技巧，正在返回")
+        } else if self.training {
+            ("技巧训练", "正在处理球员")
+        } else if self.acquired_counted {
+            ("普通球员列表", "已核实签约，正在返回")
+        } else {
+            ("球员详情", "正在选择球员")
+        };
+        let bought = (target - self.gk_left - self.outfield_left).max(0);
+        let delivery = match self.debit_delivery {
+            Some(StudDelivery::BlockedBeforePress) => "按下前已拦截",
+            Some(StudDelivery::Unknown) => "提交结果未知",
+            Some(StudDelivery::Submitted) => "已提交至手柄",
+            Some(StudDelivery::ProxyRead) => "代理已回报读取",
+            None if self.debit_requested => "已请求确认",
+            None => "",
+        };
+        Some(crate::scenario::StudProgress {
+            player: if self.training { self.trained_runs + self.player_index + i32::from(!self.stop_requested || self.skill_completed) }
+                else { (bought + i32::from(!self.acquired_counted)).min(target) },
+            card: if self.training { self.trained_runs + i32::from(!self.stop_requested || self.skill_completed) } else { 0 },
+            delivery, close_attempts: self.close_attempts,
+            bought,
+            target, trained: self.trained_runs + i32::from(self.skill_completed),
+            training: self.training, expected, status, skills: self.skill_summary.clone(),
+        })
+    }
+
+    fn expects_skill_receipt(&self) -> bool {
+        self.training && self.phase == Phase::TrainSkillResult && self.transaction_sent_at.is_some()
+    }
+
     fn expects_free_payment(&self) -> bool {
         !self.training && self.phase == Phase::BuyPayment && self.transaction_sent_at.is_none()
     }
@@ -2086,8 +2306,8 @@ impl Scenario for StudScenario {
     }
 
     fn wants_fresh_ocr(&self) -> bool {
-        self.seq.is_empty() && (matches!(self.phase, Phase::BuyPayment | Phase::BuyAcquired
-            | Phase::TrainSkillConfirm | Phase::TrainSkillResult) || self.submenu_homing.is_some() || (self.training
+        self.resume_review || self.seq.is_empty() && (matches!(self.phase, Phase::BuyPayment | Phase::BuyAcquired
+            | Phase::TrainSkillConfirm | Phase::TrainSkillResult | Phase::TrainSkillBackPage) || self.submenu_homing.is_some() || (self.training
             && matches!(self.phase, Phase::TrainOpenAction | Phase::TrainOpenFilter
                 | Phase::TrainFilterComplete | Phase::TrainApplied | Phase::TrainPickPlayer
                 | Phase::TrainPlayerDetail | Phase::TrainPlayerActions)))
@@ -2095,6 +2315,26 @@ impl Scenario for StudScenario {
 
     fn step(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         self.ensure_cfg(cfg);
+        self.debit_requested = false;
+        if self.stop_requested { return BotAction::Nothing; }
+        if self.resume_review {
+            if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels {
+                return BotAction::Wait(180);
+            }
+            self.resume_review = false;
+        }
+        if self.transaction_sent_at.is_some() {
+            self.review_reason = Some(if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels {
+                "已请求提交，等待新画面"
+            } else if obs.contains_joined(if self.training { "执行训练课" } else { "付款确认" }) {
+                "确认窗口尚未关闭，不重复提交"
+            } else {
+                "画面已变化，等待核实结果"
+            });
+        } else if matches!(self.phase, Phase::BuyPayment | Phase::TrainSkillConfirm)
+            && (obs.evidence_stale || obs.mostly_black || obs.probes.stud_transaction_focus.is_none()) {
+            self.review_reason = Some(self.review_problem(obs));
+        }
         if self.transaction_sent_at.is_none() && self.transaction_review_since
             .is_some_and(|t| t.elapsed() >= Duration::from_secs(12)) {
             self.clear_dialog_navigation();
@@ -2102,16 +2342,14 @@ impl Scenario for StudScenario {
         }
         if (obs.evidence_stale || obs.mostly_black)
             && matches!(self.phase, Phase::BuyPayment | Phase::BuyAcquired
-                | Phase::TrainSkillConfirm | Phase::TrainSkillResult) {
+                | Phase::TrainSkillConfirm | Phase::TrainSkillResult | Phase::TrainSkillBackPage) {
             return if self.transaction_sent_at.is_some() { self.await_transaction_receipt() }
                 else { BotAction::Wait(350) };
         }
         let mut screen = if self.training { classify_training_stud(obs) } else { classify_stud(obs) };
-        if self.training && !self.stop_requested && training_inventory_exhausted(obs) {
-            // No input, no alternate token and no success count. Also works
-            // when the user restarts while the shortage modal is still open.
-            self.clear_dialog_navigation();
-            return self.finish_training(TrainingEnd::InsufficientSkillCards);
+        if self.expects_free_payment() && obs.probes.stud_amount_review == Some("0")
+            && obs.probes.stud_transaction_focus.is_some() && obs.contains_joined("付款") {
+            screen = StudScreen::PaymentConfirm;
         }
         // Only a submitted training transaction can authorize an OCR-light receipt.
         if self.training && (self.transaction_sent_at.is_some() || self.skill_result_recorded)
@@ -2119,8 +2357,23 @@ impl Scenario for StudScenario {
             && expected_skill_ok(obs) {
             screen = StudScreen::SkillResult;
         }
+        // The last token can disappear from the background before its result
+        // animates in. Only an explicit failure may interrupt an outstanding debit.
+        if self.training && (skill_card_shortage(obs)
+            || (self.transaction_sent_at.is_none()
+                && matches!(screen, StudScreen::SkillTraining | StudScreen::SkillItemSelect)
+                && random_skill_stock(obs) == Some(0)))
+        {
+            self.clear_dialog_navigation();
+            if self.skill_completed {
+                self.credit_training();
+                if !self.train_all && self.train_remaining == 0 {
+                    return self.finish_training(TrainingEnd::QuotaMet);
+                }
+            }
+            return self.finish_training(TrainingEnd::InsufficientSkillCards);
+        }
         if self.transaction_sent_at.is_some() {
-            if self.stop_requested { return BotAction::Nothing; }
             return if self.training { self.train_skill_result(screen, obs) }
                 else { self.buy_acquired(screen, obs) };
         }
@@ -2215,6 +2468,12 @@ impl Scenario for StudScenario {
                 return self.abort("在同一界面停留过久");
             }
         }
+        // A genuine loader can temporarily overlay the signed-player detail.
+        // Retain the wall-clock watchdog and never commit a purchase receipt
+        // or advance the detail based on such a transition frame.
+        if screen == StudScreen::PostAcquireDetail && obs.probes.loading_veto(true) {
+            return BotAction::Wait(350);
+        }
         // 待发动作队列先排空，但每拍核对分类（B8）：排队期间界面变了
         // （如已按 A 离开当前页），剩下的键不再属于当前界面，清掉交回决策。
         if !self.seq.is_empty() {
@@ -2252,7 +2511,7 @@ impl Scenario for StudScenario {
             Phase::TrainOpenAction => self.train_open_action(screen, obs),
             Phase::TrainOpenFilter => self.train_open_filter(screen, obs),
             Phase::TrainFilterReset => {
-                self.train_filter_reset(screen, cfg.stud_training.train_goalkeepers)
+                self.train_filter_reset(screen, self.cfg_snapshot.is_some_and(|c| c.2))
             }
             Phase::TrainFilterPosition => self.train_filter_position(screen, obs),
             Phase::TrainPositionSelect => self.train_position_select(screen),

@@ -56,6 +56,13 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.task_status?.started_ms === b.task_status?.started_ms &&
     a.task_status?.last_completed_ms === b.task_status?.last_completed_ms &&
     a.task_status?.paused_ms === b.task_status?.paused_ms &&
+    a.stud_progress?.bought === b.stud_progress?.bought &&
+    a.stud_progress?.target === b.stud_progress?.target &&
+    a.stud_progress?.trained === b.stud_progress?.trained &&
+    a.stud_progress?.training === b.stud_progress?.training &&
+    a.stud_progress?.expected === b.stud_progress?.expected &&
+    a.stud_progress?.status === b.stud_progress?.status &&
+    a.stud_progress?.skills === b.stud_progress?.skills &&
     a.task_status?.pre_match === b.task_status?.pre_match &&
     a.task_status?.pressure_sources?.[0] === b.task_status?.pressure_sources?.[0] &&
     a.task_status?.pressure_sources?.[1] === b.task_status?.pressure_sources?.[1] &&

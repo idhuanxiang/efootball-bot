@@ -6,7 +6,7 @@ pub(in crate::engine) fn compact_heading(obs: &Observation) -> Option<&crate::Wo
     if !ok.is_confirm || !matches!(ok.label.as_str(), "ok" | "确定" | "确认")
         || !(0.44..=0.56).contains(&ok.center_x) || !(0.50..=0.90).contains(&ok.center_y)
         || ok.luma < 120 || !(0.35..=1.).contains(&ok.accent)
-        || !obs.probes.has_pixels || obs.probes.pitch_like || obs.probes.corner_loading_spinner
+        || !obs.probes.has_pixels || obs.probes.pitch_like || obs.probes.loading_veto(false)
         || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
         || obs.probes.blue_advance_button || obs.mostly_black || obs.evidence_stale
         || !label_score(obs, ok).is_some_and(|s| (0.90..=1.).contains(&s))

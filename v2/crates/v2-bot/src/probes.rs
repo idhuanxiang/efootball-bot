@@ -142,8 +142,12 @@ pub struct ScreenProbes {
     pub activity_inbox_dim_points: bool,
     /// Blue back control on the left, no matching forward control on the right.
     pub back_only_footer: bool,
-    /// Compact bright loading spinner sitting in a dark bottom corner.
+    /// Legacy weak corner brightness hint OR a verified loading ring. Keep
+    /// conservative navigation guards for unclassified pages.
     pub corner_loading_spinner: bool,
+    /// White, hollow, near-circular loading ring in a dark bottom corner.
+    /// A weak hint alone must not override a positively verified safe page.
+    pub corner_loading_verified: bool,
     /// Central 4x4 luma-grid mean absolute difference from the previous frame (`0.0..=255.0`).
     pub cutscene_motion_mad: f32,
     /// Non-light, non-dialog frame showing meaningful motion relative to the prior frame.
@@ -217,9 +221,13 @@ pub struct ScreenProbes {
     pub stud_empty_skill_slot: bool,
     /// Green skill overlay and the white, centered OK control are both visible.
     pub stud_skill_panel: bool,
+    /// Independent of recognized text. Only meaningful inside a verified green card.
+    pub stud_skill_ok_shape: bool,
     /// Unique current focus of a verified 0GP purchase or random x1 skill confirmation.
     /// true = intended transaction, false = cancel, None = insufficient evidence.
     pub stud_transaction_focus: Option<bool>,
+    /// First local amount read for feedback only. Never used as authorization.
+    pub stud_amount_review: Option<&'static str>,
     /// Verified OCR header and geometry of the right-hand player-action menu.
     pub stud_player_actions_panel: bool,
     /// Right-hand player-action menu with a unique bright selected row.
@@ -228,6 +236,16 @@ pub struct ScreenProbes {
     pub stud_filter_focus_y: Option<f32>,
     /// 种马培育筛选页是否已高亮选中「未完成培育」行。
     pub stud_training_uncompleted_selected: bool,
+}
+
+impl ScreenProbes {
+    /// A verified loader is a veto even over readable background text.
+    /// A weak corner hint is only a veto without independent evidence.
+    /// This predicate never grants permission to issue a key.
+    #[must_use]
+    pub(crate) fn loading_veto(&self, independent_evidence: bool) -> bool {
+        self.corner_loading_verified || (self.corner_loading_spinner && !independent_evidence)
+    }
 }
 
 /// 未登录页焦点按钮（C# `LoginButtonFocus`）。

@@ -1057,6 +1057,24 @@ impl BotEngine {
     }
 
     #[must_use]
+    fn stud_delivery(pressed: bool, evidence: Option<(bool, Option<bool>)>) -> crate::scenario::StudDelivery {
+        use crate::scenario::StudDelivery;
+        // A backend error can be a failed *release* after a successful press.
+        // Only the absence of a press at the engine boundary permits a retry.
+        match (pressed, evidence) {
+            (false, _) => StudDelivery::BlockedBeforePress,
+            (true, Some((true, Some(true)))) => StudDelivery::ProxyRead,
+            (true, Some((true, _))) => StudDelivery::Submitted,
+            (true, _) => StudDelivery::Unknown,
+        }
+    }
+
+    #[must_use]
+    pub fn stud_progress(&self) -> Option<crate::scenario::StudProgress> {
+        self.scenarios.get(self.active?)?.stud_progress()
+    }
+
+    #[must_use]
     pub fn pre_match_status(&self) -> Option<&'static str> {
         self.scenarios.get(self.active?)?.pre_match_status(&self.cfg)
     }
@@ -1851,6 +1869,7 @@ impl BotEngine {
         if self.step_interrupted() {
             return Ok(BotAction::Nothing);
         }
+        let stud_review = self.active.and_then(|i| self.scenarios[i].stud_review());
         let collection_stop = if self.collection_blocked(&frame_page) {
             Some("采集已停在资源消耗确认前；没有提交按键。")
         } else if self.collection_needs_main_menu {
@@ -1899,6 +1918,7 @@ impl BotEngine {
         self.foreground_notice_confirm_this_tick = false;
         self.dialog_review.clear_pending_confirm();
         let action = self.reviewed_decision(&frame_page, fresh_ocr, &mut reread);
+        let reserved_stud = self.active.filter(|&i| !self.cfg.dry_run && self.scenarios[i].stud_debit_requested());
         let reserved_notice = self.foreground_notice_confirm_this_tick;
         let reserved_dialog = !self.cfg.dry_run && action.is_confirm()
             && self.dialog_review.has_pending_confirm();
@@ -1930,6 +1950,9 @@ impl BotEngine {
         // P1-5：执行前再检查一次——感知（OCR+YOLO）耗时近 1s，期间置位的
         // 停机信号不应再花按键保持时间才退出。
         if self.step_interrupted() {
+            if let Some(i) = reserved_stud {
+                self.scenarios[i].finish_stud_debit(crate::scenario::StudDelivery::BlockedBeforePress);
+            }
             if reserved_notice { self.popup.finish_notice_input(false); }
             if reserved_dialog { self.dialog_review.reject_confirmation(); }
             return Ok(BotAction::Nothing);
@@ -1946,6 +1969,14 @@ impl BotEngine {
             self.execute_on_observation(action, &obs, evidence, captured_at_ms, captured.source, pad);
         let execute_cost = t_exec.elapsed();
         let delivery = pad.submission_evidence();
+        if let Some(i) = reserved_stud {
+            let outcome = Self::stud_delivery(self.last_feedback_submitted, delivery);
+            self.scenarios[i].finish_stud_debit(outcome);
+            if outcome == crate::scenario::StudDelivery::BlockedBeforePress {
+                self.wait_watch.force_read = true;
+                self.diagnostic_reason("stud_not_submitted", "工坊确认在按下前被拦截，将重新核对当前画面。");
+            }
+        }
         self.last_feedback_submitted &= delivery.is_none_or(|(sent, _)| sent);
         if reserved_dialog {
             if self.last_feedback_submitted && action.is_confirm() {
@@ -1984,6 +2015,11 @@ impl BotEngine {
                 "visual_evidence": {
                     "footer": obs.footer_caption,
                     "focus_matches_ok": crate::visual_signals::focus_agrees(&obs),
+                    "corner_loading_hint_or_verified": obs.probes.corner_loading_spinner,
+                    "corner_loading_verified": obs.probes.corner_loading_verified,
+                    "blue_advance_button": obs.probes.blue_advance_button,
+                    "dialog_panel_on_black": obs.probes.dialog_panel_on_black,
+                    "unlabelled_popup_button": obs.probes.unlabelled_popup_button,
                     "weekly_card_badge_masks": crate::visual_signals::weekly(&obs),
                     "class_counts": obs.detects.iter().fold([0u16; 11], |mut counts,d| {
                         if let Some(n) = counts.get_mut(d.c as usize) { *n = n.saturating_add(1); }
@@ -2002,6 +2038,25 @@ impl BotEngine {
                 })),
                 "focus": navigation_focus(self.last_page, &obs), "evidence": evidence,
                 "ocr_tier": model, "ocr_words": obs.words.len(), "menu_labels": labels,
+                "stud_review": stud_review.map(|(expected, region)| {
+                    // Only diagnostic control text, never the account, balance or squad list.
+                    let controls: Vec<_> = obs.words.iter().filter(|w| {
+                        let x = (w.x + w.w * 0.5) * 100.0;
+                        let y = (w.y + w.h * 0.5) * 100.0;
+                        (region[0] as f32..region[2] as f32).contains(&x)
+                            && (region[1] as f32..region[3] as f32).contains(&y)
+                            && (matches!(w.text.trim(), "取消" | "付款确认" | "执行训练课" | "OK" | "获得")
+                                || (w.text.len() <= 12 && w.text.chars().all(|c| "GPgpOo0123456789×x, ".contains(c))))
+                    }).take(6).map(|w| (&w.text, w.score)).collect();
+                    serde_json::json!({"expected":expected, "actual":self.last_page_label(),
+                        "controls":controls, "region_pct":region, "skill_panel":obs.probes.stud_skill_panel,
+                        "amount_review":obs.probes.stud_amount_review,
+                        "progress":self.stud_progress().map(|p| serde_json::json!({
+                            "status":p.status, "bought":p.bought, "trained":p.trained,
+                            "player":p.player, "card":p.card, "delivery":p.delivery,
+                            "close_attempts":p.close_attempts
+                        }))})
+                }),
                 "stud_transaction_focus": obs.probes.stud_transaction_focus.map(|selected|
                     if selected { "action" } else { "cancel" }),
                 "league_points_focus": obs.probes.league_points_focus.map(|f| format!("{f:?}")),
@@ -2023,6 +2078,10 @@ impl BotEngine {
         captured.source.annotate_preview(&build);
         captured.source.retain_feedback(frame, v2_vision::FeedbackFrameHint {
             frame: self.observation_sequence,
+            native_region_pct: stud_review.filter(|_| self.last_feedback_submitted
+                || feedback_observation.is_some()
+                || self.active.is_some_and(|i| self.scenarios[i].should_stop()))
+                .map(|(_, region)| region),
             input_submitted: self.last_feedback_submitted,
             observed_input: feedback_observation.map(|(prior, _)| prior),
             visible_progress: feedback_progress,
