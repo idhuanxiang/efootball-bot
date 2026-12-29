@@ -63,4 +63,25 @@ test("five-state classification separates waiting, insufficient evidence, submit
   // New taxonomy hints.
   assert.equal(decisionHint({ decision: { code: "stud_not_submitted", frame: 7, fresh: true } }).hint, "工坊确认未送出，正在复核");
   assert.equal(decisionHint({ decision: { code: "league_debit_focus_review", frame: 7, fresh: true } }).hint, "正在核对消费弹窗焦点");
+  assert.equal(decisionHint({ decision: { code: "weekly_settings_level_unread", frame: 7, fresh: true } }).stage, "insufficient_evidence");
+  assert.equal(decisionHint({ decision: { code: "weekly_open_settings", frame: 7, fresh: true } }).hint, "准备打开周活动设置");
+
+  // Stale recent_input must NOT lock stage on suppressed/idle/paused or far-future frames.
+  const oldProgressed = { frame: 5, submitted: true, game_read: true, page_before: "主菜单", page_after: "比赛页" };
+  assert.equal(decisionHint({
+    decision: { code: "dialog_not_submitted", fresh: true, frame: 6, task: "intl" },
+    recent_input: oldProgressed,
+  }).stage, "insufficient_evidence");
+  assert.equal(decisionHint({
+    decision: { code: "match_idle", fresh: true, frame: 6, task: "intl" },
+    recent_input: oldProgressed,
+  }).stage, "waiting_game");
+  assert.equal(decisionHint({
+    decision: { code: "engine_paused", fresh: true, frame: 6, task: "intl" },
+    recent_input: oldProgressed,
+  }).stage, "waiting_game");
+  assert.equal(decisionHint({
+    decision: { code: "post_input_wait", fresh: true, frame: 20, task: "intl" },
+    recent_input: oldProgressed,
+  }).stage, "waiting_game");
 });

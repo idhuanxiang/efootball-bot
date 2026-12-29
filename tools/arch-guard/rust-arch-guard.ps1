@@ -32,32 +32,56 @@ function Assert-File([string]$rule, [string]$path, [string]$message) {
     return $true
 }
 
-# Strip /* ... */ and // ... comments while preserving line numbers, and stop
-# before the first #[cfg(test)] module in the file.
+# Strip /* ... */ (including nested) and // ... comments while respecting string
+# literals and preserving line numbers, and skip individual #[cfg(test)] items
+# instead of truncating the entire rest of the file.
 function Get-ProdLines([string]$path) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return @() }
     $rawLines = [System.IO.File]::ReadAllLines($path)
     $result = [System.Collections.Generic.List[object]]::new()
-    $inBlock = $false
+    $blockDepth = 0
+    $skipState = "none" # "none" | "await_item" | "in_brace"
+    $skipBraceDepth = 0
+
     for ($i = 0; $i -lt $rawLines.Count; $i++) {
         $line = $rawLines[$i]
         $lineNo = $i + 1
         $sb = [System.Text.StringBuilder]::new()
         $j = 0
+        $inString = $false
+        $escaped = $false
         while ($j -lt $line.Length) {
-            if ($inBlock) {
-                if ($j + 1 -lt $line.Length -and $line[$j] -eq '*' -and $line[$j + 1] -eq '/') {
-                    $inBlock = $false
+            if ($blockDepth -gt 0) {
+                if ($j + 1 -lt $line.Length -and $line[$j] -eq '/' -and $line[$j + 1] -eq '*') {
+                    $blockDepth++
+                    $j += 2
+                } elseif ($j + 1 -lt $line.Length -and $line[$j] -eq '*' -and $line[$j + 1] -eq '/') {
+                    $blockDepth--
                     $j += 2
                 } else {
                     $j++
                 }
+            } elseif ($inString) {
+                $ch = $line[$j]
+                [void]$sb.Append($ch)
+                if ($escaped) {
+                    $escaped = $false
+                } elseif ($ch -eq '\') {
+                    $escaped = $true
+                } elseif ($ch -eq '"') {
+                    $inString = $false
+                }
+                $j++
             } else {
                 if ($j + 1 -lt $line.Length -and $line[$j] -eq '/' -and $line[$j + 1] -eq '/') {
                     break
                 } elseif ($j + 1 -lt $line.Length -and $line[$j] -eq '/' -and $line[$j + 1] -eq '*') {
-                    $inBlock = $true
+                    $blockDepth++
                     $j += 2
+                } elseif ($line[$j] -eq '"') {
+                    $inString = $true
+                    [void]$sb.Append($line[$j])
+                    $j++
                 } else {
                     [void]$sb.Append($line[$j])
                     $j++
@@ -65,9 +89,48 @@ function Get-ProdLines([string]$path) {
             }
         }
         $code = $sb.ToString()
-        if ($code -match '^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]') {
-            break
+
+        if ($skipState -eq "none" -and $code -match '^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]') {
+            $skipState = "await_item"
+            $skipBraceDepth = 0
+            continue
         }
+        if ($skipState -ne "none") {
+            $trimmed = $code.Trim()
+            if ($skipState -eq "await_item" -and ($trimmed -eq "" -or $trimmed.StartsWith("#["))) {
+                continue
+            }
+            $inStr2 = $false
+            $esc2 = $false
+            $sawBrace = $false
+            for ($k = 0; $k -lt $code.Length; $k++) {
+                $c = $code[$k]
+                if ($inStr2) {
+                    if ($esc2) { $esc2 = $false }
+                    elseif ($c -eq '\') { $esc2 = $true }
+                    elseif ($c -eq '"') { $inStr2 = $false }
+                    continue
+                }
+                if ($c -eq '"') {
+                    $inStr2 = $true
+                } elseif ($c -eq '{') {
+                    $skipBraceDepth++
+                    $skipState = "in_brace"
+                    $sawBrace = $true
+                } elseif ($c -eq '}') {
+                    if ($skipBraceDepth -gt 0) {
+                        $skipBraceDepth--
+                        if ($skipState -eq "in_brace" -and $skipBraceDepth -eq 0) {
+                            $skipState = "none"
+                        }
+                    }
+                } elseif ($c -eq ';' -and $skipState -eq "await_item" -and -not $sawBrace) {
+                    $skipState = "none"
+                }
+            }
+            continue
+        }
+
         $result.Add([pscustomobject]@{ Line = $lineNo; Text = $code })
     }
     return $result

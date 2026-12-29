@@ -303,6 +303,12 @@ fn rust_arch_guard_blocks_injected_violations_and_ignores_comments() {
             "RUST-ARCH-ENGINE-TRAIT-DISPATCH",
         ),
         (
+            "engine_after_cfg_test_use",
+            "v2/crates/v2-bot/src/engine.rs",
+            "#[cfg(test)]\nuse progress::stall_observation;\nfn prod() { let _ = crate::scenarios::weekly::is_pause_without_skip(obs); }",
+            "RUST-ARCH-ENGINE-TRAIT-DISPATCH",
+        ),
+        (
             "vision_legacy9",
             "v2/crates/v2-vision/src/lib.rs",
             "pub use vision_core::infer::{YOLO_CLASSES, YOLO_CLASSES_11}; fn compatible_yolo_classes() {}",

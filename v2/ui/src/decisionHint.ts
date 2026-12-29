@@ -61,6 +61,25 @@ const hints: Record<string, string> = {
   no_action: "当前无需按键",
   engine_stopped: "挂机已停止",
   engine_paused: "挂机已暂停",
+  degraded_high_risk_guard: "降级模式下已拦截高风险操作",
+  scenario_requested_stop: "场景已完成或请求停止",
+  scenario_decision: "由当前任务流程决策",
+  weekly_settings_level_review: "正在复核周活动难度设置",
+  weekly_home_unstable: "周活动主页识别未稳定，等待下帧",
+  weekly_home_verified: "周活动主页已核验",
+  weekly_open_settings: "准备打开周活动设置",
+  weekly_popup_destination_unverified: "周活动弹窗确认后等待目标页面",
+  weekly_home_wait_ok: "周活动主页等待确认按钮就绪",
+  weekly_home_ok: "周活动主页准备确认",
+  weekly_inbox_ok: "周活动收件箱奖励准备确认",
+  weekly_settings_switch_unread: "周活动设置开关未读清，等待复核",
+  weekly_settings_layout_unverified: "周活动设置布局未核验",
+  weekly_settings_switch_focus_unverified: "周活动设置开关焦点未核验",
+  weekly_settings_level_unread: "周活动难度选项未读清",
+  weekly_settings_blocked: "周活动设置操作被安全拦截",
+  weekly_settings_open_difficulty: "准备打开周活动难度列表",
+  weekly_settings_move_to_difficulty: "正在移动到周活动难度项",
+  weekly_settings_level_focus_unverified: "周活动难度焦点未核验",
 };
 
 const EVIDENCE_INSUFFICIENT_CODES = new Set([
@@ -72,6 +91,19 @@ const EVIDENCE_INSUFFICIENT_CODES = new Set([
   "stale_or_black_suppressed",
   "input_review_needs_current_ocr",
   "field_review_pending",
+  "degraded_high_risk_guard",
+  "weekly_settings_level_review",
+  "weekly_home_unstable",
+  "weekly_popup_destination_unverified",
+  "weekly_settings_switch_unread",
+  "weekly_settings_layout_unverified",
+  "weekly_settings_switch_focus_unverified",
+  "weekly_settings_level_unread",
+  "weekly_settings_blocked",
+  "weekly_settings_level_focus_unverified",
+  "dialog_not_submitted",
+  "notice_not_submitted",
+  "stud_not_submitted",
 ]);
 
 const WAITING_GAME_CODES = new Set([
@@ -79,6 +111,20 @@ const WAITING_GAME_CODES = new Set([
   "own_window_visible",
   "progress_review_reopen",
   "outage_guard_stopped",
+  "input_gap_suppressed",
+  "step_interrupted",
+  "engine_paused",
+  "engine_stopped",
+  "match_idle",
+  "no_action",
+  "progress_guard_stopped",
+  "scenario_progress_stopped",
+  "scenario_requested_stop",
+  "foreground_notice_timeout",
+  "stud_skill_cards_insufficient",
+  "dangerous_popup_guard",
+  "unrequested_item_replace",
+  "wrong_submenu",
 ]);
 
 export function decisionHint(status: Pick<BotStatus, "decision" | "recent_input" | "navigation">) {
@@ -104,15 +150,26 @@ export function decisionHint(status: Pick<BotStatus, "decision" | "recent_input"
     ),
   );
 
+  const inputRelevant = Boolean(
+    input?.submitted && (
+      decision?.frame == null
+      || (input.frame <= decision.frame && (
+        decision.frame - input.frame <= 3
+        || input.observed_frame === decision.frame
+        || input.delayed_frame === decision.frame
+      ))
+    ),
+  );
+
   let stage: DecisionStage;
   if ((code && EVIDENCE_INSUFFICIENT_CODES.has(code)) || decision?.fresh === false) {
     stage = "insufficient_evidence";
   } else if (code && WAITING_GAME_CODES.has(code)) {
     stage = "waiting_game";
-  } else if (input?.submitted) {
+  } else if (inputRelevant) {
     if (pageChanged) {
       stage = "progressed";
-    } else if (input.game_read === true) {
+    } else if (input?.game_read === true) {
       stage = "proxy_read";
     } else {
       stage = "submitted";
