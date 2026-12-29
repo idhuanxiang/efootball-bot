@@ -1505,3 +1505,32 @@ fn audio_hot_toggle_restores_preexisting_mute_and_disables_maintenance() {
     drop(host);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn bot_status_dto_and_modules_preserve_ipc_contract() {
+    let modules = list_modules();
+    let ids: Vec<&str> = modules.iter().map(|m| m.id).collect();
+    assert!(ids.contains(&"intl"));
+    assert!(ids.contains(&"intlweekly"));
+    assert!(ids.contains(&"intlladder"));
+    assert!(ids.contains(&"intlstudbuy"));
+    assert!(ids.contains(&"intlstudtrain"));
+    assert!(ids.contains(&"intlstud"));
+
+    let host = BotHost::new();
+    let status = host.status();
+    let value = serde_json::to_value(&status).expect("serialize BotStatus");
+    for key in [
+        "running",
+        "paused",
+        "stop_pending",
+        "stopped",
+        "active_scenario",
+        "matches_done",
+        "key_matches",
+        "last_error",
+        "warnings",
+    ] {
+        assert!(value.get(key).is_some(), "BotStatus missing expected JSON key '{key}'");
+    }
+}

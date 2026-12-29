@@ -158,6 +158,66 @@ impl BotEngine {
         self.session.paused
     }
 
+    /// 热更新配置（契约 1，白名单逐段换）。
+    pub fn apply_hot_config(&mut self, cfg: &AppConfig) -> HotApplyReport {
+        let mut report = HotApplyReport::default();
+        self.static_ocr_pixels = None;
+        self.cfg.timing = cfg.timing.clone();
+        report.applied.push("timing".to_string());
+        self.cfg.dry_run = cfg.dry_run;
+        report.applied.push("dry_run".to_string());
+        self.cfg.audio = cfg.audio.clone();
+        report.applied.push("audio".to_string());
+        self.scheduler.apply_config(cfg.schedule.clone());
+        self.cfg.schedule = cfg.schedule.clone();
+        report.applied.push("schedule".to_string());
+        if self.cfg.notify != cfg.notify {
+            report.needs_restart.push("notify".to_string());
+        }
+        self.cfg.post_match_activity = cfg.post_match_activity.clone();
+        report.applied.push("post_match_activity".to_string());
+        self.cfg.my_league = cfg.my_league.clone();
+        report.applied.push("my_league".to_string());
+        self.cfg.ai_ladder = cfg.ai_ladder.clone();
+        report.applied.push("ai_ladder".to_string());
+        self.cfg.weekly = cfg.weekly.clone();
+        report.applied.push("weekly".to_string());
+        self.cfg.learning.collect_suspicious = cfg.learning.collect_suspicious;
+        self.cfg.learning.diagnostic_replay = cfg.learning.diagnostic_replay;
+        self.cfg.learning.throttle_seconds = cfg.learning.throttle_seconds;
+        report.applied.push("learning".to_string());
+        self.match_brain
+            .set_min_score(cfg.yolo.classify_score as f32);
+        if self.cfg.yolo.enabled != cfg.yolo.enabled
+            || self.cfg.yolo.score_threshold != cfg.yolo.score_threshold
+            || self.cfg.yolo.nms_iou != cfg.yolo.nms_iou
+        {
+            self.last_detect_frame = None;
+            self.last_detects.clear();
+        }
+        self.cfg.yolo = cfg.yolo.clone();
+        report.applied.push("yolo.classify_score".to_string());
+        if self.cfg.capture_mode != cfg.capture_mode {
+            report.needs_restart.push("capture_mode".to_string());
+        }
+        if self.cfg.pad.backend != cfg.pad.backend {
+            report.needs_restart.push("pad_backend".to_string());
+        }
+        if self.cfg.ocr_tier != cfg.ocr_tier {
+            report.needs_restart.push("ocr_tier".to_string());
+        }
+        if self.cfg.vision_runtime != cfg.vision_runtime {
+            report.needs_restart.push("vision_runtime".to_string());
+        }
+        if self.cfg.ocr_perf != cfg.ocr_perf {
+            report.needs_restart.push("ocr_perf".to_string());
+        }
+        if self.cfg.hotkey != cfg.hotkey {
+            report.needs_restart.push("hotkey".to_string());
+        }
+        report
+    }
+
     /// 是否已彻底停止（主热键在暂停中再按一次）。
     #[must_use]
     pub fn is_stopped(&self) -> bool {

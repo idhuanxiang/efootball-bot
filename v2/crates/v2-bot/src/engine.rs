@@ -45,14 +45,13 @@
 //! 真机才有的东西（DXGI/WGC 捕获、DML、共享内存跨进程、ViGEmBus 真连接、
 //! 热键钩子 `GlobalHotkey::register`）本层只留接口与错误，不冒充已验证。
 
-use std::error::Error as StdError;
-use std::fmt;
+
 use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
 use std::cell::Cell;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -76,83 +75,17 @@ use crate::step_metrics::{ActionTiming, FrameTiming, MeasuredPad, StepMetrics};
 use crate::title_grace::TitleGrace;
 use crate::{BotAction, Detect, Observation, Scenario, Word};
 
-/// Lock-free snapshot for a host stop command; reading it never waits for
-/// the engine mutex or for a native capture/model call to return.
-#[derive(Clone, Default)]
-pub struct EnginePhaseProbe(Arc<AtomicU8>);
-
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum EnginePhase { Idle, Capture, Inference, Decision, Input }
-
-impl EnginePhaseProbe {
-    fn mark(&self, phase: EnginePhase) {
-        self.0.store(phase as u8, Ordering::Release);
-    }
-
-    #[must_use]
-    pub fn label(&self) -> Option<&'static str> {
-        match self.0.load(Ordering::Acquire) {
-            x if x == EnginePhase::Capture as u8 => Some("抓图"),
-            x if x == EnginePhase::Inference as u8 => Some("OCR / YOLO 识别"),
-            x if x == EnginePhase::Decision as u8 => Some("界面判断或局部 OCR 复读"),
-            x if x == EnginePhase::Input as u8 => Some("手柄动作"),
-            _ => None,
-        }
-    }
-}
-
-struct ClearPhase(EnginePhaseProbe);
-impl Drop for ClearPhase {
-    fn drop(&mut self) { self.0.mark(EnginePhase::Idle); }
-}
-
-/// One actual full-frame call, including failures that return before a decision.
-/// Cached frames and CPU-only line reviews do not count as new GPU samples.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InferenceSample {
-    pub elapsed: Duration,
-    pub failed: bool,
-}
-
-/// 引擎错误：调用方按种类处理，绝不 panic。
-#[derive(Debug)]
-pub enum EngineError {
-    /// 屏幕捕获不可用（Linux 上 DXGI/WGC 不存在；见 [`BotEngine::open_capturer`]）。
-    CaptureUnavailable(String),
-    /// 视觉模型装配失败（模型目录缺文件等）。
-    VisionMissing(String),
-    /// 推理失败（OCR/YOLO 本轮不可用且无可复用的上次结果）。
-    Inference(String),
-    /// 捕获 I/O 错误。
-    Io(io::Error),
-}
-
-impl fmt::Display for EngineError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CaptureUnavailable(msg) => write!(f, "捕获不可用：{msg}"),
-            Self::VisionMissing(msg) => write!(f, "视觉模型未装配：{msg}"),
-            Self::Inference(msg) => write!(f, "推理失败：{msg}"),
-            Self::Io(e) => write!(f, "捕获 I/O 错误：{e}"),
-        }
-    }
-}
-
-impl StdError for EngineError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for EngineError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
+mod types;
+pub use types::{
+    EngineError, EnginePhaseProbe, FinishedMatch, FrameEvidence, HotApplyReport, InferenceSample,
+    MatchTimeoutCause, NavigationEvent, SideChannelOutcome, TrainingFrame,
+};
+use types::{
+    navigation_focus, transition_expectation, wait_for_page_capture, ClearPhase, ConfirmPacing,
+    ConfirmWatch, DiagState, EnginePhase, EvidenceOrigin, HardCaseWatch, MatchTimestamps,
+    ObservedFrame, PageTransition, ParkWatch, PerfTraceSink, RecyclableCapture,
+    PAGE_CAPTURE_SETTLE,
+};
 
 /// Keep native capture and inference outside any held gamepad input.
 fn capture_with_released_input(
@@ -162,21 +95,6 @@ fn capture_with_released_input(
     pad.publish(&PadState::neutral());
     pad.heartbeat(pad_tick_ms());
     capturer.next_frame_with_quality(CAPTURE_TIMEOUT_MS)
-}
-
-/// Return borrowed capture storage even on early exits and inference errors.
-/// A frame whose ownership moved to an asynchronous sample cannot be reused.
-struct RecyclableCapture<'a> {
-    source: &'a mut dyn Capturer,
-    frame: Option<Frame>,
-}
-
-impl Drop for RecyclableCapture<'_> {
-    fn drop(&mut self) {
-        if let Some(frame) = self.frame.take() {
-            self.source.recycle(frame.bgra);
-        }
-    }
 }
 
 fn now_ms() -> u64 {
@@ -277,281 +195,11 @@ const POPUP_REREAD_MIN_MS: u128 = 180;
 const MATCH_WAKE_EDGE_FLOOR: Duration = Duration::from_millis(80);
 
 /// 比赛会话超时收尾的原因（P2-8）：5 分钟无比赛特征时，两种成因的
-/// 事后定位完全不同，必须分开记。判据是本场“见过比赛画面的跨度”
-/// （`match_started_at` → `match_last_in_match_at`）：真比赛不可能
-/// 短于 60s（与 `MATCH_MENU_CLOSE_MIN_DURATION` 同口径）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MatchTimeoutCause {
-    /// 开赛后整个窗口再没见过比赛画面（特征跨度 < 60s）：疑似单帧误判
-    /// 开场，或卡在某页不动。
-    Stuck,
-    /// 曾持续见到比赛画面，之后 5 分钟全无：检测丢了（断线/切屏/分类失效）。
-    DetectionLost,
-}
-
-impl MatchTimeoutCause {
-    /// 日志/诊断用的一句话原因。
-    #[must_use]
-    pub const fn describe(&self) -> &'static str {
-        match self {
-            Self::Stuck => "疑似未开赛/卡住",
-            Self::DetectionLost => "检测丢失",
-        }
-    }
-}
-
-/// `poll_side_channels` 的结果：宿主按它记日志/更新状态。
-/// 引擎本身只做状态变迁（停机/切场景/重启回调），日志归宿主，
-/// 这样引擎保持纯决策、可离线单测。
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct SideChannelOutcome {
-    /// 当前场景请求停机（引擎已置 `stopped = true`）。
-    pub stop_requested: bool,
-    /// 接力成功切换到的场景 id。
-    pub handoff_switched: Option<String>,
-    /// 队列任务在会话内无缝完成并移交下一项时，刚完成的场景 id（与 `handoff_switched` 成对出现）。
-    pub queue_task_completed: Option<String>,
-    /// 接力目标不在注册表里（引擎未切换，宿主记错误）。
-    pub handoff_unknown: Option<String>,
-    /// 当前场景请求重启游戏（引擎已消费该请求；真重启是 Windows 进程操作，
-    /// v2 尚未接入，**不发** `on_restarted(false)` 假失败回调——假失败会烧掉
-    /// OnlyKeyMatches 的熔断额度。宿主据此记 `last_error` / 接线真重启）。
-    pub restart_requested: bool,
-    /// 场景子流程攒下的日志行（G15② 巡逻逐人日志等，宿主按 `info` 记环）。
-    pub logs: Vec<String>,
-    pub navigation: Vec<NavigationEvent>,
-}
-
-/// Evidence from the decision frame and the next usable observation.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct NavigationEvent {
-    pub frame: u64,
-    pub captured_at_ms: u64,
-    pub scenario: String,
-    pub from: &'static str,
-    pub expected: &'static str,
-    pub action: String,
-    /// Monotonic interval to the final non-neutral submission, not game acknowledgement.
-    pub dequeue_to_pad_ms: Option<u64>,
-    pub focus_before: Option<usize>,
-    /// First unchanged item-list observation while a scroll may still be animating.
-    pub unchanged_at_ms: Option<u64>,
-    pub observed_frame: Option<u64>,
-    pub observed_at_ms: Option<u64>,
-    pub observed: Option<&'static str>,
-    pub focus_after: Option<usize>,
-    pub ocr_words: usize,
-    pub fresh_ocr: bool,
-    pub ignored_frames: u32,
-    pub evidence_before: FrameEvidence,
-    pub evidence_after: Option<FrameEvidence>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum EvidenceOrigin {
-    CurrentFrame,
-    IdenticalFrame,
-    StaleOrUnavailable,
-    Disabled,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub struct FrameEvidence {
-    ocr: EvidenceOrigin,
-    yolo: EvidenceOrigin,
-    visual_focus: bool,
-}
-
-impl FrameEvidence {
-    fn from_observation(
-        obs: &Observation, fresh_ocr: bool, fresh_yolo: bool, yolo_enabled: bool,
-    ) -> Self {
-        let origin = |fresh| {
-            if obs.mostly_black {
-                EvidenceOrigin::StaleOrUnavailable
-            } else if fresh {
-                EvidenceOrigin::CurrentFrame
-            } else if obs.evidence_stale {
-                EvidenceOrigin::StaleOrUnavailable
-            } else {
-                EvidenceOrigin::IdenticalFrame
-            }
-        };
-        Self {
-            ocr: origin(fresh_ocr),
-            // OCR-only recovery may still be actionable after a soft YOLO timeout.
-            // Its absent boxes are not a cache hit on an identical frame.
-            yolo: if !yolo_enabled {
-                EvidenceOrigin::Disabled
-            } else if obs.yolo_timed_out {
-                EvidenceOrigin::StaleOrUnavailable
-            } else {
-                origin(fresh_yolo)
-            },
-            visual_focus: obs.focused_hub_slot.is_some(),
-        }
-    }
-}
-
-// Diagnostic focus only. Never use a direction-only row to authorize a purchase.
-fn navigation_focus(page: PageKind, obs: &Observation) -> Option<usize> {
-    if page == PageKind::PointsPage {
-        return obs.probes.league_points_focus.map(|f| match f {
-            crate::probes::LeaguePointsFocus::Loan => 0,
-            crate::probes::LeaguePointsFocus::Items => 1,
-        });
-    }
-    if page == PageKind::ItemList {
-        return obs.probes.league_item_focus.map(|item| item.row)
-            .or(obs.probes.league_item_directional_row)
-            .and_then(|row| usize::try_from(row).ok());
-    }
-    obs.focused_hub_slot
-}
-
-fn transition_expectation(page: PageKind, action: &BotAction) -> Option<&'static str> {
-    match (page, action.inner()) {
-        (PageKind::MainMenu, BotAction::Confirm) => Some("比赛页"),
-        (PageKind::MatchHub, BotAction::Confirm) => Some("模块入口"),
-        (PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage
-            | PageKind::PointsPage | PageKind::ItemList | PageKind::DifficultyPage,
-            BotAction::DpadUp | BotAction::DpadDown | BotAction::DpadLeft | BotAction::DpadRight)
-            => Some("目标焦点"),
-        (PageKind::HasConfirm | PageKind::FullTime | PageKind::MatchStartPage
-            | PageKind::MatchPause | PageKind::KeyMatchDialog | PageKind::DifficultyPage,
-            BotAction::Confirm) => Some("确认后的页面"),
-        (page, BotAction::Back) if page != PageKind::InMatch => Some("上一级页面"),
-        _ => None,
-    }
-}
-/// Owns one engine-side navigation window. Scenarios still own success/retry predicates.
-#[derive(Default)]
-struct PageTransition {
-    focus_review: Option<input_review::FocusReview>,
-    difficulty_review: Option<input_review::DifficultyReview>,
-    menu_settle: Option<input_review::MenuSettleReview>,
-    cadence: input_review::MenuCadence,
-    observation: Option<NavigationEvent>,
-    trace: Option<ActionTiming>,
-    capture_not_before: Option<Instant>,
-}
-
-impl PageTransition {
-    fn settle_after(&mut self, released: Instant) {
-        self.capture_not_before = Some(released + PAGE_CAPTURE_SETTLE);
-    }
-
-    fn prepare_capture(
-        &mut self, capture: &mut dyn Capturer, wait_interrupted: impl FnOnce(u64) -> bool,
-    ) -> bool {
-        let Some(ready) = self.capture_not_before.take() else { return true };
-        let left = ready.saturating_duration_since(Instant::now());
-        if !left.is_zero() && wait_interrupted(left.as_millis() as u64 + 1) {
-            self.capture_not_before = Some(ready);
-            return false;
-        }
-        capture.discard_frames_before(ready);
-        true
-    }
-}
-
-const PAGE_CAPTURE_SETTLE: Duration = Duration::from_secs(1);
-
-fn wait_for_page_capture(page: PageKind, action: &BotAction, scenario_transition: bool) -> bool {
-    match action.inner() {
-        BotAction::Confirm => scenario_transition || matches!(
-            page, PageKind::MainMenu | PageKind::MatchHub | PageKind::MatchStartPage
-                | PageKind::FullTime | PageKind::DifficultyPage
-        ),
-        BotAction::Back => matches!(
-            page, PageKind::MatchHub | PageKind::LeaguePage | PageKind::ItemList
-                | PageKind::PointsPage | PageKind::DifficultyPage | PageKind::LeagueSquadPage
-                | PageKind::LeagueInfoPage
-        ),
-        _ => false,
-    }
-}
-
-/// 一场已结束的对局记录（G-match_id：可信关场时排出，宿主归档 +
-/// 最近对局；超时关场不产生记录）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FinishedMatch {
-    /// 对局 id（`M{YYYYMMDD}-{HHMMSS}-{seq:03}`，开赛时生成）。
-    pub match_id: String,
-    /// 关场时的活跃场景 id（无场景为空串）。
-    pub scenario: String,
-    /// 开赛时刻（墙钟）。
-    pub started_at: SystemTime,
-    /// 关场时刻（墙钟）。
-    pub ended_at: SystemTime,
-    /// 对局时长（秒，单调时钟算）。
-    pub duration_secs: u64,
-    /// 是否关键场（关场前见过关键比赛信号）。
-    pub key_match: bool,
-}
-
-/// 对局 id 生成（纯函数，可单测）：`M{YYYYMMDD}-{HHMMSS}-{seq:03}`，
-/// `seq` 为本进程第几场（单调递增，不随 `reset_session` 回绕，
-/// 防同秒重开撞 id）。
+/// 对局 id 生成（纯函数，可单测）：`M{YYYYMMDD}-{HHMMSS}-{seq:03}`。
 #[must_use]
 pub fn format_match_id(now: SystemTime, seq: u32) -> String {
     let dt: chrono::DateTime<chrono::Local> = now.into();
     format!("M{}-{:03}", dt.format("%Y%m%d-%H%M%S"), seq)
-}
-
-/// `apply_hot_config` 的结果：`applied` = 已热更新的段；`needs_restart` =
-/// 改了但要下次重启才生效的段（手柄后端 / 捕获后端 / OCR 引擎 / 热键 /
-/// DryRun 变更）。
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct HotApplyReport {
-    /// 已热更新的配置段。
-    pub applied: Vec<String>,
-    /// 需要重启才生效的配置段。
-    pub needs_restart: Vec<String>,
-}
-
-/// PerfTrace 行的宿主接收端（任务 7）：宿主接线后，分段耗时经宿主日志通道
-/// 进内存环 + 文件日志。`Box<dyn FnMut>` 直接放字段会触发
-/// `clippy::type_complexity`，故抽成别名。
-type PerfTraceSink = Box<dyn FnMut(&str) + Send>;
-
-/// An owned capture and the fresh inference computed on that exact capture.
-pub struct TrainingFrame {
-    frame: Frame,
-    observation: Observation,
-    page: PageKind,
-}
-
-impl TrainingFrame {
-    pub fn page(&self) -> PageKind {
-        self.page
-    }
-
-    pub fn into_parts(self) -> (Frame, Observation, PageKind) {
-        (self.frame, self.observation, self.page)
-    }
-
-    fn from_fresh(
-        frame: &mut Option<Frame>,
-        observation: Observation,
-        classify: impl FnOnce(&Observation) -> PageKind,
-        fresh_ocr: bool,
-        fresh_yolo: bool,
-    ) -> Option<Self> {
-        if !fresh_ocr || !fresh_yolo || observation.evidence_stale || observation.mostly_black {
-            return None;
-        }
-        let frame = frame.take()?;
-        let page = classify(&observation);
-        Some(Self { frame, observation, page })
-    }
-}
-
-struct ObservedFrame {
-    observation: Observation,
-    fresh_ocr: bool,
-    fresh_yolo: bool,
 }
 
 /// Local to one immutable, fully processed observation. Reading a crop or a
@@ -655,48 +303,6 @@ impl<'a> FramePage<'a> {
 
 /// This policy controls only timing after an already authorized A. It does not
 /// select buttons, bypass focus checks, or change ordinary-dialog decisions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ConfirmPacing {
-    #[default]
-    Ordinary,
-    VerifiedReplay,
-    Cutscene,
-}
-
-impl ConfirmPacing {
-    fn deferred(self, action: &BotAction) -> bool {
-        let planned = match self {
-            Self::Ordinary => return false, // Keep the caller's full fixed delay.
-            Self::VerifiedReplay => VERIFIED_POPUP_RECHECK_MS,
-            Self::Cutscene => CUTSCENE_CONFIRM_WAIT_MS,
-        };
-        action.is_confirm() && action.wait_ms() == planned
-    }
-
-    fn begin(self, pressed: Instant, input_ready: Instant) -> Option<ConfirmWatch> {
-        let expires = match self {
-            Self::Ordinary => return None,
-            Self::VerifiedReplay => pressed + Duration::from_millis(ORDINARY_CONFIRM_WAIT_MS),
-            // Preserve the original fallback: key hold, configured gap, then 600 ms.
-            Self::Cutscene => input_ready + Duration::from_millis(CUTSCENE_CONFIRM_WAIT_MS),
-        };
-        Some(ConfirmWatch { policy: self, expires })
-    }
-
-    fn recheck_ms(self) -> u64 {
-        match self {
-            Self::Ordinary => ORDINARY_CONFIRM_WAIT_MS,
-            Self::VerifiedReplay => VERIFIED_POPUP_RECHECK_MS,
-            Self::Cutscene => CUTSCENE_RECHECK_MS,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ConfirmWatch {
-    policy: ConfirmPacing,
-    expires: Instant,
-}
 
 pub struct BotEngine {
     cfg: AppConfig,
@@ -884,35 +490,6 @@ pub struct BotEngine {
     last_loop_diag_at: Option<Instant>,
     diag: DiagState,
     observed_page_seq: u64,
-}
-
-#[derive(Default)]
-struct HardCaseWatch {
-    pending: Option<String>,
-    unknown_since: Option<Instant>,
-    last_at: Option<Instant>,
-}
-
-#[derive(Default)]
-struct MatchTimestamps {
-    last_fulltime_at: Option<Instant>,
-    last_league_at: Option<Instant>,
-}
-
-#[derive(Default)]
-struct ParkWatch {
-    blind_count: u32,
-    last_seen_at: Option<Instant>,
-    restore_requested: bool,
-}
-
-#[derive(Default)]
-struct DiagState {
-    last_pad_submit_failed_at: Option<Instant>,
-    last_proxy_read_advanced: Option<bool>,
-    last_proxy_heartbeat_fresh: Option<bool>,
-    last_fault_cause: Option<fault_diag::FaultCause>,
-    last_popup_basis: Option<fault_diag::PopupDecisionInfo>,
 }
 
 impl BotEngine {
@@ -1510,77 +1087,6 @@ impl BotEngine {
         self.daily_stats.as_ref().and_then(DailyStatsStore::background_writer)
     }
 
-    /// 热更新配置（契约 1，C# `BotEngine.ApplyHotConfig` 白名单逐段换）。
-    ///
-    /// 热更新：Timing 全段、Schedule（原地换，不 new——否则当日累计/
-    /// 休息日/短暂离开排程清零）、Notify、PostMatchActivity、
-    /// MyLeague/AiLadder/Weekly、Learning.CollectSuspicious/ThrottleSeconds、
-    /// YOLO `classify_score`（G38）。
-    /// 下次重启生效（进 `needs_restart`）：DryRun 变更、手柄后端、
-    /// 捕获后端、OCR 配置、热键。
-    pub fn apply_hot_config(&mut self, cfg: &AppConfig) -> HotApplyReport {
-        let mut report = HotApplyReport::default();
-        self.static_ocr_pixels = None;
-        self.cfg.timing = cfg.timing.clone();
-        report.applied.push("timing".to_string());
-        self.cfg.dry_run = cfg.dry_run;
-        report.applied.push("dry_run".to_string());
-        // N3：静音开关拨动即生效——`save_config` 已直接调 `set_game_muted`
-        // 立即生效；这里同步内存里的值，不让引擎配置与落盘值脱节。
-        self.cfg.audio = cfg.audio.clone();
-        report.applied.push("audio".to_string());
-        self.scheduler.apply_config(cfg.schedule.clone());
-        self.cfg.schedule = cfg.schedule.clone();
-        report.applied.push("schedule".to_string());
-        if self.cfg.notify != cfg.notify {
-            report.needs_restart.push("notify".to_string());
-        }
-        self.cfg.post_match_activity = cfg.post_match_activity.clone();
-        report.applied.push("post_match_activity".to_string());
-        self.cfg.my_league = cfg.my_league.clone();
-        report.applied.push("my_league".to_string());
-        self.cfg.ai_ladder = cfg.ai_ladder.clone();
-        report.applied.push("ai_ladder".to_string());
-        self.cfg.weekly = cfg.weekly.clone();
-        report.applied.push("weekly".to_string());
-        self.cfg.learning.collect_suspicious = cfg.learning.collect_suspicious;
-        self.cfg.learning.diagnostic_replay = cfg.learning.diagnostic_replay;
-        self.cfg.learning.throttle_seconds = cfg.learning.throttle_seconds;
-        report.applied.push("learning".to_string());
-        self.match_brain
-            .set_min_score(cfg.yolo.classify_score as f32);
-        // Same pixels are reusable only under the same detector configuration.
-        if self.cfg.yolo.enabled != cfg.yolo.enabled
-            || self.cfg.yolo.score_threshold != cfg.yolo.score_threshold
-            || self.cfg.yolo.nms_iou != cfg.yolo.nms_iou
-        {
-            self.last_detect_frame = None;
-            self.last_detects.clear();
-        }
-        self.cfg.yolo = cfg.yolo.clone();
-        report.applied.push("yolo.classify_score".to_string());
-        // 不热更新的段：值保持旧的，标 needs_restart。
-        if self.cfg.capture_mode != cfg.capture_mode {
-            report.needs_restart.push("capture_mode".to_string());
-        }
-        if self.cfg.pad.backend != cfg.pad.backend {
-            report.needs_restart.push("pad_backend".to_string());
-        }
-        if self.cfg.ocr_tier != cfg.ocr_tier {
-            report.needs_restart.push("ocr_tier".to_string());
-        }
-        if self.cfg.vision_runtime != cfg.vision_runtime {
-            report.needs_restart.push("vision_runtime".to_string());
-        }
-        if self.cfg.ocr_perf != cfg.ocr_perf {
-            report.needs_restart.push("ocr_perf".to_string());
-        }
-        if self.cfg.hotkey != cfg.hotkey {
-            report.needs_restart.push("hotkey".to_string());
-        }
-        report
-    }
-
     /// Store the binding only after the host has applied it to the input hook.
     pub fn acknowledge_hotkey(&mut self, config: v2_core::config::HotkeyConfig) {
         self.cfg.hotkey = config;
@@ -1966,82 +1472,11 @@ impl BotEngine {
             }
         }
         let decision_json = || {
-            // Restrict OCR evidence to known game controls. Never dump names or free text.
-            let markers = ["前往比赛", "比赛历史", "活动设置", "主要奖励", "进入", "详情",
-                "使用物品", "取消", "经验值", "4x", "4×", "积分不足", "下一步", "确认", "返回"];
-            let labels: Vec<_> = markers.iter().copied().filter(|s| {
-                obs.words.iter().any(|w| w.text.contains(*s))
-            }).collect();
             let reviews = vision.small_line_reviews();
-            serde_json::json!({
-                "frame": self.observation_sequence, "captured_at_ms": captured_at_ms,
-                "page": self.last_page_label(), "page_kind": self.last_page.describe(),
-                "action": format!("{action:?}"),
-                "suppressed_action": self.last_suppressed_action.as_ref().map(|(act, reason)| {
-                    serde_json::json!({ "action": act, "reason": reason })
-                }),
-                "scenario": self.active_scenario_id(),
-                "decision_reason": self.last_decision_reason,
-                "visual_evidence": {
-                    "footer": obs.footer_caption,
-                    "focus_matches_ok": crate::visual_signals::focus_agrees(&obs),
-                    "corner_loading_hint_or_verified": obs.probes.corner_loading_spinner,
-                    "corner_loading_verified": obs.probes.corner_loading_verified,
-                    "blue_advance_button": obs.probes.blue_advance_button,
-                    "dialog_panel_on_black": obs.probes.dialog_panel_on_black,
-                    "unlabelled_popup_button": obs.probes.unlabelled_popup_button,
-                    "weekly_card_badge_masks": crate::visual_signals::weekly(&obs),
-                    "class_counts": obs.detects.iter().fold([0u16; 11], |mut counts,d| {
-                        if let Some(n) = counts.get_mut(d.c as usize) { *n = n.saturating_add(1); }
-                        counts
-                    }),
-                },
-                "proxy_read": delivery.filter(|_| self.last_feedback_submitted).and_then(|(_, read)| read),
-                "notice": self.popup.notice_status().map(|(title,count,limit,expired)| serde_json::json!({
-                    "title": title, "submitted": count, "limit": limit, "expired": expired,
-                    "waiting": if self.last_feedback_submitted { "" } else { self.popup.notice_wait() }
-                })),
-                "input_submission": if self.last_feedback_submitted { "submitted_to_pad" }
-                    else if requested_input { "not_submitted" } else { "not_requested" },
-                "observation": feedback_observation.map(|(prior, result)| serde_json::json!({
-                    "prior_decision_frame": prior, "result": result
-                })),
-                "focus": navigation_focus(self.last_page, &obs), "evidence": evidence,
-                "ocr_tier": model, "ocr_words": obs.words.len(), "menu_labels": labels,
-                "stud_review": stud_review.map(|(expected, region)| {
-                    // Only diagnostic control text, never the account, balance or squad list.
-                    let controls: Vec<_> = obs.words.iter().filter(|w| {
-                        let x = (w.x + w.w * 0.5) * 100.0;
-                        let y = (w.y + w.h * 0.5) * 100.0;
-                        (region[0] as f32..region[2] as f32).contains(&x)
-                            && (region[1] as f32..region[3] as f32).contains(&y)
-                            && (matches!(w.text.trim(), "取消" | "付款确认" | "执行训练课" | "OK" | "获得")
-                                || (w.text.len() <= 12 && w.text.chars().all(|c| "GPgpOo0123456789×x, ".contains(c))))
-                    }).take(6).map(|w| (&w.text, w.score)).collect();
-                    serde_json::json!({"expected":expected, "actual":self.last_page_label(),
-                        "controls":controls, "region_pct":region, "skill_panel":obs.probes.stud_skill_panel,
-                        "amount_review":obs.probes.stud_amount_review,
-                        "progress":self.stud_progress().map(|p| serde_json::json!({
-                            "status":p.status, "bought":p.bought, "trained":p.trained,
-                            "player":p.player, "card":p.card, "delivery":p.delivery,
-                            "close_attempts":p.close_attempts
-                        }))})
-                }),
-                "stud_transaction_focus": obs.probes.stud_transaction_focus.map(|selected|
-                    if selected { "action" } else { "cancel" }),
-                "league_points_focus": obs.probes.league_points_focus.map(|f| format!("{f:?}")),
-                "item_reread_row": obs.probes.league_item_reread_row,
-                "popup_buttons": obs.popup_buttons.len(),
-                "popup_focus_unknown": obs.probes.unlabelled_popup_button,
-                "menu_repairs": self.menu_repairs,
-                "small_line_attempts": reviews.0.saturating_sub(review_start.0),
-                "small_line_nonempty": reviews.1.saturating_sub(review_start.1),
-                "ocr_ms": self.costs.ocr.map(|t| t.as_millis()),
-                "yolo_ms": self.costs.yolo.map(|t| t.as_millis()),
-                "boxes": obs.detects.iter().take(12).map(|d| [d.c as f32, d.s, d.x, d.y, d.w, d.h]).collect::<Vec<_>>(),
-                "detections": obs.detects.len(), "stale": obs.evidence_stale,
-                "pre_match": self.pre_match_status(),
-            }).to_string()
+            self.build_decision_json(
+                &obs, &action, evidence, captured_at_ms, delivery, requested_input,
+                feedback_observation, model, stud_review, reviews, review_start,
+            )
         };
         let cached_decision = std::cell::OnceCell::<String>::new();
         let build = || cached_decision.get_or_init(decision_json).clone();

@@ -5,10 +5,8 @@ import "./botWorkspace.css";
 import TaskQueuePanel from "./TaskQueuePanel";
 import { inferStudTask, missingTaskGoals, studFlowLabel, taskOrderLabel, taskSummary } from "../steamQueuePlan";
 import { botRailStats } from "../botRailStats";
-import { recoveryText, scheduleText, taskPresentation } from "../eta";
-import { resolveRecentIssue } from "../recentIssue";
+import { recoveryText, taskPresentation } from "../eta";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { motion } from "framer-motion";
 import { useMotion } from "../motion";
 import {
   botPause,
@@ -31,7 +29,7 @@ import {
   setRightPanelWidth,
 } from "../api";
 import type { AppConfig, BotModule, BotStatus } from "../api";
-import { ProxyUpdateDialog, type ProxyUpdatePrompt } from "../components/ProxyUpdateDialog";
+import type { ProxyUpdatePrompt } from "../components/ProxyUpdateDialog";
 import { useBotStatus } from "../botStatus";
 import {
   AccentButton,
@@ -45,8 +43,7 @@ import {
 } from "../components/ui";
 import { Dropdown } from "../components/Dropdown";
 import FeedbackResult from "../components/FeedbackResult";
-import { TextInputModal } from "../components/Modal";
-import QueueGoalDialog, { queueGoalIssue, type QueueGoalIssue } from "../components/QueueGoalDialog";
+import { queueGoalIssue, type QueueGoalIssue } from "../components/QueueGoalDialog";
 import { describeRunStep, formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
 import { PreMatch } from "../components/PreMatch";
@@ -54,96 +51,20 @@ import { PreviewPanel } from "../components/PreviewPanel";
 import { SideList } from "../components/SideList";
 import {
   HotkeyChip,
-  StartConfirmDialog,
   hotkeySpecDisplay,
 } from "../components/ModuleForms";
-
-// Module labels remain available while the host is connecting.
-const FALLBACK_MODULES: BotModule[] = [
-  {
-    id: "intl",
-    display_name: "我的联赛",
-    summary: "我的联赛：道具核验/难度选择/开赛/满级换人巡检",
-    handoff_eligible: true,
-  },
-  {
-    id: "intlweekly",
-    display_name: "每周活动",
-    summary: "每周活动：活动列表/介绍页/挑战清单/阵容挑战/赛后活动地图",
-    handoff_eligible: false,
-  },
-  {
-    id: "intlladder",
-    display_name: "AI排位",
-    summary: "AI排位：组别主页→比赛循环",
-    handoff_eligible: true,
-  },
-  {
-    id: "intlstudbuy",
-    display_name: "胚子购买",
-    summary: "胚子购买：合同页筛选/购买/到手确认",
-    handoff_eligible: false,
-  },
-  {
-    id: "intlstudtrain",
-    display_name: "技巧工坊",
-    summary: "技巧工坊：筛选 + 技巧训练",
-    handoff_eligible: true,
-  },
-  {
-    id: "intlstud",
-    display_name: "技巧买+训",
-    summary: "技巧买+训：先购买 0GP 胚子，再自动筛选并技巧培训",
-    handoff_eligible: true,
-  },
-];
-
-import { BotRailLog } from "./bot/BotRailLog";
 import { BotStatsGrid, RunStepIndicator } from "./bot/BotStatsGrid";
 import type { LeftId } from "./bot/helpers";
 import { ModuleSettings } from "./bot/ModuleSettings";
-
-const START_CONFIRMED_KEY = "efootball-bot.start-confirmed";
-const RAIL_WIDTH_KEY = "efootball-bot.rail-width";
-
-const LEFT_ITEMS: { id: LeftId; name: string; icon: string }[] = [
-  { id: "prematch", name: "赛前快捷设置", icon: "sliders" },
-  { id: "task-queue", name: "任务顺序", icon: "arrows-right-left" },
-  { id: "intl", name: "我的联赛", icon: "trophy" },
-  { id: "intlweekly", name: "每周活动", icon: "calendar" },
-  { id: "intlladder", name: "AI排位", icon: "trend" },
-  { id: "stud", name: "技巧工坊", icon: "user" },
-];
-
-const MODULE_META: Record<
-  string,
-  { title: string; desc: string }
-> = {
-  intl: {
-    title: "我的联赛",
-    desc: "按设定难度进行比赛。可在高级设置中选择赛前加成和满级换人。",
-  },
-  intlweekly: {
-    title: "每周活动",
-    desc: "核对主要奖励和下一档积分奖励，完成后切换到下一个活动。",
-  },
-  intlladder: {
-    title: "AI排位",
-    desc: "对阵 AI，达到场次、组别或评分目标后停止。",
-  },
-  intlstudbuy: {
-    title: "技巧工坊",
-    desc: "单独开启执行对应环节，同时开启自动先买后训。",
-  },
-  intlstudtrain: {
-    title: "技巧工坊",
-    desc: "单独开启执行对应环节，同时开启自动先买后训。",
-  },
-  intlstud: {
-    title: "技巧工坊",
-    desc: "单独开启执行对应环节，同时开启自动先买后训。",
-  },
-};
+import {
+  FALLBACK_MODULES,
+  LEFT_ITEMS,
+  MODULE_META,
+  RAIL_WIDTH_KEY,
+  START_CONFIRMED_KEY,
+} from "./bot/botPageConstants";
+import { BotModals } from "./bot/BotModals";
+import { BotRightRail } from "./bot/BotRightRail";
 
 async function saveModuleConfig(draft: AppConfig, baseline: string | null) {
   if (baseline === null) throw new Error("模块设置尚未读取");
@@ -1221,289 +1142,64 @@ export default function BotPage({
         </div>
 
         {/* 宽窗口下可拖动分隔线并保存右栏宽度。 */}
-        <aside
-          className="bot-rail" aria-label="运行概览与日志"
-          style={
-            {
-              "--rail-w": `${railCollapsed ? 52 : railWidth}px`,
-            } as React.CSSProperties
-          }
-        >
-          {railCollapsed ? (
-            <Card className="flex h-full flex-col items-center p-2">
-              <button
-                type="button"
-                onClick={() => setRailCollapsed(false)}
-                aria-label="展开右栏"
-                title="展开右栏"
-                className="rounded-lg px-2 py-2 text-sm outline-none transition-colors hover:bg-white/10"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                ‹
-              </button>
-            </Card>
-          ) : (
-          <Card className="flex h-full min-h-0 flex-col p-[14px]">
-            <div
-              className="rail-splitter absolute -left-1 top-0 h-full w-2 cursor-ew-resize"
-              onPointerDown={onRailDragStart}
-              title="拖动调整右栏宽度"
-            />
-            <div className="flex shrink-0 items-center justify-between gap-2">
-            <div
-              className="flex flex-wrap gap-1"
-              role="tablist"
-              aria-label="右栏页签"
-            >
-              {railTabs.map((t) => {
-                const active = railTab === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setRailTab(t.id)}
-                    className="bot-tab relative px-3 py-1 text-[13px]"
-                    style={{
-                      color: active
-                        ? "var(--text-primary)"
-                        : "var(--text-secondary)",
-                      fontWeight: active ? 600 : 500,
-                    }}
-                  >
-                    {active ? (
-                      reduced ? (
-                        <span
-                          aria-hidden="true"
-                          className="pointer-events-none absolute inset-0 rounded-[inherit]"
-                          style={{ background: "var(--selection)" }}
-                        />
-                      ) : (
-                        <motion.span
-                          layoutId="bot-rail-pill"
-                          aria-hidden="true"
-                          transition={{ type: "spring", stiffness: 420, damping: 34 }}
-                          className="pointer-events-none absolute inset-0 rounded-[inherit]"
-                          style={{ background: "var(--selection)" }}
-                        />
-                      )
-                    ) : null}
-                    <span className="relative z-10">{t.name}</span>
-                  </button>
-                );
-              })}
-            </div>
-            <button
-              type="button"
-              onClick={() => setRailCollapsed(true)}
-              aria-label="收起右栏"
-              title="收起右栏"
-              className="shrink-0 rounded-lg px-2 py-1.5 text-sm outline-none transition-colors hover:bg-white/10"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              ›
-            </button>
-            </div>
-            <div className={`bot-rail-body ${railTab === "log" ? "bot-rail-log" : ""}`}>
-              {!topPreview && (railTab === "overview" || railTab === "preview") && previewBlock}
-              {railTab === "overview" && <BotStatsGrid cells={statCells} />}
-              {railTab === "overview" && (
-                <>
-                  {status?.stud_progress && (running ? status.active_scenario?.startsWith("intlstud") : selected === "stud") && (
-                    <section className="bot-issue" aria-label="技巧工坊进度">
-                      <h3 className="text-sm font-semibold">{running ? "技巧工坊进度" : "上次工坊记录"}</h3>
-                      <p className="mt-1 text-sm tabular-nums">
-                        {status.stud_progress.target > 0 && `已签约 ${status.stud_progress.bought}/${status.stud_progress.target} 人`}
-                        {status.stud_progress.training && `${status.stud_progress.target ? " · " : ""}已训练 ${status.stud_progress.trained} 人`}
-                      </p>
-                      {running && <p className="mt-1 text-sm" role="status">
-                        {status.stud_progress.expected} · {status.stud_progress.status}
-                      </p>}
-                      {status.stud_progress.skills && <p className="mt-1 text-sm break-words">{status.stud_progress.skills}</p>}
-                    </section>
-                  )}
-                  {running && status?.task_status?.pre_match && (
-                    <section className="bot-issue" aria-label="赛前检查">
-                      <h3 className="text-sm font-semibold">赛前检查</h3>
-                      <p className="mt-1 text-sm" role="status">{status.task_status.pre_match}</p>
-                    </section>
-                  )}
-                  <section className="bot-issue">
-                    {(() => {
-                      const recentIssue = resolveRecentIssue({
-                        recent_issue: status?.recent_issue,
-                        last_error: status?.last_error,
-                        warnings: status?.warnings,
-                        statusError,
-                        showRuntimeLog: config?.ShowRuntimeLog ?? true,
-                      });
-                      const expanded = issueExpanded && recentIssue.isLong;
-                      return (
-                        <>
-                          <div className="flex items-center justify-between gap-2">
-                            <h3 className="text-sm font-semibold">{recentIssue.hasIssue ? "最近异常" : "运行检查"}</h3>
-                            <span className="flex items-center gap-2">
-                              {recentIssue.isLong && (
-                                <button
-                                  type="button"
-                                  aria-expanded={expanded}
-                                  onClick={() => setIssueExpanded((v) => !v)}
-                                  className="rounded px-1.5 py-0.5 text-xs outline-none transition-colors hover:bg-white/10 focus-visible:ring-1"
-                                  style={{ color: "var(--accent)" }}
-                                >
-                                  {expanded ? "收起" : "展开"}
-                                </button>
-                              )}
-                              {recentIssue.canJumpToLog && (
-                                <button
-                                  type="button"
-                                  onClick={() => setRailTab("log")}
-                                  className="rounded px-1.5 py-0.5 text-xs outline-none transition-colors hover:bg-white/10 focus-visible:ring-1"
-                                  style={{ color: "var(--accent)" }}
-                                >
-                                  查看日志
-                                </button>
-                              )}
-                            </span>
-                          </div>
-                          <p
-                            className="mt-1 break-words text-sm"
-                            data-issue={recentIssue.level}
-                            title={recentIssue.hasIssue ? recentIssue.text : undefined}
-                          >
-                            {!recentIssue.hasIssue && recovery ? "恢复中，等待新画面验证" : expanded ? recentIssue.text : recentIssue.previewText}
-                          </p>
-                          {recentIssue.logsDisabledNote && (
-                            <p className="mt-1 text-xs" style={{ color: "var(--text-muted)" }}>
-                              {recentIssue.logsDisabledNote}
-                            </p>
-                          )}
-                        </>
-                      );
-                    })()}
-                  </section>
-                  {!running && !status?.steam_rotation_active && config && selected !== "prematch" && selected !== "task-queue" && (
-                    <section className="bot-issue" aria-label="本次执行摘要">
-                      <h3 className="text-sm font-semibold">本次执行摘要</h3>
-                      {(() => {
-                        const coreKey = selected === "stud" ? "stud" : selected;
-                        const summaryText = selected === "stud"
-                          ? studGoalText
-                          : taskSummary(config, coreKey, inferredStud ?? "intlstudtrain");
-                        const gk = config.StudTraining?.BuyGoalkeeperCount ?? 0;
-                        const outfield = config.StudTraining?.BuyOutfieldCount ?? 1;
-                        return (
-                          <div className="mt-1.5 space-y-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-                            <div className="flex items-center justify-between gap-2">
-                              <span style={{ color: "var(--text-muted)" }}>当前任务</span>
-                              <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                                {selected === "stud"
-                                  ? (inferredStud ? `技巧工坊 · ${studFlowLabel(inferredStud)}` : "技巧工坊（未启用）")
-                                  : (meta?.title ?? selected)}
-                              </span>
-                            </div>
-                            <div className="flex items-center justify-between gap-2">
-                              <span style={{ color: "var(--text-muted)" }}>结束目标</span>
-                              <span className="text-right font-medium tabular-nums" style={{ color: summaryText ? "var(--text-primary)" : "var(--warn)" }}>
-                                {selected === "stud" && !inferredStud ? "请先开启至少一项" : summaryText || "未设置目标"}
-                              </span>
-                            </div>
-                            {selected === "stud" && (inferredStud === "intlstudbuy" || inferredStud === "intlstud") ? (
-                              <div className="flex items-center justify-between gap-2">
-                                <span style={{ color: "var(--text-muted)" }}>买入明细</span>
-                                <span className="tabular-nums">门将 {gk} · 非门将 {outfield}</span>
-                              </div>
-                            ) : null}
-                          </div>
-                        );
-                      })()}
-                    </section>
-                  )}
-                </>
-              )}
-              {railTab === "stats" ? (
-                <div className="shrink-0">
-                  {statsBlock}
-                  {running && !paused && status?.task_status?.pressure_sources && (
-                    <p className="mt-2 text-sm">{scheduleText(status.task_status.pressure_sources)}</p>
-                  )}
-                  {status?.task_status?.inference_peak_ms?.some(ms => ms > 0) && (
-                    <p className="mt-2 text-sm" style={{ color: "var(--text-muted)" }}>
-                      本任务推理峰值 · {status.task_status.inference_peak_ms.map((ms, i) =>
-                        (i === 0 ? "YOLO " : "OCR ") + (ms ? ms + " ms" : "暂无采样")).join(" · ")}
-                    </p>
-                  )}
-                </div>
-              ) : null}
-              {railTab === "log" ? (
-                <div className="flex min-h-0 flex-1 flex-col">
-                  {/* 设置 → 通知与日志 → 显示运行日志（C 版同名开关）。 */}
-                  {(config?.ShowRuntimeLog ?? true) ? (
-                    <BotRailLog tall={railTab === "log"} />
-                  ) : (
-                    <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-                      运行日志已在设置里关闭（设置 → 通知与日志 → 显示运行日志）。文件日志照常写入。
-                    </p>
-                  )}
-                </div>
-              ) : null}
-            </div>
-          </Card>
-          )}
-        </aside>
+        <BotRightRail
+          railCollapsed={railCollapsed}
+          onExpandRail={() => setRailCollapsed(false)}
+          onCollapseRail={() => setRailCollapsed(true)}
+          railWidth={railWidth}
+          onRailDragStart={onRailDragStart}
+          railTabs={railTabs}
+          railTab={railTab}
+          onRailTabChange={setRailTab}
+          reduced={reduced}
+          topPreview={topPreview}
+          previewBlock={previewBlock}
+          statsBlock={statsBlock}
+          statCells={statCells}
+          status={status}
+          statusError={statusError}
+          config={config}
+          running={running}
+          paused={paused}
+          recovery={Boolean(recovery)}
+          selected={selected}
+          meta={meta}
+          inferredStud={inferredStud}
+          studGoalText={studGoalText}
+          issueExpanded={issueExpanded}
+          onToggleIssueExpanded={() => setIssueExpanded((v) => !v)}
+        />
       </div>
 
-      {queueIssue && <QueueGoalDialog issue={queueIssue} onClose={() => setQueueIssue(null)}
-        onGo={(target) => {
-          setQueueIssue(null);
-          if (target === "intlstud" || target === "intlstudbuy" || target === "intlstudtrain") {
-            pickModule("stud");
-          } else {
-            pickModule(target);
-          }
-        }} />}
-      {showConfirm && selectedModule ? (
-        <StartConfirmDialog
-          firstTime={firstTime}
-          onConfirm={confirmStart}
-          onClose={() => setShowConfirm(false)}
-        />
-      ) : null}
-      {proxyPrompt ? (
-        <ProxyUpdateDialog
-          {...proxyPrompt}
-          allowContinue
-          onClose={() => {
-            proxyDismissedRef.current = true;
-            setProxyPrompt(null);
-          }}
-          onContinue={() => {
-            proxyDismissedRef.current = true;
-            setProxyPrompt(null);
-            void doStart(true);
-          }}
-          onUpdated={() => {
-            setProxyPrompt(null);
-          }}
-        />
-      ) : null}
-      {showManualStop ? (
-        <TextInputModal
-          title="停止挂机并生成反馈包"
-          intro="确认时记录当前状态并停止挂机，反馈包只保存在本机。请写下卡住的步骤和预期结果。"
-          extra={
-            <label className="mt-2 flex items-start gap-2 text-sm">
-              <input type="checkbox" checked={includeScreenshot} onChange={(e) => setIncludeScreenshot(e.target.checked)} />
-              附上最近的游戏窗口画面（最多 8 张，按包体积筛选，可能含账号信息）
-            </label>
-          }
-          placeholder="例如：画面卡在选队界面不动…"
-          confirmLabel="停止并生成反馈包"
-          onConfirm={(note) => void onManualStop(note)}
-          onClose={() => { setShowManualStop(false); setIncludeScreenshot(false); }}
-        />
-      ) : null}
+      <BotModals
+        queueIssue={queueIssue}
+        onCloseQueueIssue={() => setQueueIssue(null)}
+        onPickModule={pickModule}
+        showConfirm={showConfirm}
+        selectedModule={selectedModule}
+        firstTime={firstTime}
+        onConfirmStart={confirmStart}
+        onCloseConfirm={() => setShowConfirm(false)}
+        proxyPrompt={proxyPrompt}
+        onCloseProxyPrompt={() => {
+          proxyDismissedRef.current = true;
+          setProxyPrompt(null);
+        }}
+        onContinueWithoutProxyUpdate={() => {
+          proxyDismissedRef.current = true;
+          setProxyPrompt(null);
+          void doStart(true);
+        }}
+        onProxyUpdated={() => setProxyPrompt(null)}
+        showManualStop={showManualStop}
+        includeScreenshot={includeScreenshot}
+        onIncludeScreenshotChange={setIncludeScreenshot}
+        onConfirmManualStop={(note) => void onManualStop(note)}
+        onCloseManualStop={() => {
+          setShowManualStop(false);
+          setIncludeScreenshot(false);
+        }}
+      />
     </>
   );
 }

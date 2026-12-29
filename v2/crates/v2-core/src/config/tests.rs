@@ -801,3 +801,29 @@
         assert_eq!(parsed.bot_window_resolution, "1920x1080");
         assert!(!parsed.restore_window_on_stop);
     }
+
+    #[test]
+    fn v45_and_v49_partial_legacy_json_migrates_and_roundtrips() {
+        let legacy_json = r#"{
+            "Timing": { "TapGapMs": 180 },
+            "Pad": { "Backend": 1 },
+            "Yolo": { "Enabled": true },
+            "StudTraining": { "BuyOutfieldCount": 3 }
+        }"#;
+        let cfg = AppConfig::from_json(legacy_json).expect("legacy partial JSON must deserialize");
+        let defaults = AppConfig::default();
+        assert_eq!(cfg.timing.tap_gap_ms, 180);
+        assert_eq!(cfg.timing.tap_hold_ms, defaults.timing.tap_hold_ms);
+        assert_eq!(cfg.pad.backend, PadBackendKind::XInputProxy);
+        assert_eq!(cfg.stud_training.buy_outfield_count, 3);
+        assert_eq!(cfg.stud_training.buy_goalkeeper_count, defaults.stud_training.buy_goalkeeper_count);
+        assert_eq!(cfg.ocr_tier, defaults.ocr_tier);
+        assert_eq!(cfg.capture_mode, defaults.capture_mode);
+        assert!(cfg.auto_window_mode);
+
+        let reserialized = serde_json::to_string(&cfg).expect("roundtrip serialize");
+        let reparsed = AppConfig::from_json(&reserialized).expect("roundtrip deserialize");
+        assert_eq!(reparsed.timing.tap_gap_ms, 180);
+        assert_eq!(reparsed.stud_training.buy_outfield_count, 3);
+        assert_eq!(reparsed.ocr_tier, defaults.ocr_tier);
+    }

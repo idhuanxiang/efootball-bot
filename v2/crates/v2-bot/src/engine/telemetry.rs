@@ -116,4 +116,95 @@ impl BotEngine {
     pub fn set_session_performance(&mut self, perf: Arc<crate::session_perf::SessionPerformance>) {
         self.session_performance = Some(perf);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_decision_json(
+        &self,
+        obs: &Observation,
+        action: &BotAction,
+        evidence: FrameEvidence,
+        captured_at_ms: u64,
+        delivery: Option<(bool, Option<bool>)>,
+        requested_input: bool,
+        feedback_observation: Option<(u64, &'static str)>,
+        model: &'static str,
+        stud_review: Option<(&'static str, [u8; 4])>,
+        reviews: (u64, u64),
+        review_start: (u64, u64),
+    ) -> String {
+        // Restrict OCR evidence to known game controls. Never dump names or free text.
+        let markers = ["前往比赛", "比赛历史", "活动设置", "主要奖励", "进入", "详情",
+            "使用物品", "取消", "经验值", "4x", "4×", "积分不足", "下一步", "确认", "返回"];
+        let labels: Vec<_> = markers.iter().copied().filter(|s| {
+            obs.words.iter().any(|w| w.text.contains(*s))
+        }).collect();
+        serde_json::json!({
+            "frame": self.observation_sequence, "captured_at_ms": captured_at_ms,
+            "page": self.last_page_label(), "page_kind": self.last_page.describe(),
+            "action": format!("{action:?}"),
+            "suppressed_action": self.last_suppressed_action.as_ref().map(|(act, reason)| {
+                serde_json::json!({ "action": act, "reason": reason })
+            }),
+            "scenario": self.active_scenario_id(),
+            "decision_reason": self.last_decision_reason,
+            "visual_evidence": {
+                "footer": obs.footer_caption,
+                "focus_matches_ok": crate::visual_signals::focus_agrees(obs),
+                "corner_loading_hint_or_verified": obs.probes.corner_loading_spinner,
+                "corner_loading_verified": obs.probes.corner_loading_verified,
+                "blue_advance_button": obs.probes.blue_advance_button,
+                "dialog_panel_on_black": obs.probes.dialog_panel_on_black,
+                "unlabelled_popup_button": obs.probes.unlabelled_popup_button,
+                "weekly_card_badge_masks": crate::visual_signals::weekly(obs),
+                "class_counts": obs.detects.iter().fold([0u16; 11], |mut counts, d| {
+                    if let Some(n) = counts.get_mut(d.c as usize) { *n = n.saturating_add(1); }
+                    counts
+                }),
+            },
+            "proxy_read": delivery.filter(|_| self.last_feedback_submitted).and_then(|(_, read)| read),
+            "notice": self.popup.notice_status().map(|(title, count, limit, expired)| serde_json::json!({
+                "title": title, "submitted": count, "limit": limit, "expired": expired,
+                "waiting": if self.last_feedback_submitted { "" } else { self.popup.notice_wait() }
+            })),
+            "input_submission": if self.last_feedback_submitted { "submitted_to_pad" }
+                else if requested_input { "not_submitted" } else { "not_requested" },
+            "observation": feedback_observation.map(|(prior, result)| serde_json::json!({
+                "prior_decision_frame": prior, "result": result
+            })),
+            "focus": navigation_focus(self.last_page, obs), "evidence": evidence,
+            "ocr_tier": model, "ocr_words": obs.words.len(), "menu_labels": labels,
+            "stud_review": stud_review.map(|(expected, region)| {
+                let controls: Vec<_> = obs.words.iter().filter(|w| {
+                    let x = (w.x + w.w * 0.5) * 100.0;
+                    let y = (w.y + w.h * 0.5) * 100.0;
+                    (region[0] as f32..region[2] as f32).contains(&x)
+                        && (region[1] as f32..region[3] as f32).contains(&y)
+                        && (matches!(w.text.trim(), "取消" | "付款确认" | "执行训练课" | "OK" | "获得")
+                            || (w.text.len() <= 12 && w.text.chars().all(|c| "GPgpOo0123456789×x, ".contains(c))))
+                }).take(6).map(|w| (&w.text, w.score)).collect();
+                serde_json::json!({"expected": expected, "actual": self.last_page_label(),
+                    "controls": controls, "region_pct": region, "skill_panel": obs.probes.stud_skill_panel,
+                    "amount_review": obs.probes.stud_amount_review,
+                    "progress": self.stud_progress().map(|p| serde_json::json!({
+                        "status": p.status, "bought": p.bought, "trained": p.trained,
+                        "player": p.player, "card": p.card, "delivery": p.delivery,
+                        "close_attempts": p.close_attempts
+                    }))})
+            }),
+            "stud_transaction_focus": obs.probes.stud_transaction_focus.map(|selected|
+                if selected { "action" } else { "cancel" }),
+            "league_points_focus": obs.probes.league_points_focus.map(|f| format!("{f:?}")),
+            "item_reread_row": obs.probes.league_item_reread_row,
+            "popup_buttons": obs.popup_buttons.len(),
+            "popup_focus_unknown": obs.probes.unlabelled_popup_button,
+            "menu_repairs": self.menu_repairs,
+            "small_line_attempts": reviews.0.saturating_sub(review_start.0),
+            "small_line_nonempty": reviews.1.saturating_sub(review_start.1),
+            "ocr_ms": self.costs.ocr.map(|t| t.as_millis()),
+            "yolo_ms": self.costs.yolo.map(|t| t.as_millis()),
+            "boxes": obs.detects.iter().take(12).map(|d| [d.c as f32, d.s, d.x, d.y, d.w, d.h]).collect::<Vec<_>>(),
+            "detections": obs.detects.len(), "stale": obs.evidence_stale,
+            "pre_match": self.pre_match_status(),
+        }).to_string()
+    }
 }
