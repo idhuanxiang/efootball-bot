@@ -10,6 +10,8 @@ The following ignored integration tests require real, private game-window screen
 | `weekly_ocr::local_weekly_routes` | `WEEKLY_FRAMES` | Tour intro, team, contract, missions |
 | `weekly_ocr::local_next_footer` | `WEEKLY_FRAMES` | Campaign game window with bottom-right Next |
 | `weekly_ocr::local_plan_notice` | `PLAN_NOTICE` | Weekly entry game-window screenshot |
+| `engine::tests::local_ladder_rating_receipt` | `EFB_RATING_SAMPLE` | Original `rating.jpeg` rating settlement screenshot |
+| `engine::tests::local_ladder_rating_history` | `EFB_RATING_HISTORY` | Original `rating-history/01.jpg` through `21.jpg`, `22.png` in order; 21 bright OK frames and one genuine dim fade-in frame (05), including increases, decreases and unchanged scores |
 | `weekly_ocr::local_inbox_fullscreen` | `WEEKLY_INBOX` | Fullscreen activity inbox reward screenshot |
 | `item_scroll` / `shop_pad_replay` | `ITEM_FRAMES` | Directory containing `first.png`, `three.png`, `four.png` |
 | `local_challenge_notice::local_challenge_notice_replay` | `EFB_CHALLENGE_DIAG` | Four diagnostic frames: before-3/before-2 next-opponent, before-1/screenshot loan-player notice |

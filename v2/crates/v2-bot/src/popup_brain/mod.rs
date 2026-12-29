@@ -227,7 +227,7 @@ pub struct PopupBrain {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NoticeKind {
-    RatingUnchanged,
+    RatingSettlement,
     LeaguePointsAward,
     ItemExpired,
     ChallengeComplete,
@@ -904,7 +904,7 @@ impl PopupBrain {
             NoticeKind::SeasonEnd => "赛季结束",
             NoticeKind::InboxDelivery => "物品已送到收件箱",
             NoticeKind::ItemExpired => "物品已过期",
-            NoticeKind::RatingUnchanged => "实力评分保持不变",
+            NoticeKind::RatingSettlement => "实力评分结算",
         };
         Some((title, notice.confirms, notice.limit(), notice.expired()))
     }
@@ -934,8 +934,11 @@ impl PopupBrain {
             return self.foreground_notice_pending().then_some(wait);
         }
         let white_rating = allow_white_rating && Self::has_white_rating_ok(obs);
+        // A dim/fading rating receipt still owns this frame, but cannot
+        // authorize A until the current OK is actually bright.
+        let rating_layout = if allow_white_rating { Self::ladder_rating_score_y(obs) } else { None };
         let current = if challenge_only { Self::challenge_notice(obs) }
-            else { Self::current_known_notice(obs, allow_league_points, white_rating) };
+            else { Self::current_known_notice(obs, allow_league_points, white_rating, rating_layout) };
         let Some((kind, title_y)) = current else {
             if let Some(n) = self.foreground_notice.as_mut() { n.candidate = None; }
             if let Some(n) = self.foreground_notice.as_mut().filter(|n| n.missing_title(obs)) {
@@ -984,14 +987,17 @@ impl PopupBrain {
             NoticeKind::ChallengeFailed => obs.probes.has_pixels && highlighted
                 && (0.68..=0.84).contains(&ok.center_y)
                 && Self::has_challenge_message(obs, title_y, ok.center_y),
-            NoticeKind::RatingUnchanged => white_rating || highlighted,
+            NoticeKind::RatingSettlement => white_rating || (rating_layout.is_none() && highlighted),
             NoticeKind::LeaguePointsAward => (0.70..=0.89).contains(&ok.center_y)
                 && (ok.luma >= 220 || (obs.probes.has_pixels && highlighted)),
             NoticeKind::ItemExpired => obs.probes.has_pixels && highlighted
                 && Self::expiry_message(obs, title_y, ok.center_y),
         };
         if verified {
-            let body = receipt_text(obs, title_y, ok.center_y);
+            // Rating changes/animations are one receipt, not successive rewards.
+            let body = if kind == NoticeKind::RatingSettlement { None } else {
+                receipt_text(obs, title_y, ok.center_y)
+            };
             // A heading-only first frame may gain a body while waiting for
             // the game. Save it without shortening the original cooldown.
             if state.confirmed_at.is_some() && state.body.is_none()
@@ -1036,7 +1042,7 @@ impl PopupBrain {
         text.contains("新物品") && text.contains("比赛")
     }
 
-    fn current_known_notice(obs: &Observation, allow_league_points: bool, white_rating: bool) -> Option<(NoticeKind, f32)> {
+    fn current_known_notice(obs: &Observation, allow_league_points: bool, white_rating: bool, rating_layout: Option<f32>) -> Option<(NoticeKind, f32)> {
         (if allow_league_points {
             Self::challenge_notice(obs)
                 .or_else(|| Self::season_end_title(obs).map(|y| (NoticeKind::SeasonEnd, y)))
@@ -1045,7 +1051,8 @@ impl PopupBrain {
                 .or_else(|| Self::centered_notice_title_y(obs, "物品已过期").map(|y| (NoticeKind::ItemExpired, y)))
                 .or_else(|| Self::centered_notice_title_y(obs, LEAGUE_POINTS_AWARD_TITLE)
                     .map(|y| (NoticeKind::LeaguePointsAward, y)))
-        } else { None }).or_else(|| Self::centered_notice_title_y(obs, "实力评分保持不变")
+        } else { None }).or_else(|| rating_layout
+            .or_else(|| Self::centered_notice_title_y(obs, "实力评分保持不变"))
             .or_else(|| {
                 if !white_rating { return None; }
                 // Tiny sometimes clips the final character from this exact line.
@@ -1055,7 +1062,7 @@ impl PopupBrain {
                         && core(&word.text) == "实力评分保持不").then_some(y)
                 })
             })
-            .map(|y| (NoticeKind::RatingUnchanged, y)))
+            .map(|y| (NoticeKind::RatingSettlement, y)))
     }
 
     fn in_challenge_body(w: &crate::Word, title_y: f32, ok_y: f32) -> bool {
@@ -1123,10 +1130,15 @@ impl PopupBrain {
     // The AI ladder rating receipt has a white OK, not a blue-filled choice.
     // Require the text and white pixels to agree with a single detected button.
     fn has_white_rating_ok(obs: &Observation) -> bool {
+        Self::has_rating_ok_geometry(obs)
+            && matches!(obs.popup_buttons.as_slice(), [ok] if ok.luma >= 235)
+    }
+
+    fn has_rating_ok_geometry(obs: &Observation) -> bool {
         let [ok] = obs.popup_buttons.as_slice() else { return false; };
         if !obs.probes.has_pixels || obs.probes.unlabelled_popup_button
             || obs.probes.weekly_footer_unlabelled_button
-            || ok.label != "ok" || !ok.is_confirm || ok.luma < 235
+            || ok.label != "ok" || !ok.is_confirm
             || !(0.42..=0.58).contains(&ok.center_x)
             || !(0.71..=0.83).contains(&ok.center_y)
             || obs.words.iter().any(|w| {
@@ -1138,7 +1150,8 @@ impl PopupBrain {
             return false;
         }
         let mut buttons = obs.detects.iter().filter(|d| {
-            d.c == crate::match_brain::CLASS_BTN_CONFIRM && d.s >= 0.55
+            matches!(d.c, crate::match_brain::CLASS_BTN_CONFIRM | crate::match_brain::CLASS_BUTTON_FOCUSED)
+                && d.s >= 0.55
                 && (0.66..=0.89).contains(&(d.y + d.h * 0.5))
         });
         matches!((buttons.next(), buttons.next()), (Some(d), None)
@@ -1147,10 +1160,60 @@ impl PopupBrain {
                 && (ok.center_y - (d.y + d.h * 0.5)).abs() <= 0.025)
     }
 
+    // A rating receipt is foreground evidence, unlike the dates/scores of
+    // the dimmed ladder menu. The change message can be absent, animated or
+    // phrased differently. Verify its geometry, score and actual OK instead.
+    // This is only used for the AI ladder; no generic single-button shortcut.
+    pub(crate) fn verified_ladder_rating_layout(obs: &Observation) -> bool {
+        Self::ladder_rating_score_y(obs).is_some()
+    }
+
+    fn ladder_rating_score_y(obs: &Observation) -> Option<f32> {
+        if obs.evidence_stale || obs.mostly_black || obs.probes.pitch_like
+            || !Self::has_rating_ok_geometry(obs)
+            || crate::engine::popup_safety::sensitive_reason(obs).is_some()
+        { return None; }
+        let ok = &obs.popup_buttons[0];
+        let panel = obs.detects.iter().find(|d| {
+            d.c == crate::match_brain::CLASS_POPUP_PANEL && d.s >= 0.55
+                && (0.48..=0.72).contains(&d.w) && (0.55..=0.87).contains(&d.h)
+                && (0.44..=0.56).contains(&(d.x + d.w * 0.5))
+                && d.y < 0.26 && d.y + d.h > ok.center_y + 0.035
+        })?;
+        let tier_header = obs.words.iter().any(|w| {
+            let (x,y) = center(w);
+            let text = crate::ocr_norm::normalize_text(&w.text).to_lowercase();
+            x < 0.27 && y < 0.16 && w.score >= 0.65
+                && (text.contains("组别") || text.contains("組別") || text.contains("division"))
+        });
+        let left_anchor = |labels: &[&str]| obs.words.iter().any(|w| {
+            let (x,y) = center(w);
+            let text = crate::ocr_norm::normalize_text(&w.text).to_lowercase();
+            x < panel.x && (0.19..=0.88).contains(&y) && w.score >= 0.65
+                && labels.iter().any(|s| text.contains(s))
+        });
+        let anchors = [left_anchor(&["前往比赛", "前往比賽", "tomatch"]),
+            left_anchor(&["比赛历史", "比賽歷史", "matchhistory"]),
+            left_anchor(&["排名", "ranking"]), left_anchor(&["建议", "建議", "advice"])]
+            .into_iter().filter(|matched| *matched).count();
+        if !tier_header || anchors < 2 { return None; }
+        obs.words.iter().find_map(|w| {
+            let (x,y) = center(w);
+            let numeric = w.text.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '，' | ' '));
+            let digits = w.text.chars().filter(char::is_ascii_digit).count();
+            (numeric && (3..=5).contains(&digits) && w.score >= 0.85
+                && (0.35..=0.65).contains(&x) && (0.40..=0.69).contains(&y)
+                && w.h >= 0.065 && w.w >= 0.045 && y + 0.045 < ok.center_y)
+                .then_some(y)
+        })
+    }
+
     pub(crate) fn is_current_known_notice(
         obs: &Observation, allow_league_points: bool, allow_white_rating: bool,
     ) -> bool {
-        Self::current_known_notice(obs, allow_league_points, allow_white_rating && Self::has_white_rating_ok(obs)).is_some()
+        let rating_layout = if allow_white_rating { Self::ladder_rating_score_y(obs) } else { None };
+        Self::current_known_notice(obs, allow_league_points,
+            allow_white_rating && Self::has_white_rating_ok(obs), rating_layout).is_some()
     }
 
     pub(crate) fn is_league_points_award(obs: &Observation) -> bool {

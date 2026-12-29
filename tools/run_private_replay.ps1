@@ -9,6 +9,8 @@ $cases = [ordered]@{
     local_weekly_routes = @{WEEKLY_FRAMES=@('intro.png','team.png','contract.png','missions.png')}
     local_next_footer = @{WEEKLY_FRAMES='track.png'}
     local_plan_notice = @{PLAN_NOTICE='plan.png'}
+    local_ladder_rating_receipt = @{EFB_RATING_SAMPLE='rating.jpeg'}
+    local_ladder_rating_history = @{EFB_RATING_HISTORY=@('rating-history/01.jpg','rating-history/02.jpg','rating-history/03.jpg','rating-history/04.jpg','rating-history/05.jpg','rating-history/06.jpg','rating-history/07.jpg','rating-history/08.jpg','rating-history/09.jpg','rating-history/10.jpg','rating-history/11.jpg','rating-history/12.jpg','rating-history/13.jpg','rating-history/14.jpg','rating-history/15.jpg','rating-history/16.jpg','rating-history/17.jpg','rating-history/18.jpg','rating-history/19.jpg','rating-history/20.jpg','rating-history/21.jpg','rating-history/22.png')}
     local_inbox_fullscreen = @{WEEKLY_INBOX='inbox.png'}
     local_league_purchase_then_replace = @{LEAGUE_PURCHASE_WINDOW='purchase.png';LEAGUE_REPLACE_WINDOW='replace.png'}
     local_popup_matrix = @{LEAGUE_PURCHASE_WINDOW='purchase.png';LEAGUE_REPLACE_WINDOW='replace.png';WEEKLY_INBOX='inbox.png'}

@@ -562,6 +562,7 @@ struct FramePage<'a> {
     known: Cell<Option<(PageClassifierContext, PageKind)>>,
     vetoed_weak_in_match: Cell<bool>,
     weekly_pause_without_skip: bool,
+    ladder_rating_receipt: bool,
     #[cfg(test)]
     bypass: bool,
 }
@@ -574,6 +575,7 @@ impl<'a> FramePage<'a> {
             known: Cell::new(None),
             vetoed_weak_in_match: Cell::new(false),
             weekly_pause_without_skip: false,
+            ladder_rating_receipt: false,
             #[cfg(test)]
             bypass: false,
         }
@@ -583,11 +585,16 @@ impl<'a> FramePage<'a> {
         Self {
             weekly_pause_without_skip: scenario == Some("intlweekly")
                 && crate::scenarios::weekly::is_pause_without_skip(obs),
+            ladder_rating_receipt: scenario == Some("intlladder")
+                && PopupBrain::verified_ladder_rating_layout(obs),
             ..Self::new(obs)
         }
     }
 
-    fn with_weekly_pause(&self, page: PageKind) -> PageKind {
+    fn with_scenario_override(&self, page: PageKind) -> PageKind {
+        if self.ladder_rating_receipt {
+            return PageKind::HasConfirm;
+        }
         if self.weekly_pause_without_skip
             && matches!(page, PageKind::HasConfirm | PageKind::Unknown | PageKind::InMatch)
         {
@@ -607,7 +614,7 @@ impl<'a> FramePage<'a> {
     fn get(&self, brain: &MatchBrain) -> PageKind {
         #[cfg(test)]
         if self.bypass {
-            let page = self.with_weekly_pause(brain.classify_without_same_frame_reuse(self.obs, &self.obs.probes));
+            let page = self.with_scenario_override(brain.classify_without_same_frame_reuse(self.obs, &self.obs.probes));
             return if self.vetoed_weak_in_match.get() && page == PageKind::InMatch {
                 PageKind::Unknown
             } else {
@@ -624,7 +631,7 @@ impl<'a> FramePage<'a> {
                 };
             }
         }
-        let raw_page = self.with_weekly_pause(brain.classify_with_probes(self.obs, &self.obs.probes));
+        let raw_page = self.with_scenario_override(brain.classify_with_probes(self.obs, &self.obs.probes));
         let page = if self.vetoed_weak_in_match.get() && raw_page == PageKind::InMatch {
             PageKind::Unknown
         } else {

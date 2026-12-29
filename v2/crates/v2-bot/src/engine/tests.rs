@@ -3140,3 +3140,141 @@ fn stud_delivery_distinguishes_press_from_read_and_release_failure() {
     assert_eq!(BotEngine::stud_delivery(true, Some((true, Some(false)))), Submitted);
     assert_eq!(BotEngine::stud_delivery(true, Some((true, Some(true)))), ProxyRead);
 }
+
+
+// A foreground rating settlement over the dimmed ladder home must override
+// the background date/history, even when no exact change phrase is readable.
+fn ladder_rating_receipt_fixture(message: Option<&str>, score: &str) -> Observation {
+    let word = |text: &str, x, y, w, h| Word { text: text.into(), x, y, w, h, score: 0.99 };
+    let mut obs = Observation {
+        words: vec![word("组别1", 0.11, 0.04, 0.08, 0.06),
+            word("阶段5:2026/12/03 10:00",0.11,0.11,0.18,0.03),
+            word("前往比赛",0.10,0.22,0.06,0.04), word("比赛历史",0.08,0.36,0.06,0.03),
+            word("排名",0.10,0.62,0.03,0.04), word("Madrid Chamartin B",0.41,0.40,0.17,0.04),
+            word(score,0.41,0.48,0.17,0.13), word("OK",0.48,0.75,0.04,0.04)],
+        detects: vec![v2_vision::Detect {c:crate::match_brain::CLASS_POPUP_PANEL,s:0.96,x:0.21,y:0.13,w:0.58,h:0.73},
+            v2_vision::Detect {c:crate::match_brain::CLASS_BUTTON_FOCUSED,s:0.97,x:0.323,y:0.728,w:0.346,h:0.083}],
+        popup_buttons: vec![crate::popup_brain::PopupButton {label:"ok".into(),is_confirm:true,
+            center_x:0.5,center_y:0.77,w:0.03,h:0.04,luma:255,accent:0.08}],
+        ..Default::default()
+    };
+    if let Some(message) = message { obs.words.push(word(message, 0.44,0.65,0.12,0.03)); }
+    obs.probes.has_pixels = true;
+    obs
+}
+
+#[test]
+fn release_replay_ladder_rating_layout_not_change_wording_owns_page_and_input() {
+    for (message,score) in [(Some("实力评分保持不变。"),"1,800"), (Some("+24"),"1,824"),
+        (Some("-25"),"1,775"), (Some("分数已更新"),"1820"), (None,"1799")] {
+        let obs = ladder_rating_receipt_fixture(message,score);
+        let mut engine = test_engine();
+        for scenario in crate::scenarios::all_scenarios() { engine.register(scenario); }
+        assert!(engine.set_active("intlladder"));
+        assert!(PopupBrain::verified_ladder_rating_layout(&obs), "{message:?}");
+        assert_eq!(FramePage::for_scenario(&obs,Some("intlladder")).get(&engine.match_brain),PageKind::HasConfirm);
+        assert!(engine.tick(&obs).is_confirm(), "{message:?}");
+        assert_eq!(engine.matches_started(),0);
+        // A changing score/message is animation of this one notice, not a
+        // different receipt or permission to rapidly submit another key.
+        let changed = ladder_rating_receipt_fixture(Some("另一种提示"),"1,825");
+        assert!(!engine.tick(&changed).is_confirm());
+        assert!(!engine.tick(&obs).is_confirm());
+    }
+}
+
+#[test]
+fn release_replay_ladder_rating_layout_rejects_unverified_and_sensitive_controls() {
+    let safe = ladder_rating_receipt_fixture(None,"1,800");
+    for case in 0..9 {
+        let mut obs = safe.clone();
+        match case {
+            0 => obs.evidence_stale = true,
+            1 => obs.probes.pitch_like = true,
+            2 => obs.probes.unlabelled_popup_button = true,
+            3 => obs.popup_buttons[0].luma = 160,
+            4 => { obs.detects.remove(0); },
+            5 => { obs.words.retain(|w| !w.text.contains("1,800")); },
+            6 => { obs.words.retain(|w| !w.text.contains("组别")); },
+            7 => obs.words.push(Word {text:"支付 100 GP".into(),x:0.43,y:0.65,w:0.14,h:0.04,score:0.99}),
+            _ => obs.popup_buttons.push(crate::popup_brain::PopupButton {label:"取消".into(),is_confirm:false,
+                center_x:0.3,..safe.popup_buttons[0].clone()}),
+        }
+        assert_eq!(PopupBrain::verified_ladder_rating_layout(&obs), case == 3, "case {case}");
+        assert!(!PopupBrain::new().arbitrate_foreground_notice(&obs,true,false,true).is_some_and(|a|a.is_confirm()), "case {case}");
+    }
+    let mut engine = test_engine();
+    for scenario in crate::scenarios::all_scenarios() { engine.register(scenario); }
+    assert!(engine.set_active("intlweekly"));
+    assert!(engine.review_foreground_notice(&safe,PageKind::HasConfirm,true).is_none());
+}
+
+
+#[test]
+#[ignore = "user-provided original rating receipt; EFB_RATING_SAMPLE"]
+fn local_ladder_rating_receipt() {
+    let path = std::path::PathBuf::from(std::env::var_os("EFB_RATING_SAMPLE").expect("EFB_RATING_SAMPLE"));
+    let (bgra,w,h) = v2_vision::load_image_bgra(&path).unwrap();
+    let frame = Frame {bgra,w,h,stride:w*4,dbg:String::new()};
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for tier in [v2_core::config::OcrModelTier::Tiny,v2_core::config::OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(repo.join("src/EfootballBot/models"),
+            v2_vision::Ep::Cpu,v2_vision::VisionOptions {tier,..Default::default()}).unwrap();
+        assert!(vision.has_ocr() && vision.ocr_tier() == tier && vision.yolo.is_some());
+        let mut engine = BotEngine::new(AppConfig {ocr_tier:tier,..Default::default()});
+        for scenario in crate::scenarios::all_scenarios() {engine.register(scenario);}
+        assert!(engine.set_active("intlladder"));
+        let obs = engine.observe(&frame,&mut vision).unwrap();
+        assert!(PopupBrain::verified_ladder_rating_layout(&obs),"{tier:?}");
+        assert!(engine.tick(&obs).is_confirm(),"{tier:?}");
+        assert_eq!(engine.last_page,PageKind::HasConfirm);
+        assert_eq!(engine.matches_started(),0);
+        assert!(!engine.tick(&obs).is_confirm());
+    }
+}
+
+
+#[test]
+fn release_replay_ladder_rating_fading_panel_waits_for_the_same_bright_ok() {
+    let stable = ladder_rating_receipt_fixture(None,"1,800");
+    let mut dim = ladder_rating_receipt_fixture(Some("实力评分提高了20点。"),"1,780");
+    dim.popup_buttons[0].luma = 208;
+    let mut engine = test_engine();
+    for scenario in crate::scenarios::all_scenarios() {engine.register(scenario);}
+    assert!(engine.set_active("intlladder"));
+    assert!(PopupBrain::verified_ladder_rating_layout(&dim));
+    assert!(!engine.tick(&dim).is_confirm());
+    assert_eq!(engine.last_page,PageKind::HasConfirm);
+    assert!(!engine.tick(&dim).is_confirm());
+    assert!(engine.tick(&stable).is_confirm());
+    assert!(!engine.tick(&dim).is_confirm());
+    assert!(!engine.tick(&stable).is_confirm());
+    assert_eq!(engine.matches_started(),0);
+}
+
+#[test]
+#[ignore = "historical actual rating screenshots; EFB_RATING_HISTORY"]
+fn local_ladder_rating_history() {
+    let paths: Vec<_> = std::env::split_paths(&std::env::var_os("EFB_RATING_HISTORY").expect("EFB_RATING_HISTORY")).collect();
+    assert_eq!(paths.len(),22);
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for tier in [v2_core::config::OcrModelTier::Tiny,v2_core::config::OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(repo.join("src/EfootballBot/models"),
+            v2_vision::Ep::Cpu,v2_vision::VisionOptions {tier,..Default::default()}).unwrap();
+        assert!(vision.has_ocr() && vision.ocr_tier() == tier && vision.yolo.is_some());
+        for (idx,path) in paths.iter().enumerate() {
+            let (bgra,w,h) = v2_vision::load_image_bgra(path).unwrap();
+            let frame = Frame {bgra,w,h,stride:w*4,dbg:String::new()};
+            let mut engine = BotEngine::new(AppConfig {ocr_tier:tier,..Default::default()});
+            for scenario in crate::scenarios::all_scenarios() {engine.register(scenario);}
+            assert!(engine.set_active("intlladder"));
+            let obs = engine.observe(&frame,&mut vision).unwrap();
+            assert!(PopupBrain::verified_ladder_rating_layout(&obs),"{tier:?} fixture {}",idx+1);
+            let action = engine.tick(&obs);
+            assert_eq!(action.is_confirm(),idx!=4,"{tier:?} fixture {} action {action:?}",idx+1);
+            assert_eq!(engine.last_page,PageKind::HasConfirm);
+            assert_eq!(engine.matches_started(),0);
+            assert!(!engine.tick(&obs).is_confirm(),"{tier:?} fixture {} repeated key",idx+1);
+        }
+    }
+}
