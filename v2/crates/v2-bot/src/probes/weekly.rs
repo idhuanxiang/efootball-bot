@@ -21,9 +21,12 @@ pub(super) fn weekly_list_focus(v: &BgraView<'_>, frame: &Frame) -> WeeklyListFo
             samples[i] = if b.max(g).max(r) - lo < 23 { lo } else { 0 };
         }
         samples.sort_unstable();
-        samples[3]
+        // White title strokes can hit half the samples. A focused tab must
+        // fill a majority on the two sides; keep the dim card test unchanged.
+        (samples[3], samples[2] >= 205)
     };
-    let (left, right) = (fill(0.395), fill(0.602));
+    let (left, left_filled) = fill(0.395);
+    let (right, right_filled) = fill(0.602);
     let ai = if left >= 60 && left.saturating_sub(right) >= 20 {
         true
     } else if right >= 60 && right.saturating_sub(left) >= 20 {
@@ -32,7 +35,11 @@ pub(super) fn weekly_list_focus(v: &BgraView<'_>, frame: &Frame) -> WeeklyListFo
         return Unknown;
     };
     if left.max(right) >= 205 {
-        return if ai { AiTab } else { PlayersTab };
+        return match ai {
+            true if left_filled => AiTab,
+            false if right_filled => PlayersTab,
+            _ => Unknown,
+        };
     }
     let white_card = [0.20, 0.50, 0.80].into_iter().filter(|x| {
         [-0.072, -0.048, 0.045, 0.072].into_iter()

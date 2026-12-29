@@ -314,6 +314,14 @@ impl BotEngine {
             if fresh { self.dialog_review.current = None; }
             return None;
         }
+        // The focused Continue can appear before the login grid finishes
+        // loading. Corner decoration alone must not block an actionable page.
+        if frame.obs.probes.corner_loading_verified
+            && crate::screen_predicates::has_reward_grid_footer(frame.obs)
+        {
+            self.wait_watch.force_read = true;
+            return Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
+        }
         self.review_dialog_controls(frame, page, fresh, now)
     }
 

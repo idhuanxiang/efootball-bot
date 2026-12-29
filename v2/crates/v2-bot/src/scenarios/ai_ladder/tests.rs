@@ -289,3 +289,54 @@ fn is_at_menu_on_division_home_and_category_select() {
     let category = obs(vec![w("对阵AI类别", 0.3, 0.4)], vec![]);
     assert!(s.is_at_menu(&category));
 }
+
+#[test]
+fn release_replay_ladder_opponent_preview_does_not_reenter_the_residual_guide() {
+    let cfg = AppConfig::default();
+    let mut preview = obs(
+        vec![
+            w("对手", 0.06, 0.08),
+            w("整体实力:3336", 0.16, 0.27),
+            w("值得关注的球员", 0.06, 0.40),
+            w("下一步", 0.87, 0.92),
+        ],
+        vec![],
+    );
+    preview.probes.has_pixels = true;
+    preview.probes.blue_advance_button = true;
+    let league = obs(vec![w("替补球员", 0.1, 0.4), w("整体实力", 0.8, 0.2)], vec![]);
+    let mut scenario = AiLadderScenario::new();
+    assert!(scenario.step(&league, &cfg).is_back(), "genuine league lineup still retreats");
+    for dropped in ["", "对手", "整体实力:3336", "值得关注的球员", "下一步"] {
+        let mut frame = preview.clone();
+        frame.replace_words(frame.words.iter().filter(|word| word.text != dropped).cloned().collect());
+        assert!(crate::match_brain::opponent_preview_ready(&frame), "missed {dropped}");
+        assert_eq!(classify_menu(&frame), MenuScreen::MatchStartPage);
+        assert_eq!(
+            crate::match_brain::MatchBrain::new().classify(&frame),
+            crate::match_brain::PageKind::MatchStartPage
+        );
+        assert!(scenario.step(&frame, &cfg).is_confirm(), "missed {dropped}");
+        assert_eq!(scenario.guide.escape_attempts(), 0);
+    }
+    let mut disabled = preview.clone();
+    disabled.probes.blue_advance_button = false;
+    assert!(matches!(scenario.step(&disabled, &cfg), BotAction::Wait(_)));
+    disabled.probes.blue_advance_button = true;
+    disabled.probes.corner_loading_verified = true;
+    assert!(matches!(scenario.step(&disabled, &cfg), BotAction::Wait(_)));
+    disabled.probes.corner_loading_verified = false;
+    disabled.evidence_stale = true;
+    assert!(matches!(scenario.step(&disabled, &cfg), BotAction::Wait(_)));
+    let overlay = obs(
+        vec![w("整体实力", 0.1, 0.4), w("付款确认", 0.45, 0.35), w("取消", 0.6, 0.55)],
+        vec![],
+    );
+    assert_ne!(classify_menu(&overlay), MenuScreen::MatchStartPage);
+    assert!(!AiLadderScenario::new().step(&overlay, &cfg).is_confirm());
+    let mut pairing = obs(vec![w("整体实力", 0.2, 0.4), w("整体实力", 0.75, 0.4)], vec![]);
+    pairing.probes.has_pixels = true;
+    let mut scenario = AiLadderScenario::new();
+    assert!(!scenario.suppress_popup_brain(&pairing));
+    assert!(!scenario.step(&pairing, &cfg).is_back());
+}

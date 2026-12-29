@@ -827,7 +827,7 @@ impl Scenario for AiLadderScenario {
                 crate::scenarios::weekly::classify_weekly(obs),
             );
         let my_league = looks_like_league_home(obs)
-            || obs.contains_joined("整体实力")
+            || crate::screen_predicates::is_league_squad_page_text(obs)
             || obs.contains_joined("我的联赛物品")
             || obs.contains_joined("种马")
             || obs.contains_joined("我的联赛积分");
@@ -1028,6 +1028,14 @@ impl Scenario for AiLadderScenario {
         {
             return a;
         }
+        // The opponent lineup can already be visible while Next is still dim.
+        // Do not treat it as a residual league menu or renew the B escape loop.
+        if crate::match_brain::opponent_preview_layout(obs) {
+            self.guide.reset();
+            if !crate::match_brain::opponent_preview_ready(obs) {
+                return BotAction::Wait(220);
+            }
+        }
         // G07：启动引导——停在别的模块页时 B 收敛回主菜单/比赛页；
         // 共用比赛流程界面立即放行（`wk_home_words` 是已算好的周活动残留证据）。
         // 注意：`LeagueSquadPage` 不在共用比赛流程里——它是联赛模块的站位页，
@@ -1055,7 +1063,6 @@ impl Scenario for AiLadderScenario {
                 al != AlScreen::None,
                 other_strong
                     || ml == MenuScreen::LeagueSquadPage
-                    || obs.contains_joined("整体实力")
                     || obs.contains_joined("我的联赛物品")
                     || obs.contains_joined("种马"),
                 ml == MenuScreen::MatchHub

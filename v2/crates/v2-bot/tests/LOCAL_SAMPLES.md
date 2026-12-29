@@ -8,6 +8,7 @@ The following ignored integration tests require real, private game-window screen
 | `weekly_ocr::local_weekly_reward_chain` | `WEEKLY_POINTS`, `WEEKLY_REWARD`, `WEEKLY_TRACK` | 1280×759 window screenshots |
 | `weekly_ocr::local_weekly_settings` | `WEEKLY_FRAMES` | Difficulty, expanded list, auto control, flexible window screenshots |
 | `weekly_ocr::local_weekly_routes` | `WEEKLY_FRAMES` | Tour intro, team, contract, missions |
+| `weekly_ocr::local_login_reward_grid_tiny_and_small` | `EFB_LOGIN_GRID` | Full-screen checked login reward grid with centered Continue. Run this ignored test separately with the original screenshot. |
 | `weekly_ocr::local_next_footer` | `WEEKLY_FRAMES` | Campaign game window with bottom-right Next |
 | `weekly_ocr::local_plan_notice` | `PLAN_NOTICE` | Weekly entry game-window screenshot |
 | `engine::tests::local_ladder_rating_receipt` | `EFB_RATING_SAMPLE` | Original `rating.jpeg` rating settlement screenshot |

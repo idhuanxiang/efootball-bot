@@ -617,6 +617,40 @@ pub fn is_replay_cutscene(obs: &Observation) -> bool {
         || contains(obs, "全场最佳")
 }
 
+/// Opponent preview is a shared pre-match page, not a league squad editor.
+/// Require independent layout anchors; OCR may miss one or split the labels.
+pub(crate) fn opponent_preview_layout(obs: &Observation) -> bool {
+    if !obs.probes.has_pixels || obs.mostly_black
+        || obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button
+        || obs.contains_any(&["付款", "购买", "兑换", "消耗", "覆盖", "取消", "关闭", "退出比赛", "放弃"])
+        || has_ok_button(obs)
+        || obs.popup_buttons.iter().any(|b| !matches!(b.label.as_str(), "下一步" | "继续"))
+    {
+        return false;
+    }
+    let title = obs.words.iter().any(|w| word_cx(w) < 0.30 && word_cy(w) < 0.29
+        && matches!(crate::ocr_norm::normalize_text(&w.text).as_str(), "对手" | "opponent" | "Opponent"));
+    let left_labels: String = obs.words.iter().filter(|w| word_cx(w) < 0.36
+        && (0.15..=0.56).contains(&word_cy(w)))
+        .map(|w| crate::ocr_norm::normalize_text(&w.text)).collect();
+    let strength = left_labels.contains("整体实力") || left_labels.contains("整体实")
+        || left_labels.to_ascii_lowercase().contains("teamstrength");
+    let featured = left_labels.contains("值得关注") || left_labels.contains("关注的球员")
+        || left_labels.contains("关注球员") || left_labels.to_ascii_lowercase().contains("playertowatch");
+    let cards = obs.detects.iter().filter(|d| d.c == CLASS_PLAYER_CARD && d.s >= 0.40
+        && det_cx(d) > 0.38 && (0.09..=0.86).contains(&det_cy(d))).count() >= 3;
+    (title && (strength || featured || cards)) || (featured && (strength || cards))
+}
+
+/// Confirm only the current bright advance control. A missed footer label is
+/// tolerated on the verified layout; a conflicting visible control is not.
+pub(crate) fn opponent_preview_ready(obs: &Observation) -> bool {
+    opponent_preview_layout(obs) && !obs.evidence_stale
+        && !obs.probes.loading_veto(true) && obs.probes.blue_advance_button
+        && !obs.words.iter().any(|w| word_cx(w) > 0.68 && word_cy(w) > 0.82
+            && matches!(crate::ocr_norm::normalize_text(&w.text).as_str(), "返回" | "取消" | "关闭" | "确认" | "确定" | "OK" | "ok"))
+}
+
 /// Shared C-style pre-match classification. The scenario and match brain must
 /// agree on the same text, independent of which one owns the next input.
 pub(super) fn match_start_from_text(
@@ -634,6 +668,9 @@ pub(super) fn match_start_from_text(
             .any(|b| !matches!(b.label.as_str(), "下一步" | "继续"))
     {
         return false;
+    }
+    if opponent_preview_ready(obs) {
+        return true;
     }
     let stadium = (contains_text("球场") && !contains_text("自定义球场"))
         || contains_text("Stadium")

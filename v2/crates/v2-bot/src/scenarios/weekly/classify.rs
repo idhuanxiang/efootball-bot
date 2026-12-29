@@ -353,6 +353,15 @@ pub(super) fn activity_points_receipt_title(obs: &Observation) -> Option<crate::
 
 /// 周活动界面分类（C# `WeeklyBrain.Classify` 的 OCR+YOLO 移植；
 /// 判定顺序与原版一致，像素探针分支除外，见模块文档）。
+fn checked_list_without_tab_text(obs: &Observation) -> bool {
+    if crate::screen_predicates::has_reward_grid_footer(obs) {
+        return false;
+    }
+    let checked = obs.probes.weekly_card_green_checks.iter().filter(|&&v| v).count();
+    checked >= 2 || (checked == 1 && obs.words.iter().any(|w|
+        cx(w) < 0.25 && cy(w) > 0.87 && word_contains(w, "返回")))
+}
+
 #[must_use]
 pub fn classify_weekly(obs: &Observation) -> WkScreen {
     if is_player_card_restrict_popup(obs) {
@@ -418,12 +427,9 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
     // list only, it is not evidence of a popup sitting above the cards.
     use crate::probes::WeeklyListFocus;
     let tab_words = has_match_tab_row(obs);
-    let checked_cards = obs.probes.weekly_card_green_checks.iter().filter(|&&checked| checked).count();
     let list_pixels = obs.probes.has_pixels && !obs.evidence_stale && !obs.mostly_black
         && obs.probes.weekly_list_focus != WeeklyListFocus::Unknown
-        && (tab_words || checked_cards >= 2 || (checked_cards == 1
-            && obs.words.iter().any(|w| cx(w) < 0.25 && cy(w) > 0.87
-                && word_contains(w, "返回"))));
+        && (tab_words || checked_list_without_tab_text(obs));
     let in_card_footer = |x: f32, y: f32| {
         (0.76..=0.87).contains(&y)
             && [0.20_f32, 0.50, 0.80].into_iter().any(|c| (x - c).abs() <= 0.10)

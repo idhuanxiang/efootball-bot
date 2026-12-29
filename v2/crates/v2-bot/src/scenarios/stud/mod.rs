@@ -2441,7 +2441,7 @@ impl Scenario for StudScenario {
             screen == StudScreen::MainMenu,
             screen != StudScreen::Unknown,
             // 其他模块残留页的词证据（联赛站位/物品页、周活动、天梯专有词）。
-            obs.contains_joined("整体实力")
+            crate::screen_predicates::is_league_squad_page_text(obs)
                 || obs.contains_joined("我的联赛物品")
                 || obs.contains_joined("活动列表")
                 || obs.contains_joined("挑战清单")

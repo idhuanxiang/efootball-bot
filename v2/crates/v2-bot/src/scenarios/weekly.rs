@@ -1487,7 +1487,7 @@ impl Scenario for WeeklyScenario {
             return true;
         }
         let my_league = looks_like_league_home(obs)
-            || obs.contains_joined("整体实力")
+            || crate::screen_predicates::is_league_squad_page_text(obs)
             || obs.contains_joined("我的联赛物品")
             || obs.contains_joined("种马")
             || obs.contains_joined("我的联赛积分");
@@ -1900,6 +1900,12 @@ impl Scenario for WeeklyScenario {
         // 强证据：别的模块页面独有的特征。命中时压过「共用流程放行」——
         // 否则站在我的联赛主页（带确认按钮，被判 HasConfirm）切到周活动，
         // 会直接按 A 开错赛，永远轮不到 B 退回。
+        if crate::match_brain::opponent_preview_layout(obs) {
+            self.guide.reset();
+            if !crate::match_brain::opponent_preview_ready(obs) {
+                return BotAction::Wait(220);
+            }
+        }
         let other_strong = my_league_residual || classify_ai_ladder(obs) != AlScreen::None;
         if let Some(a) = self.guide.step(
             ml == MenuScreen::MainMenu,
@@ -1907,7 +1913,7 @@ impl Scenario for WeeklyScenario {
             // 其他模块残留页的证据（联赛主页/站位/物品页、天梯、种马专有词）。
             other_strong
                 || ml == MenuScreen::LeagueSquadPage
-                || obs.contains_joined("整体实力")
+                || crate::screen_predicates::is_league_squad_page_text(obs)
                 || obs.contains_joined("我的联赛物品")
                 || obs.contains_joined("种马")
                 || obs.contains_joined("天梯"),

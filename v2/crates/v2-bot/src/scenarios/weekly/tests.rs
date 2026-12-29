@@ -1656,6 +1656,79 @@
     }
 
     #[test]
+    fn login_grid_continue_is_not_a_checked_weekly_card() {
+        use crate::probes::WeeklyListFocus::*;
+        let mut grid = obs(vec![
+            w("Campaign", 0.45, 0.07),
+            w("10,000 GP", 0.2, 0.33),
+            w("机会交易×1", 0.45, 0.55),
+            w("详情", 0.05, 0.92),
+            w("继续", 0.45, 0.92),
+        ]);
+        grid.probes.has_pixels = true;
+        grid.probes.weekly_card_green_checks = [true, false, true, false];
+        grid.popup_buttons.push(crate::popup_brain::PopupButton {
+            label: "继续".into(),
+            is_confirm: true,
+            center_x: 0.50,
+            center_y: 0.93,
+            w: 0.04,
+            h: 0.04,
+            luma: 255,
+            accent: 0.02,
+        });
+        let league = || {
+            let mut engine = crate::engine::BotEngine::new(AppConfig { dry_run: true, ..Default::default() });
+            engine.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+            assert!(engine.set_active("intl"));
+            engine
+        };
+        for focus in [AiTab, PlayersTab, AiCard, PlayersCard] {
+            grid.probes.weekly_list_focus = focus;
+            assert_eq!(classify_weekly(&grid), WkScreen::None, "{focus:?}");
+            assert!(!crate::scenarios::my_league::is_weekly_residual(&grid));
+            let mut engine = league();
+            let action = engine.tick(&grid);
+            assert!(action.is_confirm(), "{focus:?}: {action:?}");
+            assert!(matches!(engine.tick(&grid), BotAction::Wait(_)), "no double A");
+        }
+        let mut blocked = grid.clone();
+        blocked.evidence_stale = true;
+        assert!(matches!(league().tick(&blocked), BotAction::Wait(_)));
+        blocked = grid.clone();
+        blocked.mostly_black = true;
+        assert!(matches!(league().tick(&blocked), BotAction::Wait(_)));
+        blocked = grid.clone();
+        blocked.probes.corner_loading_spinner = true;
+        blocked.probes.corner_loading_verified = true;
+        let mut engine = league();
+        assert!(matches!(engine.tick(&blocked), BotAction::Wait(_)));
+        blocked.probes.corner_loading_verified = false;
+        assert!(engine.tick(&blocked).is_confirm(), "weak corner hints alone must not block");
+        grid.words.push(w("付款确认", 0.45, 0.35));
+        grid.words.push(w("使用GP签下这名球员", 0.45, 0.45));
+        assert!(!league().tick(&grid).is_confirm());
+    }
+
+    #[test]
+    fn weekly_checks_still_work_when_the_tab_text_is_missing() {
+        use crate::probes::WeeklyListFocus::*;
+        for focus in [AiTab, PlayersTab, AiCard, PlayersCard] {
+            let mut list = obs(vec![]);
+            list.probes.has_pixels = true;
+            list.probes.weekly_list_focus = focus;
+            list.probes.weekly_card_green_checks = [true, false, true, false];
+            assert_eq!(classify_weekly(&list), WkScreen::EventsList, "{focus:?}");
+            list.probes.weekly_card_green_checks[2] = false;
+            assert_eq!(classify_weekly(&list), WkScreen::None);
+            list.words.push(w("返回", 0.07, 0.92));
+            assert_eq!(classify_weekly(&list), WkScreen::EventsList);
+            list.evidence_stale = true;
+            assert_eq!(classify_weekly(&list), WkScreen::None);
+        }
+    }
+
+    #[test]
     fn weekly_retreat_sees_the_list_instead_of_confirming_the_same_card() {
         let mut s = WeeklyScenario::new();
         let cfg = AppConfig::default();

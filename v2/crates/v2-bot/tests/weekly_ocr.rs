@@ -62,6 +62,70 @@ fn r1_real_weekly_event_main_reward_done_tiny_and_small() {
     }
 }
 
+// Keep the private reward screen out of the repository. Probe the captured
+// frame and one-pixel crop/scale differences in the actual league decision path.
+#[test]
+#[ignore = "private fixture: set EFB_LOGIN_GRID to a full-screen login reward grid"]
+fn local_login_reward_grid_tiny_and_small() {
+    let sample = std::env::var_os("EFB_LOGIN_GRID").expect("set EFB_LOGIN_GRID");
+    let (bgra, w, h) = load_image_bgra(Path::new(&sample)).expect("load login reward grid");
+    let original = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../src/EfootballBot/models");
+    common::ensure_ort_dylib();
+    let mut failures = Vec::new();
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(
+            &models, v2_vision::Ep::Cpu, VisionOptions { tier, ..Default::default() },
+        ).expect("load vision");
+        assert_eq!(vision.ocr_tier(), tier);
+        let mut check = |frame: &Frame, dx: i32, dy: i32| {
+            let cfg = AppConfig { dry_run: true, ocr_tier: tier, ..Default::default() };
+            let mut engine = BotEngine::new(cfg);
+            for scenario in v2_bot::scenarios::all_scenarios() {
+                engine.register(scenario);
+            }
+            assert!(engine.set_active("intl"));
+            let case = format!("{tier:?} {}x{} ({dx},{dy})", frame.w, frame.h);
+            for attempt in 0..3 {
+                let obs = engine.observe(frame, &mut vision).expect("observe reward grid");
+                let screen = classify_weekly(&obs);
+                let action = engine.tick(&obs);
+                eprintln!("{case} attempt={} {:?} {:?} {screen:?} {action:?}", attempt + 1,
+                    obs.probes.weekly_list_focus, obs.probes.weekly_card_green_checks);
+                if screen == WkScreen::None && action.is_confirm() { break; }
+                if screen == WkScreen::None && attempt < 2 {
+                    if let BotAction::Wait(ms) = action {
+                        if ms <= 300 {
+                            std::thread::sleep(std::time::Duration::from_millis(ms + 20));
+                            continue;
+                        }
+                    }
+                }
+                failures.push(format!("{case} {screen:?} {action:?}"));
+                break;
+            }
+        };
+        check(&original, 0, 0);
+        let (w, h) = (1280u32, 720u32);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let mut bgra = vec![0; (w * h * 4) as usize];
+                for y in 0..h {
+                    let sy = y.saturating_add_signed(dy).min(h - 1) * original.h / h;
+                    for x in 0..w {
+                        let sx = x.saturating_add_signed(dx).min(w - 1) * original.w / w;
+                        let src = (sy * original.stride + sx * 4) as usize;
+                        let dst = ((y * w + x) * 4) as usize;
+                        bgra[dst..dst + 4].copy_from_slice(&original.bgra[src..src + 4]);
+                    }
+                }
+                check(&Frame { bgra, w, h, stride: w * 4, dbg: String::new() }, dx, dy);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "expected A on login rewards: {failures:?}");
+}
+
 #[test]
 fn weekly_reward_and_intro_screen_regression_in_both_shipping_tiers() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");

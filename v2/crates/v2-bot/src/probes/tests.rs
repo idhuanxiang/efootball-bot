@@ -400,6 +400,19 @@ use super::weekly::*;
     }
 
     #[test]
+    fn weekly_tab_needs_fill_not_scattered_title_strokes() {
+        for (x, expected) in [(0.395, WeeklyListFocus::AiTab), (0.602, WeeklyListFocus::PlayersTab)] {
+            let mut frame = solid_frame(1280, 720, 30, 30, 30);
+            let focus = |f: &Frame| weekly_list_focus(&BgraView::from_frame(f).unwrap(), f);
+            paint_rect(&mut frame, x - 0.05, x - 0.04, 0.095, 0.104, 255, 255, 255);
+            paint_rect(&mut frame, x + 0.05, x + 0.06, 0.084, 0.104, 255, 255, 255);
+            assert_eq!(focus(&frame), WeeklyListFocus::Unknown);
+            paint_rect(&mut frame, x - 0.08, x + 0.08, 0.05, 0.11, 255, 255, 255);
+            assert_eq!(focus(&frame), expected);
+        }
+    }
+
+    #[test]
     fn weekly_tab_and_card_focus_are_distinct_on_repository_frames() {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../tests/EfootballBot.Tests/TestData/weekly");

@@ -103,6 +103,15 @@ pub(crate) const OTHER_MODULE_BTN_BACK_EXCLUDED: &[&str] = &[
     "比赛历史",
 ];
 
+/// A checked login grid has one Continue below the weekly card row.
+/// This layout can veto a route, but never authorizes a press by itself.
+pub(crate) fn has_reward_grid_footer(obs: &Observation) -> bool {
+    matches!(obs.popup_buttons.as_slice(), [button]
+        if button.is_confirm && button.label == "继续" && button.center_y >= 0.88
+            && (0.38..=0.62).contains(&button.center_x))
+        && obs.probes.weekly_card_green_checks.iter().any(|&checked| checked)
+}
+
 #[inline]
 pub(crate) fn has_non_home_exchange(obs: &Observation) -> bool {
     obs.words.iter().any(|w| {

@@ -100,6 +100,7 @@ $expectedLibReplays = @(
     'scenarios::stud::is_at_menu_tests::release_replay_stud_closing_an_overlay_is_bounded_and_idempotent',
     'scenarios::stud::is_at_menu_tests::release_replay_stud_missing_ok_review_only_for_weak_green_panel',
     'scenarios::ai_ladder::tests::release_replay_ladder_promotion_failure_is_not_a_goal_or_repeated_approval',
+    'scenarios::ai_ladder::tests::release_replay_ladder_opponent_preview_does_not_reenter_the_residual_guide',
     'engine::tests::release_replay_stud_unmodified_public_transaction_frames_use_real_ocr',
     'engine::tests::release_replay_dialog_never_confirms_old_focus_or_repeats_while_waiting',
     'engine::dialog_review::tests::release_replay_ordinary_popup_survives_ocr_dropout_and_slow_black_transition',

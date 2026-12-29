@@ -1495,6 +1495,12 @@ impl Scenario for MyLeagueScenario {
         // 于是照 HasConfirm 按 A（用户实机日志：首轮动作 WaitAfter(Confirm, 2000)，
         // 一次 B 都没按）。真正的赛前/赛中弹窗不会同屏出现这组活动/天梯特征词，
         // 所以强证据命中时应当压过「确认弹窗」放行，先 B 退回。
+        if crate::match_brain::opponent_preview_layout(obs) {
+            self.guide.reset();
+            if !crate::match_brain::opponent_preview_ready(obs) {
+                return BotAction::Wait(220);
+            }
+        }
         let other_strong =
             weekly_here || ai_ladder_home_words || classify_ai_ladder(obs) != AlScreen::None;
         // 其他模块残留页的证据：强证据 + 一些零散词（活动列表/种马/天梯）。
