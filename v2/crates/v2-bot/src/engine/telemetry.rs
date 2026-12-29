@@ -161,13 +161,13 @@ impl BotEngine {
                     counts
                 }),
             },
-            "proxy_read": delivery.filter(|_| self.last_feedback_submitted).and_then(|(_, read)| read),
+            "proxy_read": delivery.filter(|_| self.last_feedback_press.is_some()).and_then(|(_, read)| read),
             "input_receipt": self.last_input_receipt(),
             "notice": self.popup.notice_status().map(|(title, count, limit, expired)| serde_json::json!({
                 "title": title, "submitted": count, "limit": limit, "expired": expired,
                 "waiting": if self.last_feedback_submitted { "" } else { self.popup.notice_wait() }
             })),
-            "input_submission": if self.last_feedback_submitted { "submitted_to_pad" }
+            "input_submission": if self.last_feedback_press.is_some() { "submitted_to_pad" }
                 else if requested_input { "not_submitted" } else { "not_requested" },
             "observation": feedback_observation.map(|(prior, result)| serde_json::json!({
                 "prior_decision_frame": prior, "result": result
@@ -181,7 +181,7 @@ impl BotEngine {
                     (region[0] as f32..region[2] as f32).contains(&x)
                         && (region[1] as f32..region[3] as f32).contains(&y)
                         && (matches!(w.text.trim(), "取消" | "付款确认" | "执行训练课" | "OK" | "获得")
-                            || (w.text.len() <= 12 && w.text.chars().all(|c| "GPgpOo0123456789×x, ".contains(c))))
+                            || (w.text.len() <= 12 && w.text.chars().all(|c| "GPgpOo0123456789₀∩)×x, ".contains(c))))
                 }).take(6).map(|w| (&w.text, w.score)).collect();
                 serde_json::json!({"expected": expected, "actual": self.last_page_label(),
                     "controls": controls, "region_pct": region, "skill_panel": obs.probes.stud_skill_panel,

@@ -55,7 +55,7 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     id: "background-parking",
     section: "窗口与后台",
     title: "后台停靠",
-    desc: "挂机时将游戏窗口移到屏幕外。停止时自动还原，异常退出后会在下次启动时尝试还原。",
+    desc: "挂机时将游戏窗口移到屏幕外。游戏切到前台时解除停靠并继续挂机，切到其他窗口后按画面状态恢复停靠。暂停、关闭开关或停止时解除停靠。",
     badge: "建议保持",
     warn: "全屏模式无法移出，请用无边框窗口",
     keywords: "后台 停靠 移出屏幕 透明穿透 background parking",
@@ -91,7 +91,7 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     },
     details: (d, p) => (d.BackgroundParking?.Enabled ?? true) && (
       <div className="tools-details flex flex-wrap items-center justify-between gap-3 text-sm">
-        <span>透明穿透停靠 <span className="text-xs text-mut">实验功能 · 仅支持 WGC。持续黑屏时自动退出停靠。</span></span>
+        <span>透明穿透停靠 <span className="text-xs text-mut">实验功能 · 仅支持 WGC；持续黑屏时自动退出停靠。切换停靠方式需重新开始挂机。</span></span>
         <Toggle
             label="透明穿透停靠（实验性，不移窗、减少 Win11 恢复白边，需 WGC）"
             checked={d.BackgroundParking?.TransparentClickThrough ?? false}

@@ -49,44 +49,67 @@ struct LoopDeps {
     archive: Option<match_archive::MatchArchive>,
 }
 
-/// Poll the live capturer after a window resize until one frame renders cleanly
-/// at `target` dimensions (no fixed sleep), or fail after `budget`.
+/// Require newly captured, complete canvas evidence, not merely a matching
+/// Win32 rectangle. The backend black veto applies to the exact same frame.
 #[cfg(target_os = "windows")]
-pub(super) fn verify_post_resize_render(
+pub(super) fn verify_resize_render(
     capturer: &mut dyn v2_vision::Capturer,
     target: (i32, i32),
-    stop: &AtomicBool,
     budget: Duration,
+    before_resize: bool,
+    mut cancelled: impl FnMut() -> bool,
+    mut geometry_valid: impl FnMut() -> bool,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + budget;
+    let started = Instant::now();
+    let deadline = started + budget;
+    capturer.discard_frames_before(started);
     let mut last_health = None;
-    while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
+    let mut previous_native = None;
+    let mut consecutive = 0u8;
+    while Instant::now() < deadline && !cancelled() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let timeout = remaining.as_millis().clamp(1, 120) as u32;
-        let frame = match capturer.next_frame_with_quality(timeout) {
-            Ok(Some((frame, _))) => frame,
-            Ok(None) => {
-                thread::sleep(Duration::from_millis(20));
-                continue;
-            }
-            Err(_) => {
+        let (frame, black) = match capturer.next_frame_with_quality(timeout) {
+            Ok(Some(value)) => value,
+            Ok(None) | Err(_) => {
                 thread::sleep(Duration::from_millis(20));
                 continue;
             }
         };
-        let health = capture_recovery::analyze_frame_render_completeness(
-            &frame.bgra,
-            frame.w,
-            frame.h,
-            frame.stride,
-            (capturer.backend_name() == "wgc").then_some(target),
-        );
-        capturer.recycle(frame.bgra);
-        if health == capture_recovery::RenderHealth::Complete {
-            return Ok(());
+        let stamp = capturer.last_capture_stamp();
+        let fresh = frame_ring::fresh_capture(&frame, stamp, previous_native, Instant::now())
+            && stamp.is_none_or(|s| s.at >= started);
+        if !fresh {
+            capturer.recycle(frame.bgra);
+            continue;
         }
+        if let Some(stamp) = stamp.filter(|s| s.source == v2_vision::FrameCaptureSource::Native) {
+            previous_native = Some(stamp.at);
+        }
+        let health = if black {
+            capture_recovery::RenderHealth::Black
+        } else {
+            capture_recovery::analyze_frame_render_completeness(
+                &frame.bgra, frame.w, frame.h, frame.stride,
+                (capturer.backend_name() == "wgc").then_some(target),
+            )
+        };
+        let unsafe_phase = v2_bot::probes::corner_loading_spinner(&frame, false, false)
+            || (before_resize && frame_looks_like_live_pitch(&frame));
+        capturer.recycle(frame.bgra);
         last_health = Some(health);
+        if health == capture_recovery::RenderHealth::Complete && !unsafe_phase && geometry_valid() {
+            consecutive += 1;
+            if consecutive >= 2 && !cancelled() && Instant::now() < deadline {
+                return Ok(());
+            }
+        } else {
+            consecutive = 0;
+        }
         thread::sleep(Duration::from_millis(25));
+    }
+    if cancelled() {
+        return Err("窗口画面核验已取消".into());
     }
     match last_health {
         Some(capture_recovery::RenderHealth::TopLeftCropped { active_w_ratio, active_h_ratio }) => {
@@ -96,9 +119,120 @@ pub(super) fn verify_post_resize_render(
                 active_h_ratio * 100.0
             ))
         }
-        Some(capture_recovery::RenderHealth::Black) => Err("调整后持续黑屏".into()),
-        Some(capture_recovery::RenderHealth::InvalidGeometry) => Err("调整后帧尺寸与目标客户区不一致".into()),
-        _ => Err("调整后未在时限内收到完整画面".into()),
+        Some(capture_recovery::RenderHealth::Black) => Err("窗口持续黑屏或有效画面不足".into()),
+        Some(capture_recovery::RenderHealth::InvalidGeometry) => Err("窗口帧尺寸与目标客户区不一致".into()),
+        _ => Err("未在时限内收到完整稳定画面".into()),
+    }
+}
+
+/// Parking preserves the client dimensions but moving the window can still
+/// upset the render surface. Verify new complete frames after parking before
+/// allowing gameplay input. Roll back immediately on a failed/cancelled check.
+#[cfg(target_os = "windows")]
+pub(super) fn park_and_verify(
+    capturer: &mut dyn v2_vision::Capturer,
+    hwnd: isize,
+    data_dir: &Path,
+    target: parker::ParkTarget,
+    interval: Duration,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<parker::Parker, String> {
+    let size = client_size_of(hwnd).ok_or("停靠前无法核实游戏客户区")?;
+    let pid = crate::window720::window_pid(hwnd);
+    if pid == 0 || cancelled() || parker::game_is_foreground(hwnd) {
+        return Err("游戏窗口状态已变化，暂不启用停靠".into());
+    }
+    let mut parked = parker::Parker::start_with_options(hwnd, data_dir, target, interval)?;
+    let verified = verify_resize_render(
+        capturer, size, Duration::from_millis(2500), false,
+        || cancelled() || parked.foreground_yield_requested()
+            || parker::game_is_foreground(hwnd)
+            || crate::window720::window_pid(hwnd) != pid,
+        || crate::window720::window_pid(hwnd) == pid && client_size_of(hwnd) == Some(size),
+    );
+    if let Err(error) = verified {
+        let restored = parked.stop_checked();
+        return Err(if restored {
+            format!("停靠后画面未核实：{error}；已解除停靠")
+        } else {
+            format!("停靠后画面未核实：{error}；解除停靠也未核实，保留恢复记录")
+        });
+    }
+    Ok(parked)
+}
+
+/// A window resize may synchronously wait for Win32/GPU; refreshing in its
+/// own polling loop is insufficient if a native call blocks. Only the
+/// *neutral* proxy writer is lent to a scoped independent heartbeat helper.
+/// The lease is bounded; pause/stop/lost window/ownership stop refreshing.
+#[cfg(target_os = "windows")]
+fn with_resize_pad_keepalive<T>(
+    pad: &mut WorkerPad,
+    hwnd: isize,
+    stop: &AtomicBool,
+    pause: &AtomicBool,
+    operation: impl FnOnce() -> T,
+) -> T {
+    match pad {
+        WorkerPad::Proxy(writer) => {
+            let owner = std::process::id();
+            // An expired/replaced writer must not even submit a neutral
+            // state to somebody else's shared mapping.
+            if !writer.is_owned(owner) {
+                return operation();
+            }
+            let _ = writer.publish(&v2_input::PadState::neutral());
+            let pid = crate::window720::window_pid(hwnd);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // Refresh once before starting the native operation.
+            if writer.is_owned(owner) && !stop.load(Ordering::Acquire) && !pause.load(Ordering::Acquire) {
+                writer.heartbeat(v2_input::shm::tick_ms());
+            }
+            capture_recovery::with_resize_keepalive(
+                || {
+                    if !writer.is_owned(owner) {
+                        return false;
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        writer.panic_release();
+                        return false;
+                    }
+                    if pause.load(Ordering::Acquire) || pid == 0
+                        || crate::window720::window_pid(hwnd) != pid || Instant::now() >= deadline
+                    {
+                        return false;
+                    }
+                    writer.heartbeat(v2_input::shm::tick_ms());
+                    true
+                },
+                operation,
+            )
+        }
+        // VIIPER has no proxy heartbeat lease. Still release input first;
+        // keep its normal connection/watchdog checks on their owning thread.
+        WorkerPad::Viiper(v) => {
+            v.publish(&v2_input::PadState::neutral());
+            operation()
+        }
+    }
+}
+
+/// Only proceed to a different capture/backend or parking target after
+/// the original window actually returned. Failure preserves the journal.
+#[cfg(target_os = "windows")]
+pub(super) fn stop_parking_checked(
+    slot: &mut Option<parker::Parker>, state: &Arc<Mutex<HostState>>, cause: &str,
+) -> bool {
+    let Some(mut parked) = slot.take() else { return true; };
+    if parked.stop_checked() {
+        lock(state).push_log("info", format!("{cause}：已核验解除后台停靠（或原窗口已关闭）"));
+        true
+    } else {
+        let message = format!("{cause}：停靠恢复未核实，已保留恢复记录，停止挂机");
+        let mut st = lock(state);
+        st.note_error(message.clone());
+        st.note_stop_reason(message);
+        false
     }
 }
 
@@ -209,11 +343,12 @@ pub(super) struct WindowsTickState {
     /// 上次查游戏进程的时刻（每秒一次即可，不必每拍枚举进程表）。
     last_game_check: Option<Instant>,
     pub(super) parker: Option<parker::Parker>,
+    pub(super) parking_lifecycle: parker::ParkingLifecycle,
     // Drop after Parker so the original placement wins.
     pub(super) window720: crate::window720::Window720,
     pub(super) resize_target: Option<(i32, i32)>,
     pub(super) resize_pending: bool,
-    pub(super) resize_started_at: Instant,
+    pub(super) resize_wait: capture_recovery::ResizeWaitBudget,
     pub(super) resize_sample: capture_recovery::ResizeSample,
     pub(super) park_after_resize: bool,
     park_interval: Duration,
@@ -381,6 +516,13 @@ fn worker_loop_windows(deps: LoopDeps) {
         return;
     }
     lock(&state).push_log("info", format!("定位到游戏窗口 hwnd={hwnd}"));
+    if parker::recovery_pending(&data_dir) {
+        let message = "存在尚未核实的停靠恢复记录，请先恢复游戏窗口再开始挂机";
+        lock(&state).note_error(message.into());
+        lock(&state).note_stop_reason(message.into());
+        finish_worker(&state, &stop, StopReason::WindowUnavailable);
+        return;
+    }
     let mut window720 = crate::window720::Window720::new(&data_dir);
     let (resize, target, restore_win) = lock(&engine)
         .as_ref()
@@ -467,6 +609,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     // frames, reuse or switch immediately with zero fixed sleep, then verify the
     // rendered canvas after resize (rolling back safely on crop/black).
     let mut resize_pending = resize;
+    let mut resize_verified = !resize;
     let resize_started_at = Instant::now();
     if resize_pending && !stop.load(Ordering::Acquire) {
         let target_pid = crate::window720::window_pid(hwnd);
@@ -474,20 +617,30 @@ fn worker_loop_windows(deps: LoopDeps) {
             hwnd, target_pid, target, resize_started_at,
         );
         let check_exact_client = capturer.backend_name() == "wgc";
+        let mut previous_native = None;
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
-            let Ok(Some((frame, _black))) = capturer.next_frame_with_quality(120) else {
+            let Ok(Some((frame, black))) = capturer.next_frame_with_quality(120) else {
                 thread::sleep(Duration::from_millis(20));
                 continue;
             };
-            let client = client_size_of(hwnd).unwrap_or((frame.w as i32, frame.h as i32));
-            let health = capture_recovery::analyze_frame_render_completeness(
-                &frame.bgra,
-                frame.w,
-                frame.h,
-                frame.stride,
-                check_exact_client.then_some(client),
-            );
+            let stamp = capturer.last_capture_stamp();
+            if !frame_ring::fresh_capture(&frame, stamp, previous_native, Instant::now()) {
+                capturer.recycle(frame.bgra);
+                continue;
+            }
+            if let Some(stamp) = stamp.filter(|s| s.source == v2_vision::FrameCaptureSource::Native) {
+                previous_native = Some(stamp.at);
+            }
+            let client = client_size_of(hwnd).unwrap_or((0, 0));
+            let health = if black {
+                capture_recovery::RenderHealth::Black
+            } else {
+                capture_recovery::analyze_frame_render_completeness(
+                    &frame.bgra, frame.w, frame.h, frame.stride,
+                    check_exact_client.then_some(client),
+                )
+            };
             let loading = v2_bot::probes::corner_loading_spinner(&frame, false, false);
             let in_match = frame_looks_like_live_pitch(&frame);
             capturer.recycle(frame.bgra);
@@ -507,6 +660,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             match action {
                 capture_recovery::StartupWindowAction::ReuseAlreadyMatched => {
                     resize_pending = false;
+                    resize_verified = true;
                     lock(&state).push_log(
                         "info",
                         format!("游戏窗口已匹配目标挂机尺寸 {}×{} 且画面完整，直接复用", target.0, target.1),
@@ -514,30 +668,27 @@ fn worker_loop_windows(deps: LoopDeps) {
                     break;
                 }
                 capture_recovery::StartupWindowAction::SwitchNow => {
-                    match window720.bind(hwnd) {
-                        Ok(()) => match verify_post_resize_render(
-                            capturer.as_mut(), target, &stop, Duration::from_millis(2500),
-                        ) {
-                            Ok(()) => {
-                                resize_pending = false;
-                                lock(&state).push_log(
-                                    "info",
-                                    format!("启动检测原生窗口就绪，已切换并核验 {}×{} 画面完整", target.0, target.1),
-                                );
-                            }
-                            Err(err) => {
-                                resize_pending = false;
-                                let _ = window720.rollback_and_release();
-                                lock(&state).push_log(
-                                    "warn",
-                                    format!("窗口切换后渲染核验失败，已回滚原窗口（不重试）：{err}"),
-                                );
+                    resize_pending = false;
+                    let result = window720.bind(hwnd).and_then(|()| verify_resize_render(
+                        capturer.as_mut(), target, Duration::from_millis(2500), false,
+                        || stop.load(Ordering::Acquire) || crate::window720::window_pid(hwnd) != target_pid,
+                        || client_size_of(hwnd) == Some(target) && crate::window720::is_framed_window(hwnd),
+                    ));
+                    match result {
+                        Ok(()) => {
+                            resize_verified = true;
+                            lock(&state).push_log("info", format!("启动检测原生窗口就绪，已切换并核验 {}×{} 画面完整", target.0, target.1));
+                        }
+                        Err(err) => match window720.rollback_and_release() {
+                            Ok(()) => lock(&state).push_log("warn", format!("启动窗口调整失败，未调整或已恢复原窗口（不重试、不停靠）：{err}")),
+                            Err(restore) => {
+                                let reason = format!("启动窗口调整失败且无法确认恢复，保留恢复记录并停止：{err}；{restore}");
+                                lock(&state).note_error(reason.clone());
+                                lock(&state).note_stop_reason(reason);
+                                finish_worker(&state, &stop, StopReason::WindowUnavailable);
+                                return;
                             }
                         },
-                        Err(e) => {
-                            resize_pending = false;
-                            lock(&state).push_log("warn", format!("启动切换挂机窗口失败，保留当前窗口：{e}"));
-                        }
                     }
                     break;
                 }
@@ -764,7 +915,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         }
     };
     // G30：包一层 TappingCapturer（帧环 + 陈旧跟踪），决策路径不受影响。
-    let tapping = frame_ring::TappingCapturer::new(capturer, Arc::clone(&ring));
+    let mut tapping = frame_ring::TappingCapturer::new(capturer, Arc::clone(&ring));
     let stale = tapping.stale();
     // G24：停靠（只在 WGC 捕获下启用——DXGI 整屏拿不到屏外窗口画面，
     // 盲视会误触发还原；配置开了但后端是 DXGI 时记 warn 并跳过停靠）。
@@ -773,6 +924,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     let mut parker = None;
     let mut park_after_resize = false;
     let mut park_interval = Duration::from_millis(2500);
+    let mut parking_lifecycle;
     let mut park_target = parker::ParkTarget::Offscreen;
     {
         let (cfg_enabled, transparent_ct, watchdog_ms) = lock(&engine)
@@ -786,7 +938,8 @@ fn worker_loop_windows(deps: LoopDeps) {
             })
             .unwrap_or((false, false, 2500));
         let can_park_backend = backend_wgc || backend_gdi;
-        if cfg_enabled && hwnd != 0 {
+        parking_lifecycle = parker::ParkingLifecycle::new(cfg_enabled, false);
+        if cfg_enabled && hwnd != 0 && !stop.load(Ordering::Acquire) {
             if can_park_backend {
                 if transparent_ct && backend_wgc {
                     park_target = parker::ParkTarget::TransparentClickThrough;
@@ -794,21 +947,16 @@ fn worker_loop_windows(deps: LoopDeps) {
                 park_interval = Duration::from_millis(watchdog_ms.clamp(500, 60_000) as u64);
                 if resize_pending {
                     park_after_resize = true;
-                } else {
-                match parker::Parker::start_with_options(
-                    hwnd,
-                    &data_dir,
-                    park_target,
-                    park_interval,
-                ) {
+                } else if resize_verified && parker::game_is_foreground(hwnd) {
+                    parking_lifecycle.rearm();
+                    lock(&state).push_log("info", "游戏当前在前台，等待用户离开游戏焦点后再核验停靠");
+                } else if resize_verified {
+                let pause = Arc::clone(&lock(&state).pause_signal);
+                match with_resize_pad_keepalive(&mut pad, hwnd, &stop, &pause, || park_and_verify(
+                    &mut tapping, hwnd, &data_dir, park_target, park_interval,
+                    || stop.load(Ordering::Acquire) || pause.load(Ordering::Acquire),
+                )) {
                     Ok(p) => {
-                        // P2-14：停靠记录落盘失败要记 error（崩溃后无法按记录还原窗口）。
-                        if let Some(e) = p.record_save_error() {
-                            lock(&state).push_log(
-                                "error",
-                                format!("停靠记录保存失败（崩溃后无法自动还原窗口）：{e}"),
-                            );
-                        }
                         if matches!(park_target, parker::ParkTarget::TransparentClickThrough) {
                             lock(&state).push_log("info", "游戏窗口已启用透明穿透后台停靠");
                         } else {
@@ -817,9 +965,22 @@ fn worker_loop_windows(deps: LoopDeps) {
                         parker = Some(p);
                     }
                     Err(e) => {
-                        lock(&state).push_log("warn", format!("停靠失败（继续前台挂机）：{e}"))
+                        if parker::recovery_pending(&data_dir) {
+                            pad.panic_release();
+                            restore_pads_logged(&state, &data_dir, "停靠恢复失败");
+                            let message = format!("停靠失败且恢复未核实，停止挂机：{e}");
+                            lock(&state).note_error(message.clone());
+                            lock(&state).note_stop_reason(message);
+                            finish_worker(&state, &stop, StopReason::WindowUnavailable);
+                            return;
+                        }
+                        if parker::game_is_foreground(hwnd) { parking_lifecycle.rearm(); }
+                        else { parking_lifecycle.block(); }
+                        lock(&state).push_log("warn", format!("停靠未启用（继续前台挂机）：{e}"))
                     }
                 }
+                } else {
+                    lock(&state).push_log("warn", "窗口调整未通过实际画面核验，本次不后台停靠");
                 }
             } else {
                 lock(&state).push_log(
@@ -839,11 +1000,14 @@ fn worker_loop_windows(deps: LoopDeps) {
         game_gone_since: None,
         last_game_check: None,
         parker,
+        parking_lifecycle,
         park_target,
         window720,
         resize_target: resize.then_some(target),
         resize_pending,
-        resize_started_at,
+        // Delayed readiness is measured only after assembly, not during
+        // model loading / pad installation before the actual tick loop.
+        resize_wait: capture_recovery::ResizeWaitBudget::new(Instant::now()),
         resize_sample: None,
         park_after_resize,
         park_interval,
@@ -927,8 +1091,24 @@ fn worker_loop_windows(deps: LoopDeps) {
             }
             let submit_error = (pad.take_pad_submit_failures() != 0)
                 .then(|| pad.last_pad_submit_error().unwrap_or_else(|| "原因未知".into()));
-            // Drop the parker (restoring the window) before any device or
-            // display cleanup which may take longer than a native window move.
+            // Stop the parking watchdog before restoring original placement;
+            // report the outcome instead of relying on a silent Drop.
+            if let Some(mut parking) = tick_state.parker.take() {
+                let restored = parking.stop_checked();
+                lock(&state).push_log(if restored { "info" } else { "warn" },
+                    if restored { "已核验解除后台停靠（或游戏窗口已关闭）" }
+                    else { "后台停靠恢复未核实，停靠记录保留供恢复重试" });
+            }
+            let faulted = !stop.load(Ordering::Acquire)
+                && !lock(&engine).as_ref().is_some_and(|e|
+                    e.task_completed() || e.finish_current_match_stopped());
+            if let Some(restoration) = tick_state.window720.restore_for_session_end(faulted) {
+                match restoration {
+                    Ok(()) => lock(&state).push_log("info", "已核验原游戏窗口恢复"),
+                    Err(e) => lock(&state).push_log("warn", format!("原游戏窗口恢复未核实，保留恢复记录：{e}")),
+                }
+            }
+            // Both guards still have their Drop recovery as a final fallback.
             drop(tick_state);
             if let Some(detail) = submit_error {
                 lock(&state).push_log("warn", format!("停机时虚拟手柄提交失败（仍会断开设备）：{detail}"));

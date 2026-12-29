@@ -35,8 +35,12 @@ pub(super) fn requires_rebind(pending: bool, current: isize, found: Option<isize
     pending || found.is_some_and(|hwnd| hwnd != current)
 }
 
-pub(super) fn ready_to_resize(sample: &mut ResizeSample, seq: u64, page: v2_bot::match_brain::PageKind, size: Option<(i32, i32)>) -> bool {
+pub(super) fn resize_page_eligible(page: v2_bot::match_brain::PageKind) -> bool {
     use v2_bot::match_brain::PageKind::*;
+    matches!(page, TitleScreen | MainMenu | MatchHub | LeaguePage | PointsPage | DifficultyPage | ItemList | FullTime)
+}
+
+pub(super) fn ready_to_resize(sample: &mut ResizeSample, seq: u64, page: v2_bot::match_brain::PageKind, size: Option<(i32, i32)>) -> bool {
     let size = size.filter(|&(w,h)| w > 100 && h > 100);
     if let Some((previous, _)) = *sample {
         if seq < previous {
@@ -46,7 +50,7 @@ pub(super) fn ready_to_resize(sample: &mut ResizeSample, seq: u64, page: v2_bot:
             return false;
         }
     }
-    let valid = seq != 0 && matches!(page, TitleScreen | MainMenu | MatchHub | LeaguePage | PointsPage | DifficultyPage | ItemList | FullTime);
+    let valid = seq != 0 && resize_page_eligible(page);
     if !valid || size.is_none() {
         *sample = Some((seq, None));
         return false;
@@ -489,6 +493,22 @@ mod tests {
             RenderHealth::TopLeftCropped { .. }
         ));
 
+        // Adjacent native presets (including ~86% active) are still crops.
+        for (canvas, active) in [((1600, 900), (1280, 720)), ((1920, 1080), (1600, 900)), ((2240, 1260), (1920, 1080))] {
+            let (cw, ch) = canvas;
+            let mut crop = make_canvas(cw, ch);
+            fill_rect(&mut crop, cw, 0, 0, active.0, active.1, 120);
+            assert!(matches!(
+                analyze_frame_render_completeness(&crop, cw, ch, cw * 4, Some((cw as i32, ch as i32))),
+                RenderHealth::TopLeftCropped { .. }
+            ), "{canvas:?} / {active:?}");
+        }
+        for gray in [5, 6, 7, 10, 12] {
+            let mut dark = make_canvas(w, h);
+            fill_rect(&mut dark, w, 0, 0, w, h, gray);
+            assert_eq!(analyze_frame_render_completeness(&dark, w, h, w * 4, Some((w as i32, h as i32))), RenderHealth::Black);
+        }
+
         // Centered modal dialog on black background -> Complete (NOT top-left cropped).
         let mut modal = make_canvas(w, h);
         fill_rect(&mut modal, w, w / 4, h / 4, (w * 3) / 4, (h * 3) / 4, 180);
@@ -566,6 +586,40 @@ mod tests {
             mismatch.observe(100, 200, (2560, 1440), false, mon_2k, RenderHealth::Complete, false, false, at(150)),
             StartupWindowAction::SwitchNow
         );
+    }
+
+    #[test]
+    fn resize_budget_ignores_match_and_pause_then_restarts_on_eligible_page() {
+        let now = Instant::now();
+        let at = |sec| now + Duration::from_secs(sec);
+        let mut budget = ResizeWaitBudget::new(now);
+        assert!(!budget.expired(at(14), false));
+        assert!(!budget.expired(at(16), true));
+        assert!(!budget.expired(at(100), true));
+        assert!(!budget.expired(at(101), false));
+        assert!(!budget.expired(at(115), false));
+        assert!(budget.expired(at(116), false));
+        // Rebind is a newly established window, not the old 116s timer.
+        let mut rebound = ResizeWaitBudget::new(at(116));
+        assert!(!rebound.expired(at(117), false));
+    }
+
+    #[test]
+    fn neutral_resize_keepalive_ticks_while_operation_blocks_and_joins() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ticks = AtomicUsize::new(0);
+        with_resize_keepalive(|| {
+            ticks.fetch_add(1, Ordering::Relaxed);
+            true
+        }, || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while ticks.load(Ordering::Relaxed) < 3 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(ticks.load(Ordering::Relaxed) >= 3);
+        });
+        let done = ticks.load(Ordering::Relaxed);
+        assert!(done >= 3);
     }
 
     #[test]
@@ -661,20 +715,19 @@ pub(crate) fn analyze_frame_render_completeness(
     let mut total = 0usize;
     let mut near_black = 0usize;
     let mut non_black = 0usize;
+    let mut interior_non_black = 0usize;
     let mut min_c = COLS;
     let mut max_c = 0usize;
     let mut min_r = ROWS;
     let mut max_r = 0usize;
     let mut tl_active = 0usize;
     let mut tl_total = 0usize;
-    let mut right_black = 0usize;
-    let mut right_total = 0usize;
-    let mut bottom_black = 0usize;
-    let mut bottom_total = 0usize;
+    let mut black_by_col = [0usize; COLS];
+    let mut black_by_row = [0usize; ROWS];
 
-    for r in 0..ROWS {
+    for (r, row_black) in black_by_row.iter_mut().enumerate() {
         let y = ((r as u64 * h as u64) / ROWS as u64).min(h as u64 - 1) as usize;
-        for c in 0..COLS {
+        for (c, col_black) in black_by_col.iter_mut().enumerate() {
             let x = ((c as u64 * w as u64) / COLS as u64).min(w as u64 - 1) as usize;
             let idx = y * stride as usize + x * 4;
             let luma = (u32::from(bgra[idx]) * 114
@@ -682,11 +735,18 @@ pub(crate) fn analyze_frame_render_completeness(
                 + u32::from(bgra[idx + 2]) * 299)
                 / 1000;
             total += 1;
-            let is_black = luma <= 4;
+            // Same dark-pixel boundary as Frame::mostly_black. A separate
+            // backend quality veto is applied to the actual captured frame.
+            let is_black = bgra[idx..idx + 3].iter().all(|&v| v < 8);
             if is_black {
                 near_black += 1;
+                *col_black += 1;
+                *row_black += 1;
             } else if luma > 12 {
                 non_black += 1;
+                if c > 0 && c + 1 < COLS && r > 0 && r + 1 < ROWS {
+                    interior_non_black += 1;
+                }
                 min_c = min_c.min(c);
                 max_c = max_c.max(c);
                 min_r = min_r.min(r);
@@ -698,21 +758,15 @@ pub(crate) fn analyze_frame_render_completeness(
                     tl_active += 1;
                 }
             }
-            if c >= (COLS * 4) / 5 {
-                right_total += 1;
-                if is_black {
-                    right_black += 1;
-                }
-            }
-            if r >= (ROWS * 4) / 5 {
-                bottom_total += 1;
-                if is_black {
-                    bottom_black += 1;
-                }
-            }
+
         }
     }
-    if total == 0 || near_black * 1000 >= total * 985 {
+    // A uniformly dim frame without an effective content sample is not proof
+    // of a rendered canvas, even when the near-black fraction is below 99%.
+    // A thin capture indicator around an otherwise black canvas is not
+    // evidence that the game rendered. Require at least one effective
+    // interior sample, without classifying a normal colored border as bad.
+    if total == 0 || non_black == 0 || interior_non_black == 0 || near_black * 100 >= total * 99 {
         return RenderHealth::Black;
     }
     if non_black > 0 {
@@ -721,9 +775,18 @@ pub(crate) fn analyze_frame_render_completeness(
         let min_y = min_r as f32 / ROWS as f32;
         let max_y = (max_r + 1) as f32 / ROWS as f32;
         let tl_has_content = tl_total > 0 && tl_active * 100 >= tl_total * 12;
-        let right_empty = right_total > 0 && right_black * 100 >= right_total * 98;
-        let bottom_empty = bottom_total > 0 && bottom_black * 100 >= bottom_total * 98;
-        if tl_has_content && right_empty && bottom_empty && min_x <= 0.05 && min_y <= 0.05 && max_x <= 0.80 && max_y <= 0.80 {
+        // Measure the strips beyond the observed active bounds, not fixed
+        // outer fifths: a 1920 canvas retaining a 1600 swapchain is ~83%
+        // active, and 2240 retaining 1920 is ~86%. Require substantial
+        // *two-axis*, almost black strips and a top/left anchored active
+        // region; centered modals and symmetric bars are legitimate.
+        let right_cols = COLS - (max_c + 1);
+        let bottom_rows = ROWS - (max_r + 1);
+        let right_black: usize = black_by_col[max_c + 1..].iter().sum();
+        let bottom_black: usize = black_by_row[max_r + 1..].iter().sum();
+        let right_empty = right_cols >= 3 && right_black * 100 >= right_cols * ROWS * 98;
+        let bottom_empty = bottom_rows >= 2 && bottom_black * 100 >= bottom_rows * COLS * 98;
+        if tl_has_content && right_empty && bottom_empty && min_x <= 0.05 && min_y <= 0.05 {
             return RenderHealth::TopLeftCropped {
                 active_w_ratio: max_x,
                 active_h_ratio: max_y,
@@ -731,6 +794,28 @@ pub(crate) fn analyze_frame_render_completeness(
         }
     }
     RenderHealth::Complete
+}
+
+#[test]
+fn white_or_dashed_capture_border_does_not_make_black_canvas_ready() {
+    let (w, h) = (1280u32, 720u32);
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            if x < 2 || y < 2 || x >= w - 2 || y >= h - 2 {
+                let i = ((y * w + x) * 4) as usize;
+                pixels[i..i + 3].fill(255);
+            }
+        }
+    }
+    assert_eq!(analyze_frame_render_completeness(&pixels, w, h, w * 4, Some((1280, 720))), RenderHealth::Black);
+    for y in h / 4..3 * h / 4 {
+        for x in w / 4..3 * w / 4 {
+            let i = ((y * w + x) * 4) as usize;
+            pixels[i..i + 3].fill(160);
+        }
+    }
+    assert_eq!(analyze_frame_render_completeness(&pixels, w, h, w * 4, Some((1280, 720))), RenderHealth::Complete);
 }
 
 pub(crate) fn is_native_game_resolution(
@@ -759,11 +844,77 @@ pub(crate) enum StartupWindowAction {
     GiveUpKeepCurrent(&'static str),
 }
 
+/// Only time eligible to attempt a resize counts against its startup budget.
+#[derive(Debug)]
+pub(super) struct ResizeWaitBudget {
+    started_at: Instant,
+    deferred: bool,
+}
+
+#[test]
+fn startup_loading_does_not_consume_first_valid_menu_resize_budget() {
+    use v2_bot::match_brain::PageKind::*;
+    let start = Instant::now();
+    let mut budget = ResizeWaitBudget::new(start);
+    let mut sample = None;
+    for (seconds, page) in [(0, Unknown), (13, Unknown), (19, Unknown), (30, InMatch)] {
+        assert!(!resize_page_eligible(page));
+        assert!(!budget.expired(start + Duration::from_secs(seconds), !resize_page_eligible(page)));
+        assert!(!ready_to_resize(&mut sample, seconds + 1, page, Some((2560, 1440))));
+    }
+    let menu = start + Duration::from_secs(31);
+    assert!(resize_page_eligible(TitleScreen));
+    assert!(!budget.expired(menu, false));
+    assert!(!ready_to_resize(&mut sample, 32, TitleScreen, Some((2560, 1440))));
+    assert!(ready_to_resize(&mut sample, 33, TitleScreen, Some((2560, 1440))));
+}
+
+impl ResizeWaitBudget {
+    pub(super) fn new(now: Instant) -> Self {
+        Self { started_at: now, deferred: false }
+    }
+
+    pub(super) fn expired(&mut self, now: Instant, defer: bool) -> bool {
+        if defer || self.deferred {
+            // Entering and leaving a match/pause invalidates the old deadline.
+            // Give the next eligible menu a fresh budget.
+            self.started_at = now;
+        }
+        self.deferred = defer;
+        !defer && now.saturating_duration_since(self.started_at) >= StartupWindowTracker::MAX_WAIT
+    }
+}
+
+/// Run a bounded neutral keepalive independently of a synchronous window/capture
+/// operation. The callback owns the sink exclusively; no concurrent key writes.
+/// Dropping the sender on either normal return or panic ends the helper.
+#[cfg(any(windows, test))]
+pub(super) fn with_resize_keepalive<T>(
+    mut pulse: impl FnMut() -> bool + Send,
+    operation: impl FnOnce() -> T,
+) -> T {
+    std::thread::scope(|scope| {
+        let (done, wake) = std::sync::mpsc::channel::<()>();
+        let keepalive = scope.spawn(move || {
+            while pulse() {
+                match wake.recv_timeout(Duration::from_millis(200)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => break,
+                }
+            }
+        });
+        let result = operation();
+        drop(done);
+        keepalive.join().expect("resize neutral keepalive panicked");
+        result
+    })
+}
+
 pub(crate) struct StartupWindowTracker {
     expected_hwnd: isize,
     expected_pid: u32,
     target_size: (i32, i32),
-    started_at: Instant,
+    budget: ResizeWaitBudget,
     stable_complete_samples: u8,
     last_client: Option<(i32, i32)>,
 }
@@ -776,7 +927,7 @@ impl StartupWindowTracker {
             expected_hwnd,
             expected_pid,
             target_size,
-            started_at,
+            budget: ResizeWaitBudget::new(started_at),
             stable_complete_samples: 0,
             last_client: None,
         }
@@ -800,14 +951,16 @@ impl StartupWindowTracker {
             self.last_client = None;
             return StartupWindowAction::WaitBounded;
         }
+        let expired = self.budget.expired(now, in_match);
         if in_match {
             self.stable_complete_samples = 0;
+            self.last_client = None;
             return StartupWindowAction::DeferInMatch;
         }
         if render_health != RenderHealth::Complete || loading || client_size.0 <= 100 || client_size.1 <= 100 {
             self.stable_complete_samples = 0;
             self.last_client = None;
-            if now.saturating_duration_since(self.started_at) >= Self::MAX_WAIT {
+            if expired {
                 return StartupWindowAction::GiveUpKeepCurrent("等待完整稳定画面超时，保留当前窗口");
             }
             return StartupWindowAction::WaitBounded;
@@ -827,7 +980,7 @@ impl StartupWindowTracker {
         if is_native_game_resolution(client_size, monitor_bounds) {
             return StartupWindowAction::SwitchNow;
         }
-        if now.saturating_duration_since(self.started_at) >= Self::MAX_WAIT {
+        if expired {
             return StartupWindowAction::GiveUpKeepCurrent("窗口尺寸非原生预设且等待超时，保留当前窗口");
         }
         StartupWindowAction::WaitBounded

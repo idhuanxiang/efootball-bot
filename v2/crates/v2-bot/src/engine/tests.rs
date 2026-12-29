@@ -37,6 +37,28 @@ fn stable_menu_pace_only_adds_gap_to_menu_input_and_hot_applies() {
 }
 
 #[test]
+fn release_replay_background_parking_enable_hot_applies_without_changing_active_mode_or_interval() {
+    let mut engine = test_engine();
+    engine.cfg.background_parking.enabled = true;
+    let original = engine.cfg.background_parking.clone();
+    let mut changed = engine.cfg.clone();
+    changed.background_parking.enabled = false;
+    changed.background_parking.transparent_click_through = !original.transparent_click_through;
+    changed.background_parking.watchdog_interval_ms = original.watchdog_interval_ms + 500;
+    let report = engine.apply_hot_config(&changed);
+    assert!(!engine.cfg.background_parking.enabled);
+    assert_eq!(engine.cfg.background_parking.transparent_click_through, original.transparent_click_through);
+    assert_eq!(engine.cfg.background_parking.watchdog_interval_ms, original.watchdog_interval_ms);
+    assert!(report.applied.iter().any(|field| field == "background_parking.enabled"));
+    assert!(report.needs_restart.iter().any(|field| field == "background_parking.mode_or_interval"));
+    changed.background_parking = original;
+    let report = engine.apply_hot_config(&changed);
+    assert!(engine.cfg.background_parking.enabled);
+    assert!(report.applied.iter().any(|field| field == "background_parking.enabled"));
+    assert!(!report.needs_restart.iter().any(|field| field.starts_with("background_parking")));
+}
+
+#[test]
 fn smart_idle_tap_tightens_on_transition_and_relaxes_when_steady() {
     use v2_core::config::IdleTapMode;
 

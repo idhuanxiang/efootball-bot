@@ -538,10 +538,10 @@ mod tests {
             if phase == 599 { assert!(!load.busy(now)); }
             if n % 5 == 0 {
                 let name = if n % 1200 < 600 { "intl" } else { "intlweekly" };
-                diag.record_input(InputTimelineEntry { frame: n, task: Some(name.into()), submitted: true,
+                diag.record_input(InputTimelineEntry { frame: n, task: Some(name.into()), submitted: true, accepted: true,
                     page_before: "主菜单".into(), ..Default::default() });
-                diag.observe_current_input("主菜单", n + 1, Some(name));
-                diag.observe_current_input("比赛页", n + 2, Some(name));
+                diag.observe_current_input("主菜单", n + 1, Some(name), 0);
+                diag.observe_current_input("比赛页", n + 2, Some(name), 0);
             }
             if phase == 6 { diag.record_recovery("capture", true, "synthetic"); }
         }

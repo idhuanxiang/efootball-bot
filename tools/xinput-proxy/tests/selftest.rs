@@ -285,6 +285,44 @@ unsafe fn run(h: Handle, p: *mut PadSharedV1, slot: Option<usize>, pass: bool) -
             check((*p).reserved[i] == (*p).seq as u32, "DLL sequence");
             check((*p).reserved[11 - i] == 0, "other DLL untouched");
         }
+        // The C compatibility build retains its historical packet behavior.
+        // Rust must honor the state-change semantics through both exports.
+        if slot.is_some() {
+            publish(p, 0x1000, 12345, -12345);
+            let start_calls = (*p).proxy_calls;
+            let rc = get(0, &mut s);
+            let pressed_packet = s.packet;
+            check(rc == 0 && s.buttons == 0x1000, "packet test press");
+            let rc = extended(0, &mut s);
+            check(rc == 0 && s.packet == pressed_packet, "same state through GetStateEx");
+            publish(p, 0x1000, 12345, -12345);
+            let rc = get(0, &mut s);
+            check(rc == 0 && s.packet == pressed_packet && served(start_calls + 3),
+                  "same payload despite changed producer sequence; receipt still recorded");
+            publish(p, 0x2000, 12345, -12345);
+            let rc = extended(0, &mut s);
+            check(rc == 0 && s.buttons == 0x2000 && s.packet == pressed_packet.wrapping_add(1),
+                  "different button advances packet");
+            publish(p, 0, 0, 0);
+            let rc = get(0, &mut s);
+            let neutral_packet = s.packet;
+            check(rc == 0 && s.buttons == 0 && neutral_packet == pressed_packet.wrapping_add(2),
+                  "release advances packet");
+            (*p).flags = FLAG_ACTIVE | FLAG_PANIC;
+            publish(p, 0x1000, 12345, -12345);
+            let rc = extended(0, &mut s);
+            check(rc == 0 && s.buttons == 0 && s.lx == 0 && s.packet == neutral_packet,
+                  "panic returns same neutral packet despite producer payload");
+            (*p).flags = 0;
+            let calls = (*p).proxy_calls;
+            check(passthrough() && (*p).proxy_calls == calls,
+                  "inactive stays native, no synthetic receipt");
+            (*p).flags = FLAG_ACTIVE | FLAG_READY;
+            publish(p, 0, 0, 0);
+            let rc = get(0, &mut s);
+            check(rc == 0 && s.packet == neutral_packet && served(calls + 1),
+                  "native passthrough did not alter synthetic packet stream");
+        }
         if let Some(path) = env::var_os("EFB_SCOPE_HELPER") {
             let path: Vec<_> = path.encode_wide().chain(Some(0)).collect();
             let helper = LoadLibraryW(path.as_ptr());
@@ -296,6 +334,7 @@ unsafe fn run(h: Handle, p: *mut PadSharedV1, slot: Option<usize>, pass: bool) -
             std::thread::sleep(std::time::Duration::from_millis(300));
             publish(p,0x1000,12345,-12345);
             let rc=get(0,&mut s); check(expected(&s,rc),"same-thread direct caller allowed");
+            let local_packet=s.packet;
             let before=(*p).proxy_calls;
             let mut out=State::default();
             let rc=bridge(get,&mut out);
@@ -307,6 +346,10 @@ unsafe fn run(h: Handle, p: *mut PadSharedV1, slot: Option<usize>, pass: bool) -
             check(!expected(&out,rc) && (*p).proxy_calls==before,"same-thread foreign caller denied");
             let rc=get(0,&mut s);
             check(expected(&s,rc) && (*p).proxy_calls==before+1,"same-thread local caller must not inherit denied cache");
+            if slot.is_some() {
+                check(rc == 0 && s.packet == local_packet,
+                      "foreign caller does not advance target virtual packet");
+            }
             FreeLibrary(helper);
         }
         if env::var_os("EFB_AB_TIMING").is_some() {

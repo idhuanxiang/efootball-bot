@@ -97,7 +97,7 @@ fn capture_with_released_input(
     capturer.next_frame_with_quality(CAPTURE_TIMEOUT_MS)
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -463,6 +463,7 @@ pub struct BotEngine {
     foreground_notice_confirm_this_tick: bool,
     last_decision_reason: Option<crate::scenario::DecisionReason>,
     last_feedback_submitted: bool,
+    last_feedback_press: Option<(u64, Option<u64>)>,
     last_suppressed_action: Option<(String, &'static str)>,
     last_live_observation: bool,
     timing_frame: Option<FrameTiming>,
@@ -607,6 +608,7 @@ impl BotEngine {
             foreground_notice_confirm_this_tick: false,
             last_decision_reason: None,
             last_feedback_submitted: false,
+            last_feedback_press: None,
             last_suppressed_action: None,
             last_live_observation: false,
             timing_frame: None,
@@ -698,7 +700,6 @@ impl BotEngine {
         match self.scenarios.iter().position(|s| s.id() == id) {
             Some(i) => {
                 self.clear_liveness();
-                self.input_receipts.begin_session();
                 self.active = Some(i);
                 self.last_screen_label = None;
                 self.last_logged_screen = None;
@@ -1304,7 +1305,14 @@ impl BotEngine {
         let mut feedback_progress = false;
         let observation_receipt_seq = self.page_transition.observation_receipt_seq.take();
         if let Some(mut event) = self.page_transition.observation.take() {
-            if obs.evidence_stale || obs.mostly_black {
+            let observed_page = frame_page.get(&self.match_brain);
+            let observed_label = self.resolve_screen_label(observed_page, &obs);
+            let trusted = fresh_ocr && !obs.evidence_stale && !obs.mostly_black
+                && crate::contracts::trusted_input_page(observed_label)
+                && crate::contracts::trusted_input_page(event.from);
+            if self.observation_sequence.saturating_sub(event.frame) > 3 {
+                // The observation can no longer be confidently paired to this press.
+            } else if !trusted {
                 event.ignored_frames = event.ignored_frames.saturating_add(1);
                 if event.ignored_frames.is_power_of_two() {
                     self.navigation_events.push(event.clone());
@@ -1314,8 +1322,6 @@ impl BotEngine {
             } else {
                 event.observed_frame = Some(self.observation_sequence);
                 event.observed_at_ms = Some(captured_at_ms);
-                let observed_page = frame_page.get(&self.match_brain);
-                let observed_label = self.resolve_screen_label(observed_page, &obs);
                 event.observed = Some(observed_label);
                 event.focus_after = navigation_focus(observed_page, &obs);
                 event.ocr_words = obs.word_count();
@@ -1331,17 +1337,16 @@ impl BotEngine {
                     let mut follow_up = event.clone();
                     follow_up.unchanged_at_ms = Some(captured_at_ms);
                     self.page_transition.observation = Some(follow_up);
+                    self.page_transition.observation_receipt_seq = observation_receipt_seq;
                 }
+                let associated_press = self.input_receipts.pending()
+                    .is_some_and(|r| Some(r.sequence) == observation_receipt_seq);
                 let result = if event.from != observed_label {
-                    if matches!(observed_page, PageKind::Unknown | PageKind::Black) {
-                        "unclassified_page"
-                    } else {
-                        feedback_progress = true;
-                        "page_changed"
-                    }
+                    feedback_progress = associated_press;
+                    "page_changed"
                 } else if let (Some(before), Some(after)) = (event.focus_before, event.focus_after) {
                     if before != after {
-                        feedback_progress = true;
+                        feedback_progress = associated_press;
                         "focus_changed"
                     } else { "no_change_seen" }
                 } else { "focus_unknown" };
@@ -1481,6 +1486,7 @@ impl BotEngine {
         }
         self.phase_probe.mark(EnginePhase::Input);
         let t_exec = Instant::now();
+        let requested_at_ms = now_ms();
         if self.perf_trace_sink.is_some() || self.session_performance.is_some() {
             self.timing_frame = Some(FrameTiming {
                 seq: self.observation_sequence, captured: native_capture_at, source: timestamp_source,
@@ -1491,7 +1497,7 @@ impl BotEngine {
             self.execute_on_observation(action, &obs, evidence, captured_at_ms, captured.source, pad);
         let execute_cost = t_exec.elapsed();
         let delivery = pad.submission_evidence();
-        if feedback_observation.is_some() {
+        if feedback_observation.is_some() && self.page_transition.observation_receipt_seq.is_none() {
             if let (Some(pending), Some(obs_seq)) = (self.input_receipts.pending(), observation_receipt_seq) {
                 if pending.sequence == obs_seq {
                     self.input_receipts.reconcile_game_observation(
@@ -1504,16 +1510,29 @@ impl BotEngine {
             }
         }
         let accepted = self.last_feedback_submitted && delivery.is_none_or(|(sent, _)| sent);
-        let proxy_read = delivery.filter(|_| accepted).and_then(|(_, read)| read);
-        if self.last_feedback_submitted || (requested_input && !self.cfg.dry_run) {
-            let receipt = self.input_receipts.record_submission(
-                now_ms(),
-                accepted,
+        let press = self.last_feedback_press;
+        if press.is_some() || (requested_input && !self.cfg.dry_run) {
+            let proxy_read = delivery.filter(|_| press.is_some()).and_then(|(_, read)| read);
+            let receipt = self.input_receipts.record_request(
+                self.observation_sequence,
+                requested_at_ms,
+                press.map(|(at, _)| at),
                 proxy_read,
-                accepted.then(|| pad.last_pad_sequence()).flatten(),
+                press.and_then(|(_, sequence)| sequence),
             );
-            if self.page_transition.observation.is_some() && receipt.accepted {
-                self.page_transition.observation_receipt_seq = Some(receipt.sequence);
+            if self.page_transition.observation.as_ref().is_some_and(|event| event.frame == self.observation_sequence) {
+                if receipt.accepted {
+                    self.page_transition.observation_receipt_seq = Some(receipt.sequence);
+                } else {
+                    // A blocked/rejected press cannot acquire navigation evidence.
+                    self.page_transition.observation = None;
+                    self.page_transition.observation_receipt_seq = None;
+                }
+            } else {
+                // A newer request supersedes an unobserved older navigation event,
+                // even if the newer request is blocked or is not a navigation key.
+                self.page_transition.observation = None;
+                self.page_transition.observation_receipt_seq = None;
             }
         }
         if let Some(i) = reserved_weekly_track {
@@ -1557,11 +1576,11 @@ impl BotEngine {
         captured.source.annotate_preview(&build);
         captured.source.retain_feedback(frame, v2_vision::FeedbackFrameHint {
             frame: self.observation_sequence,
-            native_region_pct: stud_review.filter(|_| self.last_feedback_submitted
+            native_region_pct: stud_review.filter(|_| self.last_feedback_press.is_some()
                 || feedback_observation.is_some()
                 || self.active.is_some_and(|i| self.scenarios[i].should_stop()))
                 .map(|(_, region)| region),
-            input_submitted: self.last_feedback_submitted,
+            input_submitted: self.last_feedback_press.is_some(),
             observed_input: feedback_observation.map(|(prior, _)| prior),
             visible_progress: feedback_progress,
             notice_fault: self.last_decision_reason.as_ref().is_some_and(|r|
@@ -1569,6 +1588,9 @@ impl BotEngine {
             inference_fault: obs.yolo_timed_out || self.ocr_stale_failures > 0,
             unchanged_focus: matches!(feedback_observation, Some((_, "no_change_seen"))) && !obs.evidence_stale,
             black: obs.mostly_black,
+            terminal_fault: (self.session.stopped && !self.session.task_completed
+                && !self.finish_current_match_stopped())
+                || self.active.is_some_and(|i| self.scenarios[i].should_stop() && !self.scenarios[i].goal_completed()),
         }, &build);
         let exec_ms = execute_cost.as_millis();
         if self.perf_trace_sink.is_some() {

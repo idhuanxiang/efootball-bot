@@ -52,31 +52,25 @@ pub(super) fn do_restart_game(
                     .to_string(),
             );
         }
-        if let Some(p) = tick.parker.take() {
-            drop(p); // 还原窗口（Parker::drop → stop）。
+        // A failed restart must not immediately park the still-running
+        // window again. Restore explicitly, and disable parking for this run.
+        if was_parked {
+            tick.blind_unparked = true;
+            tick.park_after_resize = false;
         }
-        // 旧窗口还在：重新停靠（尽力而为；沿用本次会话的停靠目标）。
-        if was_parked && tick.hwnd != 0 {
-            match parker::Parker::start_with_target(tick.hwnd, &tick.data_dir, tick.park_target) {
-                Ok(p) => {
-                    // P2-14：停靠记录落盘失败要记 error（崩溃后无法按记录还原窗口）。
-                    if let Some(e) = p.record_save_error() {
-                        log(
-                            state,
-                            "error",
-                            format!("停靠记录保存失败（崩溃后无法自动还原窗口）：{e}"),
-                        );
-                    }
-                    tick.parker = Some(p);
-                }
-                Err(e) => log(state, "warn", format!("重启放弃后重新停靠失败：{e}")),
-            }
-        }
+        let _ = super::worker::stop_parking_checked(&mut tick.parker, state, "重启失败");
         note_restart(engine, false);
         return (false, tick.hwnd);
     }
     // 旧进程已杀干净：立即清除旧停靠实例，防止后续步骤失败时 Parker::drop 对死/复用 HWND 调 SetWindowPos。
-    let _ = tick.parker.take();
+    if let Some(mut p) = tick.parker.take() { p.disarm_after_kill(); }
+    if parker::recovery_pending(&tick.data_dir) {
+        let message = "原游戏已结束，但停靠记录清理失败；停止以免错误应用到新窗口";
+        lock(state).note_error(message.into());
+        lock(state).note_stop_reason(message.into());
+        note_restart(engine, false);
+        return (false, tick.hwnd);
+    }
     // ③ 拉起：Steam 链路优先，等 8s 见进程才报成功，否则回退 exe 直启。
     let launch = if let Some(session) = tick.steam_input.as_ref() {
         session.restart_game_client(stop).map(|()| "已用核对过的 Steam 会话启动游戏。".into())
@@ -125,9 +119,9 @@ pub(super) fn do_restart_game(
         note_restart(engine, false);
         return (false, tick.hwnd);
     }
-    drop(tick.parker.take());
+    debug_assert!(tick.parker.is_none(), "old parking was disarmed before launch");
     tick.resize_pending = tick.resize_target.is_some();
-    tick.resize_started_at = Instant::now();
+    tick.resize_wait = capture_recovery::ResizeWaitBudget::new(Instant::now());
     tick.resize_sample = None;
     tick.park_after_resize |= was_parked && tick.resize_pending;
     // ⑤ 重绑捕获/停靠（偏好文件落真实数据目录，与首选打开同口径）。
@@ -171,28 +165,11 @@ pub(super) fn do_restart_game(
             );
         }
     }
-    if was_parked && !tick.resize_pending && capture_rebound && matches!(tick.capturer.backend_name(), "wgc" | "gdi") {
-        let park_target = if matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough)
-            && tick.capturer.backend_name() != "wgc"
-        {
-            parker::ParkTarget::Offscreen
-        } else {
-            tick.park_target
-        };
-        match parker::Parker::start_with_target(new_hwnd, &tick.data_dir, park_target) {
-            Ok(p) => {
-                // P2-14：停靠记录落盘失败要记 error（崩溃后无法按记录还原窗口）。
-                if let Some(e) = p.record_save_error() {
-                    log(
-                        state,
-                        "error",
-                        format!("停靠记录保存失败（崩溃后无法自动还原窗口）：{e}"),
-                    );
-                }
-                tick.parker = Some(p);
-            }
-            Err(e) => log(state, "warn", format!("重启后重新停靠失败：{e}")),
-        }
+    // Restore parking through the normal foreground/readiness path on the
+    // next tick, rather than moving the newly rebound game immediately.
+    // This shares both pre/post-render validation and the neutral heartbeat.
+    if was_parked {
+        tick.parking_lifecycle.rearm();
     }
     let policy = Arc::clone(&lock(state).audio_maintain);
     if policy.load(Ordering::Acquire) {

@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     bot_host::{BotHost, BotStatus, LogEntry},
-    frame_ring::LatestFrame,
+    frame_ring::{LatestFrame, PreviousFailure},
 };
 use chrono::{DateTime, Utc};
 use serde_json::json;
@@ -151,6 +151,10 @@ pub(super) struct Snapshot {
     history: Vec<Arc<LatestFrame>>,
     decisions: Vec<String>,
     images: Vec<serde_json::Value>,
+    session_generation: u64,
+    generation_consistent: bool,
+    previous_failure: Option<PreviousFailure>,
+    previous_failure_report: Option<serde_json::Value>,
     navigation: Vec<NavigationEvent>,
     resource_samples: Vec<(u64, u32, u32)>,
     memory_samples: Vec<(u64, u64)>,
@@ -270,9 +274,32 @@ fn triage(unchanged: usize, pending: usize, ignored: u64, diverged: bool) -> (&'
     }
 }
 
+fn previous_image_is_present(report: &Option<serde_json::Value>) -> bool {
+    report.as_ref().and_then(|r| r.get("screenshot")).is_some_and(|img| img.is_object())
+}
+
+// True only when every exported screenshot carries an exact-frame decision.
+// "partial" is not equivalent to complete verification, and zero is "none".
+pub(super) fn screenshot_pairing<'a>(images: impl IntoIterator<Item = &'a serde_json::Value>)
+    -> (usize, usize, &'static str)
+{
+    let (mut paired, mut total) = (0, 0);
+    for image in images {
+        total += 1;
+        if image["decision_from_same_capture"].as_bool() == Some(true)
+            && image["frame"].as_u64().is_some() {
+            paired += 1;
+        }
+    }
+    let status = if paired == 0 { "none" } else if paired == total { "complete" } else { "partial" };
+    (paired, total, status)
+}
+
 impl Snapshot {
     pub fn capture(host: &BotHost) -> Self {
-        let (preview, history, decisions) = host.feedback_frames();
+        let crate::frame_ring::FeedbackSnapshot {
+            mut preview, mut history, mut decisions, generation: session_generation, previous_failure,
+        } = host.feedback_frames();
         let cfg = host.load_config();
         let parking_mode = if !cfg.background_parking.enabled {
             "关闭"
@@ -281,22 +308,39 @@ impl Snapshot {
         } else {
             "屏外停靠"
         };
+        let status = host.status();
+        let mut navigation = host.navigation_history();
+        let mut resource_samples = host.resource_samples();
+        let mut memory_samples = host.memory_samples();
+        let logs = host.logs(500);
+        let logs_read_at = Utc::now();
+        let mut performance = host.performance_summary();
+        let mut diagnostic_telemetry = host.diagnostic_telemetry();
+        let generation_consistent = host.feedback_generation() == session_generation;
+        if !generation_consistent {
+            // Export overlapped a session restart. Never attach one session's
+            // images or decisions to a different session's current status.
+            preview = None;
+            history.clear();
+            decisions.clear();
+            navigation.clear();
+            resource_samples.clear();
+            memory_samples.clear();
+            performance = None;
+            diagnostic_telemetry = serde_json::Value::Null;
+        }
         Self {
             at: Utc::now(),
-            status: host.status(),
+            status,
             preview, history, decisions, images: Vec::new(),
-            navigation: host.navigation_history(),
-            resource_samples: host.resource_samples(),
-            memory_samples: host.memory_samples(),
-            logs: host.logs(500),
-            logs_read_at: Utc::now(),
-            performance: host.performance_summary(),
+            session_generation, generation_consistent, previous_failure, previous_failure_report: None,
+            navigation, resource_samples, memory_samples, logs, logs_read_at, performance,
             #[cfg(windows)]
             model_file: crate::bot_host::resolve_models_dir(&cfg.vision_runtime.models_dir, host.data_dir())
                 .join("yolo/yolo26n.onnx"),
             parking_mode,
             desktop_smooth_mode: cfg.ocr_perf.desktop_smooth_mode,
-            diagnostic_telemetry: host.diagnostic_telemetry(),
+            diagnostic_telemetry,
         }
     }
 
@@ -320,6 +364,64 @@ impl Snapshot {
     ) -> Result<usize, String> {
         let mut image_bytes = 0;
         let mut omitted_by_size = 0;
+        let mut previous_image = None;
+        if let Some(failure) = &self.previous_failure {
+            // Reserve the failed session's single opt-in image first; current
+            // images cannot evict it. Never use an adjacent frame as terminal.
+            if requested {
+                if let Some(frame) = &failure.frame {
+                    if let Some(bytes) = frame.png().filter(|b| !b.is_empty()) {
+                        if spend_image_budget(&mut image_bytes, bytes.len() as u64, max_image_bytes) {
+                            let member = "previous-failure.png";
+                            let path = dir.join(member);
+                            std::fs::write(&path, bytes).map_err(|e| format!("写入前次异常截图失败：{e}"))?;
+                            let mut control_member = None;
+                            if let Some(crop) = frame.control_png() {
+                                if spend_image_budget(&mut image_bytes, crop.len() as u64, max_image_bytes) {
+                                    let name = "previous-failure-control.png";
+                                    let path = dir.join(name);
+                                    std::fs::write(&path, crop).map_err(|e| format!("写入前次异常控件截图失败：{e}"))?;
+                                    files.push(path);
+                                    control_member = Some(name);
+                                } else {
+                                    omitted_by_size += 1;
+                                }
+                            }
+                            let decision = frame.decision.get()
+                                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+                            let frame_no = decision.as_ref().and_then(|d| d["frame"].as_u64());
+                            let capture_ms = decision.as_ref().and_then(|d| d["captured_at_ms"].as_i64());
+                            previous_image = Some(redactor.config(json!({
+                                "member":member, "native_control":control_member,
+                                "session_generation":failure.generation,
+                                "source":"previous_failure",
+                                "role": if failure.frame_is_terminal {"terminal_fault"} else {"last_available_context"},
+                                "frame":frame_no, "at_ms":capture_ms.unwrap_or_else(|| DateTime::<Utc>::from(frame.at).timestamp_millis()),
+                                "preview_frame_at":DateTime::<Utc>::from(frame.at).to_rfc3339(),
+                                "width":frame.width, "height":frame.height, "black":frame.black,
+                                "sha256":super::sha256_file(&path)?, "decision":decision,
+                                "decision_from_same_capture":frame_no.is_some() && capture_ms.is_some()
+                            })));
+                            files.push(path);
+                        } else {
+                            omitted_by_size += 1;
+                        }
+                    }
+                }
+            }
+            let recent: Vec<_> = failure.recent_decisions.iter()
+                .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw).ok()).collect();
+            let terminal = failure.terminal_decision.as_ref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+            self.previous_failure_report = Some(redactor.config(json!({
+                "session_generation":failure.generation, "scenario":failure.scenario,
+                "stop_reason":failure.stop_reason, "last_error":failure.last_error,
+                "saved_at":DateTime::<Utc>::from(failure.saved_at).to_rfc3339(),
+                "terminal_decision":terminal, "recent_decisions":recent,
+                "frame_is_terminal":failure.frame_is_terminal && previous_image.is_some(),
+                "screenshot":previous_image
+            })));
+        }
         if requested {
             let mut frames: Vec<_> = self.history.iter()
                 .filter(|frame| frame.feedback_role.is_some()).collect();
@@ -327,18 +429,26 @@ impl Snapshot {
             frames.sort_by_key(|frame| std::cmp::Reverse(frame.at));
             let members = ["screenshot.png", "before-1.png", "before-2.png", "before-3.png", "before-4.png", "before-5.png", "before-6.png", "before-7.png"];
             for frame in frames {
-                let Some(&member) = members.get(self.images.len()) else { break; };
                 let decision = frame.decision.get()
                     .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
                 let frame_no = decision.as_ref().and_then(|d| d["frame"].as_u64());
+                let capture_ms = decision.as_ref().and_then(|d| d["captured_at_ms"].as_i64());
+                let at = DateTime::<Utc>::from(frame.at);
+                let at_text = at.to_rfc3339();
                 if let Some(existing) = self.images.iter_mut().find(|image| {
-                    frame_no.is_some() && image["frame"].as_u64() == frame_no
+                    frame_no.is_some() && capture_ms.is_some() && image["frame"].as_u64() == frame_no
+                        && image["at_ms"].as_i64() == capture_ms
+                        && image["preview_frame_at"].as_str() == Some(at_text.as_str())
                 }) {
                     if let (Some(role), Some(roles)) = (frame.feedback_role, existing["roles"].as_array_mut()) {
                         if !roles.iter().any(|r| r == role) { roles.push(json!(role)); }
                     }
                     continue;
                 }
+                if self.images.len() + usize::from(previous_image_is_present(&self.previous_failure_report)) >= members.len() {
+                    break;
+                }
+                let member = members[self.images.len()];
                 let Some(bytes) = frame.png().filter(|b| !b.is_empty()) else { continue; };
                 if !spend_image_budget(&mut image_bytes, bytes.len() as u64, max_image_bytes) {
                     omitted_by_size += 1;
@@ -358,32 +468,36 @@ impl Snapshot {
                         omitted_by_size += 1;
                     }
                 }
-                let at = DateTime::<Utc>::from(frame.at);
-                let capture_ms = decision.as_ref().and_then(|d| d["captured_at_ms"].as_i64());
                 self.images.push(redactor.config(json!({
                     "member":member, "native_control":control_member,
                     "source":if frame.feedback_role.is_some() { "decision_capture" } else { "cached_preview" },
                     "role":frame.feedback_role, "roles":frame.feedback_role.into_iter().collect::<Vec<_>>(),
-                    "preview_frame_at":at.to_rfc3339(), "frame":frame_no,
+                    "session_generation":self.session_generation,
+                    "preview_frame_at":at_text, "frame":frame_no,
                     "capture_time_source":if capture_ms.is_some() { "decision_frame_timestamp" } else { "preview_frame_timestamp" },
                     "at_ms":capture_ms.unwrap_or_else(|| at.timestamp_millis()),
                     "age_ms":self.at.signed_duration_since(at).num_milliseconds(),
                     "width":frame.width, "height":frame.height, "black":frame.black,
                     "sha256":super::sha256_file(&path)?, "decision":decision,
-                    "decision_from_same_capture":decision.is_some()
+                    "decision_from_same_capture":frame_no.is_some() && capture_ms.is_some()
                 })));
                 files.push(path);
             }
         }
-        let pairing_verified = self.images.iter().any(|img| {
-            img["decision_from_same_capture"].as_bool() == Some(true)
-                && img["frame"].as_u64().is_some()
-        });
+        let previous_image = self.previous_failure_report.as_ref()
+            .and_then(|report| report.get("screenshot")).filter(|img| img.is_object());
+        let (paired, total, pairing_status) = screenshot_pairing(self.images.iter().chain(previous_image));
         let evidence = json!({
+            "session_generation":self.session_generation,
+            "generation_consistent":self.generation_consistent,
             "screenshot":self.images.first(), "screenshots":self.images,
+            "previous_failure":self.previous_failure_report,
             "screenshot_requested":requested, "screenshots_omitted_by_size":omitted_by_size,
             "logs_read_at":self.logs_read_at.to_rfc3339(),
-            "exported_at":Utc::now().to_rfc3339(), "screenshot_log_pairing_verified":pairing_verified
+            "exported_at":Utc::now().to_rfc3339(),
+            "screenshot_log_pairing_verified":pairing_status == "complete",
+            "screenshot_pairing_status":pairing_status,
+            "screenshot_paired_count":paired, "screenshot_total_count":total
         });
         let path = dir.join("evidence.json");
         write_text(&path, &serde_json::to_string_pretty(&evidence).map_err(|e| e.to_string())?)?;
@@ -397,7 +511,7 @@ impl Snapshot {
             write_text(&path, &serde_json::to_string_pretty(&trace).map_err(|e| e.to_string())?)?;
             files.push(path);
         }
-        Ok(self.images.len())
+        Ok(total)
     }
 
     fn decision_guide(d: &serde_json::Value) -> Vec<String> {
@@ -443,6 +557,9 @@ impl Snapshot {
 
     fn replay_guide(&self) -> String {
         let mut lines = Vec::new();
+        if !self.generation_consistent {
+            lines.push("导出时会话正在切换，当前决策和截图不作串场关联；请在稳定会话中重新导出。".into());
+        }
         if let Some(last) = self.decisions.last().and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok()) {
             lines.push(format!("最近保留的决策帧 #{} · {} · {}。详见 decision-trace.json。",
                 last["frame"], last["page"].as_str().unwrap_or("未知页面"), last["action"].as_str().unwrap_or("未知动作")));
@@ -452,8 +569,24 @@ impl Snapshot {
             lines.push(format!("画面恢复中 · {} · 已尝试 {} 次。请先核对窗口和捕获记录，再判断手柄响应。",
                 task.capture_reason.unwrap_or("等待有效画面"), task.capture_attempts));
         }
+        if let Some(failure) = &self.previous_failure_report {
+            lines.push(format!("前次异常会话（独立于本次） #{} · {} · {}。",
+                failure["session_generation"], failure["scenario"].as_str().unwrap_or("未知任务"),
+                failure["stop_reason"].as_str().or_else(|| failure["last_error"].as_str()).unwrap_or("未记录停机条件")));
+            if let Some(decision) = failure["terminal_decision"].as_object() {
+                lines.push(format!("前次终止决策帧 #{}。详见 evidence.json 的 previous_failure。", decision.get("frame").unwrap_or(&serde_json::Value::Null)));
+            }
+            if let Some(member) = failure["screenshot"]["member"].as_str() {
+                let role = if failure["frame_is_terminal"] == true { "终止帧" } else { "仅终止前最近可用画面，不是终止帧" };
+                lines.push(format!("{member}（{role}），请勿与当前会话截图串接。"));
+            }
+        }
         if self.images.is_empty() {
-            lines.push("本包无截图。可选择生成带图反馈包；只有 WGC 游戏窗口画面会被附上。".into());
+            if previous_image_is_present(&self.previous_failure_report) {
+                lines.push("本次会话无截图，仅有前次异常会话截图。".into());
+            } else {
+                lines.push("本包无截图。可选择生成带图反馈包；只有 WGC 游戏窗口画面会被附上。".into());
+            }
             return lines.join("\n");
         }
         lines.push("画面顺序（旧到新），screenshot.png 为最近保留的图。".into());
@@ -462,6 +595,7 @@ impl Snapshot {
             "unchanged_before" => "焦点未变化 · 按键前",
             "unchanged_after" => "焦点未变化 · 首次观察（可能仍在切页）",
             "inference_fault" => "识别异常 · 最近一次异常帧",
+            "terminal_fault" => "异常停机 · 终止决策帧",
             "before_input" => "按键前",
             "after_input" => "按键后观察",
             "last_decision" => "最近一次决策",
@@ -622,7 +756,8 @@ impl Snapshot {
         }
         for image in &self.images {
             events.push(json!({"type":"preview_image", "at_ms":image["at_ms"],
-                "member":image["member"], "roles":image["roles"], "frame":image["frame"], "decision":image["decision"]}));
+                "member":image["member"], "roles":image["roles"], "frame":image["frame"], "decision":image["decision"],
+                "session_generation":self.session_generation}));
         }
         events.sort_by_key(|e| e["at_ms"].as_i64().unwrap_or(i64::MAX));
         let visit = current_visit(&self.navigation, status.started_at_ms, |n| {
@@ -858,6 +993,10 @@ impl Snapshot {
             "match_id":status.match_id,"config_pending":status.config_pending,"stop_reason":status.stop_reason,
             "events":events
         });
+        // Keep this long-standing timeline JSON macro within its expansion depth.
+        report["session_generation"] = json!(self.session_generation);
+        report["generation_consistent"] = json!(self.generation_consistent);
+        report["previous_failure"] = json!(self.previous_failure_report);
         report["schedule_pressure"] = status.task_status.and_then(|s| s.pressure_sources)
             .map(|[cpu, yolo, ocr]| json!({"cpu":cpu, "dml_yolo":yolo, "dml_ocr":ocr}))
             .unwrap_or(serde_json::Value::Null);
@@ -1001,6 +1140,80 @@ mod tests {
         assert_eq!(fallback.attach_images(&base, &mask, &mut files, true).unwrap(), 1);
         assert_eq!(fallback.images[0]["decision_from_same_capture"], false);
         assert_eq!(fallback.images[0]["source"], "cached_preview");
+        drop(host);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn prior_failure_export_respects_consent_and_does_not_pair_with_current_frame_number() {
+        let base = std::env::temp_dir().join(format!("prior-failure-{}-{}", std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()));
+        fs::create_dir_all(&base).unwrap();
+        let host = BotHost::with_report_test_frame(base.clone(), None);
+        let make = |value, task: &str| {
+            let mut frame = LatestFrame::new(vec![value; 3], 1, 1, false, std::time::SystemTime::now());
+            frame.feedback_role = Some("last_decision");
+            frame.feedback_window_only = true;
+            frame.decision.set(json!({"frame":42, "captured_at_ms":1000, "scenario":task,
+                "secret":"hidden-value"}).to_string()).unwrap();
+            Arc::new(frame)
+        };
+        let old = make(1, "intlstud");
+        let now = make(2, "intlstudtrain");
+        let mut snap = Snapshot::capture(&host);
+        snap.session_generation = 8;
+        snap.history = vec![now.clone()];
+        snap.previous_failure = Some(PreviousFailure {
+            generation:7, scenario:Some("intlstud".into()),
+            stop_reason:Some("could not verify amount hidden-value".into()),
+            last_error:None, saved_at:std::time::SystemTime::now(),
+            frame:Some(old.clone()), frame_is_terminal:true,
+            terminal_decision:old.decision.get().cloned(),
+            recent_decisions:vec![old.decision.get().unwrap().clone()],
+        });
+        let mask = Redactor::new(&json!({"token":"hidden-value"}));
+        let mut files = vec![];
+        assert_eq!(snap.attach_images(&base, &mask, &mut files, false).unwrap(), 0);
+        let read_evidence = || -> serde_json::Value {
+            let text = fs::read_to_string(base.join("evidence.json")).unwrap();
+            assert!(!text.contains("hidden-value"));
+            serde_json::from_str(&text).unwrap()
+        };
+        let text_only = read_evidence();
+        assert!(text_only["previous_failure"]["screenshot"].is_null());
+        assert_eq!(text_only["previous_failure"]["terminal_decision"]["scenario"], "intlstud");
+        assert!(!base.join("previous-failure.png").exists());
+        assert!(!text_only["screenshot_log_pairing_verified"].as_bool().unwrap());
+
+        files.clear();
+        assert_eq!(snap.attach_images(&base, &mask, &mut files, true).unwrap(), 2);
+        let pair = read_evidence();
+        assert_eq!(pair["screenshot_pairing_status"], "complete");
+        assert_eq!(pair["screenshot_paired_count"], 2);
+        assert_eq!(pair["previous_failure"]["screenshot"]["frame"], 42);
+        assert_eq!(pair["previous_failure"]["screenshot"]["session_generation"], 7);
+        assert_eq!(pair["screenshots"][0]["frame"], 42);
+        assert_eq!(pair["screenshots"][0]["session_generation"], 8);
+        assert_eq!(fs::read(base.join("previous-failure.png")).unwrap(), old.png().unwrap());
+        assert_eq!(fs::read(base.join("screenshot.png")).unwrap(), now.png().unwrap());
+        assert!(snap.replay_guide().contains("前次异常会话（独立于本次）"));
+        snap.write(&base, &mask, &mut files, "普通反馈", true, None).unwrap();
+        let timeline: serde_json::Value = serde_json::from_slice(&fs::read(base.join("timeline.json")).unwrap()).unwrap();
+        assert_eq!(timeline["previous_failure"]["session_generation"], 7);
+        let current_images: Vec<_> = timeline["events"].as_array().unwrap().iter()
+            .filter(|e| e["type"] == "preview_image").collect();
+        assert_eq!(current_images.len(),1);
+        assert_eq!(current_images[0]["session_generation"], 8);
+        // A prior paired screenshot plus an unpaired current preview is partial,
+        // not a global verified label.
+        snap.images.clear();
+        snap.history.clear();
+        snap.preview = Some(Arc::new(LatestFrame::new(vec![3; 3], 1, 1, false, std::time::SystemTime::now())));
+        assert_eq!(snap.attach_images(&base, &mask, &mut files, true).unwrap(),2);
+        let partial = read_evidence();
+        assert_eq!(partial["screenshot_pairing_status"], "partial");
+        assert_eq!(partial["screenshot_log_pairing_verified"], false);
+
         drop(host);
         fs::remove_dir_all(base).unwrap();
     }

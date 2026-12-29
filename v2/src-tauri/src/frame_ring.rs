@@ -208,6 +208,7 @@ pub struct FrameBuffer {
     pub performance: Option<Arc<v2_bot::session_perf::SessionPerformance>>,
     pub session_generation: u64,
     feedback: FeedbackFrames,
+    previous_failure: Option<PreviousFailure>,
 }
 
 #[derive(Default)]
@@ -220,7 +221,36 @@ struct FeedbackFrames {
     after: Option<Arc<LatestFrame>>,
     latest: Option<Arc<LatestFrame>>,
     decisions: std::collections::VecDeque<String>,
+    terminal_frame: Option<Arc<LatestFrame>>,
+    terminal_decision: Option<String>,
 }
+
+/// One bounded in-memory record from the previous abnormal/protected stop.
+/// The old generation never participates in active navigation, preview or replay.
+#[derive(Clone)]
+pub(crate) struct PreviousFailure {
+    pub generation: u64,
+    pub scenario: Option<String>,
+    pub stop_reason: Option<String>,
+    pub last_error: Option<String>,
+    pub saved_at: SystemTime,
+    pub frame: Option<Arc<LatestFrame>>,
+    pub frame_is_terminal: bool,
+    pub terminal_decision: Option<String>,
+    pub recent_decisions: Vec<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct FeedbackSnapshot {
+    pub preview: Option<Arc<LatestFrame>>,
+    pub history: Vec<Arc<LatestFrame>>,
+    pub decisions: Vec<String>,
+    pub generation: u64,
+    pub previous_failure: Option<PreviousFailure>,
+}
+
+const PREVIOUS_FAILURE_TTL: Duration = Duration::from_secs(3600);
+const PREVIOUS_FAILURE_DECISIONS: usize = 6;
 
 impl FrameBuffer {
     pub fn begin_session(&mut self, generation: u64, history_enabled: bool) {
@@ -228,8 +258,43 @@ impl FrameBuffer {
         self.performance = Some(Arc::default());
         self.history.clear();
         self.feedback = Default::default();
+        if self.previous_failure().is_none() { self.previous_failure = None; }
         self.latest = None;
         self.history_enabled = history_enabled;
+    }
+
+    /// Call before resetting host/session state. Normal stops do not replace
+    /// an earlier failure. Stale generations cannot claim another worker's frame.
+    pub(crate) fn archive_previous_failure(&mut self, generation: u64,
+        scenario: Option<&str>, stop_reason: Option<&str>, last_error: Option<&str>,
+    ) {
+        if self.session_generation != generation || scenario.is_none() {
+            return;
+        }
+        // The caller checked actual failure semantics, not the wording of the
+        // stop message. A host outage may have no terminal frame or decision.
+        let terminal = self.feedback.terminal_frame.clone();
+        let frame_is_terminal = terminal.is_some();
+        let frame = terminal.or_else(|| self.feedback.latest.clone());
+        self.previous_failure = Some(PreviousFailure {
+            generation,
+            scenario: scenario.map(str::to_owned),
+            stop_reason: stop_reason.map(str::to_owned),
+            last_error: last_error.map(str::to_owned),
+            saved_at: SystemTime::now(),
+            frame,
+            frame_is_terminal,
+            terminal_decision: self.feedback.terminal_decision.clone(),
+            recent_decisions: self.feedback.decisions.iter().rev()
+                .take(PREVIOUS_FAILURE_DECISIONS).rev().cloned().collect(),
+        });
+    }
+
+    pub(crate) fn previous_failure(&self) -> Option<PreviousFailure> {
+        self.previous_failure.as_ref()
+            .filter(|failure| failure.generation != self.session_generation
+                && failure.saved_at.elapsed().is_ok_and(|age| age <= PREVIOUS_FAILURE_TTL))
+            .cloned()
     }
 
     pub fn configure_history(&mut self, enabled: bool) {
@@ -283,7 +348,7 @@ impl FrameBuffer {
                 self.feedback.pending.as_ref().is_some_and(|(frame, _)| *frame == sequence)
             }),
             sampled || self.feedback.latest.is_none() || hint.inference_fault || hint.notice_fault
-                || hint.native_region_pct.is_some(),
+                || hint.terminal_fault || hint.native_region_pct.is_some(),
         ]
     }
 
@@ -308,6 +373,7 @@ impl FrameBuffer {
                 feedback_window_only: true, feedback_role: Some(role),
             })
         };
+        if hint.terminal_fault { self.feedback.terminal_frame = Some(frame("terminal_fault")); }
         if hint.notice_fault { self.feedback.fault = Some(frame("notice_fault")); }
         else if hint.inference_fault { self.feedback.fault = Some(frame("inference_fault")); }
         if progress { self.feedback.progress = Some(frame("last_progress")); }
@@ -329,6 +395,15 @@ impl FrameBuffer {
         if latest { self.feedback.latest = Some(frame("last_decision")); }
     }
 
+    fn record_terminal_feedback(&mut self, hint: v2_vision::FeedbackFrameHint, text: &str) {
+        if hint.terminal_fault {
+            // A black or unavailable terminal image must not inherit the
+            // earlier terminal frame. Store the text regardless of capture source.
+            self.feedback.terminal_decision = Some(text.to_owned());
+            self.feedback.terminal_frame = None;
+        }
+    }
+
     fn record_feedback_decision(&mut self, text: &str) {
         if self.feedback.decisions.len() == 24 {
             self.feedback.decisions.pop_front();
@@ -341,7 +416,7 @@ impl FrameBuffer {
         let frames = [
             self.feedback.progress.as_ref(), self.feedback.before.as_ref(),
             self.feedback.after.as_ref(), self.feedback.pending.as_ref().map(|(_, f)| f),
-            self.feedback.latest.as_ref(), self.feedback.fault.as_ref(),
+            self.feedback.latest.as_ref(), self.feedback.fault.as_ref(), self.feedback.terminal_frame.as_ref(),
         ];
         let mut retained = frames.into_iter().flatten().cloned().collect::<Vec<_>>();
         if let Some(pair) = &self.feedback.unchanged { retained.extend(pair.iter().cloned()); }
@@ -765,7 +840,7 @@ impl v2_vision::Capturer for TappingCapturer {
             (ring.session_generation == self.session_generation).then(|| {
                 let roles = ring.feedback_roles(hint, recent);
                 let detail = roles[1] || roles[2] || hint.inference_fault || hint.notice_fault
-                    || hint.native_region_pct.is_some();
+                    || hint.terminal_fault || hint.native_region_pct.is_some();
                 (window_only && !hint.black && roles.into_iter().any(|role| role), detail)
             })
         });
@@ -773,7 +848,7 @@ impl v2_vision::Capturer for TappingCapturer {
         // Capture outages can leave only a black or non-window frame.
         // Preserve the decision text even when retaining pixels is forbidden.
         if !keep_image && !recent && !hint.input_submitted && hint.observed_input.is_none()
-            && !hint.inference_fault && !hint.notice_fault && !hint.visible_progress { return; }
+            && !hint.inference_fault && !hint.notice_fault && !hint.terminal_fault && !hint.visible_progress { return; }
         let text = build();
         // Reuse sampled pixels from this exact capture; otherwise shrink only
         // critical frames, without any additional capture or PNG encoding.
@@ -789,6 +864,7 @@ impl v2_vision::Capturer for TappingCapturer {
         if let Ok(mut ring) = self.ring.lock() {
             if ring.session_generation == self.session_generation {
                 ring.record_feedback_decision(&text);
+                ring.record_terminal_feedback(hint, &text);
                 if let Some(image) = image {
                     ring.retain_feedback(hint, recent, &image, &text);
                 }
@@ -903,6 +979,61 @@ mod tests {
         buffer.begin_session(18, true);
         assert!(buffer.feedback_frames().1.is_empty());
         assert!(buffer.feedback_frames().2.is_empty());
+    }
+
+    #[test]
+    fn previous_failure_is_bounded_and_separate_from_next_session() {
+        use v2_vision::FeedbackFrameHint as H;
+        let mut buffer = FrameBuffer::default();
+        buffer.begin_session(17, false);
+        let mut image = LatestFrame::new(vec![1; 3], 1, 1, false, SystemTime::now());
+        image.feedback_window_only = true;
+        for n in 0..30 { buffer.record_feedback_decision(&format!("prior-{n}")); }
+        let hint = H { frame: 42, terminal_fault: true, ..H::default() };
+        buffer.record_terminal_feedback(hint, "terminal-42");
+        buffer.record_feedback_decision("terminal-42");
+        buffer.retain_feedback(hint, false, &image, "terminal-42");
+        buffer.archive_previous_failure(17, Some("intlstud"), Some("payment verification failed"), None);
+        assert!(buffer.previous_failure().is_none(), "current failure is not a prior session");
+        buffer.begin_session(18, false);
+        buffer.record_feedback_decision("next");
+        let old = buffer.previous_failure().unwrap();
+        assert_eq!(old.generation, 17);
+        assert_eq!(old.scenario.as_deref(), Some("intlstud"));
+        assert!(old.frame_is_terminal);
+        assert_eq!(old.frame.unwrap().decision.get().map(String::as_str), Some("terminal-42"));
+        assert_eq!(old.terminal_decision.as_deref(), Some("terminal-42"));
+        assert_eq!(old.recent_decisions.len(), PREVIOUS_FAILURE_DECISIONS);
+        assert_eq!(buffer.feedback_frames().2, vec!["next"]);
+        assert!(buffer.feedback_frames().1.is_empty());
+        buffer.archive_previous_failure(17, Some("wrong-generation"), None, None);
+        assert_eq!(buffer.previous_failure().unwrap().generation, 17);
+        // Normal sessions never archive anything and cannot evict the failure.
+        buffer.begin_session(19, false);
+        assert_eq!(buffer.previous_failure().unwrap().generation, 17);
+        buffer.previous_failure.as_mut().unwrap().saved_at = SystemTime::now() - PREVIOUS_FAILURE_TTL - Duration::from_secs(1);
+        assert!(buffer.previous_failure().is_none());
+        buffer.begin_session(20, false);
+        assert!(buffer.previous_failure.is_none());
+    }
+
+    #[test]
+    fn black_terminal_retains_text_but_does_not_relabel_old_picture_as_terminal() {
+        use v2_vision::FeedbackFrameHint as H;
+        let mut buffer = FrameBuffer::default();
+        buffer.begin_session(7, false);
+        let mut image = LatestFrame::new(vec![1; 3], 1, 1, false, SystemTime::now());
+        image.feedback_window_only = true;
+        buffer.retain_feedback(H { frame: 1, ..H::default() }, true, &image, "old");
+        let stop = H { frame: 2, terminal_fault: true, black: true, ..H::default() };
+        buffer.record_terminal_feedback(stop, "black-stop");
+        buffer.record_feedback_decision("black-stop");
+        buffer.archive_previous_failure(7, Some("intlstud"), Some("capture unavailable"), None);
+        buffer.begin_session(8, true);
+        let old = buffer.previous_failure().unwrap();
+        assert_eq!(old.terminal_decision.as_deref(), Some("black-stop"));
+        assert!(!old.frame_is_terminal);
+        assert_eq!(old.frame.unwrap().decision.get().map(String::as_str), Some("old"));
     }
 
     #[test]

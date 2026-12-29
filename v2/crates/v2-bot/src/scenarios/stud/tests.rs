@@ -382,6 +382,49 @@ fn transaction_words(training: bool) -> Vec<Word> {
 }
 
 #[test]
+fn release_replay_stud_noisy_gp_amount_needs_an_independent_zero() {
+    use crate::probes::{compute_screen_probes, recover_free_gp_focus};
+    use v2_vision::{load_image_bgra, Frame};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/EfootballBot.Tests/TestData/stud/stud_09_payment.png");
+    let (bgra, w, h) = load_image_bgra(&path).unwrap();
+    let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+    let mut words = transaction_words(false);
+    let digit = words[2].clone();
+
+    // Tiny can merge the GP icon and digit. Small sometimes splits "G" and ")0".
+    for label in ["G₀", "₀", "GP₀", "G ₀", "G O", "G∩", ")0"] {
+        words[2].text = label.into();
+        let mut noisy = words.clone();
+        if label == ")0" || label == "₀" {
+            noisy.push(Word { text: "G".into(), ..digit.clone() });
+        }
+        assert_eq!(compute_screen_probes(&frame, &noisy).stud_transaction_focus, None);
+        let mut reads = 0;
+        assert_eq!(recover_free_gp_focus(&frame, &noisy, |_| {
+            reads += 1;
+            Some(digit.clone())
+        }), Some(false), "{label}");
+        assert_eq!(reads, 1);
+        assert_eq!(recover_free_gp_focus(&frame, &noisy, |_| None), None);
+        for (text, score) in [("0", 0.84), ("O", 0.99), ("₀", 0.99), ("1", 0.99), ("10", 0.99)] {
+            assert_eq!(recover_free_gp_focus(&frame, &noisy, |_| {
+                Some(Word { text: text.into(), score, ..digit.clone() })
+            }), None, "{label} / {text}");
+        }
+        for extra in ["0", "₀", ")0", "1", "10", "G∩"] {
+            let mut conflict = noisy.clone();
+            conflict.push(Word { text: extra.into(), ..digit.clone() });
+            assert_eq!(recover_free_gp_focus(&frame, &conflict, |_| panic!("conflicting amount")), None);
+        }
+    }
+    for label in ["G₁", "G1₀", "G₀0", "G00", ")10", "₀₀", "G1", "G-0", "10GP", "G 1 0", "0 0", "⑤O"] {
+        words[2].text = label.into();
+        assert_eq!(recover_free_gp_focus(&frame, &words, |_| panic!("unsafe reread: {label}")), None);
+    }
+}
+
+#[test]
 fn release_replay_stud_public_transactions_require_intent_and_current_focus() {
     use crate::probes::compute_screen_probes;
     use v2_vision::{load_image_bgra, Frame};
@@ -779,6 +822,21 @@ fn actual_free_payment_focus_for_both_tiers() {
         for sample in &samples {
             let (bgra, w, h) = load_image_bgra(sample).unwrap();
             let mut cases = Vec::new();
+            // Small client offsets caused Tiny to read "G₀" or "G∩" and
+            // Small to read "G" + ")0". Check the resulting action, not OCR spelling.
+            if sample == &samples[0] {
+                let stride = w as usize * 4;
+                let left = 4 * 4; // four BGRA pixels
+                for up in [0, 1, 2] {
+                    let mut shifted = vec![0; bgra.len()];
+                    for y in 0..h as usize - up {
+                        let row = (y + up) * stride;
+                        shifted[y * stride..(y + 1) * stride - left]
+                            .copy_from_slice(&bgra[row + left..row + stride]);
+                    }
+                    cases.push((shifted, w, h));
+                }
+            }
             if w == 2560 && h == 1440 {
                 let mut hd = Vec::with_capacity(1920 * 1080 * 4);
                 for y in 0..1080 {

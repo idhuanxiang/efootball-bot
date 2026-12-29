@@ -391,9 +391,8 @@ fn main() {
     // 最后停在哪一行，就知道是窗口没建出来、setup 挂了、还是页面
     // 没加载完。file_log 由 BotHost::new 内 init_once，new 之后可用。
     let host = BotHost::new();
-    if parker::rescue_ghost_game_window() {
-        file_log::write("warn", "检测到上次异常退出残留的透明穿透游戏窗口，已自动还原");
-    }
+    // Recover parking only from the verified journal after the singleton
+    // guard below, never by guessing whether legitimate game styles are ours.
     match embedded_assets::ensure_extracted() {
         Ok(Some(dir)) => file_log::write(
             "info",

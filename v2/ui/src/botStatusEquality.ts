@@ -88,6 +88,13 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.decision?.fresh === b.decision?.fresh &&
     a.decision?.notice === b.decision?.notice &&
     a.decision?.detail === b.decision?.detail &&
+    a.decision?.input_session_id === b.decision?.input_session_id &&
+    a.recent_input?.session_id === b.recent_input?.session_id &&
+    a.recent_input?.sequence === b.recent_input?.sequence &&
+    a.recent_input?.task === b.recent_input?.task &&
+    a.recent_input?.requested_at_ms === b.recent_input?.requested_at_ms &&
+    a.recent_input?.at_ms === b.recent_input?.at_ms &&
+    a.recent_input?.accepted === b.recent_input?.accepted &&
     a.recent_input?.frame === b.recent_input?.frame &&
     a.recent_input?.action === b.recent_input?.action &&
     a.recent_input?.submitted === b.recent_input?.submitted &&

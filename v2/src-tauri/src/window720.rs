@@ -468,8 +468,10 @@ impl Window720 {
         }
         self.owned = true;
         if let Err(e) = apply(h, style, self.target) {
-            self.restore_now();
-            return Err(e);
+            return match self.rollback_and_release() {
+                Ok(()) => Err(e),
+                Err(restore) => Err(format!("{e}；窗口恢复未核实：{restore}")),
+            };
         }
         // Only a verified resize may opt out of rollback on normal stop.
         self.bound_hwnd = Some(hwnd);
@@ -477,6 +479,11 @@ impl Window720 {
     }
     pub(crate) fn rollback_and_release(&mut self) -> Result<(), String> {
         if !self.owned {
+            // An old recovery failure may have prevented a new bind before
+            // this guard became owner. Do not call that a successful rollback.
+            if self.lease.is_some() && path(&self.dir).exists() {
+                return Err("仍有未恢复的窗口记录".into());
+            }
             return Ok(());
         }
         // Clear bound_hwnd before recover so a transient failure keeps the
@@ -485,6 +492,17 @@ impl Window720 {
         recover(&self.dir)?;
         self.owned = false;
         Ok(())
+    }
+
+    /// Explicit restoration result for worker terminal cleanup. Normal stops
+    /// respect the user's keep-window preference; faults never preserve an
+    /// unverified or potentially broken window adjustment.
+    pub(crate) fn restore_for_session_end(&mut self, faulted: bool) -> Option<Result<(), String>> {
+        if self.owned && (faulted || self.restore_on_stop || self.bound_hwnd.is_none()) {
+            Some(self.rollback_and_release())
+        } else {
+            None
+        }
     }
 
     fn restore_now(&mut self) {

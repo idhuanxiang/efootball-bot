@@ -18,11 +18,13 @@
 
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 static ACTIVE_TRANSPARENT_HWND: AtomicIsize = AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static ACTIVE_TRANSPARENT_PID: AtomicU32 = AtomicU32::new(0);
 #[cfg(target_os = "windows")]
 static ACTIVE_TRANSPARENT_ORIG_EX: AtomicIsize = AtomicIsize::new(0);
 #[cfg(target_os = "windows")]
@@ -78,6 +80,8 @@ impl ParkTarget {
 pub struct ParkRecord {
     pub process_name: String,
     pub hwnd: i64,
+    #[serde(default)]
+    pub owner_pid: Option<u32>,
     pub left: i32,
     pub top: i32,
     pub width: i32,
@@ -98,15 +102,15 @@ pub fn save_park_record(data_dir: &Path, record: &ParkRecord) -> Result<(), Stri
     let tmp = path.with_extension("json.tmp");
     let text =
         serde_json::to_string_pretty(record).map_err(|e| format!("停靠记录序列化失败：{e}"))?;
-    std::fs::write(&tmp, text).map_err(|e| format!("停靠记录写盘失败（{}）：{e}", tmp.display()))?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        // Windows 上目标已存在时 rename 可能失败，回退删旧再改名。
-        let _ = std::fs::remove_file(&path);
-        if let Err(e2) = std::fs::rename(&tmp, &path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("停靠记录替换失败（{}）：{e} / {e2}", path.display()));
-        }
+    if path.exists() {
+        return Err("已有尚未解除的停靠恢复记录，不覆盖原位置".into());
     }
+    use std::io::Write;
+    let mut file = std::fs::File::create(&tmp).map_err(|e| format!("停靠记录写盘失败：{e}"))?;
+    file.write_all(text.as_bytes()).and_then(|()| file.sync_all())
+        .map_err(|e| format!("停靠记录持久化失败：{e}"))?;
+    drop(file);
+    std::fs::rename(&tmp, &path).map_err(|e| format!("停靠记录落盘失败：{e}"))?;
     Ok(())
 }
 
@@ -117,6 +121,14 @@ pub fn load_park_record(data_dir: &Path) -> Option<ParkRecord> {
 
 pub fn clear_park_record(data_dir: &Path) {
     let _ = std::fs::remove_file(park_record_path(data_dir));
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn recovery_pending(data_dir: &Path) -> bool {
+    match std::fs::metadata(park_record_path(data_dir)) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// 停靠后盲视看门狗（纯逻辑，跨平台可单测；C# `ParkedBlindWatch` 同款）。
@@ -164,6 +176,47 @@ impl ParkedBlindWatch {
     }
 }
 
+/// Host-side parking intent, independent of native window I/O. The UI may
+/// temporarily expose a parked window without changing the saved setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParkingTransition { None, ShowForeground, ShowPaused, ShowDisabled, TryPark }
+
+#[derive(Debug)]
+pub(crate) struct ParkingLifecycle {
+    enabled: bool,
+    rearm: bool,
+    blocked: bool,
+}
+impl ParkingLifecycle {
+    pub(crate) fn new(enabled: bool, rearm: bool) -> Self {
+        Self { enabled, rearm, blocked: false }
+    }
+    pub(crate) fn rearm(&mut self) { if !self.blocked { self.rearm = true; } }
+    pub(crate) fn complete(&mut self) { self.rearm = false; }
+    pub(crate) fn block(&mut self) { self.blocked = true; self.rearm = false; }
+    pub(crate) fn plan(&mut self, enabled: bool, paused: bool, foreground: bool,
+                       parked: bool, activated: bool) -> ParkingTransition {
+        if !enabled {
+            self.enabled = false;
+            self.rearm = false;
+            return if parked { ParkingTransition::ShowDisabled } else { ParkingTransition::None };
+        }
+        if !self.enabled { self.rearm(); }
+        self.enabled = true;
+        if paused {
+            if parked { self.rearm(); return ParkingTransition::ShowPaused; }
+            return ParkingTransition::None;
+        }
+        if parked && (foreground || activated) {
+            self.rearm();
+            return ParkingTransition::ShowForeground;
+        }
+        if !parked && self.rearm && !self.blocked && !foreground {
+            ParkingTransition::TryPark
+        } else { ParkingTransition::None }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Windows 真实现（Win32）：停靠 + 看门狗线程。
 // ---------------------------------------------------------------------------
@@ -171,11 +224,12 @@ impl ParkedBlindWatch {
 /// 停靠器（Windows-only）。`start` 后看门狗线程每 2500ms 检查一次；
 /// `stop` 还原窗口并清理记录；`stop_watchdog_only` 只停看门狗不还原
 ///（C# `StopWatchdogOnly`，重启流程里用）。
-/// 停靠记录落盘失败时 `start` 不回滚（窗口已移走），错误记在
-/// [`Parker::record_save_error`] 里，调用方应取到后记 error 日志（P2-14）。
+/// Persist the restoration journal before any style or geometry change;
+/// a failed journal write leaves the user's window untouched.
 #[cfg(target_os = "windows")]
 pub struct Parker {
     hwnd: windows::Win32::Foundation::HWND,
+    owner_pid: u32,
     orig_left: i32,
     orig_top: i32,
     orig_w: i32,
@@ -184,10 +238,10 @@ pub struct Parker {
     orig_ex_style: Option<isize>,
     data_dir: PathBuf,
     parked: bool,
+    restore_failed: bool,
     corrections: u32,
-    /// 停靠记录落盘失败时的错误（`None` = 已落盘；P2-14）。
-    record_save_error: Option<String>,
     stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    foreground_yield: std::sync::Arc<std::sync::atomic::AtomicBool>,
     watchdog: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -219,14 +273,22 @@ impl Parker {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
             GetSystemMetrics, GetWindowRect, IsIconic, IsWindow, IsZoomed, SetWindowPos, HWND_TOP,
-            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-            SWP_NOACTIVATE, SWP_NOZORDER,
+            SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
         };
 
         let watchdog_interval = watchdog_interval.clamp(Duration::from_millis(500), Duration::from_secs(60));
         let h = HWND(hwnd as *mut core::ffi::c_void);
         if !unsafe { IsWindow(Some(h)).as_bool() } {
             return Err("停靠失败：游戏窗口句柄无效（窗口已关闭？）".to_string());
+        }
+        let owner_pid = crate::window720::window_pid(hwnd);
+        if owner_pid == 0 {
+            return Err("停靠失败：无法核实窗口所属进程".into());
+        }
+        // No reliable activation edge exists when the game was already
+        // foreground. Do not move it away from the user's current focus.
+        if actual_foreground(hwnd, owner_pid) {
+            return Err("游戏当前已在前台，本次不启用后台停靠".into());
         }
         if unsafe { IsIconic(h).as_bool() } {
             return Err("停靠失败：游戏窗口已最小化，请先还原".to_string());
@@ -237,105 +299,43 @@ impl Parker {
         let mut rect = windows::Win32::Foundation::RECT::default();
         unsafe { GetWindowRect(h, &mut rect) }
             .map_err(|e| format!("停靠失败：读窗口矩形失败：{e}"))?;
-        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
-        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
-        let process_name = process_name_of_hwnd(h);
-        // 若已有同句柄或同进程的停靠记录且原矩形在屏幕内，沿用原坐标，避免二次停靠把屏外坐标当原位写覆盖。
-        let (orig_left, orig_top, orig_w, orig_h) = match load_park_record(data_dir) {
-            Some(prev)
-                if (prev.hwnd == hwnd as i64 || same_process_name(&prev.process_name, &process_name))
-                    && prev.width >= 200
-                    && prev.height >= 150
-                    && prev.left + prev.width > vx
-                    && prev.top + prev.height > vy
-                    && prev.left < vx + vw
-                    && prev.top < vy + vh =>
-            {
-                (prev.left, prev.top, prev.width, prev.height)
-            }
-            _ => (
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-            ),
-        };
-        if orig_w <= 0 || orig_h <= 0 {
-            return Err("停靠失败：窗口尺寸异常".to_string());
+        if recovery_pending(data_dir) {
+            return Err("存在未核实的停靠恢复记录，拒绝覆盖或再次停靠".into());
         }
-        let (target_x, target_y, transparent_click_through, orig_ex_style) =
-            if matches!(target, ParkTarget::TransparentClickThrough) {
-                use windows::Win32::Foundation::COLORREF;
-                use windows::Win32::UI::WindowsAndMessaging::{
-                    GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW,
-                    GWL_EXSTYLE, HWND_BOTTOM, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOMOVE,
-                    SWP_NOSIZE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
-                };
-                let prev_ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) };
-                let next_ex = prev_ex | (WS_EX_LAYERED.0 as isize) | (WS_EX_TRANSPARENT.0 as isize);
-                unsafe { SetWindowLongPtrW(h, GWL_EXSTYLE, next_ex) };
-                if let Err(e) = unsafe { SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA) } {
-                    unsafe { SetWindowLongPtrW(h, GWL_EXSTYLE, prev_ex) };
-                    return Err(format!("透明穿透停靠失败（SetLayeredWindowAttributes）：{e}"));
-                }
-                let ok = unsafe {
-                    SetWindowPos(
-                        h,
-                        Some(HWND_BOTTOM),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    )
-                };
-                if let Err(e) = ok {
-                    let _ = unsafe { SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA) };
-                    unsafe { SetWindowLongPtrW(h, GWL_EXSTYLE, prev_ex) };
-                    return Err(format!("透明穿透停靠失败（SetWindowPos）：{e}"));
-                }
-                ACTIVE_TRANSPARENT_ORIG_EX.store(prev_ex, Ordering::Relaxed);
-                ACTIVE_TRANSPARENT_HAS_ORIG.store(true, Ordering::Release);
-                ACTIVE_TRANSPARENT_HWND.store(hwnd, Ordering::Release);
-                (orig_left, orig_top, true, Some(prev_ex))
-            } else {
-                // 停靠点：屏外 = 虚拟屏幕右边界外 64px，Y 保持原位（C# 同款）；
-                // 虚拟屏 = 虚拟屏左上角。
-                let (tx, ty) = target.point(vx + vw, orig_top);
-                let ok = unsafe {
-                    SetWindowPos(
-                        h,
-                        Some(HWND_TOP),
-                        tx,
-                        ty,
-                        orig_w,
-                        orig_h,
-                        SWP_NOACTIVATE | SWP_NOZORDER,
-                    )
-                };
-                if let Err(e) = ok {
-                    let code = e.code().0;
-                    // B7：这里原来只比 `code == 5`，但 `windows` crate 交回来的是 HRESULT
-                    //（`HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)` = 0x80070005 = -2147024891），
-                    // 永远不等于 5，于是真实的 UIPI 拒绝被降级成“错误码 -2147024891”这种
-                    // 看不懂的提示。两个值都认，并按是否已提权给出可执行的处置。
-                    if code == 5 || code == -2147024891 {
-                        let hint = if crate::restart::is_elevated() {
-                            "本程序已是管理员，仍被拒绝——游戏窗口受反作弊保护，无法从外部移动，请关闭「后台停靠」"
-                        } else {
-                            "游戏以管理员身份运行，本程序不是管理员，无法移动该窗口；请以管理员身份重启本程序，或在设置里关闭「后台停靠」"
-                        };
-                        return Err(format!("停靠失败：被 UIPI 拒绝（{hint}）"));
-                    }
-                    return Err(format!("停靠失败：SetWindowPos 错误码 {code}（0x{code:X}）"));
-                }
-                (tx, ty, false, None)
-            };
+        let process_name = process_name_of_hwnd(h);
+        if process_name.is_empty() {
+            return Err("无法核实窗口所属进程名，不启用停靠".into());
+        }
+        let (orig_left, orig_top, orig_w, orig_h) =
+            (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+        if orig_w <= 0 || orig_h <= 0 {
+            return Err("停靠失败：原窗口尺寸异常".into());
+        }
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE};
+        let transparent_click_through = target == ParkTarget::TransparentClickThrough;
+        let orig_ex_style = transparent_click_through.then(|| unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) });
+        if let Some(style) = orig_ex_style {
+            use windows::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT};
+            let mask = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+            if style & mask != 0 {
+                // No pending journal was allowed above. An existing style
+                // may be legitimate (including a zero-alpha game surface);
+                // we cannot infer that it belongs to this Bot.
+                return Err(format!("窗口已有 Layered/Transparent 样式（alpha={:?}），无法确认属于本助手，不启用透明停靠",
+                    window_layered_alpha(h)));
+            }
+        }
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let (target_x, target_y) = if transparent_click_through {
+            (orig_left, orig_top)
+        } else {
+            target.point(vx + vw, orig_top)
+        };
         let record = ParkRecord {
             process_name,
             hwnd: hwnd as i64,
+            owner_pid: Some(owner_pid),
             left: orig_left,
             top: orig_top,
             width: orig_w,
@@ -344,45 +344,107 @@ impl Parker {
             transparent_click_through,
             orig_ex_style,
         };
-        // 停靠记录落盘失败不能吞（P2-14）：窗口已经被移走，记录没了崩溃后就
-        // 无法还原。这里不因此让 start 失败（回滚反而更乱），错误记在结构里，
-        // 调用方用 `record_save_error()` 取到后记 error 日志/报给用户。
-        let record_save_error = save_park_record(data_dir, &record).err();
+        save_park_record(data_dir, &record)?;
+        // The user may have selected the game during journal I/O. Nothing
+        // has been modified yet; do not turn that activation into a resize.
+        if actual_foreground(hwnd, owner_pid) {
+            clear_park_record(data_dir);
+            return Err("停靠前游戏已激活，本次不启用后台停靠".into());
+        }
+        // The persisted journal is now the sole authority for rollback. If
+        // anything fails, retain it unless the original placement/style can
+        // actually be verified. Never continue with a half-applied parking.
+        let applied = (|| -> Result<(), String> {
+            if crate::window720::window_pid(hwnd) != owner_pid {
+                return Err("停靠前窗口所属进程已改变".into());
+            }
+            if let Some(prev_ex) = orig_ex_style {
+                use windows::Win32::Foundation::COLORREF;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    SetLayeredWindowAttributes, SetWindowLongPtrW, HWND_BOTTOM, LWA_ALPHA,
+                    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+                };
+                let mask = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+                let next_ex = prev_ex | mask;
+                // The journal was synced. Arm emergency recovery before the
+                // first style mutation, not only after the last succeeds.
+                ACTIVE_TRANSPARENT_ORIG_EX.store(prev_ex, Ordering::Relaxed);
+                ACTIVE_TRANSPARENT_HAS_ORIG.store(true, Ordering::Release);
+                ACTIVE_TRANSPARENT_PID.store(owner_pid, Ordering::Release);
+                ACTIVE_TRANSPARENT_HWND.store(hwnd, Ordering::Release);
+                unsafe { SetWindowLongPtrW(h, GWL_EXSTYLE, next_ex) };
+                if unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } & mask != mask {
+                    return Err("透明穿透停靠样式未生效".into());
+                }
+                unsafe { SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA) }
+                    .map_err(|e| format!("透明穿透停靠失败：{e}"))?;
+                if window_layered_alpha(h) != Some(0) {
+                    return Err("透明停靠 alpha=0 未实际生效".into());
+                }
+                unsafe { SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED) }
+                    .map_err(|e| format!("透明穿透停靠失败：{e}"))?;
+            } else {
+                let ok = unsafe { SetWindowPos(h, Some(HWND_TOP), target_x, target_y,
+                    orig_w, orig_h, SWP_NOACTIVATE | SWP_NOZORDER) };
+                if let Err(e) = ok {
+                    let code = e.code().0;
+                    if code == 5 || code == -2147024891 {
+                        let hint = if crate::restart::is_elevated() {
+                            "本程序已是管理员，仍被拒绝，请关闭后台停靠"
+                        } else {
+                            "游戏以管理员身份运行，请以管理员身份重启本程序，或关闭后台停靠"
+                        };
+                        return Err(format!("停靠失败：被 UIPI 拒绝（{hint}）"));
+                    }
+                    return Err(format!("停靠失败：SetWindowPos 错误码 {code}（0x{code:X}）"));
+                }
+                if !window_rect_matches(h, owner_pid, (target_x, target_y, orig_w, orig_h)) {
+                    return Err("停靠坐标或尺寸未实际生效".into());
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = applied {
+            let restored = restore_record_window(h, owner_pid, &record);
+            if restored {
+                clear_park_record(data_dir);
+                return Err(err);
+            }
+            return Err(format!("{err}；停靠恢复未核实，已保留恢复记录"));
+        }
         // 看门狗：先 600ms 后首检（缩窗多发生在停靠后数百毫秒内），再按配置间隔一拍。
         // HWND（*mut c_void）不是 Send：线程边界只传 isize，到线程里再还原。
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag2 = std::sync::Arc::clone(&stop_flag);
-        let data_dir2 = data_dir.to_path_buf();
+        let foreground_yield = std::sync::Arc::new(AtomicBool::new(false));
+        let yield2 = std::sync::Arc::clone(&foreground_yield);
         let check_y_drift = false;
         let check_x_drift = !transparent_click_through;
         let watchdog = std::thread::spawn(move || {
             let h = HWND(hwnd as *mut core::ffi::c_void);
             // 首检前 600ms 与每拍都按 100ms 切片睡、每片查停止信号：
             // stop_watchdog_only 的 join() 最多等一片 + 一拍，不再拖满整个间隔（P2-19）。
-            if !sleep_checked(&flag2, Duration::from_millis(600)) {
+            // Foreground activation is checked independently of the configured
+            // correction interval, including before the very first correction.
+            let check = || parking_may_correct(hwnd, owner_pid, &flag2, &yield2);
+            if !sleep_guarded(Duration::from_millis(600), check) {
                 return;
             }
             let mut first = true;
             loop {
+                if !check() { break; }
                 watchdog_tick(
-                    h,
-                    orig_w,
-                    orig_h,
-                    orig_left,
-                    target_y,
-                    target_x,
-                    !first && check_x_drift,
-                    check_y_drift,
-                    &data_dir2,
+                    h, owner_pid, &flag2, &yield2, orig_w, orig_h, target_y, target_x,
+                    !first && check_x_drift, check_y_drift,
                 );
                 first = false;
-                if !sleep_checked(&flag2, watchdog_interval) {
-                    break;
-                }
+                if !sleep_guarded(watchdog_interval, check) { break; }
             }
         });
         Ok(Self {
             hwnd: h,
+            owner_pid,
             orig_left,
             orig_top,
             orig_w,
@@ -391,9 +453,10 @@ impl Parker {
             orig_ex_style,
             data_dir: data_dir.to_path_buf(),
             parked: true,
+            restore_failed: false,
             corrections: 0,
-            record_save_error,
             stop_flag,
+            foreground_yield,
             watchdog: Some(watchdog),
         })
     }
@@ -404,18 +467,20 @@ impl Parker {
         self.parked
     }
 
+    /// A valid foreground activation after initial background parking means
+    /// the user wants their window back. Latch it even if the watchdog has
+    /// not polled yet; once set no correction may move the window again.
+    pub(crate) fn foreground_yield_requested(&self) -> bool {
+        if self.parked && actual_foreground(self.hwnd.0 as isize, self.owner_pid) {
+            self.foreground_yield.store(true, Ordering::Release);
+        }
+        self.foreground_yield.load(Ordering::Acquire)
+    }
+
     /// 看门狗纠正次数（诊断用：频繁纠正说明窗口在被外力移回）。
     #[must_use]
     pub fn corrections(&self) -> u32 {
         self.corrections
-    }
-
-    /// 停靠记录落盘失败时的错误（`None` = 已落盘；P2-14）。
-    /// 调用方在 `start_with_target` 返回 `Ok` 后应检查一次：失败意味着
-    /// 崩溃后无法按记录还原窗口，要记 error 日志并报给用户。
-    #[must_use]
-    pub fn record_save_error(&self) -> Option<&str> {
-        self.record_save_error.as_deref()
     }
 
     /// 只停看门狗，不还原也不清停靠记录（重启流程里杀进程前用；C# `StopWatchdogOnly`）。
@@ -430,7 +495,9 @@ impl Parker {
 
     /// 确认游戏进程已被杀掉后解除停靠状态并清记录，避免后续 `Drop` 对已死/复用句柄调 `SetWindowPos`。
     pub fn disarm_after_kill(&mut self) {
+        self.stop_watchdog_only();
         self.parked = false;
+        self.restore_failed = false;
         clear_park_record(&self.data_dir);
     }
 
@@ -440,40 +507,25 @@ impl Parker {
     }
 
     pub fn stop_checked(&mut self) -> bool {
-        self.stop_flag
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(h) = self.watchdog.take() {
-            let _ = h.join();
-        }
+        self.stop_watchdog_only();
         if !self.parked {
-            return true;
+            // A repeated call or Drop must not convert an earlier
+            // restoration failure into a success.
+            return !self.restore_failed;
         }
         self.parked = false;
-        if self.transparent_click_through {
-            let restored = restore_click_through_window(self.hwnd, self.orig_ex_style);
-            if restored {
-                clear_park_record(&self.data_dir);
-            }
-            return restored;
-        }
-        use windows::Win32::UI::WindowsAndMessaging::{
-            IsWindow, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER,
-        };
-        let res = unsafe {
-            SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOP),
-                self.orig_left,
-                self.orig_top,
-                self.orig_w,
-                self.orig_h,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            )
-        };
-        if res.is_ok() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
-            clear_park_record(&self.data_dir);
-        }
-        res.is_ok()
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+        let restored = !unsafe { IsWindow(Some(self.hwnd)).as_bool() }
+            || (crate::window720::window_pid(self.hwnd.0 as isize) == self.owner_pid
+                && if self.transparent_click_through {
+                    restore_click_through_window(self.hwnd, self.orig_ex_style)
+                } else {
+                    restore_window_rect(self.hwnd, self.owner_pid,
+                        (self.orig_left, self.orig_top, self.orig_w, self.orig_h))
+                });
+        if restored { clear_park_record(&self.data_dir); }
+        self.restore_failed = !restored || recovery_pending(&self.data_dir);
+        !self.restore_failed
     }
 }
 
@@ -491,9 +543,13 @@ impl Drop for Parker {
 /// 最长阻塞一个节拍约 3.1s——首睡 600ms + 一拍 2500ms）。
 /// 纯 std，可单测。
 fn sleep_checked(flag: &std::sync::atomic::AtomicBool, dur: Duration) -> bool {
+    sleep_guarded(dur, || !flag.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+fn sleep_guarded(dur: Duration, mut allowed: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + dur;
     loop {
-        if flag.load(std::sync::atomic::Ordering::SeqCst) {
+        if !allowed() {
             return false;
         }
         let now = Instant::now();
@@ -504,6 +560,77 @@ fn sleep_checked(flag: &std::sync::atomic::AtomicBool, dur: Duration) -> bool {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn game_is_foreground(hwnd: isize) -> bool {
+    actual_foreground(hwnd, crate::window720::window_pid(hwnd))
+}
+
+#[cfg(target_os = "windows")]
+fn actual_foreground(hwnd: isize, owner_pid: u32) -> bool {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetForegroundWindow};
+    owner_pid != 0 && hwnd != 0
+        && unsafe { GetForegroundWindow() } == HWND(hwnd as _)
+        && crate::window720::window_pid(hwnd) == owner_pid
+}
+
+// Startup rejects an already-foreground game, so a later valid foreground
+// observation is a new activation edge. Latch once; never re-arm on blur.
+fn latch_foreground_yield(flag: &std::sync::atomic::AtomicBool, activated: bool) -> bool {
+    if activated {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+    flag.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(target_os = "windows")]
+fn parking_may_correct(hwnd: isize, owner_pid: u32, stop: &AtomicBool, yielded: &AtomicBool) -> bool {
+    parking_owner_active(hwnd, owner_pid, stop)
+        && !latch_foreground_yield(yielded, actual_foreground(hwnd, owner_pid))
+}
+
+#[cfg(target_os = "windows")]
+fn parking_owner_active(hwnd: isize, owner_pid: u32, stop: &std::sync::atomic::AtomicBool) -> bool {
+    !stop.load(Ordering::Acquire) && owner_pid != 0
+        && crate::window720::window_pid(hwnd) == owner_pid
+}
+
+#[cfg(target_os = "windows")]
+fn window_rect_matches(
+    hwnd: windows::Win32::Foundation::HWND, owner_pid: u32,
+    (left, top, width, height): (i32, i32, i32, i32),
+) -> bool {
+    use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+    let mut rect = RECT::default();
+    owner_pid != 0 && crate::window720::window_pid(hwnd.0 as isize) == owner_pid
+        && unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+        && (rect.left - left).abs() <= 2 && (rect.top - top).abs() <= 2
+        && (rect.right - rect.left - width).abs() <= 2
+        && (rect.bottom - rect.top - height).abs() <= 2
+}
+
+#[cfg(target_os = "windows")]
+fn restore_window_rect(
+    hwnd: windows::Win32::Foundation::HWND, owner_pid: u32,
+    geometry: (i32, i32, i32, i32),
+) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER};
+    if window_rect_matches(hwnd, owner_pid, geometry) { return true; }
+    if owner_pid == 0 || crate::window720::window_pid(hwnd.0 as isize) != owner_pid { return false; }
+    let (left, top, width, height) = geometry;
+    unsafe { SetWindowPos(hwnd, Some(HWND_TOP), left, top, width, height, SWP_NOACTIVATE | SWP_NOZORDER) }.is_ok()
+        && window_rect_matches(hwnd, owner_pid, geometry)
+}
+
+#[cfg(target_os = "windows")]
+fn restore_record_window(hwnd: windows::Win32::Foundation::HWND, owner_pid: u32, rec: &ParkRecord) -> bool {
+    if owner_pid == 0 || crate::window720::window_pid(hwnd.0 as isize) != owner_pid { return false; }
+    if rec.transparent_click_through {
+        restore_click_through_window(hwnd, rec.orig_ex_style)
+    } else {
+        restore_window_rect(hwnd, owner_pid, (rec.left, rec.top, rec.width, rec.height))
+    }
+}
+
 /// 看门狗一拍（Windows）：漂移 → 移回去；缩窗 → 原地恢复尺寸。
 /// `target_x` / `target_y` 为停靠点（屏外：右边界外 64px + 原 top；
 /// 虚拟屏：虚拟屏左上角）。
@@ -511,19 +638,21 @@ fn sleep_checked(flag: &std::sync::atomic::AtomicBool, dur: Duration) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn watchdog_tick(
     h: windows::Win32::Foundation::HWND,
+    owner_pid: u32,
+    stop: &std::sync::atomic::AtomicBool,
+    yielded: &std::sync::atomic::AtomicBool,
     orig_w: i32,
     orig_h: i32,
-    _orig_left: i32,
     target_y: i32,
     target_x: i32,
     check_drift: bool,
     check_y_drift: bool,
-    _data_dir: &Path,
 ) {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, IsIconic, IsWindow, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER,
     };
-    if !unsafe { IsWindow(Some(h)).as_bool() } || unsafe { IsIconic(h).as_bool() } {
+    if !parking_may_correct(h.0 as isize, owner_pid, stop, yielded)
+        || !unsafe { IsWindow(Some(h)).as_bool() } || unsafe { IsIconic(h).as_bool() } {
         return; // 窗口已死或已被用户最小化：不与用户最小化动作对抗。
     }
     let mut rect = windows::Win32::Foundation::RECT::default();
@@ -531,7 +660,7 @@ fn watchdog_tick(
         return;
     }
     let (cur_w, cur_h) = (rect.right - rect.left, rect.bottom - rect.top);
-    if is_shrunk(orig_w, cur_w) {
+    if is_shrunk(orig_w, cur_w) && parking_may_correct(h.0 as isize, owner_pid, stop, yielded) {
         // 游戏自行缩窗到 70×39：原地恢复到原尺寸（仍停在停靠点）。
         let _ = unsafe {
             SetWindowPos(
@@ -551,7 +680,7 @@ fn watchdog_tick(
     }
     let x_drifted = (rect.left - target_x).abs() > PARK_COORD_TOLERANCE_PX;
     let y_drifted = check_y_drift && (rect.top - target_y).abs() > PARK_COORD_TOLERANCE_PX;
-    if x_drifted || y_drifted {
+    if (x_drifted || y_drifted) && parking_may_correct(h.0 as isize, owner_pid, stop, yielded) {
         // 被外力移回来了（用户拖动/游戏自己）：移回去。
         let _ = unsafe {
             SetWindowPos(
@@ -661,6 +790,19 @@ impl RestoreOutcome {
 }
 
 #[cfg(target_os = "windows")]
+fn window_layered_alpha(hwnd: windows::Win32::Foundation::HWND) -> Option<u8> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetLayeredWindowAttributes, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA};
+    let mut alpha = 0u8;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+    (unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }.is_ok()
+        && flags.0 & LWA_ALPHA.0 != 0).then_some(alpha)
+}
+
+fn restore_owned_style_bits(current: isize, original: isize, mask: isize) -> isize {
+    (current & !mask) | (original & mask)
+}
+
+#[cfg(target_os = "windows")]
 fn restore_click_through_window(
     hwnd: windows::Win32::Foundation::HWND,
     orig_ex_style: Option<isize>,
@@ -668,38 +810,34 @@ fn restore_click_through_window(
     use windows::Win32::Foundation::COLORREF;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, IsWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-        GWL_EXSTYLE, HWND_TOP, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOACTIVATE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOACTIVATE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_TRANSPARENT,
     };
-    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
-        return false;
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } { return false; }
+    // Without the original style there is no proof of which bits were ours.
+    let Some(original) = orig_ex_style else { return false; };
+    let cur = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let mask = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+    let next_ex = restore_owned_style_bits(cur, original, mask);
+    // Restore opacity before removing the layer; do not rewrite unrelated
+    // extended styles or force the window above other applications.
+    if cur & WS_EX_LAYERED.0 as isize != 0 {
+        let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
     }
-    let opaque = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) }.is_ok();
-    let next_ex = orig_ex_style.unwrap_or_else(|| {
-        let cur = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-        cur & !(WS_EX_LAYERED.0 as isize) & !(WS_EX_TRANSPARENT.0 as isize)
-    });
     unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex) };
     let refreshed = unsafe {
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOP),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        )
+        SetWindowPos(hwnd, None, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED)
     }.is_ok();
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-    let mask = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
-    if !refreshed || (style & mask) != (next_ex & mask)
-        || (style & WS_EX_LAYERED.0 as isize != 0 && !opaque)
+    let actual = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    if !refreshed || actual & mask != next_ex & mask
+        || (actual & WS_EX_LAYERED.0 as isize != 0 && window_layered_alpha(hwnd) != Some(255))
     {
         return false;
     }
     if ACTIVE_TRANSPARENT_HWND.load(Ordering::Acquire) == hwnd.0 as isize {
         ACTIVE_TRANSPARENT_HWND.store(0, Ordering::Release);
+        ACTIVE_TRANSPARENT_PID.store(0, Ordering::Release);
         ACTIVE_TRANSPARENT_HAS_ORIG.store(false, Ordering::Release);
     }
     true
@@ -713,9 +851,12 @@ pub fn emergency_restore_transparent_window() {
     if h == 0 {
         return;
     }
+    let pid = ACTIVE_TRANSPARENT_PID.swap(0, Ordering::AcqRel);
     let has_orig = ACTIVE_TRANSPARENT_HAS_ORIG.swap(false, Ordering::AcqRel);
     let orig_ex = has_orig.then(|| ACTIVE_TRANSPARENT_ORIG_EX.load(Ordering::Acquire));
-    restore_click_through_window(HWND(h as _), orig_ex);
+    if pid != 0 && crate::window720::window_pid(h) == pid {
+        restore_click_through_window(HWND(h as _), orig_ex);
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -745,48 +886,14 @@ pub fn install_crash_rescue_filter() {
 #[cfg(not(target_os = "windows"))]
 pub fn install_crash_rescue_filter() {}
 
-/// 启动看门狗：检查游戏窗口是否残留透明穿透属性（上次崩溃/强杀遗留），有则立即还原。
-#[cfg(target_os = "windows")]
-pub fn rescue_ghost_game_window() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
-    };
-    let Some(hwnd) = crate::tools::find_game_window() else {
-        return false;
-    };
-    let cur = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-    let has_layered = (cur & (WS_EX_LAYERED.0 as isize)) != 0;
-    let has_transparent = (cur & (WS_EX_TRANSPARENT.0 as isize)) != 0;
-    if has_layered && has_transparent {
-        return restore_click_through_window(hwnd, None);
-    }
-    false
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn rescue_ghost_game_window() -> bool {
-    false
-}
-
-/// 启动兜底：按停靠记录把游戏窗口还原到原位置（C# `TryRestoreFromRecord`）。
-///
-/// 正常退出走 `Parker::stop()` 自己还原并清记录；这个入口只在上次是崩溃、
-/// 强杀或更新中断时才有用。两道保护不能省：
-/// 1. HWND 仍有效 **且属主进程名与记录一致**——游戏退出后 Windows 会把
-///    同一个 HWND 值复用给别的窗口，只查 `IsWindow` 会把无关窗口挪走还
-///    报告“已还原”；
-/// 2. 进程重启后 HWND 必然失效，按记录里的进程名重新找可见主窗口。
-///
-/// 找不到就当游戏已关、清记录；`SetWindowPos` 被拒则保留记录下次再试
-/// （瞬时权限/焦点问题不该让窗口永远停在屏外）。
+/// Crash recovery only touches the recorded window/process identity. A
+/// different game process must never inherit an old window's geometry or
+/// transparency state. Legacy records may omit PID but still need the exact
+/// live handle and process name; uncertain records are retained.
 #[cfg(target_os = "windows")]
 pub fn restore_from_record(data_dir: &Path) -> RestoreOutcome {
-    use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, IsIconic, IsWindow, IsWindowVisible, SetWindowPos, ShowWindow, HWND_TOP,
-        SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
-    };
-    use windows::core::BOOL;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, ShowWindow, SW_RESTORE};
 
     let path = park_record_path(data_dir);
     let text = match std::fs::read_to_string(&path) {
@@ -803,81 +910,33 @@ pub fn restore_from_record(data_dir: &Path) -> RestoreOutcome {
         }
     };
 
-    // 按进程名找主窗口（进程重启后旧 HWND 必然失效）。
-    struct FindCtx {
-        name: String,
-        found: Option<HWND>,
+    // No name-only retarget: after a restart an old parked-window record
+    // must not resize or change styles on a new game process.
+    let hwnd = HWND(rec.hwnd as isize as *mut core::ffi::c_void);
+    let owner_pid = crate::window720::window_pid(hwnd.0 as isize);
+    let valid = !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)).as_bool() }
+        && owner_pid != 0 && rec.owner_pid.is_none_or(|pid| pid == owner_pid)
+        && !rec.process_name.is_empty() && same_process_name(&process_name_of_hwnd(hwnd), &rec.process_name);
+    if !valid {
+        if !crate::restart::is_game_running() {
+            clear_park_record(data_dir);
+            return if recovery_pending(data_dir) {
+                RestoreOutcome::Failed("游戏已关闭但无法清理停靠记录".into())
+            } else { RestoreOutcome::GameClosed };
+        }
+        return RestoreOutcome::Failed("无法核实原窗口及进程，拒绝修改当前游戏窗口；请关闭游戏后再恢复".into());
     }
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = unsafe { &mut *(lparam.0 as *mut FindCtx) };
-        // 最小化的窗口 IsWindowVisible 仍为 true，不能排除——找到后下面会
-        // ShowWindow(SW_RESTORE)，这正是 C# 的口径。
-        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            return BOOL(1);
-        }
-        if same_process_name(&process_name_of_hwnd(hwnd), &ctx.name) {
-            ctx.found = Some(hwnd);
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
-
-    let mut hwnd = HWND(rec.hwnd as isize as *mut core::ffi::c_void);
-    if hwnd.0.is_null()
-        || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
-        || (rec.process_name.is_empty()
-            || !same_process_name(&process_name_of_hwnd(hwnd), &rec.process_name))
-    {
-        let mut ctx = FindCtx {
-            name: rec.process_name.clone(),
-            found: None,
-        };
-        unsafe {
-            let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut FindCtx as isize));
-        }
-        match ctx.found {
-            Some(h) => hwnd = h,
-            None => {
-                clear_park_record(data_dir);
-                return RestoreOutcome::GameClosed;
-            }
-        }
-    }
-
     if unsafe { IsIconic(hwnd) }.as_bool() {
         let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
     }
-    if rec.transparent_click_through {
-        if !restore_click_through_window(hwnd, rec.orig_ex_style) {
-            return RestoreOutcome::Failed("未能确认透明停靠窗口已还原，已保留恢复记录。".into());
-        }
-        clear_park_record(data_dir);
-        return RestoreOutcome::Restored(rec.left, rec.top);
-    }
-    // 让开当前焦点（停靠时窗口本来就不该抢前台），并保留尺寸。
-    let ok = unsafe {
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOP),
-            rec.left,
-            rec.top,
-            rec.width,
-            rec.height,
-            SWP_NOACTIVATE | SWP_NOZORDER,
-        )
-    };
-    if ok.is_err() {
-        return RestoreOutcome::Failed(format!(
-            "SetWindowPos 被拒绝（窗口受保护或权限不足），{}",
-            if crate::restart::is_elevated() {
-                "本程序已是管理员，请关闭后台停靠"
-            } else {
-                "请以管理员身份重启本程序"
-            }
-        ));
+    if !restore_record_window(hwnd, owner_pid, &rec) {
+        return RestoreOutcome::Failed("未能核实原窗口坐标、尺寸或透明样式已恢复".into());
     }
     clear_park_record(data_dir);
-    RestoreOutcome::Restored(rec.left, rec.top)
+    if recovery_pending(data_dir) {
+        RestoreOutcome::Failed("窗口已核实但停靠记录清理失败".into())
+    } else { RestoreOutcome::Restored(rec.left, rec.top) }
+
 }
 
 /// Linux 桩：停靠仅 Windows，返回明确错误（不假装成功）。
@@ -906,12 +965,6 @@ impl Parker {
     #[must_use]
     pub fn corrections(&self) -> u32 {
         0
-    }
-
-    /// 停靠记录落盘失败时的错误（Linux 桩：无停靠，恒为 `None`）。
-    #[must_use]
-    pub fn record_save_error(&self) -> Option<&str> {
-        None
     }
 
     pub fn stop_watchdog_only(&mut self) {}
@@ -1013,6 +1066,7 @@ mod tests {
         let rec = ParkRecord {
             process_name: "eFootball.exe".to_string(),
             hwnd: 12345,
+            owner_pid: Some(42),
             left: 100,
             top: 200,
             width: 1280,
@@ -1024,12 +1078,119 @@ mod tests {
         save_park_record(&dir, &rec).unwrap();
         let back = load_park_record(&dir).unwrap();
         assert_eq!(back.hwnd, 12345);
+        assert_eq!(back.owner_pid, Some(42));
+        assert!(save_park_record(&dir, &rec).is_err(), "never overwrite unresolved journal");
+        assert_eq!(load_park_record(&dir).unwrap().hwnd, 12345);
         assert_eq!(back.width, 1280);
         assert!(back.transparent_click_through);
         assert_eq!(back.orig_ex_style, Some(0x0004_0000));
         clear_park_record(&dir);
         assert!(load_park_record(&dir).is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_dummy_parking_journal_identity_and_checked_restore() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
+        let dir = std::env::temp_dir().join(format!("efb-park-dummy-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let h = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("eFB parking test"),
+            WS_POPUP, 30, 40, 880, 540, None, None, None, None) }.unwrap();
+        let hwnd = h.0 as isize;
+        let pid = crate::window720::window_pid(hwnd);
+        assert_ne!(pid, 0);
+        let geometry = (30, 40, 880, 540);
+        assert!(window_rect_matches(h, pid, geometry));
+        let rec = ParkRecord {
+            process_name: process_name_of_hwnd(h),
+            hwnd: hwnd as i64,
+            owner_pid: Some(pid),
+            left: 30, top: 40, width: 880, height: 540,
+            parked_at: "test".into(), transparent_click_through: false, orig_ex_style: None,
+        };
+        save_park_record(&dir, &rec).unwrap();
+        assert!(Parker::start(hwnd, &dir).is_err());
+        assert!(window_rect_matches(h, pid, geometry));
+        clear_park_record(&dir);
+        // A stale PID or stopped watchdog must never move even a valid HWND.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let yielded = AtomicBool::new(false);
+        watchdog_tick(h, pid.wrapping_add(1), &stop, &yielded, 880, 540, 600, 900, true, true);
+        assert!(window_rect_matches(h, pid, geometry));
+        stop.store(true, Ordering::Release);
+        watchdog_tick(h, pid, &stop, &yielded, 880, 540, 600, 900, true, true);
+        assert!(window_rect_matches(h, pid, geometry));
+        stop.store(false, Ordering::Release);
+        yielded.store(true, Ordering::Release);
+        watchdog_tick(h, pid, &stop, &yielded, 880, 540, 600, 900, true, true);
+        assert!(window_rect_matches(h, pid, geometry), "foreground yield prevents all further correction");
+
+        let mut parked = Parker::start(hwnd, &dir).unwrap();
+        assert!(recovery_pending(&dir));
+        assert!(parked.stop_checked());
+        assert!(parked.stop_checked());
+        assert!(window_rect_matches(h, pid, geometry));
+        assert!(!recovery_pending(&dir));
+
+        let mut parked = Parker::start(hwnd, &dir).unwrap();
+        parked.owner_pid = pid.wrapping_add(1);
+        assert!(!parked.stop_checked());
+        assert!(!parked.stop_checked(), "repeated failed restoration stays failed");
+        assert!(recovery_pending(&dir));
+        let saved = load_park_record(&dir).unwrap();
+        assert!(restore_record_window(h, pid, &saved));
+        clear_park_record(&dir);
+        drop(parked);
+        unsafe { DestroyWindow(h) }.unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn transparency_restore_only_reverts_our_style_bits() {
+        let mask = 0b0011;
+        assert_eq!(restore_owned_style_bits(0b1111, 0b0100, mask), 0b1100);
+        assert_eq!(restore_owned_style_bits(0b1111, 0b0101, mask), 0b1101);
+    }
+
+    #[test]
+    fn parking_lifecycle_prioritizes_pause_disable_and_foreground() {
+        use ParkingTransition::*;
+        let mut p = ParkingLifecycle::new(true, false);
+        assert_eq!(p.plan(true, false, true, true, true), ShowForeground);
+        assert_eq!(p.plan(true, false, true, false, false), None);
+        assert_eq!(p.plan(true, true, false, false, false), None);
+        assert_eq!(p.plan(true, false, false, false, false), TryPark);
+        p.complete();
+        assert_eq!(p.plan(true, false, false, false, false), None);
+        assert_eq!(p.plan(true, true, true, true, true), ShowPaused);
+        assert_eq!(p.plan(false, true, false, true, false), ShowDisabled);
+        assert_eq!(p.plan(false, false, false, false, false), None);
+        assert_eq!(p.plan(true, false, true, false, false), None);
+        assert_eq!(p.plan(true, false, false, false, false), TryPark);
+        p.block();
+        assert_eq!(p.plan(true, false, false, false, false), None);
+        assert_eq!(p.plan(false, false, false, false, false), None);
+        assert_eq!(p.plan(true, false, false, false, false), None, "failed recovery does not blindly re-park");
+    }
+
+    #[test]
+    fn foreground_yield_is_latched_until_session_ends() {
+        use std::sync::atomic::AtomicBool;
+        let yielded = AtomicBool::new(false);
+        assert!(!latch_foreground_yield(&yielded, false));
+        assert!(latch_foreground_yield(&yielded, true));
+        assert!(latch_foreground_yield(&yielded, false));
+        // The configured watchdog interval may be long; the guard still
+        // interrupts it on the first observed activation.
+        let mut checked = 0;
+        let start = Instant::now();
+        assert!(!sleep_guarded(Duration::from_secs(60), || {
+            checked += 1;
+            checked < 3
+        }));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

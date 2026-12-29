@@ -8,6 +8,7 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use std::sync::atomic::{fence, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 mod pad_abi;
@@ -48,7 +49,7 @@ const _: () = {
 };
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct XINPUT_GAMEPAD {
     pub wButtons: u16,
     pub bLeftTrigger: u8,
@@ -189,7 +190,33 @@ extern "system" {
 }
 
 static INIT_STATE: AtomicI32 = AtomicI32::new(0);
-static PACKET_SEQ: AtomicI32 = AtomicI32::new(0);
+// Each loaded DLL has one synthetic slot-0 stream shared by
+// GetState and GetStateEx. The packet number changes only when the
+// complete returned gamepad state changes, not when the writer sequence
+// changes or the game polls again. No native passthrough is remapped.
+struct VirtualPacket {
+    state: Option<XINPUT_GAMEPAD>,
+    number: u32,
+}
+
+impl VirtualPacket {
+    const fn new() -> Self {
+        Self { state: None, number: 0 }
+    }
+
+    fn update(&mut self, pad: XINPUT_GAMEPAD) -> u32 {
+        if self.state != Some(pad) {
+            self.number = self.number.wrapping_add(1);
+            self.state = Some(pad);
+        }
+        self.number
+    }
+}
+
+// The lock protects the payload and counter together across simultaneous
+// virtual calls. Never hold it during a native API call, caller-scope check,
+// snapshot read or telemetry update.
+static VIRTUAL_PACKET: Mutex<VirtualPacket> = Mutex::new(VirtualPacket::new());
 static USER_ENABLED: AtomicI32 = AtomicI32::new(1);
 static SHM_RETRY_BUSY: AtomicI32 = AtomicI32::new(0);
 static LAST_SHM_RETRY: AtomicU64 = AtomicU64::new(0);
@@ -899,7 +926,7 @@ unsafe fn filter_get_state(idx: u32, st: *mut XINPUT_STATE, is_ex: bool) -> u32 
             }
         };
         *st = XINPUT_STATE {
-            dwPacketNumber: PACKET_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u32,
+            dwPacketNumber: VIRTUAL_PACKET.lock().unwrap_or_else(|e| e.into_inner()).update(pad),
             Gamepad: pad,
         };
         note_proxy_use(ProxyCall::State, snap.seq);
@@ -1104,6 +1131,51 @@ unsafe extern "system" fn DllMain(inst: *mut c_void, reason: u32, reserved: *mut
 mod tests {
     use super::*;
     use std::mem::offset_of;
+
+    #[test]
+    fn virtual_packet_changes_only_for_the_complete_state_and_wraps() {
+        let mut seq = VirtualPacket::new();
+        let neutral = XINPUT_GAMEPAD::default();
+        assert_eq!(seq.update(neutral), 1);
+        assert_eq!(seq.update(neutral), 1);
+        for (i, pad) in [
+            XINPUT_GAMEPAD { wButtons: 0x1000, ..neutral },
+            XINPUT_GAMEPAD { bLeftTrigger: 1, ..neutral },
+            XINPUT_GAMEPAD { bRightTrigger: 1, ..neutral },
+            XINPUT_GAMEPAD { sThumbLX: 1, ..neutral },
+            XINPUT_GAMEPAD { sThumbLY: -1, ..neutral },
+            XINPUT_GAMEPAD { sThumbRX: 1, ..neutral },
+            XINPUT_GAMEPAD { sThumbRY: -1, ..neutral },
+            neutral,
+        ].into_iter().enumerate() {
+            let expected = i as u32 + 2;
+            assert_eq!(seq.update(pad), expected);
+            assert_eq!(seq.update(pad), expected);
+        }
+        seq.number = u32::MAX;
+        assert_eq!(seq.update(neutral), u32::MAX);
+        assert_eq!(seq.update(XINPUT_GAMEPAD { wButtons: 0x1000, ..neutral }), 0);
+        assert_eq!(seq.update(XINPUT_GAMEPAD { wButtons: 0x1000, ..neutral }), 0);
+    }
+
+    #[test]
+    fn concurrent_identical_virtual_polls_share_one_packet() {
+        let stream = Mutex::new(VirtualPacket::new());
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let stream = &stream;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..128 {
+                        let mut guard = stream.lock().unwrap();
+                        assert_eq!(guard.update(XINPUT_GAMEPAD::default()), 1);
+                    }
+                });
+            }
+        });
+    }
 
     #[test]
     fn pad_shared_v1_layout_matches_c_abi() {

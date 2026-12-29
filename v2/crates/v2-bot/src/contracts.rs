@@ -54,12 +54,23 @@ pub struct InputReceipt {
     pub submitted: bool,
     pub accepted: bool,
     pub sequence: u64,
+    /// Frame and timestamp of the decision to request an input.
+    pub request_frame: u64,
+    pub requested_at_ms: u64,
+    /// Actual non-neutral publication time; 0 means no confirmed submission.
     pub submitted_at_ms: u64,
     pub session_id: u64,
     pub proxy_read: Option<bool>,
     pub pad_sequence: Option<u64>,
     pub game_observed_frame: Option<u64>,
     pub game_changed: Option<bool>,
+}
+
+/// A classified page label may be used in input diagnostics; placeholders cannot.
+#[must_use]
+pub fn trusted_input_page(label: &str) -> bool {
+    !matches!(label.trim(), "" | "识别中" | "未知" | "未知页" | "黑屏" | "水印加载页" | "加载中"
+        | "unknown" | "Unknown" | "black" | "Black" | "watermark" | "Watermark" | "loading" | "Loading")
 }
 
 /// 按会话与序号严格关联三段输入回执的状态跟踪器。
@@ -79,6 +90,7 @@ impl InputReceiptTracker {
     pub fn begin_session(&mut self) {
         self.session_id = self.session_id.saturating_add(1);
         self.pending = None;
+        self.last = None;
     }
 
     #[must_use]
@@ -105,22 +117,38 @@ impl InputReceiptTracker {
         proxy_read: Option<bool>,
         pad_sequence: Option<u64>,
     ) -> InputReceipt {
+        self.record_request(0, submitted_at_ms, accepted.then_some(submitted_at_ms), proxy_read, pad_sequence)
+    }
+
+    /// Record a request even when it was suppressed before publication.
+    /// A proxy read can only belong to the same confirmed publication.
+    pub fn record_request(
+        &mut self,
+        request_frame: u64,
+        requested_at_ms: u64,
+        submitted_at_ms: Option<u64>,
+        proxy_read: Option<bool>,
+        pad_sequence: Option<u64>,
+    ) -> InputReceipt {
         if self.session_id == 0 {
             self.session_id = 1;
         }
         self.next_sequence = self.next_sequence.saturating_add(1);
+        let submitted = submitted_at_ms.is_some();
         let receipt = InputReceipt {
-            submitted: true,
-            accepted,
+            submitted,
+            accepted: submitted,
             sequence: self.next_sequence,
-            submitted_at_ms,
+            request_frame,
+            requested_at_ms,
+            submitted_at_ms: submitted_at_ms.unwrap_or_default(),
             session_id: self.session_id,
-            proxy_read,
-            pad_sequence,
+            proxy_read: submitted.then_some(proxy_read).flatten(),
+            pad_sequence: submitted.then_some(pad_sequence).flatten(),
             game_observed_frame: None,
             game_changed: None,
         };
-        self.pending = accepted.then_some(receipt);
+        self.pending = submitted.then_some(receipt);
         self.last = Some(receipt);
         receipt
     }
@@ -140,6 +168,7 @@ impl InputReceiptTracker {
         if pending.session_id != session_id
             || pending.sequence != sequence
             || pending.game_changed.is_some()
+            || observed_frame <= pending.request_frame
         {
             return false;
         }

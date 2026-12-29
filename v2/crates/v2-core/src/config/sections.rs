@@ -691,9 +691,9 @@ impl Default for WeeklyConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct BackgroundParkingConfig {
-    /// 是否启用后台停靠（挂机开始时停靠，停止时还原原位置）。
+    /// 是否启用后台停靠（可热更新；前台、暂停及停止时解除，后台且画面就绪可恢复）。
     pub enabled: bool,
-    /// 看门狗校验间隔毫秒：游戏自行挪回窗口时重新移出屏幕。
+    /// 看门狗校验间隔毫秒：仅后台且同一窗口时纠正漂移，用户主动唤回立即让路。
     pub watchdog_interval_ms: i32,
     /// 实验性零位移透明穿透停靠（WS_EX_LAYERED | WS_EX_TRANSPARENT + HWND_BOTTOM，仅 WGC 生效）。
     pub transparent_click_through: bool,

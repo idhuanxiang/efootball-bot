@@ -226,6 +226,7 @@ impl BotEngine {
         pad: &mut dyn PadSink,
     ) -> (BotAction, Duration) {
         self.last_feedback_submitted = false;
+        self.last_feedback_press = None;
         self.last_suppressed_action = None;
         let timing = self.timing_frame.take();
         let league_debit_input = self.last_decision_reason.as_ref()
@@ -262,6 +263,7 @@ impl BotEngine {
             submit: Duration::ZERO,
             pressed_at: None,
             released_at: None,
+            submitted: None,
         };
         let action = if hub_confirm_without_focus {
             self.last_suppressed_action = Some((format!("{action:?}"), "hub_confirm_without_focus"));
@@ -422,6 +424,7 @@ impl BotEngine {
         };
         self.last_feedback_submitted = measured.pressed_at.is_some()
             && !self.cfg.dry_run && !matches!(action.inner(), BotAction::IdleTap);
+        self.last_feedback_press = if self.last_feedback_submitted { measured.submitted } else { None };
         (action, measured.submit)
     }
 }

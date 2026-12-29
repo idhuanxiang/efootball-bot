@@ -549,13 +549,10 @@
             serde_json::json!({ "source": "cached_preview", "decision_from_same_capture": false, "frame": null }),
             serde_json::json!({ "source": "decision_capture", "decision_from_same_capture": true, "frame": 42 }),
         ];
-        let paired = |imgs: &[serde_json::Value]| {
-            imgs.iter().any(|img| {
-                img["decision_from_same_capture"].as_bool() == Some(true)
-                    && img["frame"].as_u64().is_some()
-            })
-        };
-        assert!(!paired(&images[..1]));
-        assert!(paired(&images));
+        use super::feedback::screenshot_pairing as paired;
+        assert_eq!(paired(&images[..0]), (0, 0, "none"));
+        assert_eq!(paired(&images[..1]), (0, 1, "none"));
+        assert_eq!(paired(&images), (1, 2, "partial"));
+        assert_eq!(paired(&images[1..]), (1, 1, "complete"));
     }
 

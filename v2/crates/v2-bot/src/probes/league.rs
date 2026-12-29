@@ -952,11 +952,19 @@ pub(crate) fn recover_free_gp_focus(
             || w.text.contains("执行训练课") || w.text.contains("金币")) {
         return None;
     }
-    let mut seen_zero = false;
+    let mut seen_amount = false;
     for word in words.iter().filter(|w| in_row(w)) {
-        match word.text.trim().to_ascii_lowercase().as_str() {
-            "g" | "gp" | "go" | "o" => {}
-            "0" | "g0" | "gp0" if !seen_zero => seen_zero = true,
+        // Full-frame OCR can insert a space between the GP icon and the digit.
+        let mut token = word.text.to_ascii_lowercase();
+        token.retain(|c| !c.is_whitespace());
+        match token.as_str() {
+            "g" | "gp" => {}
+            // A noisy full-frame read can only request the isolated digit check
+            // below. Never normalize these tokens to a payable zero.
+            "0" | "g0" | "gp0" | "o" | "go" | "₀" | "g₀" | "gp₀" | "g∩" | ")0"
+                if !seen_amount => {
+                seen_amount = true;
+            }
             _ => return None,
         }
     }

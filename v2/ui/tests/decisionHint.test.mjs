@@ -10,12 +10,12 @@ const { decisionHint } = await import("data:text/javascript;base64," + Buffer.fr
 test("same-task focus changes require the exact submitted input and fresh observation", () => {
   const nav = { frame: 8, scenario: "intl", from: "比赛页", observed: "比赛页", observed_frame: 9,
     fresh_ocr: true, focus_before: 0, focus_after: 1 };
-  const status = { decision: { code: "menu_transition_review", task: "intl", frame: 10 },
-    recent_input: { frame: 8, submitted: true, page_before: "比赛页" }, navigation: nav };
+  const status = { decision: { code: "menu_transition_review", task: "intl", frame: 10, fresh: true, input_session_id: 2 },
+    recent_input: { frame: 8, submitted: true, accepted: true, task: "intl", session_id: 2, page_before: "比赛页" }, navigation: nav };
   assert.equal(decisionHint(status).hint, "等待目标页面出现");
   assert.match(decisionHint(status).focus, /移动/);
   assert.equal(decisionHint(status).stage, "progressed");
-  assert.equal(decisionHint(status).stageLabel, "真正推进");
+  assert.equal(decisionHint(status).stageLabel, "已观察到变化");
   for (const change of [{ frame: 7 }, { scenario: "intlweekly" }, { observed_frame: 11 },
     { fresh_ocr: false }, { focus_after: null }, { observed: "主菜单" }]) {
     assert.equal(decisionHint({ ...status, navigation: { ...nav, ...change } }).focus, null);
@@ -36,28 +36,28 @@ test("five-state classification separates waiting, insufficient evidence, submit
 
   // Submitted (no proxy_read yet, no page change).
   const submitted = decisionHint({
-    decision: { code: "post_input_wait", fresh: true, frame: 3, task: "intl" },
-    recent_input: { frame: 3, submitted: true, game_read: null, page_before: "主菜单", page_after: "" },
+    decision: { code: "post_input_wait", fresh: true, frame: 3, task: "intl", input_session_id: 2 },
+    recent_input: { frame: 3, submitted: true, accepted: true, task: "intl", session_id: 2, game_read: null, page_before: "主菜单", page_after: "" },
   });
   assert.equal(submitted.stage, "submitted");
   assert.equal(submitted.stageLabel, "已提交");
 
   // Proxy read on unchanged page is NOT progressed!
   const proxyRead = decisionHint({
-    decision: { code: "post_input_wait", fresh: true, frame: 4, task: "intl" },
-    recent_input: { frame: 4, submitted: true, game_read: true, page_before: "半场", page_after: "半场" },
+    decision: { code: "post_input_wait", fresh: true, frame: 5, task: "intl", input_session_id: 2 },
+    recent_input: { frame: 4, submitted: true, accepted: true, task: "intl", session_id: 2, game_read: true, page_before: "半场", page_after: "半场", observed_frame: 5 },
   });
   assert.equal(proxyRead.stage, "proxy_read");
   assert.equal(proxyRead.stageLabel, "已读取");
 
   // Progressed via page change or delayed page.
   assert.equal(decisionHint({
-    decision: { code: "post_input_wait", fresh: true, frame: 5, task: "intl" },
-    recent_input: { frame: 5, submitted: true, game_read: true, page_before: "主菜单", page_after: "比赛页" },
+    decision: { code: "post_input_wait", fresh: true, frame: 6, task: "intl", input_session_id: 2 },
+    recent_input: { frame: 5, submitted: true, accepted: true, task: "intl", session_id: 2, game_read: true, page_before: "主菜单", page_after: "比赛页", observed_frame: 6 },
   }).stage, "progressed");
   assert.equal(decisionHint({
-    decision: { code: "post_input_wait", fresh: true, frame: 6, task: "intl" },
-    recent_input: { frame: 6, submitted: true, game_read: true, page_before: "主菜单", page_after: "主菜单", delayed_page: "比赛页" },
+    decision: { code: "post_input_wait", fresh: true, frame: 8, task: "intl", input_session_id: 2 },
+    recent_input: { frame: 6, submitted: true, accepted: true, task: "intl", session_id: 2, game_read: true, page_before: "主菜单", page_after: "主菜单", observed_frame: 7, delayed_page: "比赛页", delayed_frame: 8 },
   }).stage, "progressed");
 
   // New taxonomy hints.
@@ -67,7 +67,7 @@ test("five-state classification separates waiting, insufficient evidence, submit
   assert.equal(decisionHint({ decision: { code: "weekly_open_settings", frame: 7, fresh: true } }).hint, "准备打开周活动设置");
 
   // Stale recent_input must NOT lock stage on suppressed/idle/paused or far-future frames.
-  const oldProgressed = { frame: 5, submitted: true, game_read: true, page_before: "主菜单", page_after: "比赛页" };
+  const oldProgressed = { frame: 5, submitted: true, accepted: true, task: "intl", session_id: 2, game_read: true, page_before: "主菜单", page_after: "比赛页", observed_frame: 6 };
   assert.equal(decisionHint({
     decision: { code: "dialog_not_submitted", fresh: true, frame: 6, task: "intl" },
     recent_input: oldProgressed,
@@ -81,7 +81,25 @@ test("five-state classification separates waiting, insufficient evidence, submit
     recent_input: oldProgressed,
   }).stage, "waiting_game");
   assert.equal(decisionHint({
-    decision: { code: "post_input_wait", fresh: true, frame: 20, task: "intl" },
+    decision: { code: "post_input_wait", fresh: true, frame: 20, task: "intl", input_session_id: 2 },
     recent_input: oldProgressed,
   }).stage, "waiting_game");
+});
+
+test("placeholder, missing observation, wrong task or late session cannot imply progress", () => {
+  const decision = { code: "unknown_menu_review", task: "intl", frame: 9, fresh: true, input_session_id: 7 };
+  const receipt = { frame: 8, submitted: true, accepted: true, task: "intl", session_id: 7, game_read: null,
+    page_before: "主菜单", page_after: "联赛主页", observed_frame: 9 };
+  assert.equal(decisionHint({ decision, recent_input: receipt }).stage, "progressed");
+  for (const page of ["识别中", "未知", "未知页", "黑屏", "水印加载页"]) {
+    assert.equal(decisionHint({ decision, recent_input: { ...receipt, page_after: page } }).stage, "submitted");
+    assert.equal(decisionHint({ decision, recent_input: { ...receipt, page_before: page } }).stage, "submitted");
+  }
+  for (const patch of [{ observed_frame: null }, { observed_frame: 8 }, { observed_frame: 10 }]) {
+    assert.equal(decisionHint({ decision, recent_input: { ...receipt, ...patch } }).stage, "submitted");
+  }
+  for (const patch of [{ accepted: false }, { submitted: false }, { task: "intlweekly" }, { session_id: 6 }]) {
+    assert.equal(decisionHint({ decision, recent_input: { ...receipt, ...patch } }).stage, "waiting_game");
+  }
+  assert.equal(decisionHint({ decision: { ...decision, fresh: false }, recent_input: receipt }).stage, "insufficient_evidence");
 });

@@ -276,7 +276,9 @@ fn status_snapshot(state: &Arc<Mutex<HostState>>) -> BotStatus {
     BotStatus {
         decision: st.diagnostic_telemetry.decision.clone().filter(|d| st.running && d.task == st.active_scenario),
         recent_input: st.diagnostic_telemetry.recent_inputs.back()
-            .filter(|i| st.running && i.task == st.active_scenario).cloned()
+            .filter(|i| st.running && i.task == st.active_scenario
+                && st.diagnostic_telemetry.decision.as_ref().is_some_and(|d|
+                    d.task == i.task && d.input_session_id == i.session_id)).cloned()
             .map(|mut input| {
                 #[cfg(any(windows, test))]
                 { input.action = worker_helpers::format_action_log(&input.action); }

@@ -93,12 +93,18 @@ pub(super) fn maybe_rebuild_capture(
                 format!("捕获{cause}：尝试 {backend}，等待首张可用画面"),
             );
             // A screen-based backend should not probe an off-screen game.
-            if !probe_only && backend != "wgc" && tick.parker.take().is_some() {
+            if !probe_only && backend != "wgc" && tick.parker.is_some() {
                 tick.blind_unparked = true;
+                if !super::stop_parking_checked(&mut tick.parker, state, "捕获后端切换") {
+                    return Some(StopReason::WindowUnavailable);
+                }
             }
             if hwnd != tick.hwnd {
-                let parked = tick.parker.take().is_some();
-                tick.park_after_resize |= parked && tick.resize_target.is_some();
+                let parked = tick.parker.is_some();
+                if !super::stop_parking_checked(&mut tick.parker, state, "游戏窗口换绑") {
+                    return Some(StopReason::WindowUnavailable);
+                }
+                tick.park_after_resize |= parked && tick.resize_target.is_some() && !tick.blind_unparked;
             }
             let result = v2_vision::open_capturer_with_data_dir(backend, hwnd, tick.data_dir.clone())
                 .and_then(|session| {
@@ -157,6 +163,7 @@ pub(super) fn maybe_rebuild_capture(
         Some(Ok((c, hwnd))) => {
             if tick.hwnd != hwnd {
                 tick.resize_pending = tick.resize_target.is_some();
+                tick.resize_wait = capture_recovery::ResizeWaitBudget::new(Instant::now());
                 tick.resize_sample = None;
                 tick.proxy_watch.restarted(Instant::now());
                 tick.pad_last_rebuild_attempt = None;
@@ -180,8 +187,9 @@ pub(super) fn maybe_rebuild_capture(
             }
             *verifying_unpark = false;
             tick.backend_wgc = c.backend_name() == "wgc";
-            if !matches!(c.backend_name(), "wgc" | "gdi") {
-                let _ = tick.parker.take();
+            if !matches!(c.backend_name(), "wgc" | "gdi")
+                && !super::stop_parking_checked(&mut tick.parker, state, "桌面捕获切换") {
+                return Some(StopReason::WindowUnavailable);
             }
             tick.capturer = frame_ring::TappingCapturer::with_tracker(
                 c,

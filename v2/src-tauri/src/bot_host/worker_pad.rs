@@ -90,6 +90,74 @@ pub(super) enum WorkerPad<'m> {
     Viiper(ViiperPad),
 }
 
+/// A paused XInput mapping is a temporary handoff, not permission to
+/// claim some other owner or a later control epoch.
+#[cfg(windows)]
+pub(super) struct PausePadLease {
+    generation: u64,
+    epoch: Option<u32>,
+}
+
+#[cfg(windows)]
+impl WorkerPad<'_> {
+    pub(super) fn release_for_pause(&mut self, state: &Arc<Mutex<HostState>>) -> Result<PausePadLease, String> {
+        let generation = lock(state).session_generation;
+        match self {
+            Self::Proxy(w) => {
+                let pid = std::process::id();
+                let epoch = w.owner_epoch(pid).ok_or("暂停时手柄映射已换主")?;
+                w.panic_release();
+                if w.owner_epoch(pid) != Some(epoch) || !w.release_confirmed() {
+                    return Err("暂停手柄释放未核实".into());
+                }
+                Ok(PausePadLease { generation, epoch: Some(epoch) })
+            }
+            Self::Viiper(v) => {
+                // Preserve the existing connected virtual-device lifecycle.
+                // Neutral is not a guarantee that hidden physical devices
+                // have been restored. Normal stop still runs full restore.
+                v.panic_release();
+                Ok(PausePadLease { generation, epoch: None })
+            }
+        }
+    }
+
+    pub(super) fn resume_after_pause(&mut self, lease: &PausePadLease,
+        tick: &WindowsTickState, state: &Arc<Mutex<HostState>>, stop: &AtomicBool)
+        -> Result<(), String> {
+        let same_session = || {
+            let st = lock(state);
+            st.session_generation == lease.generation
+                && std::ptr::eq(Arc::as_ptr(&st.stop), stop)
+                && st.running && !st.stopping && !stop.load(Ordering::Acquire)
+                && !st.pause_signal.load(Ordering::Acquire)
+        };
+        let allowed = || same_session() && tick.steam_input.as_ref().is_none_or(|s| s.verified());
+        if !allowed() {
+            return Err("恢复手柄时会话已停止或 Steam 账号已变化".into());
+        }
+        match (self, lease.epoch) {
+            (Self::Proxy(w), Some(epoch)) => {
+                let pid = std::process::id();
+                if !w.reclaim_paused(pid, epoch, v2_input::pad::TARGET_GLOBAL) {
+                    return Err("暂停释放后的手柄映射/总闸已变化，不自动重新接管".into());
+                }
+                if !allowed() {
+                    if w.owner_epoch(pid).is_some() { w.panic_release(); }
+                    return Err("恢复手柄时会话已停止或 Steam 账号已变化".into());
+                }
+                Ok(())
+            }
+            (Self::Viiper(_), None) => Ok(()),
+            _ => Err("暂停期间手柄后端发生变化".into()),
+        }
+    }
+
+    pub(super) fn pause_is_native(&self) -> bool {
+        matches!(self, Self::Proxy(_))
+    }
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn sample_proxy_reply(
     read: impl FnOnce() -> v2_input::pad::ProxyReply,
@@ -241,7 +309,8 @@ fn proxy_publish_does_not_imply_a_game_read() {
     struct Buffer([u8; v2_input::pad::STRUCT_SIZE]);
     let mut buf = Buffer([0; v2_input::pad::STRUCT_SIZE]);
     let mut writer = PadWriter::new(&mut buf.0).unwrap();
-    writer.init(1234);
+    writer.init(std::process::id());
+    writer.set_active(true, false);
     let mut pad = WorkerPad::Proxy(writer);
     let mut probe = InputProbe::new(&mut pad, 0);
     probe.publish(&PadState::neutral());
@@ -265,6 +334,25 @@ fn proxy_publish_does_not_imply_a_game_read() {
     assert_eq!(probe.last_pad_sequence(), submitted_seq);
 }
 
+#[cfg(all(windows, test))]
+#[test]
+fn paused_proxy_ignores_heartbeat_and_blocks_non_neutral_submission() {
+    use v2_input::{PadWriter, PadState};
+    let mut bytes = [0u8; v2_input::pad::STRUCT_SIZE];
+    let mut w = PadWriter::new(&mut bytes).unwrap();
+    w.init(std::process::id());
+    w.set_active(true, false);
+    w.panic_release();
+    let seq = w.seq();
+    let mut pad = WorkerPad::Proxy(w);
+    let mut probe = InputProbe::new(&mut pad, 0);
+    probe.heartbeat(500);
+    probe.publish(&PadState::neutral());
+    probe.publish(&PadState::neutral().with_button(1));
+    assert_eq!(probe.submission_evidence(), Some((false, None)));
+    assert!(matches!(&pad, WorkerPad::Proxy(w) if w.seq() == seq && w.release_confirmed()));
+}
+
 #[cfg(windows)]
 impl PadSink for InputProbe<'_, '_> {
     fn submission_evidence(&self) -> Option<(bool, Option<bool>)> {
@@ -281,6 +369,17 @@ impl PadSink for InputProbe<'_, '_> {
         }
         match &mut *self.pad {
             WorkerPad::Proxy(w) => {
+                // A paused or foreign mapping is physically released. Even
+                // neutral output/telemetry must not overwrite another owner.
+                if !w.is_owned(std::process::id()) {
+                    if active {
+                        self.failed = true;
+                        self.read = None;
+                        self.pressed = None;
+                        self.last_seq = None;
+                    }
+                    return;
+                }
                 let before = active.then(|| w.proxy_reply().state_calls);
                 let seq = w.publish(state);
                 if active {
@@ -309,20 +408,24 @@ impl PadSink for WorkerPad<'_> {
     fn publish(&mut self, state: &v2_input::PadState) {
         match self {
             Self::Proxy(w) => {
-                let _ = w.publish(state);
+                if w.is_owned(std::process::id()) { let _ = w.publish(state); }
             }
             Self::Viiper(v) => v.publish(state),
         }
     }
     fn heartbeat(&mut self, now_ms: u64) {
         match self {
-            Self::Proxy(w) => w.heartbeat(now_ms),
+            Self::Proxy(w) => {
+                if w.is_owned(std::process::id()) { w.heartbeat(now_ms); }
+            }
             Self::Viiper(v) => v.heartbeat(now_ms),
         }
     }
     fn panic_release(&mut self) {
         match self {
-            Self::Proxy(w) => w.panic_release(),
+            Self::Proxy(w) => {
+                if w.owner_epoch(std::process::id()).is_some() { w.panic_release(); }
+            }
             Self::Viiper(v) => v.panic_release(),
         }
     }
@@ -443,6 +546,13 @@ enum PadRebuildOutcome {
 #[cfg(target_os = "windows")]
 fn rebuild_pad(pad: &mut WorkerPad, hide_physical: bool, data_dir: &Path,
     steam_input: Option<&crate::steam_rotation::SteamInputSession>, stop: &AtomicBool) -> PadRebuildOutcome {
+    // A stop/account change may have arrived while inference or recovery
+    // was running. Do not reacquire the mapping or reconnect a virtual pad
+    // once that session is no longer authorized.
+    if stop.load(Ordering::Acquire) || steam_input.is_some_and(|s| !s.verified()) {
+        pad.panic_release();
+        return PadRebuildOutcome::Rebuilt(false);
+    }
     match pad {
         WorkerPad::Viiper(_) => {
             if let WorkerPad::Viiper(old) = pad {
@@ -455,6 +565,9 @@ fn rebuild_pad(pad: &mut WorkerPad, hide_physical: bool, data_dir: &Path,
                 std::thread::sleep(Duration::from_millis(300));
             }
             std::thread::sleep(Duration::from_millis(500));
+            if stop.load(Ordering::Acquire) || steam_input.is_some_and(|s| !s.verified()) {
+                return PadRebuildOutcome::Rebuilt(false);
+            }
             match ViiperPad::connect(bundled_viiper_path().as_deref()) {
                 Ok(mut new_pad) => {
                     let allowed = || !stop.load(Ordering::Acquire) && steam_input.is_none_or(|s| s.verified());
@@ -492,6 +605,22 @@ fn rebuild_pad(pad: &mut WorkerPad, hide_physical: bool, data_dir: &Path,
             PadRebuildOutcome::VerdictPending
         }
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn stopped_session_cannot_reclaim_controller_during_rebuild() {
+    let mut bytes = [0u8; v2_input::pad::STRUCT_SIZE];
+    let mut writer = v2_input::pad::PadWriter::new(&mut bytes).unwrap();
+    writer.init(std::process::id());
+    writer.set_targets(v2_input::pad::TARGET_GLOBAL);
+    writer.set_active(true, false);
+    writer.publish(&v2_input::PadState::neutral().with_button(1));
+    let mut pad = WorkerPad::Proxy(writer);
+    let stopped = AtomicBool::new(true);
+    let result = rebuild_pad(&mut pad, false, Path::new("."), None, &stopped);
+    assert!(matches!(result, PadRebuildOutcome::Rebuilt(false)));
+    assert!(matches!(&pad, WorkerPad::Proxy(writer) if writer.release_confirmed()));
 }
 
 #[cfg(target_os = "windows")]
@@ -538,6 +667,11 @@ pub(super) fn handle_pad_rebuild(
     now: Instant,
     stop: &AtomicBool,
 ) -> bool {
+    // No recovery work (especially a reclaim) should begin after stop.
+    if stop.load(Ordering::Acquire) {
+        pad.panic_release();
+        return false;
+    }
     let uses_proxy = matches!(pad, WorkerPad::Proxy(_));
     let give_up = |action: PadRebuildAction, state: &Arc<Mutex<HostState>>| -> bool {
         if action == PadRebuildAction::GiveUp {

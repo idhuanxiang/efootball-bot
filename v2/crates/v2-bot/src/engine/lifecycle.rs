@@ -15,6 +15,8 @@ pub(super) struct SessionState {
 impl BotEngine {
     pub(super) fn stop_for_fault(&mut self, message: String) {
         self.input_receipts.begin_session();
+        self.page_transition.observation = None;
+        self.page_transition.observation_receipt_seq = None;
         self.session.faulted = true;
         self.session.stopped = true;
         self.session.task_completed = false;
@@ -172,6 +174,18 @@ impl BotEngine {
         report.applied.push("dry_run".to_string());
         self.cfg.audio = cfg.audio.clone();
         report.applied.push("audio".to_string());
+        // Runtime parking enable/disable is handled by the worker at the
+        // next safe frame boundary. The parking method/interval stay fixed
+        // for an existing session to avoid changing its window journal.
+        if self.cfg.background_parking.enabled != cfg.background_parking.enabled {
+            self.cfg.background_parking.enabled = cfg.background_parking.enabled;
+            report.applied.push("background_parking.enabled".to_string());
+        }
+        if self.cfg.background_parking.transparent_click_through != cfg.background_parking.transparent_click_through
+            || self.cfg.background_parking.watchdog_interval_ms != cfg.background_parking.watchdog_interval_ms
+        {
+            report.needs_restart.push("background_parking.mode_or_interval".to_string());
+        }
         self.scheduler.apply_config(cfg.schedule.clone());
         self.cfg.schedule = cfg.schedule.clone();
         report.applied.push("schedule".to_string());
@@ -235,6 +249,10 @@ impl BotEngine {
     }
 
     /// 单步执行一拍（仅暂停状态有效）：下一轮 `tick` 跑一次决策后自动回到暂停。
+    pub fn step_pending(&self) -> bool {
+        self.session.paused && self.session.step_once
+    }
+
     pub fn request_step(&mut self) {
         if self.session.paused {
             self.session.step_once = true;
@@ -246,7 +264,6 @@ impl BotEngine {
     /// 与 IdleTap 节流状态；场次计数不清零（会话统计由调用方在新建引擎时起算）。
     /// 外部停机信号（`set_stop_flag`）不清除——那是宿主的句柄，不是会话状态。
     pub fn reset_session(&mut self) {
-        self.input_receipts.begin_session();
         self.end_daily_session();
         self.capture_rebound();
         self.pending_ui_refresh = false;

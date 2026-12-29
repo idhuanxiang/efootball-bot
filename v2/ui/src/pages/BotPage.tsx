@@ -933,7 +933,7 @@ export default function BotPage({
                             </p>}
                             {status.recent_input && <>
                               <p>最近输入 · 第 {status.recent_input.frame} 帧 · {status.recent_input.action} · {
-                                !status.recent_input.submitted ? "提交失败" : status.recent_input.game_read ? "代理已读取" :
+                                !status.recent_input.submitted || !status.recent_input.accepted ? "已请求，未提交" : status.recent_input.game_read ? "代理已读取" :
                                 status.recent_input.game_read === false ? "已提交，暂未观察到代理读取" : "已提交，读取状态未知"}</p>
                               <p>{status.recent_input.page_before} → {status.recent_input.page_after || (status.recent_input.submitted ? "等待新画面" : "未提交")}</p>
                               {evidence?.focus && <p>{evidence.focus}</p>}

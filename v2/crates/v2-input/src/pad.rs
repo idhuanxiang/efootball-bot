@@ -329,6 +329,36 @@ impl<'a> PadWriter<'a> {
         self.publish(&PadState::neutral());
     }
 
+    /// Read the owner and manual-control epoch before releasing a session.
+    /// Unlike is_owned, this also recognizes an already-released mapping.
+    pub fn owner_epoch(&self, pid: u32) -> Option<u32> {
+        let base = self.buf.as_ptr();
+        unsafe {
+            (read_u32(base, off::MAGIC) == MAGIC
+                && read_u32(base, off::VERSION) == VERSION
+                && read_u32(base, off::STRUCT_SIZE) == STRUCT_SIZE as u32
+                && read_u32(base, off::WRITER_PID) == pid)
+                .then(|| read_u32(base, off::CONTROL_EPOCH))
+        }
+    }
+
+    /// Reclaim only the same inactive, neutral owner/epoch left by pause.
+    /// The host also must verify the current session, account and stop signal.
+    pub fn reclaim_paused(&mut self, pid: u32, epoch: u32, target_mask: u32) -> bool {
+        if self.owner_epoch(pid) != Some(epoch) || !self.release_confirmed() {
+            return false;
+        }
+        self.reclaim(pid, target_mask, &PadState::neutral());
+        if self.owner_epoch(pid) != Some(epoch) {
+            // Another control epoch won. Do not overwrite a foreign owner.
+            if self.owner_epoch(pid).is_some() {
+                self.panic_release();
+            }
+            return false;
+        }
+        true
+    }
+
     /// Confirms the shared state only, not hardware or game consumption.
     pub fn release_confirmed(&self) -> bool {
         PadReader::new(self.buf).ok().and_then(|r| r.read_snapshot())
@@ -339,16 +369,23 @@ impl<'a> PadWriter<'a> {
     /// 夺回被别的进程改写的映射：恢复 writer_pid / `ACTIVE | READY` / 目标位，清 `PANIC`，
     /// 再发布一次当前状态。只在总闸世代未变时调用。
     pub fn reclaim(&mut self, writer_pid: u32, target_mask: u32, state: &PadState) {
+        // The previous payload may contain a held button. Never make it
+        // eligible again merely by refreshing the expired heartbeat. Keep
+        // passthrough active until the new state and heartbeat are published.
+        self.set_active(false, true);
         let base = self.buf.as_mut_ptr();
         unsafe {
             write_u32(base, off::WRITER_PID, writer_pid);
             write_u32(base, off::TARGET_MASK, target_mask);
+        }
+        self.publish(state);
+        #[cfg(windows)]
+        self.heartbeat(crate::shm::tick_ms());
+        unsafe {
+            fence(Ordering::SeqCst);
             write_u32(base, off::FLAGS, FLAG_ACTIVE | FLAG_READY);
             fence(Ordering::SeqCst);
         }
-        #[cfg(windows)]
-        self.heartbeat(crate::shm::tick_ms());
-        self.publish(state);
     }
 
 /// 这块映射是否仍由本进程持有且处于接管状态。
@@ -709,6 +746,49 @@ mod tests {
         assert_ne!(flags & FLAG_PANIC, 0);
         let r = PadReader::new(&buf).unwrap();
         assert_eq!(r.read_snapshot().unwrap().state(), PadState::neutral());
+    }
+
+    #[test]
+    fn paused_reclaim_requires_matching_inactive_neutral_owner_and_epoch() {
+        let mut buf = fresh_buffer();
+        let mut w = PadWriter::new(&mut buf).unwrap();
+        w.init(7);
+        w.set_targets(TARGET_GLOBAL);
+        w.set_active(true, false);
+        assert!(!w.reclaim_paused(7, 0, TARGET_GLOBAL));
+        w.panic_release();
+        let epoch = w.owner_epoch(7).unwrap();
+        assert!(!w.reclaim_paused(8, epoch, TARGET_GLOBAL));
+        assert!(!w.reclaim_paused(7, epoch.wrapping_add(1), TARGET_GLOBAL));
+        assert!(w.release_confirmed());
+        assert!(w.reclaim_paused(7, epoch, TARGET_GLOBAL));
+        assert!(w.is_owned(7));
+        w.panic_release();
+        assert!(w.release_confirmed());
+    }
+
+    #[test]
+    fn panic_release_remains_inactive_even_if_heartbeat_or_payload_is_written() {
+        let mut buf = fresh_buffer();
+        let mut w = PadWriter::new(&mut buf).unwrap();
+        w.init(7);
+        w.set_targets(TARGET_GLOBAL);
+        w.set_active(true, false);
+        w.heartbeat(5_000);
+        w.publish(&PadState::neutral().with_button(buttons::A));
+        w.panic_release();
+        w.heartbeat(5_200);
+        w.publish(&PadState::neutral());
+        assert!(w.release_confirmed());
+        assert!(!w.is_owned(7));
+        let seq = w.seq();
+        w.reclaim(7, TARGET_GLOBAL, &PadState::neutral());
+        assert!(w.is_owned(7));
+        assert_eq!(w.seq(), seq.wrapping_add(2));
+        let snapshot = PadReader::new(&buf).unwrap().read_snapshot().unwrap();
+        assert_eq!(snapshot.state(), PadState::neutral());
+        let flags = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!(snapshot.flags)) };
+        assert_eq!(flags, FLAG_ACTIVE | FLAG_READY);
     }
 
     #[test]

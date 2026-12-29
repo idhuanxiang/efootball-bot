@@ -12,7 +12,7 @@ const STAGE_LABELS: Record<DecisionStage, string> = {
   insufficient_evidence: "证据不足",
   submitted: "已提交",
   proxy_read: "已读取",
-  progressed: "真正推进",
+  progressed: "已观察到变化",
 };
 
 const hints: Record<string, string> = {
@@ -127,13 +127,29 @@ const WAITING_GAME_CODES = new Set([
   "wrong_submenu",
 ]);
 
+const UNCLASSIFIED_PAGES = new Set(["", "识别中", "未知", "未知页", "黑屏", "水印加载页", "加载中",
+  "unknown", "Unknown", "black", "Black", "watermark", "Watermark", "loading", "Loading"]);
+
+function trustedPage(page: string | null | undefined) {
+  return page != null && !UNCLASSIFIED_PAGES.has(page.trim());
+}
+
 export function decisionHint(status: Pick<BotStatus, "decision" | "recent_input" | "navigation">) {
   const { decision, recent_input: input, navigation: nav } = status;
   const code = decision?.code ?? undefined;
   const hint = code ? hints[code] : undefined;
-  const sameInput = decision && nav && input?.submitted && nav.frame === input.frame
+  // Input observations can only describe an exact task/session. A later known
+  // page must not be used to turn a blocked or stale request into a success.
+  const inputRelevant = Boolean(decision && input?.submitted && input.accepted
+    && input.task === decision.task && input.session_id === decision.input_session_id
+    && input.session_id != null && input.frame <= decision.frame
+    && (decision.frame - input.frame <= 3
+      || input.observed_frame === decision.frame || input.delayed_frame === decision.frame));
+  const freshObservation = Boolean(inputRelevant && decision?.fresh === true);
+  const sameInput = freshObservation && nav && input && decision && nav.frame === input.frame
     && nav.scenario === decision.task && nav.from === input.page_before
-    && nav.observed_frame != null && nav.observed_frame > input.frame
+    && trustedPage(nav.from) && nav.observed_frame != null && nav.observed_frame > input.frame
+    && nav.observed_frame - input.frame <= 3
     && nav.observed_frame <= decision.frame && nav.fresh_ocr && nav.from === nav.observed;
   const focusMoved = Boolean(
     sameInput && nav?.focus_before != null && nav?.focus_after != null
@@ -142,24 +158,14 @@ export function decisionHint(status: Pick<BotStatus, "decision" | "recent_input"
   const focus = sameInput && nav.focus_before != null && nav.focus_after != null
     ? (nav.focus_before === nav.focus_after ? "同页焦点未变" : "已观察到同页焦点移动") : null;
 
-  const pageChanged = Boolean(
-    input?.submitted && (
-      (input.page_after && input.page_after !== input.page_before)
-      || (input.delayed_page && input.delayed_page !== input.page_before)
-      || focusMoved
-    ),
-  );
-
-  const inputRelevant = Boolean(
-    input?.submitted && (
-      decision?.frame == null
-      || (input.frame <= decision.frame && (
-        decision.frame - input.frame <= 3
-        || input.observed_frame === decision.frame
-        || input.delayed_frame === decision.frame
-      ))
-    ),
-  );
+  const validObservedFrame = (frame: number | null | undefined) =>
+    Boolean(input && decision && frame != null && frame > input.frame
+      && frame - input.frame <= 3 && frame <= decision.frame);
+  const pageChanged = Boolean(freshObservation && trustedPage(input?.page_before) && (
+    (validObservedFrame(input?.observed_frame) && trustedPage(input?.page_after) && input?.page_after !== input?.page_before)
+    || (validObservedFrame(input?.delayed_frame) && trustedPage(input?.delayed_page) && input?.delayed_page !== input?.page_before)
+    || focusMoved
+  ));
 
   let stage: DecisionStage;
   if ((code && EVIDENCE_INSUFFICIENT_CODES.has(code)) || decision?.fresh === false) {

@@ -281,3 +281,28 @@ fn engine_bumps_input_session_id_on_scenario_switch_and_reset() {
     assert!(engine.input_session_id() > after_active);
     assert!(engine.last_input_receipt().is_none());
 }
+
+#[test]
+fn rejected_requests_and_rebound_cannot_claim_input_or_old_progress() {
+    let mut tracker = v2_bot::InputReceiptTracker::default();
+    tracker.begin_session();
+    let session = tracker.session_id();
+    let blocked = tracker.record_request(8, 100, None, Some(true), Some(99));
+    assert!(!blocked.submitted && !blocked.accepted);
+    assert_eq!((blocked.request_frame, blocked.requested_at_ms, blocked.submitted_at_ms), (8, 100, 0));
+    assert_eq!(blocked.proxy_read, None);
+    assert_eq!(blocked.pad_sequence, None);
+    assert!(tracker.pending().is_none());
+    assert!(!tracker.reconcile_game_observation(session, blocked.sequence, 9, true));
+
+    let sent = tracker.record_request(10, 200, Some(215), Some(true), Some(12));
+    assert!(sent.submitted && sent.accepted);
+    assert_eq!(sent.submitted_at_ms, 215);
+    assert!(!tracker.reconcile_game_observation(session, sent.sequence, 10, true));
+    assert!(tracker.reconcile_game_observation(session, sent.sequence, 11, true));
+    assert_eq!(tracker.last().unwrap().game_changed, Some(true));
+    tracker.begin_session();
+    assert!(tracker.last().is_none());
+    assert!(tracker.pending().is_none());
+    assert!(!tracker.reconcile_game_observation(session, sent.sequence, 12, true));
+}

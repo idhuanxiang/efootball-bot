@@ -128,6 +128,7 @@ pub(crate) struct MeasuredPad<'a> {
     pub(crate) submit: Duration,
     pub(crate) pressed_at: Option<Instant>,
     pub(crate) released_at: Option<Instant>,
+    pub(crate) submitted: Option<(u64, Option<u64>)>,
 }
 
 impl PadSink for MeasuredPad<'_> {
@@ -136,11 +137,18 @@ impl PadSink for MeasuredPad<'_> {
     }
     fn publish(&mut self, state: &PadState) {
         let start = Instant::now();
+        let active = *state != PadState::neutral();
+        let pressed_at_ms = active.then(crate::engine::now_ms);
         self.sink.publish(state);
         self.submit += start.elapsed();
-        if *state != PadState::neutral() {
+        if active {
             self.pressed_at = Some(Instant::now());
             self.released_at = None;
+            // Sample acceptance at the active publication boundary. A later
+            // failed neutral release must not erase evidence that a press was sent.
+            self.submitted = pressed_at_ms
+                .filter(|_| self.sink.submission_evidence().is_none_or(|(accepted, _)| accepted))
+                .map(|at| (at, self.sink.last_pad_sequence()));
         } else if self.pressed_at.is_some() && self.released_at.is_none() {
             self.released_at = Some(Instant::now());
         }
@@ -158,6 +166,38 @@ impl PadSink for MeasuredPad<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_press_receipt_survives_release_failure_but_not_rejected_press() {
+        struct Sink { accepted: bool, allow_press: bool }
+        impl PadSink for Sink {
+            fn publish(&mut self, state: &PadState) {
+                self.accepted = *state != PadState::neutral() && self.allow_press;
+            }
+            fn submission_evidence(&self) -> Option<(bool, Option<bool>)> {
+                Some((self.accepted, None))
+            }
+            fn last_pad_sequence(&self) -> Option<u64> { Some(12) }
+            fn heartbeat(&mut self, _: u64) {}
+            fn panic_release(&mut self) {}
+        }
+        let mut sink = Sink { accepted: false, allow_press: true };
+        let mut measured = MeasuredPad {
+            sink: &mut sink, submit: Duration::ZERO, pressed_at: None, released_at: None, submitted: None,
+        };
+        measured.publish(&PadState::neutral().with_button(1));
+        let receipt = measured.submitted.expect("actual non-neutral submission");
+        assert_eq!(receipt.1, Some(12));
+        assert!(receipt.0 > 0);
+        measured.publish(&PadState::neutral());
+        assert_eq!(measured.submitted, Some(receipt));
+        let mut rejected = Sink { accepted: false, allow_press: false };
+        let mut measured = MeasuredPad {
+            sink: &mut rejected, submit: Duration::ZERO, pressed_at: None, released_at: None, submitted: None,
+        };
+        measured.publish(&PadState::neutral().with_button(1));
+        assert!(measured.submitted.is_none());
+    }
 
     #[test]
     fn action_timing_requires_real_post_release_frame_and_never_claims_consumption() {

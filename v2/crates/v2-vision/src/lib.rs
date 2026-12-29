@@ -262,6 +262,8 @@ pub struct FeedbackFrameHint {
     pub inference_fault: bool,
     /// A foreground notice reached its timeout or an input was suppressed.
     pub notice_fault: bool,
+    /// The current step ended abnormally; retain this exact decision even without a screenshot.
+    pub terminal_fault: bool,
     pub unchanged_focus: bool,
     pub black: bool,
 }

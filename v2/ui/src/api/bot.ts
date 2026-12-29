@@ -79,8 +79,8 @@ export interface BotStatus {
   matches_done: number;
   key_matches: number;
   skipped_matches: number;
-  decision?: { code?: string | null; consecutive?: number; frame: number; task: string | null; fresh: boolean; notice: string | null; detail: string | null } | null;
-  recent_input?: { frame: number; action: string; submitted: boolean; game_read: boolean | null; page_before: string; page_after: string; observed_frame: number | null; delayed_frame?: number | null; delayed_page?: string | null } | null;
+  decision?: { code?: string | null; consecutive?: number; frame: number; input_session_id: number; task: string | null; fresh: boolean; notice: string | null; detail: string | null } | null;
+  recent_input?: { frame: number; session_id: number; sequence: number; task: string | null; requested_at_ms: number; at_ms: number; action: string; submitted: boolean; accepted: boolean; game_read: boolean | null; page_before: string; page_after: string; observed_frame: number | null; delayed_frame?: number | null; delayed_page?: string | null } | null;
   last_action: string | null;
   last_action_info?: ActionInfoDto | null;
   current_screen?: string | null;

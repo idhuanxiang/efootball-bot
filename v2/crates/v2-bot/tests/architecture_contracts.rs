@@ -54,6 +54,8 @@ fn input_receipt_defaults_and_json_contract() {
     assert!(!default_receipt.submitted);
     assert!(!default_receipt.accepted);
     assert_eq!(default_receipt.sequence, 0);
+    assert_eq!(default_receipt.request_frame, 0);
+    assert_eq!(default_receipt.requested_at_ms, 0);
     assert_eq!(default_receipt.submitted_at_ms, 0);
     assert_eq!(default_receipt.session_id, 0);
     assert_eq!(default_receipt.proxy_read, None);
@@ -65,6 +67,8 @@ fn input_receipt_defaults_and_json_contract() {
         submitted: true,
         accepted: false,
         sequence: 42,
+        request_frame: 88,
+        requested_at_ms: 123_400,
         submitted_at_ms: 123_456,
         session_id: 7,
         proxy_read: Some(true),
@@ -79,6 +83,8 @@ fn input_receipt_defaults_and_json_contract() {
             "submitted": true,
             "accepted": false,
             "sequence": 42,
+            "request_frame": 88,
+            "requested_at_ms": 123400,
             "submitted_at_ms": 123456,
             "session_id": 7,
             "proxy_read": true,

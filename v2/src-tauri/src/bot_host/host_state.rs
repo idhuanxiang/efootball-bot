@@ -273,11 +273,17 @@ fn recovered_proxy_clears_old_missing_module_verdict() {
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub(crate) struct InputTimelineEntry {
     pub(crate) frame: u64,
+    pub(crate) session_id: u64,
+    pub(crate) sequence: u64,
+    pub(crate) pad_sequence: Option<u64>,
     pub(crate) task: Option<String>,
     pub(crate) observed_frame: Option<u64>,
+    pub(crate) requested_at_ms: u64,
+    /// Timestamp of the actual press (0 when the request was not submitted).
     pub(crate) at_ms: i64,
     pub(crate) action: String,
     pub(crate) submitted: bool,
+    pub(crate) accepted: bool,
     pub(crate) game_read: Option<bool>,
     pub(crate) page_before: String,
     pub(crate) page_after: String,
@@ -311,6 +317,7 @@ pub(crate) struct PopupTelemetry {
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct LiveDecision {
     pub frame: u64,
+    pub input_session_id: u64,
     pub task: Option<String>,
     pub fresh: bool,
     pub notice: Option<&'static str>,
@@ -322,7 +329,8 @@ pub struct LiveDecision {
 impl DiagnosticTelemetry {
     pub(crate) fn record_decision(&mut self, mut current: LiveDecision) {
         if let Some(last) = &self.decision {
-            if current.code.is_some() && last.code == current.code && last.task == current.task
+            if current.input_session_id == last.input_session_id
+                && current.code.is_some() && last.code == current.code && last.task == current.task
                 && last.notice == current.notice && last.detail == current.detail
                 && last.frame.checked_add(1) == Some(current.frame)
             {
@@ -334,9 +342,13 @@ impl DiagnosticTelemetry {
 
     // A new frame can only close the latest input of its own task. A late
     // observation must not make an earlier missed action look successful.
-    pub(crate) fn observe_current_input(&mut self, page: &str, frame: u64, task: Option<&str>) {
+    pub(crate) fn observe_current_input(&mut self, page: &str, frame: u64, task: Option<&str>, session_id: u64) {
+        if !v2_bot::contracts::trusted_input_page(page) {
+            return;
+        }
         if let Some(entry) = self.recent_inputs.back_mut() {
-            if !entry.submitted || entry.frame >= frame || entry.task.as_deref() != task {
+            if !entry.submitted || !entry.accepted || entry.frame >= frame || frame - entry.frame > 3
+                || entry.task.as_deref() != task || entry.session_id != session_id {
                 return;
             }
             if entry.observed_frame.is_none() && entry.page_after.is_empty() {
@@ -345,7 +357,7 @@ impl DiagnosticTelemetry {
             } else if entry.observed_frame.is_some_and(|first| frame > first)
                 && frame - entry.frame <= 3 && entry.delayed_frame.is_none()
                 && !entry.page_before.is_empty() && entry.page_before == entry.page_after
-                && page != entry.page_after && !matches!(page, "" | "识别中" | "未知" | "未知页")
+                && page != entry.page_after
             {
                 // Correlation only. Never use a later transition as an input ACK.
                 entry.delayed_frame = Some(frame);
@@ -392,7 +404,7 @@ impl DiagnosticTelemetry {
 fn decision_run_requires_adjacent_frames_and_identical_task_and_reason() {
     let mut t = DiagnosticTelemetry::default();
     let mut record = |frame, task: &str, code| {
-        t.record_decision(LiveDecision { frame, task: Some(task.into()), code: Some(code),
+        t.record_decision(LiveDecision { frame, input_session_id: 1, task: Some(task.into()), code: Some(code),
             notice: None, detail: None, fresh: true, consecutive: 1 });
         t.decision.as_ref().unwrap().consecutive
     };
@@ -407,21 +419,21 @@ fn decision_run_requires_adjacent_frames_and_identical_task_and_reason() {
 #[test]
 fn late_transition_is_bounded_and_does_not_change_first_observation_or_ack() {
     let mut t = DiagnosticTelemetry::default();
-    t.record_input(InputTimelineEntry { frame: 8, submitted: true, task: Some("intl".into()),
+    t.record_input(InputTimelineEntry { frame: 8, submitted: true, accepted: true, session_id: 1, task: Some("intl".into()),
         page_before: "主菜单".into(), ..Default::default() });
-    t.observe_current_input("主菜单",9,Some("intl"));
-    t.observe_current_input("识别中",10,Some("intl"));
-    t.observe_current_input("活动列表",10,Some("intlweekly"));
+    t.observe_current_input("主菜单",9,Some("intl"),1);
+    t.observe_current_input("识别中",10,Some("intl"),1);
+    t.observe_current_input("活动列表",10,Some("intlweekly"),1);
     assert_eq!(t.recent_inputs[0].delayed_frame,None);
-    t.observe_current_input("联赛主页",11,Some("intl"));
-    t.observe_current_input("比赛页",12,Some("intl"));
+    t.observe_current_input("联赛主页",11,Some("intl"),1);
+    t.observe_current_input("比赛页",12,Some("intl"),1);
     let e = &t.recent_inputs[0];
     assert_eq!(e.delayed_page.as_deref(),Some("联赛主页"));
     assert_eq!((e.observed_frame,e.delayed_frame,e.game_read),(Some(9),Some(11),None));
     assert_eq!(e.page_after,"主菜单");
-    t.record_input(InputTimelineEntry {frame: 20, submitted:true,page_before:"主菜单".into(),..Default::default()});
-    t.observe_current_input("主菜单",21,None);
-    t.observe_current_input("比赛页",24,None);
+    t.record_input(InputTimelineEntry {frame: 20, submitted:true,accepted:true,page_before:"主菜单".into(),..Default::default()});
+    t.observe_current_input("主菜单",21,None,0);
+    t.observe_current_input("比赛页",24,None,0);
     assert!(t.recent_inputs[1].delayed_page.is_none());
 }
 
@@ -431,11 +443,11 @@ fn input_timeline_is_bounded_and_preserves_first_observed_destination() {
     let mut telemetry = DiagnosticTelemetry::default();
     for at_ms in 0..70 {
         telemetry.record_input(InputTimelineEntry {
-            at_ms, submitted: true, ..Default::default()
+            at_ms, submitted: true, accepted: true, ..Default::default()
         });
     }
-    telemetry.observe_current_input("活动列表",1,None);
-    telemetry.observe_current_input("主菜单",2,None);
+    telemetry.observe_current_input("活动列表",1,None,0);
+    telemetry.observe_current_input("主菜单",2,None,0);
     assert_eq!(telemetry.recent_inputs.back().unwrap().observed_frame, Some(1));
     assert!(telemetry.recent_inputs.front().unwrap().page_after.is_empty());
     let json = telemetry.to_json();
@@ -450,13 +462,30 @@ fn input_timeline_is_bounded_and_preserves_first_observed_destination() {
 #[test]
 fn input_destination_excludes_failed_and_cross_task_events() {
     let mut t = DiagnosticTelemetry::default();
-    t.record_input(InputTimelineEntry { frame: 8, submitted: true, task: Some("intl".into()), ..Default::default() });
-    t.observe_current_input("A", 8, Some("intl"));
-    t.observe_current_input("B", 9, Some("intlweekly"));
+    t.record_input(InputTimelineEntry { frame: 8, submitted: true, accepted: true, task: Some("intl".into()), ..Default::default() });
+    t.observe_current_input("A", 8, Some("intl"),0);
+    t.observe_current_input("B", 9, Some("intlweekly"),0);
     assert!(t.recent_inputs[0].page_after.is_empty());
     t.record_input(InputTimelineEntry { frame: 10, submitted: false, ..Default::default() });
-    t.observe_current_input("C", 11, None);
+    t.observe_current_input("C", 11, None,0);
     assert!(t.recent_inputs.iter().all(|e| e.observed_frame.is_none()));
+}
+
+#[cfg(test)]
+#[test]
+fn first_observation_rejects_placeholder_and_previous_session() {
+    let mut telemetry = DiagnosticTelemetry::default();
+    telemetry.record_input(InputTimelineEntry { frame: 8, submitted: true, accepted: true,
+        session_id: 3, task: Some("intl".into()), page_before: "主菜单".into(), ..Default::default() });
+    for page in ["识别中", "未知页", "黑屏", "水印加载页"] {
+        telemetry.observe_current_input(page, 9, Some("intl"), 3);
+    }
+    telemetry.observe_current_input("联赛主页", 9, Some("intl"), 4);
+    assert!(telemetry.recent_inputs.back().unwrap().page_after.is_empty());
+    telemetry.observe_current_input("联赛主页", 10, Some("intl"), 3);
+    let entry = telemetry.recent_inputs.back().unwrap();
+    assert_eq!(entry.page_after, "联赛主页");
+    assert_eq!(entry.observed_frame, Some(10));
 }
 
 #[derive(Clone, Copy)]

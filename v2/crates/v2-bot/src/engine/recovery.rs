@@ -121,6 +121,7 @@ impl BotEngine {
         self.last_screen_label = None;
         self.last_logged_screen = None;
         self.page_transition.observation = None;
+        self.page_transition.observation_receipt_seq = None;
         self.steady_in_match_streak = 0;
         self.ocr_stale_failures = 0;
         self.pending_ui_refresh = true;

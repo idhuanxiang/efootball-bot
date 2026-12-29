@@ -59,6 +59,7 @@ $expectedLibReplays = @(
     'scenarios::my_league::points_entry_tests::release_replay_item_aim_interrupted_scroll_does_not_retry_on_weak_evidence',
     'engine::recovery::tests::release_replay_rebind_rejects_old_evidence_in_every_scenario',
     'engine::tests::release_replay_real_frames_match_uncached_decisions',
+    'engine::tests::release_replay_background_parking_enable_hot_applies_without_changing_active_mode_or_interval',
     'engine::tests::release_replay_ladder_rating_layout_not_change_wording_owns_page_and_input',
     'engine::tests::release_replay_ladder_rating_layout_rejects_unverified_and_sensitive_controls',
     'engine::tests::release_replay_ladder_rating_fading_panel_waits_for_the_same_bright_ok',
@@ -88,6 +89,7 @@ $expectedLibReplays = @(
     'scenarios::stud::is_at_menu_tests::release_replay_stud_training_ignored_x_is_bounded',
     'scenarios::stud::is_at_menu_tests::release_replay_stud_purchase_receipt_detail_list_chain_counts_once',
     'scenarios::stud::is_at_menu_tests::release_replay_stud_skill_card_shortage_stops_without_input_or_completion',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_noisy_gp_amount_needs_an_independent_zero',
     'scenarios::stud::is_at_menu_tests::release_replay_stud_public_transactions_require_intent_and_current_focus',
     'scenarios::stud::is_at_menu_tests::release_replay_stud_transactions_do_not_retry_consume_or_count_ambiguous_results',
     'scenarios::stud::is_at_menu_tests::release_replay_stud_prior_receipts_and_oscillating_focus_do_not_count',
@@ -216,4 +218,41 @@ Invoke-ReplaySuite -CargoArgs @(
     'weekly_intro_and_next_screen_replay_without_back_or_second_confirm',
     'weekly_team_confirmation_rechecks_real_dialog_focus_in_both_tiers',
     'real_fulltime_with_missing_score_advances_only_on_current_evidence'
+)
+
+# v5 stability contracts are required on both main CI and tagged releases.
+Invoke-ReplaySuite -CargoArgs @(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'p1_runtime_contracts',
+    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) -ExpectedTests @(
+    'degraded_ocr_only_never_confirms_unverified_stud_payment',
+    'degraded_ocr_only_never_confirms_unverified_league_exp_purchase',
+    'stale_timeout_and_black_frames_never_drive_sensitive_confirm',
+    'same_geometry_popup_with_changed_text_must_reevaluate',
+    'blue_advance_button_or_corner_confirm_is_candidate_only',
+    'input_receipt_tracker_separates_stages_and_rejects_stale_receipts',
+    'engine_bumps_input_session_id_on_scenario_switch_and_reset',
+    'rejected_requests_and_rebound_cannot_claim_input_or_old_progress'
+)
+
+Invoke-ReplaySuite -CargoArgs @(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'p2_safety_and_recovery',
+    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) -ExpectedTests @(
+    'low_risk_single_button_confirms_once_and_respects_reread_guards',
+    'decision_reason_stays_within_static_sanitized_vocabulary',
+    'stud_zero_gp_only_and_nonzero_or_unknown_price_never_confirm',
+    'my_league_exp_purchase_rejects_insufficient_or_unknown_price_or_unfocused_debit',
+    'input_receipt_tracker_rejects_late_duplicate_and_cross_session_reconciliation'
+)
+
+Invoke-ReplaySuite -CargoArgs @(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'p2_stability_audit',
+    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) -ExpectedTests @(
+    'wait_and_wait_after_refresh_pad_heartbeat_without_blocking_stop',
+    'home_guide_never_fires_blind_back_on_unknown_frame_and_caps_total_budget',
+    'match_brain_clears_settlement_chain_on_division_home_and_new_match_start',
+    'opponent_preview_does_not_fire_back_in_weekly_or_my_league',
+    'progress_and_reward_track_gates_handle_noise_and_unsubmitted_rollback'
 )

@@ -96,9 +96,12 @@ fn from_handle(handle: HANDLE, name: &str) -> io::Result<Self> {
 
 impl Drop for PadSharedMapping {
     fn drop(&mut self) {
-        if !self.base.is_null() {
-            let mut w = self.writer();
-            if w.is_owned(std::process::id()) {
+        if !self.base.is_null() && self.writer().is_owned(std::process::id()) {
+            // This is the emergency path, after the original writer was
+            // dropped. Continue the mapped sequence rather than starting
+            // at 0, which could duplicate a previously served sequence.
+            let buf = unsafe { std::slice::from_raw_parts_mut(self.base, STRUCT_SIZE) };
+            if let Ok(mut w) = PadWriter::resume(buf) {
                 w.panic_release();
             }
         }
@@ -106,5 +109,35 @@ impl Drop for PadSharedMapping {
             let _ = UnmapViewOfFile(self.view);
             let _ = CloseHandle(self.handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pad::{buttons, PadReader, PadState, TARGET_GLOBAL};
+
+    #[test]
+    fn emergency_mapping_drop_finishes_existing_sequence() {
+        // Separate, disposable name: never open the game's live mapping.
+        let name = format!(r"Local\EfootballBot-Test.Drop.{}.{}", std::process::id(), tick_ms());
+        let mut mapping = PadSharedMapping::create_or_open(&name).unwrap();
+        let observer = PadSharedMapping::create_or_open(&name).unwrap();
+        let previous = {
+            let mut writer = mapping.writer();
+            writer.init(std::process::id());
+            writer.set_targets(TARGET_GLOBAL);
+            writer.set_active(true, false);
+            writer.heartbeat(tick_ms());
+            writer.publish(&PadState::neutral());
+            writer.publish(&PadState::neutral().with_button(buttons::A))
+        };
+        drop(mapping);
+        let buf = unsafe { std::slice::from_raw_parts(observer.base, STRUCT_SIZE) };
+        let snapshot = PadReader::new(buf).unwrap().read_snapshot().unwrap();
+        let seq = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!(snapshot.seq)) };
+        assert_eq!(seq, previous.wrapping_add(2));
+        assert!(!snapshot.is_active());
+        assert_eq!(snapshot.state(), PadState::neutral());
     }
 }

@@ -6,10 +6,16 @@ impl BotHost {
         self.frame_ring.lock().ok().and_then(|ring| ring.latest.clone())
     }
 
-    pub(crate) fn feedback_frames(&self) -> (
-        Option<Arc<frame_ring::LatestFrame>>, Vec<Arc<frame_ring::LatestFrame>>, Vec<String>,
-    ) {
-        self.frame_ring.lock().ok().map(|ring| ring.feedback_frames()).unwrap_or_default()
+    pub(crate) fn feedback_frames(&self) -> frame_ring::FeedbackSnapshot {
+        self.frame_ring.lock().ok().map(|ring| {
+            let (preview, history, decisions) = ring.feedback_frames();
+            frame_ring::FeedbackSnapshot { preview, history, decisions,
+                generation: ring.session_generation, previous_failure: ring.previous_failure() }
+        }).unwrap_or_default()
+    }
+
+    pub(crate) fn feedback_generation(&self) -> u64 {
+        lock(&self.state).session_generation
     }
 
     #[cfg(test)]
