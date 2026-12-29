@@ -88,19 +88,85 @@ pub(crate) fn is_reward_track(obs: &Observation) -> bool {
     (middle && right) || ((middle || right) && task)
 }
 
-pub(crate) fn advance_reward_track(
-    last: &mut Option<(Instant, u8)>, now: Instant, logs: &mut Vec<String>,
-) -> Result<BotAction, &'static str> {
-    let attempts = match *last {
-        Some((at, _)) if now.saturating_duration_since(at) < Duration::from_secs(2) =>
-            return Ok(BotAction::Wait(220)),
-        Some((_, 3..)) => return Err("奖励进度页三次确认后仍未离开，已停止按键"),
-        Some((_, n)) => n,
-        None => 0,
-    };
-    *last = Some((now, attempts + 1));
-    logs.push(format!("[赛后活动] 奖励进度页已核验，按 A 下一步（第 {} 次）", attempts + 1));
-    Ok(BotAction::Confirm)
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RewardTrackGate {
+    fingerprint: Option<u64>,
+    attempts: u8,
+    last_press: Option<Instant>,
+    previous_press: Option<Instant>,
+}
+
+fn reward_track_fingerprint(obs: &Observation) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for w in &obs.words {
+        if w.score.is_finite() && w.score < 0.55 {
+            continue;
+        }
+        let norm = crate::ocr_norm::normalize_text(&w.text);
+        if norm.is_empty() {
+            continue;
+        }
+        if norm.contains("奖励") || norm.contains("格子") || norm.contains("距离")
+            || norm.contains("还差") || norm.contains("剩余") || norm.contains("总积分")
+            || norm.contains("下一步") || norm.contains("前进") || norm.contains("条件")
+        {
+            norm.hash(&mut hasher);
+            ((w.x * 10.0) as i32).hash(&mut hasher);
+            ((w.y * 10.0) as i32).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+impl RewardTrackGate {
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn pending_within(&self, window: Duration) -> bool {
+        self.last_press.is_some_and(|at| at.elapsed() < window)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rewind_last_press(&mut self, delta: Duration) {
+        if let Some(at) = self.last_press.as_mut() {
+            *at -= delta;
+        }
+    }
+
+    pub(crate) fn reject_last(&mut self) {
+        if self.last_press.is_some() {
+            self.attempts = self.attempts.saturating_sub(1);
+            self.last_press = self.previous_press.take();
+        }
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        obs: &Observation,
+        now: Instant,
+        logs: &mut Vec<String>,
+    ) -> Result<BotAction, &'static str> {
+        let fp = reward_track_fingerprint(obs);
+        if self.fingerprint != Some(fp) {
+            self.fingerprint = Some(fp);
+            self.attempts = 0;
+            self.last_press = None;
+            self.previous_press = None;
+        }
+        if self.last_press.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(2)) {
+            return Ok(BotAction::Wait(220));
+        }
+        if self.attempts >= 3 {
+            return Err("奖励进度页三次确认后仍未离开，已停止按键");
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        self.previous_press = self.last_press;
+        self.last_press = Some(now);
+        logs.push(format!("[赛后活动] 奖励进度页已核验，按 A 下一步（第 {} 次）", self.attempts));
+        Ok(BotAction::Confirm)
+    }
 }
 
 pub(crate) fn verified_activity_center_reward(obs: &Observation) -> bool {
@@ -710,5 +776,28 @@ mod tests {
             c.step(&map_obs(), true),
             Some(BotAction::WaitAfter(Box::new(BotAction::DpadRight), 250))
         );
+    }
+
+    #[test]
+    fn reward_track_gate_separates_tracks_and_rolls_back_unsubmitted_confirm() {
+        let mut gate = RewardTrackGate::default();
+        let mut logs = Vec::new();
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+
+        let track_a = obs(vec![w("奖励", 0.8, 0.08), w("剩余2格子", 0.4, 0.25), w("下一步", 0.9, 0.92)]);
+        let track_b = obs(vec![w("奖励", 0.8, 0.08), w("剩余5格子", 0.4, 0.25), w("下一步", 0.9, 0.92)]);
+
+        // First press then reject_last (unsubmitted): next immediate attempt is allowed and count stays 1.
+        assert!(gate.advance(&track_a, at(0), &mut logs).unwrap().is_confirm());
+        gate.reject_last();
+        assert!(gate.advance(&track_a, at(100), &mut logs).unwrap().is_confirm());
+        assert_eq!(gate.advance(&track_a, at(500), &mut logs).unwrap(), BotAction::Wait(220));
+        assert!(gate.advance(&track_a, at(2200), &mut logs).unwrap().is_confirm());
+        assert!(gate.advance(&track_a, at(4300), &mut logs).unwrap().is_confirm());
+        assert!(gate.advance(&track_a, at(6400), &mut logs).is_err());
+
+        // Distinct reward track immediately gets a fresh budget.
+        assert!(gate.advance(&track_b, at(6500), &mut logs).unwrap().is_confirm());
     }
 }

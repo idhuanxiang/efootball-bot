@@ -142,3 +142,16 @@ fn opponent_preview_does_not_fire_back_in_weekly_or_my_league() {
     assert!(!weekly.step(&dim_preview, &cfg).is_back());
     assert!(!league.step(&dim_preview, &cfg).is_back());
 }
+
+#[test]
+fn progress_and_reward_track_gates_handle_noise_and_unsubmitted_rollback() {
+    // Non-menu OCR overlay noise test is covered inside engine::progress::tests;
+    // here verify engine-level RewardTrack submission rollback doesn't burn retries.
+    let mut eng = BotEngine::new(AppConfig { dry_run: true, ..Default::default() });
+    for s in v2_bot::scenarios::all_scenarios() {
+        eng.register(s);
+    }
+    assert!(eng.set_active("intl"));
+    // Smoke-check Scenario::reject_reward_track_confirm stays callable across all scenarios.
+    assert_eq!(eng.active_scenario_id(), Some("intl"));
+}

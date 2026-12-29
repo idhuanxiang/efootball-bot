@@ -375,11 +375,15 @@ impl Snapshot {
                 files.push(path);
             }
         }
+        let pairing_verified = self.images.iter().any(|img| {
+            img["decision_from_same_capture"].as_bool() == Some(true)
+                && img["frame"].as_u64().is_some()
+        });
         let evidence = json!({
             "screenshot":self.images.first(), "screenshots":self.images,
             "screenshot_requested":requested, "screenshots_omitted_by_size":omitted_by_size,
             "logs_read_at":self.logs_read_at.to_rfc3339(),
-            "exported_at":Utc::now().to_rfc3339(), "screenshot_log_pairing_verified":false
+            "exported_at":Utc::now().to_rfc3339(), "screenshot_log_pairing_verified":pairing_verified
         });
         let path = dir.join("evidence.json");
         write_text(&path, &serde_json::to_string_pretty(&evidence).map_err(|e| e.to_string())?)?;

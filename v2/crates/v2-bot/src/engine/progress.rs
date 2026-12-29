@@ -110,7 +110,16 @@ impl Progress {
             *self = Self::default();
             return Status::Running;
         }
-        let text = obs.normalized_joined();
+        let raw_text = obs.normalized_joined();
+        let stable_text = if matches!(
+            page,
+            PageKind::MainMenu | PageKind::MatchHub | PageKind::LeaguePage
+        ) {
+            raw_text.to_owned()
+        } else {
+            stable_non_menu_text(obs)
+        };
+        let text = stable_text.as_str();
         let visual = (
             obs.probes.corner_content_share.to_bits(),
             obs.probes.light_share.to_bits(),
@@ -124,11 +133,11 @@ impl Progress {
         // A moved selection is progress even if every label is unchanged. Compare
         // against the original text so a series of small changes cannot drift.
         let moved = page == PageKind::MatchHub && self.visual.is_some_and(|v| v.3 != visual.3);
-        let jitter = menu
-            && obs.probes.has_pixels
+        let jitter = obs.probes.has_pixels
             && self.visual == Some(visual)
             && self.text != text
-            && one_glyph_changed(&self.text, text);
+            && (one_glyph_changed(&self.text, text)
+                || (!menu && same_non_menu_anchors(&self.text, text)));
         // A single weak read on an unmoving menu must not erase the recovery
         // budget. Never substitute old OCR text into a decision.
         let uncertain = menu && self.page == Some(page) && self.actions >= 3
@@ -241,9 +250,95 @@ pub(super) fn stall_observation(
     )
 }
 
+/// Filter volatile performance overlay tokens (FPS, ms, GPU/CPU temps, etc.)
+/// on non-menu pages so jitter does not reset the stagnation budget.
+fn stable_non_menu_text(obs: &Observation) -> String {
+    let mut parts = Vec::with_capacity(obs.words.len());
+    for w in &obs.words {
+        let lower = w.text.trim().to_ascii_lowercase();
+        if lower.is_empty() || is_overlay_noise_token(&lower) {
+            continue;
+        }
+        parts.push(lower);
+    }
+    parts.join("")
+}
+
+fn is_overlay_noise_token(lower: &str) -> bool {
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    if matches!(compact.as_str(), "fps" | "gpu" | "cpu" | "ram" | "vram" | "ocr" | "yolo" | "ms") {
+        return true;
+    }
+    let has_digit = compact.chars().any(|c| c.is_ascii_digit());
+    has_digit && (compact.contains("fps")
+        || compact.contains("gpu")
+        || compact.contains("cpu")
+        || compact.contains("°c")
+        || compact.ends_with("ms")
+        || compact.ends_with('%'))
+}
+
+fn same_non_menu_anchors(a: &str, b: &str) -> bool {
+    const ANCHORS: &[&str] = &["全场", "比赛结束", "终场", "实力评分", "经验值", "活动奖励", "下一步", "ok", "确认", "确定", "返回"];
+    let mut any_anchor = false;
+    for anchor in ANCHORS {
+        let in_a = a.contains(anchor);
+        let in_b = b.contains(anchor);
+        if in_a != in_b {
+            return false;
+        }
+        any_anchor |= in_a;
+    }
+    if !any_anchor || a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let shared = a.chars().filter(|c| b.contains(*c)).count();
+    let max_len = a.chars().count().max(b.chars().count()).max(1);
+    shared * 100 >= max_len * 85
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn non_menu_overlay_noise_preserves_stagnation_budget_and_anchor_change_resets() {
+        let make = |words: &[&str]| {
+            let mut obs = Observation::default();
+            obs.probes.has_pixels = true;
+            for &t in words {
+                obs.words.push(crate::Word { text: t.into(), score: 0.95, x: 0.2, y: 0.2, w: 0.1, h: 0.04 });
+            }
+            obs
+        };
+        let mut p = Progress::default();
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+
+        p.observe(PageKind::FullTime, &make(&["全场", "比赛结束", "比赛统计", "射门次数", "下一步", "60FPS", "16ms", "GPU 42°C"]), at(0));
+        p.note_press(at(1));
+        p.note_press(at(3));
+        p.note_press(at(5));
+        assert_eq!(p.actions, 3);
+
+        // Fluctuating FPS/ms/temp overlay noise must NOT reset actions/since.
+        assert!(matches!(
+            p.observe(PageKind::FullTime, &make(&["全场", "比赛结束", "比赛统计", "射门次数", "下一步", "58FPS", "17ms", "GPU 45°C"]), at(22)),
+            Status::Warn(_)
+        ));
+        assert_eq!(p.actions, 3);
+        assert!(matches!(
+            p.observe(PageKind::FullTime, &make(&["全场", "比赛结束", "比赛统计", "射门次数", "下一步", "55FPS", "18ms", "CPU 51%"]), at(47)),
+            Status::Stop(_)
+        ));
+
+        // Genuine settlement step change resets cleanly.
+        assert!(matches!(
+            p.observe(PageKind::HasConfirm, &make(&["实力评分", "OK"]), at(48)),
+            Status::Running
+        ));
+        assert_eq!(p.actions, 0);
+    }
+
     #[test]
     fn ignore_one_missing_letter_but_never_a_changed_number() {
         assert!(one_glyph_changed("前往比赛", "前比赛"));

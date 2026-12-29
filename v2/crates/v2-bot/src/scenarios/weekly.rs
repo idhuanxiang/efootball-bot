@@ -138,7 +138,7 @@ pub struct WeeklyScenario {
     popup_submitted: Option<WeeklyPopupSubmission>,
     home_ok_wait: Option<Instant>,
     footer_stall: Option<(String, Instant)>,
-    track_confirm: Option<(Instant, u8)>,
+    track_confirm: crate::post_match::RewardTrackGate,
     slot_press_queued: bool,
     slot_submitted: Option<Instant>,
     final_card_submitted: bool,
@@ -245,7 +245,7 @@ impl WeeklyScenario {
             popup_submitted: None,
             home_ok_wait: None,
             footer_stall: None,
-            track_confirm: None,
+            track_confirm: crate::post_match::RewardTrackGate::default(),
             slot_press_queued: false,
             slot_submitted: None,
             final_card_submitted: false,
@@ -1411,7 +1411,7 @@ impl Scenario for WeeklyScenario {
             || self.home_ok_wait.is_some() || self.popup_submitted.is_some()
             || self.settings_switch_evidence.is_some()
             || self.hub_focus_wait_since.is_some()
-            || self.track_confirm.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
+            || self.track_confirm.pending_within(Duration::from_secs(3))
             || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. })
             || self.challenge_right_scan_waits.is_some()
             || self.phase == WkPhase::CompletedChallengeReturn
@@ -1627,7 +1627,7 @@ impl Scenario for WeeklyScenario {
             self.seq_screen = None;
             self.footer_stall = None;
             self.popup_focus_wait = None;
-            return crate::post_match::advance_reward_track(&mut self.track_confirm, Instant::now(),
+            return self.track_confirm.advance(obs, Instant::now(),
                 &mut self.logs).unwrap_or_else(|reason| {
                     self.stop_requested = true;
                     self.stop_reason = Some(format!("每周活动：{reason}"));
@@ -1637,7 +1637,7 @@ impl Scenario for WeeklyScenario {
         if !obs.evidence_stale && !obs.mostly_black && (wk != WkScreen::None
             || matches!(ml, MenuScreen::InMatch | MenuScreen::MatchStartPage | MenuScreen::MainMenu))
         {
-            self.track_confirm = None;
+            self.track_confirm.clear();
         }
         // Two home observations can advance Flow to AtHome before the points
         // animation opens. In either phase the verified receipt owns input.

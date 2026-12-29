@@ -353,10 +353,10 @@
         assert!(s.pending_ui_transition().is_none());
         for _ in 0..2 {
             assert_eq!(s.step(&o, &cfg), BotAction::Wait(220));
-            s.track_confirm.as_mut().unwrap().0 -= Duration::from_secs(2);
+            s.track_confirm.rewind_last_press(Duration::from_secs(2));
             assert_eq!(s.step(&o, &cfg), BotAction::Confirm);
         }
-        s.track_confirm.as_mut().unwrap().0 -= Duration::from_secs(2);
+        s.track_confirm.rewind_last_press(Duration::from_secs(2));
         assert_eq!(s.step(&o, &cfg), BotAction::Nothing);
         assert!(s.should_stop());
     }

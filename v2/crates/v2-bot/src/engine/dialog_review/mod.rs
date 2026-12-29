@@ -22,6 +22,7 @@ use self::unknown::UnknownPage;
 pub(super) enum ReservedConfirm {
     Dialog,
     Campaign,
+    RewardTrack,
     Unknown,
 }
 
@@ -30,7 +31,7 @@ pub(in crate::engine) struct DialogReview {
     pub(in crate::engine::dialog_review) current: Option<Notice>,
     pub(in crate::engine::dialog_review) submenu: SubmenuRecovery,
     pub(in crate::engine::dialog_review) unknown: Option<UnknownPage>,
-    pub(in crate::engine::dialog_review) track: Option<(Instant, u8)>,
+    pub(in crate::engine::dialog_review) track: crate::post_match::RewardTrackGate,
     pub(in crate::engine::dialog_review) campaign_kind: Option<CampaignPage>,
     campaign_evidence: campaign::CampaignEvidence,
     pub(in crate::engine::dialog_review) campaign_gate: super::confirm_gate::ConfirmGate,
@@ -46,7 +47,7 @@ impl Default for DialogReview {
             current: None,
             submenu: SubmenuRecovery::default(),
             unknown: None,
-            track: None,
+            track: crate::post_match::RewardTrackGate::default(),
             campaign_kind: None,
             campaign_evidence: Default::default(),
             campaign_gate: super::confirm_gate::ConfirmGate::new(3, Duration::from_secs(2), true),
@@ -101,6 +102,9 @@ impl DialogReview {
                 self.campaign_gate.reject_last();
                 self.campaign_evidence.presses = self.campaign_evidence.presses.saturating_sub(1);
             }
+            Some(ReservedConfirm::RewardTrack) => {
+                self.track.reject_last();
+            }
             Some(ReservedConfirm::Unknown) => {
                 if let Some(u) = &mut self.unknown {
                     if u.last_press.is_some() {
@@ -138,7 +142,7 @@ impl DialogReview {
     }
 
     pub(in crate::engine) fn needs_read(&self) -> bool {
-        self.league_debit.is_some() || self.inbox_pending.is_some() || self.submenu.needs_read() || self.current.is_some() || self.track.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
+        self.league_debit.is_some() || self.inbox_pending.is_some() || self.submenu.needs_read() || self.current.is_some() || self.track.pending_within(Duration::from_secs(3))
             || (self.campaign_kind.is_some() && self.campaign_gate.last_press().is_some_and(|at| at.elapsed() < Duration::from_secs(3)))
     }
 

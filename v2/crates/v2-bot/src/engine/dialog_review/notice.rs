@@ -390,7 +390,7 @@ impl BotEngine {
         if !overlay && !matches!(page, PageKind::HasConfirm | PageKind::Unknown) {
             if fresh {
                 self.dialog_review.current = None;
-                if !matches!(page, PageKind::Black) { self.dialog_review.track = None; }
+                if !matches!(page, PageKind::Black) { self.dialog_review.track.clear(); }
             }
             return None;
         }
@@ -402,9 +402,15 @@ impl BotEngine {
             self.dialog_review.current = None;
             self.match_brain.clear_sequence();
             self.popup.clear_regular_dialog();
-            return Some(crate::post_match::advance_reward_track(
-                &mut self.dialog_review.track, now, &mut self.diag_logs,
-            ).unwrap_or_else(|reason| self.stop_dialog(reason)));
+            return Some(match self.dialog_review.track.advance(obs, now, &mut self.diag_logs) {
+                Ok(action) => {
+                    if action.is_confirm() {
+                        self.dialog_review.pending_confirm = Some(ReservedConfirm::RewardTrack);
+                    }
+                    action
+                }
+                Err(reason) => self.stop_dialog(reason),
+            });
         }
         // This league-owned receipt must beat residual-page recovery even if
         // OCR also sees dimmed event cues behind it.
