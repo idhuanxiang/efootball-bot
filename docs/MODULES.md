@@ -1,6 +1,6 @@
 # v2 模块边界
 
-这份文档描述当前 Rust/Tauri v2 运行时的模块边界、P0 已落地的收敛项与仍待 P1/P2 完成的目标。旧 C# 工程的分层规则与第 7、8 节原文已完整保留在 [docs/MODULES-legacy-csharp.md](MODULES-legacy-csharp.md)，其权威检查脚本仍为 `tools/arch-guard/arch-guard.ps1`，仅用于历史工程维护。
+这份文档描述当前 Rust/Tauri v2 运行时的模块边界以及 P0/P1/P2 已落地的收敛项。旧 C# 工程的分层规则与第 7、8 节原文已完整保留在 [docs/MODULES-legacy-csharp.md](MODULES-legacy-csharp.md)，其权威检查脚本仍为 `tools/arch-guard/arch-guard.ps1`，仅用于历史工程维护。
 
 ## 1. 目标
 
@@ -42,8 +42,7 @@ v2/crates/v2-core
 - `[现状]` `v2-bot/src/contracts.rs` 为叶子模块，定义 `PopupButton`、`DecisionReason` 与 `InputReceipt`，不反向依赖 `popup_brain`、`match_brain`、`scenarios`、`engine`、`perception` 或 `post_match`。
 - `[现状]` `PopupButton` 由 `perception.rs` 直接引用，并在 `popup_brain/mod.rs` 原路径重导出，彻底消除 `perception -> popup_brain -> perception` 循环依赖。
 - `[现状]` `DecisionReason` 在 `scenario.rs` 原路径重导出，仅允许稳定诊断码与短描述，不携带 OCR 原文或账号信息；已通过 JSON 字段兼容测试。
-- `[现状]` `InputReceipt` 已定义契约与默认值，仅表示代理边界的提交结果，不能被当作游戏已响应。
-- `[目标 (P1.4)]` 将 `InputReceipt` 打通到宿主提交、代理读取与游戏页面变化三个独立阶段，按会话和序号关联并隔离迟到/重复/断线回执。
+- `[现状]` `InputReceipt` 已扩展并打通宿主提交、代理读取与游戏页面变化三个独立阶段（`session_id` / `sequence` / `proxy_read` / `pad_sequence` / `game_observed_frame` / `game_changed`），由 `InputReceiptTracker` 按会话和序号严格关联，隔离迟到、重复、断线与切场景回执。
 
 `Observation` 只描述当前帧。旧帧标记、YOLO 超时和慢帧降级必须继续保留，高风险动作不能使用过期证据。
 
@@ -82,14 +81,14 @@ v2/crates/v2-core
                            PadBackend / InputReceipt
 ```
 
-- `[现状]` `v2-vision` 生产运行时仅导出 `YOLO_CLASSES_11`，已移除 `YOLO_CLASSES`（旧九类）导出与 `legacy_live_id` 运行时映射。`compatible_yolo_classes` 仅放行严格按 `src/EfootballBot/models/yolo/classes.txt` 顺序排列的 11 类。
-- `[现状]` 已通过单测验证：真实旧九类表、十六类表、错序十一类、缺标签、多余标签以及缺少 `classes.txt` 都会被 `Vision::from_models_dir` 拒载并安全降级。
-- `[目标 (P1.2)]` 审计其余工具、诊断、回放、配置、安装包与更新包，确保全链路仅保留正式 11 类运行时；16 类仅限离线研究。
-- `[目标 (P1.3)]` 统一同帧 Tiny/Small 视觉证据复用，保留新鲜度、超时与降级信息。
+- `[现状]` `v2-vision` 生产运行时仅导出 `YOLO_CLASSES_11`，已移除 `YOLO_CLASSES`（旧九类）导出与 `legacy_live_id` 运行时映射。`compatible_yolo_classes` 仅放行严格按 `src/EfootballBot/models/yolo/classes.txt` 顺序排列的 11 类，且 `v2-vision` 运行时校验 ONNX 输入/输出规格为 `640×640 / 11 类`。
+- `[现状]` 已通过单测与集成测试验证：真实旧九类表、十六类表、错序十一类、缺标签、多余标签、缺少 `classes.txt` 以及错误维度合成 ONNX 都会被拒载并安全降级；`model_pack.rs` 同样校验本地包类别；16 类仅限离线研究。
+- `[现状]` 同帧视觉证据（像素、OCR、YOLO）按新鲜度、超时和降级标记共享复用，弹窗外形相同但文字变化会触发重新判定，右下角蓝色按钮框仅提供候选。
 
-## 6. 宿主边界
+## 6. 宿主边界与 UI 状态契约
 
-- `[目标 (P1.1)]` 拆分 `v2/src-tauri/src/bot_host/mod.rs` 与 `v2/ui/src/pages/BotPage.tsx` 时，必须先保留原 IPC 命令名、事件载荷与 JSON 配置字段，再移动内部实现，确保旧配置可读。
+- `[现状]` `engine.rs`、`v2/src-tauri/src/bot_host/mod.rs` 与 `v2/ui/src/pages/BotPage.tsx` 已按职责拆分（`engine/{types,telemetry,lifecycle}.rs`、`bot_host/{config_ops,commands}.rs`、`bot/{botPageConstants,BotRightRail,BotModals}.tsx`），完整保留原 IPC 命令名、事件载荷与旧版 JSON 配置兼容。
+- `[现状]` `v2/ui/src/decisionHint.ts` 已覆盖全部 `DecisionReason` 原因码，并以五态语义清晰区分「等待游戏 / 证据不足 / 已提交 / 已读取 / 真正推进」，绝不把 `proxy_read` 当成 `progressed`；`rotation.rs` 与 `p2_safety_and_recovery.rs` 覆盖单账号/正常衔接/跨任务/交易与低风险单按钮安全回归。
 
 ## 7. Rust 架构护栏（`tools/arch-guard/rust-arch-guard.ps1`）
 

@@ -103,7 +103,22 @@ Write-Host ("exit=" + $code)
         if ($resolved -eq [IO.Path]::GetFullPath($testRoot) -and
             $resolved.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase) -and
             (Split-Path -Leaf $resolved) -match '^efb-proxy-selftest-[0-9a-f]{32}$') {
-            Remove-Item -LiteralPath $resolved -Recurse -Force
+            $removed = $false
+            for ($attempt = 1; $attempt -le 6; $attempt++) {
+                try {
+                    Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Stop
+                    $removed = $true
+                    break
+                } catch {
+                    if ($attempt -eq 6) {
+                        throw
+                    }
+                    Start-Sleep -Milliseconds 200
+                }
+            }
+            if (-not $removed -and (Test-Path -LiteralPath $resolved)) {
+                throw "Failed to clean test directory: $resolved"
+            }
         } else { throw 'Refusing to clean unexpected test directory' }
     }
 }
