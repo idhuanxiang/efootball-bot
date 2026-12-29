@@ -939,15 +939,15 @@ pub(crate) fn recover_free_gp_focus(
     let (x0, x1, y0, y1) = v.rect(0.36, 0.64, 0.53, 0.565);
     let selected = v.px(x0, (y0 + y1) / 2).2 < 120;
     let mut icon = 0;
+    let mut icon_span = (x1, x0);
     let mut extent = None::<(usize, usize)>;
     for x in x0..x1 {
         let mut hits = 0;
         for y in y0..y1 {
             let (b, g, r) = v.px(x, y);
             if b > 125 && r < 100 && g < 110 && b.saturating_sub(g) > 70 {
-                if x * 1000 < 484 * v.w || x * 1000 > 510 * v.w {
-                    return None;
-                }
+                icon_span.0 = icon_span.0.min(x);
+                icon_span.1 = icon_span.1.max(x);
                 icon += 1;
             } else if (selected && r > 180 && g > 180 && b > 180)
                 || (!selected && r < 110 && g < 110 && b < 110)
@@ -961,9 +961,14 @@ pub(crate) fn recover_free_gp_focus(
     }
     let (left, right) = extent?;
     let width = (right + 1 - left) as f32 / v.w as f32;
-    if icon < v.w * v.h / 10000
-        || left * 1000 < 506 * v.w
-        || right * 1000 > 523 * v.w
+    // Client clipping may remove either edge. Anchor the single glyph
+    // to the GP icon, retaining the full-row extra-ink veto above.
+    let icon_mid = (icon_span.0 + icon_span.1 + 1) as f32 / (2.0 * v.w as f32);
+    let offset = icon_mid - 0.495;
+    if icon < v.w * v.h / 10000 || offset.abs() > 0.005
+        || !(0.012..=0.023).contains(&((icon_span.1.saturating_sub(icon_span.0) + 1) as f32 / v.w as f32))
+        || left as f32 / (v.w as f32) - offset < 0.506
+        || right as f32 / (v.w as f32) - offset > 0.523
         || !(0.004..=0.010).contains(&width)
     {
         return None;
@@ -971,7 +976,7 @@ pub(crate) fn recover_free_gp_focus(
     let x0 = left as f32 / v.w as f32 - 0.002;
     // Small frames need enough padding around the glyph for the line recognizer.
     let region = if v.w < 1100 {
-        Region { x0: 0.505, x1: 0.534, y0: 0.523, y1: 0.571 }
+        Region { x0, x1: x0 + 0.024, y0: 0.526, y1: 0.568 }
     } else {
         Region { x0, x1: x0 + 0.021, y0: 0.531, y1: 0.565 }
     };
@@ -1070,6 +1075,36 @@ fn stud_transaction_focus(frame: &Frame, words: &[Word]) -> Option<bool> {
     }
 }
 
+// A fully displayed skill card has green sides and one white button with
+// dark, centered ink. Only the training scenario may act on this cue.
+fn skill_result_panel(frame: &Frame, v: &BgraView<'_>, words: &[Word]) -> bool {
+    if !words.iter().any(|w| (0.43..0.57).contains(&(w.x + w.w * 0.5))
+        && ((w.h >= 0.03 && (0.52..0.62).contains(&(w.y + w.h * 0.5)))
+            || w.text.trim().eq_ignore_ascii_case("OK"))) {
+        return false;
+    }
+    if ![0.22, 0.77].iter().all(|x| {
+        let (b, g, r) = v.px((x * v.w as f64) as usize, v.h * 55 / 100);
+        g > 75 && g > r && g.saturating_sub(b) > 40
+    }) || crate::probes::bright_percent(frame, 0.36, 0.64, 0.785, 0.825) < 85 {
+        return false;
+    }
+    let (x0, x1, y0, y1) = v.rect(0.47, 0.53, 0.78, 0.835);
+    let mut left = x1;
+    let mut right = x0;
+    for x in x0..x1 {
+        if (y0..y1).any(|y| {
+            let (b,g,r) = v.px(x,y);
+            b.max(g).max(r) < 105
+        }) {
+            left = left.min(x);
+            right = x;
+        }
+    }
+    (0.011..0.032).contains(&(right.saturating_sub(left) as f32 / v.w as f32))
+        && ((left + right) as f32 / v.w as f32 - 1.0).abs() < 0.023
+}
+
 /// 对一帧算出全部探针（引擎 `observe()` 每帧调用）。
 ///
 /// 判定阈值（内容角 0.10、草地绿 0.30、暗场兜底 0.60、亮色页 0.60、
@@ -1136,6 +1171,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         weekly_intro_focus: detect_weekly_intro_focus(frame, words),
         weekly_plan_badge: detect_weekly_plan_badge(frame, words),
         weekly_sidebar_focus: detect_weekly_sidebar_focus(frame, words),
+        stud_skill_panel: skill_result_panel(frame, &v, words),
         weekly_difficulty_focus: detect_weekly_difficulty_focus(&v, words),
         weekly_difficulty_layout: weekly_difficulty_header(words, "赛事等级") && weekly_difficulty_grid(&v),
         league_difficulty: detect_league_difficulty(&v, words),

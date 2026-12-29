@@ -465,6 +465,20 @@ fn skill_overlay_visible(obs: &Observation) -> bool {
         && in_band(0.76, 0.85, |w| w.text.trim().eq_ignore_ascii_case("OK"))
 }
 
+fn expected_skill_ok(obs: &Observation) -> bool {
+    obs.probes.has_pixels && obs.probes.stud_skill_panel && !obs.evidence_stale && !obs.mostly_black
+        && !obs.probes.unlabelled_popup_button
+        && !obs.contains_any(&["取消", "付款", "购买", "支付", "覆盖", "解约", "执行训练课",
+            "物品不足", "无法执行", "选择要使用", "发生错误", "连接失败", "奖励", "获得"])
+        && (obs.words.iter().any(|w| (0.43..=0.57).contains(&cx(w)) && (0.76..=0.85).contains(&cy(w))
+            && w.text.trim().eq_ignore_ascii_case("OK"))
+            || (obs.words.iter().any(|w| (0.43..=0.57).contains(&cx(w)) && (0.52..0.62).contains(&cy(w))
+                && w.h >= 0.03 && w.text.chars().count() >= 2)
+                && obs.words.iter().any(|w| (0.43..=0.57).contains(&cx(w)) && (0.64..0.74).contains(&cy(w))
+                    && w.text.chars().count() >= 6)))
+        && obs.popup_buttons.iter().all(|b| b.is_confirm && b.label.eq_ignore_ascii_case("ok"))
+}
+
 fn verified_skill_receipt(obs: &Observation) -> bool {
     !obs.evidence_stale && !obs.mostly_black && obs.probes.has_pixels
         && is_skill_result(obs)
@@ -1160,10 +1174,14 @@ impl StudScenario {
         }
     }
 
-    fn buy_detail(&mut self, screen: StudScreen) -> BotAction {
+    fn buy_detail(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::ContractDetail => {
+                if obs.probes.dialog_panel_on_black || obs.contains_joined("取消") {
+                    return BotAction::Wait(180);
+                }
                 self.phase = Phase::BuyPayment;
+                self.transaction_review_since.get_or_insert_with(Instant::now);
                 BotAction::Confirm
             }
             StudScreen::PaymentConfirm => {
@@ -1189,7 +1207,11 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::ContractDetail => {
-                self.phase = Phase::BuyDetail;
+                // A fading detail page still contains the sign footer behind the dialog.
+                if !obs.probes.dialog_panel_on_black && !obs.contains_joined("取消")
+                    && self.transaction_review_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)) {
+                    self.phase = Phase::BuyDetail;
+                }
                 BotAction::Wait(300)
             }
             StudScreen::PaymentConfirm => {
@@ -1861,12 +1883,13 @@ impl StudScenario {
                 // Slot text can bleed through the opening result animation.
                 // Re-read once before dismissing or recording this card.
                 if self.transaction_sent_at.is_some() && !self.skill_overlay_rechecked
-                    && obs.contains_joined("技巧槽") && is_skill_result(obs)
+                    && obs.contains_joined("技巧槽") && (is_skill_result(obs) || expected_skill_ok(obs))
                 {
                     self.skill_overlay_rechecked = true;
                     return BotAction::Wait(180);
                 }
-                if !verified_skill_receipt(obs) {
+                if !(verified_skill_receipt(obs) || ((self.transaction_sent_at.is_some()
+                    || self.skill_result_recorded) && expected_skill_ok(obs))) {
                     return self.await_transaction_receipt();
                 }
                 self.transaction_review_since = None;
@@ -2046,9 +2069,16 @@ impl Scenario for StudScenario {
         self.seq_screen = None;
     }
 
+    fn expects_free_payment(&self) -> bool {
+        !self.training && self.phase == Phase::BuyPayment && self.transaction_sent_at.is_none()
+    }
+
     fn suppress_popup_brain(&self, obs: &Observation) -> bool {
         let screen = classify_stud(obs);
-        self.transaction_sent_at.is_some() || self.transaction_review_since.is_some()
+        self.expects_free_payment() || self.transaction_sent_at.is_some() || self.transaction_review_since.is_some()
+            || (self.training && self.skill_result_recorded
+                && matches!(self.phase, Phase::TrainSkillBackPage | Phase::TrainSkillResult)
+                && expected_skill_ok(obs))
             || matches!(screen, StudScreen::AcquiredPopup | StudScreen::PaymentConfirm
                 | StudScreen::SkillResult | StudScreen::SkillConfirm)
             || (!self.training && screen == StudScreen::PostAcquireDetail)
@@ -2082,6 +2112,12 @@ impl Scenario for StudScenario {
             // when the user restarts while the shortage modal is still open.
             self.clear_dialog_navigation();
             return self.finish_training(TrainingEnd::InsufficientSkillCards);
+        }
+        // Only a submitted training transaction can authorize an OCR-light receipt.
+        if self.training && (self.transaction_sent_at.is_some() || self.skill_result_recorded)
+            && matches!(self.phase, Phase::TrainSkillResult | Phase::TrainSkillBackPage)
+            && expected_skill_ok(obs) {
+            screen = StudScreen::SkillResult;
         }
         if self.transaction_sent_at.is_some() {
             if self.stop_requested { return BotAction::Nothing; }
@@ -2205,7 +2241,7 @@ impl Scenario for StudScenario {
             Phase::BuySortConfirm => self.buy_sort_confirm(screen, obs),
             Phase::BuySortClose => self.buy_sort_close(screen),
             Phase::BuyPick => self.buy_pick(screen),
-            Phase::BuyDetail => self.buy_detail(screen),
+            Phase::BuyDetail => self.buy_detail(screen, obs),
             Phase::BuyPayment => self.buy_payment(screen, obs),
             Phase::BuyAcquired => self.buy_acquired(screen, obs),
             Phase::BuyPostAcquire => self.buy_post_acquire(screen),

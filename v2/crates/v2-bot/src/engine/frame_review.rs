@@ -22,7 +22,9 @@ impl BotEngine {
             && !obs.evidence_stale && !obs.mostly_black && !looks_like_own_gui(&obs)
         {
             let page = self.match_brain.classify_with_probes(&obs, &obs.probes);
-            if page == PageKind::PaymentConfirmDialog
+            let expecting_payment = self.active.is_some_and(|i| self.scenarios[i].expects_free_payment());
+            if (page == PageKind::PaymentConfirmDialog
+                || (expecting_payment && obs.contains_joined("付款确认")))
                 && matches!(self.active_scenario_id(), Some("intlstud" | "intlstudbuy"))
                 && obs.probes.stud_transaction_focus.is_none()
             {

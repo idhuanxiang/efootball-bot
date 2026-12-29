@@ -219,6 +219,22 @@ fn actual_training_list_missing_capacity_and_transition_both_tiers() {
             assert_eq!(s.step(&list, &cfg), BotAction::Wait(500));
             assert_eq!(s.train_remaining, 10);
         }
+        if let Some(files) = std::env::var_os("EFB_SKILL_RESULTS") {
+            let mut s = StudScenario::train();
+            s.ensure_cfg(&cfg);
+            for (index, path) in std::env::split_paths(&files).enumerate() {
+                let o = read(&path);
+                s.phase = super::Phase::TrainSkillResult;
+                s.skill_result_recorded = false;
+                s.transaction_sent_at = Some(std::time::Instant::now());
+                assert!(super::expected_skill_ok(&o), "{tier:?} missing result panel");
+                println!("{tier:?} result {}x{} card {}", o.width, o.height, index + 1);
+                assert!(s.step(&o, &cfg).is_confirm());
+                assert_eq!(s.step(&o, &cfg), BotAction::Wait(300));
+                assert!(s.step(&o, &cfg).is_confirm());
+                assert_eq!(s.skill_results.values().sum::<i32>(), index as i32 + 1);
+            }
+        }
         if let Ok(path) = std::env::var("STUD_REPLAY_TRANSITION") {
             let transition = read(std::path::Path::new(&path));
             assert_ne!(super::classify_training_stud(&transition), super::StudScreen::TrainingPlayerDetail, "{tier:?}");
@@ -313,6 +329,41 @@ fn stock_frame(right: &str) -> Observation {
     let mut random = w(right); random.x = 0.72; random.y = 0.055; random.w = 0.02;
     o.words.extend([left, random]);
     o
+}
+
+#[test]
+fn release_replay_stud_expected_result_without_description_or_header() {
+    let cfg = v2_core::AppConfig::default();
+    let mut s = StudScenario::train();
+    s.ensure_cfg(&cfg);
+    s.phase = super::Phase::TrainSkillResult;
+    s.transaction_sent_at = Some(std::time::Instant::now());
+    let mut o = obs(&["假摔", "OK"]);
+    for (word, y) in o.words.iter_mut().zip([0.54, 0.78]) {
+        word.x = 0.4;
+        word.y = y;
+    }
+    o.probes.has_pixels = true;
+    assert!(!s.step(&o, &cfg).is_confirm());
+    o.probes.stud_skill_panel = true;
+    for label in ["取消", "付款确认", "执行训练课", "奖励"] {
+        assert!(!s.step(&o.with_additional_words([w(label)]), &cfg).is_confirm());
+    }
+    assert!(s.step(&o, &cfg).is_confirm());
+    assert_eq!(s.skill_results.values().sum::<i32>(), 1);
+}
+
+#[test]
+fn release_replay_stud_late_payment() {
+    use super::{Phase, StudScreen};
+    let mut s = StudScenario::buy();
+    let mut o = obs(&["商品详情", "签下"]);
+    o.probes.has_pixels = true;
+    assert!(s.buy_detail(StudScreen::ContractDetail, &o).is_confirm());
+    assert!(s.expects_free_payment());
+    assert!(!s.buy_payment(StudScreen::ContractDetail, &o).is_confirm());
+    assert_eq!(s.phase, Phase::BuyPayment);
+    assert!(!s.buy_payment(StudScreen::PaymentConfirm, &o).is_confirm());
 }
 
 fn transaction_words(training: bool) -> Vec<Word> {
@@ -717,11 +768,11 @@ fn actual_free_payment_focus_for_both_tiers() {
             let (bgra, w, h) = load_image_bgra(sample).unwrap();
             let mut cases = Vec::new();
             if w == 2560 && h == 1440 {
-                for width in [1280usize, 1273] {
+                for (width, inset) in [(1280usize, 0), (1273, 0), (1273, 7)] {
                     let mut scaled = Vec::new();
                     for y in 0..720 {
                         for x in 0..width {
-                            let i = (y * 2560 + x) * 8;
+                            let i = (y * 2560 + x + inset) * 8;
                             for k in i..i + 4 {
                                 scaled.push(
                                     ((bgra[k] as u16

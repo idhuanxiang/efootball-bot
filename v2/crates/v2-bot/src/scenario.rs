@@ -84,6 +84,9 @@ pub trait Scenario: Send {
     /// Clear optional work without emitting an input. Unsafe screens must decline.
     fn skip_optional_navigation(&mut self, _obs: &Observation) -> bool { false }
 
+    /// The sign footer was submitted. Prefer a current-frame amount reread.
+    fn expects_free_payment(&self) -> bool { false }
+
     /// Opt in to a same-frame focused-row reread in the league item list.
     fn wants_league_exp_reread(&self, _cfg: &AppConfig) -> bool { false }
 
