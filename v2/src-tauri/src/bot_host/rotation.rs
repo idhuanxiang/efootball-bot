@@ -1428,4 +1428,29 @@ mod tests {
         set_account(&mut view, "acct2");
         assert_eq!(summary_counts(&view, (3, 1, 0)), (3, 1, 0));
     }
+
+    #[test]
+    fn recovery_boundaries_prevent_accidental_switch_restart_and_cross_task_bleed() {
+        // Single-account mode stays on current game without restarting or switching.
+        let single = TaskLaunch { single_account: true, ..Default::default() };
+        assert!(matches!(single.route(), Route::Current(_)));
+
+        // Normal completion handoff keeps current game even without being at home.
+        let handoff = TaskLaunch { handoff: true, at_home: false, ..Default::default() };
+        assert!(matches!(handoff.route(), Route::Current(_)));
+
+        // Out-of-order / cross-task completion IDs are rejected; duplicates are ignored.
+        let tasks = vec!["intlweekly".to_string(), "intl".to_string(), "intlstudtrain".to_string()];
+        assert_eq!(accept_completion(&tasks, 1, "intl"), Ok(true));
+        assert_eq!(accept_completion(&tasks, 1, "intlweekly"), Ok(false));
+        assert!(accept_completion(&tasks, 1, "intlstudtrain").is_err());
+        assert!(accept_completion(&tasks, 1, "intlladder").is_err());
+
+        // Recovery policy stops on unverified account, non-retryable stud task, or retry cap.
+        assert_eq!(recover(QueueFailurePolicy::Retry, "intl", false, 0), QueueFailurePolicy::Stop);
+        assert_eq!(recover(QueueFailurePolicy::Retry, "intlstudtrain", true, 0), QueueFailurePolicy::Stop);
+        assert_eq!(recover(QueueFailurePolicy::Retry, "intlstudbuy", true, 0), QueueFailurePolicy::Stop);
+        assert_eq!(recover(QueueFailurePolicy::Retry, "intl", true, 3), QueueFailurePolicy::Stop);
+        assert_eq!(recover(QueueFailurePolicy::Retry, "intl", true, 2), QueueFailurePolicy::Retry);
+    }
 }

@@ -925,7 +925,7 @@ export default function BotPage({
                       </div>
                       {running && !viewingOtherTask && !statusError && !status?.stop_pending && status?.decision && (
                         <details className="text-sm min-w-0">
-                          <summary className="cursor-pointer">执行详情 · {evidence?.hint || status.decision.notice || status.current_screen || "正在识别"}</summary>
+                          <summary className="cursor-pointer">执行详情{evidence?.stageLabel ? ` · [${evidence.stageLabel}]` : ""} · {evidence?.hint || status.decision.notice || status.current_screen || "正在识别"}</summary>
                           <div className="mt-2 space-y-1 break-words" style={{ color: "var(--text-secondary)" }}>
                             <p>第 {status.decision.frame} 帧 · {status.decision.fresh ? "本帧已识别" : "等待新识别结果"}</p>
                             {status.decision.detail && <p>{status.decision.detail}

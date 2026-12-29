@@ -1,25 +1,125 @@
 import type { BotStatus } from "./api";
 
+export type DecisionStage =
+  | "waiting_game"
+  | "insufficient_evidence"
+  | "submitted"
+  | "proxy_read"
+  | "progressed";
+
+const STAGE_LABELS: Record<DecisionStage, string> = {
+  waiting_game: "等待游戏",
+  insufficient_evidence: "证据不足",
+  submitted: "已提交",
+  proxy_read: "已读取",
+  progressed: "真正推进",
+};
+
 const hints: Record<string, string> = {
   black_frame: "等待游戏画面恢复",
   stale_evidence: "等待新画面，暂不按键",
+  own_window_visible: "当前显示本助手界面，等待切回游戏",
+  post_input_wait: "等待按键间隔或页面复核",
+  input_observation_pending: "等待按键后的画面与焦点复核",
+  input_review_needs_current_ocr: "焦点复核缺少当前画面识别",
+  field_review_pending: "局部识别结果待下帧复核",
   dialog_not_submitted: "确认未送出，正在复核",
   notice_not_submitted: "确认未送出，正在复核",
+  stud_not_submitted: "工坊确认未送出，正在复核",
   navigation_loop: "正在重新定位入口",
   menu_transition_review: "等待目标页面出现",
   popup_option_unread: "等待弹窗选项显示完整",
   progress_review_reopen: "正在重新连接游戏画面",
+  progress_guard_stopped: "长时间未推进，已保护性停止",
+  progress_confirmation_pending: "正在复核页面推进，暂不操作",
+  progress_holding_input: "进度保护暂缓按键，等待新画面",
   dangerous_popup_guard: "敏感操作已拦截",
+  outage_guard_stopped: "检测到持续维护或断线，已停止",
+  foreground_notice_timeout: "前景通知持续未关闭，已停止",
+  foreground_notice_review: "正在复核前景通知确认按钮",
+  league_debit_focus_review: "正在核对消费弹窗焦点",
+  unrequested_item_replace: "无待购物品，返回保留当前效果",
+  wrong_submenu: "非目标子菜单，返回重新定位",
+  weekly_entry_needs_current_ocr: "活动入口等待本帧识别",
+  hub_focus_unverified: "比赛页未确认高亮焦点，正在复核",
+  hub_confirm_without_focus: "比赛页焦点未核验，已拦截确认",
+  stale_or_black_suppressed: "画面过期或黑屏，已拦截操作",
+  input_gap_suppressed: "按键最小间隔未到，本次操作已暂缓",
+  step_interrupted: "收到暂停或停止信号，已取消提交",
+  stud_skill_cards_insufficient: "技能卡数量不足，已停止培训",
+  stud_training_menu: "由技巧工坊训练流程处理",
+  ladder_promotion: "AI 排位提前晋级，按焦点逐步操作",
+  post_match_replay_footer: "赛后回放或统计页准备下一步",
+  campaign_reward_review: "正在复核赛后活动奖励",
+  next_footer: "检测到右下角推进提示",
+  dialog_review: "正在复核弹窗按钮与焦点",
+  scenario_progress_stopped: "场景进度复核已停止挂机",
+  popup_decision: "由通用弹窗逻辑决定",
+  unknown_menu_review: "未知页仅按可见提示复核",
+  match_flow_decision: "由通用比赛流程决定",
+  match_idle: "比赛进行中，等待空闲节奏",
+  no_action: "当前无需按键",
+  engine_stopped: "挂机已停止",
+  engine_paused: "挂机已暂停",
 };
+
+const EVIDENCE_INSUFFICIENT_CODES = new Set([
+  "stale_evidence",
+  "popup_option_unread",
+  "weekly_entry_needs_current_ocr",
+  "hub_focus_unverified",
+  "hub_confirm_without_focus",
+  "stale_or_black_suppressed",
+  "input_review_needs_current_ocr",
+  "field_review_pending",
+]);
+
+const WAITING_GAME_CODES = new Set([
+  "black_frame",
+  "own_window_visible",
+  "progress_review_reopen",
+  "outage_guard_stopped",
+]);
 
 export function decisionHint(status: Pick<BotStatus, "decision" | "recent_input" | "navigation">) {
   const { decision, recent_input: input, navigation: nav } = status;
-  const hint = decision?.code ? hints[decision.code] : undefined;
+  const code = decision?.code ?? undefined;
+  const hint = code ? hints[code] : undefined;
   const sameInput = decision && nav && input?.submitted && nav.frame === input.frame
     && nav.scenario === decision.task && nav.from === input.page_before
     && nav.observed_frame != null && nav.observed_frame > input.frame
     && nav.observed_frame <= decision.frame && nav.fresh_ocr && nav.from === nav.observed;
+  const focusMoved = Boolean(
+    sameInput && nav?.focus_before != null && nav?.focus_after != null
+    && nav.focus_before !== nav.focus_after,
+  );
   const focus = sameInput && nav.focus_before != null && nav.focus_after != null
     ? (nav.focus_before === nav.focus_after ? "同页焦点未变" : "已观察到同页焦点移动") : null;
-  return { hint, focus };
+
+  const pageChanged = Boolean(
+    input?.submitted && (
+      (input.page_after && input.page_after !== input.page_before)
+      || (input.delayed_page && input.delayed_page !== input.page_before)
+      || focusMoved
+    ),
+  );
+
+  let stage: DecisionStage;
+  if ((code && EVIDENCE_INSUFFICIENT_CODES.has(code)) || decision?.fresh === false) {
+    stage = "insufficient_evidence";
+  } else if (code && WAITING_GAME_CODES.has(code)) {
+    stage = "waiting_game";
+  } else if (input?.submitted) {
+    if (pageChanged) {
+      stage = "progressed";
+    } else if (input.game_read === true) {
+      stage = "proxy_read";
+    } else {
+      stage = "submitted";
+    }
+  } else {
+    stage = "waiting_game";
+  }
+
+  return { hint, focus, stage, stageLabel: STAGE_LABELS[stage] };
 }
