@@ -400,10 +400,18 @@ pub(super) fn worker_loop_windows_tick(
                     tick.resize_pending = false;
                     let target = tick.resize_target.expect("pending resize has a target");
                     match tick.window720.bind(tick.hwnd) {
-                        Ok(()) => {
-                            lock(state).push_log("info", format!("游戏已加载，挂机窗口已核验 {}×{}", target.0, target.1));
-                            if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
-                        }
+                        Ok(()) => match super::verify_post_resize_render(
+                            &mut tick.capturer, target, stop, Duration::from_millis(2500),
+                        ) {
+                            Ok(()) => {
+                                lock(state).push_log("info", format!("游戏已加载，挂机窗口已核验 {}×{} 且画面完整", target.0, target.1));
+                                if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
+                            }
+                            Err(err) => {
+                                let _ = tick.window720.rollback_and_release();
+                                lock(state).push_log("warn", format!("调整挂机窗口后渲染核验失败，已回滚原窗口（不重试）：{err}"));
+                            }
+                        },
                         Err(e) => lock(state).push_log("warn", format!("无法调整挂机窗口，保留当前画面：{e}")),
                     }
                     if std::mem::take(&mut tick.park_after_resize) && matches!(tick.capturer.backend_name(), "wgc" | "gdi") {

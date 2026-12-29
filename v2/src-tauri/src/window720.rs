@@ -92,6 +92,39 @@ pub(crate) fn verified_capture_window(raw: isize) -> Option<HWND> {
     size(h).ok().filter(|&(w, height)| w > 100 && height > 100).map(|_| h)
 }
 
+pub(crate) fn is_framed_window(raw: isize) -> bool {
+    let h = HWND(raw as _);
+    raw != 0 && unsafe {
+        let style = GetWindowLongW(h, GWL_STYLE) as u32;
+        style & (WS_CAPTION | WS_POPUP | WS_MINIMIZE | WS_MAXIMIZE).0 == WS_CAPTION.0
+    }
+}
+
+pub(crate) fn window_pid(raw: isize) -> u32 {
+    if raw == 0 {
+        return 0;
+    }
+    pid(HWND(raw as _))
+}
+
+pub(crate) fn monitor_size_of(raw: isize) -> Option<(i32, i32)> {
+    let h = HWND(raw as _);
+    if raw == 0 {
+        return None;
+    }
+    let mon = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool().then(|| {
+        (
+            mi.rcMonitor.right - mi.rcMonitor.left,
+            mi.rcMonitor.bottom - mi.rcMonitor.top,
+        )
+    })
+}
+
 pub(crate) fn restore_minimized_game(raw: isize) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindowAsync, SW_SHOWNOACTIVATE};
     let h = HWND(raw as _);
@@ -436,6 +469,16 @@ impl Window720 {
         self.bound_hwnd = Some(hwnd);
         Ok(())
     }
+    pub(crate) fn rollback_and_release(&mut self) -> Result<(), String> {
+        if !self.owned {
+            return Ok(());
+        }
+        recover(&self.dir)?;
+        self.owned = false;
+        self.bound_hwnd = None;
+        Ok(())
+    }
+
     fn restore_now(&mut self) {
         if self.owned {
             match recover(&self.dir) {

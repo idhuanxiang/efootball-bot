@@ -49,6 +49,55 @@ struct LoopDeps {
     archive: Option<match_archive::MatchArchive>,
 }
 
+/// Poll the live capturer after a window resize until one frame renders cleanly
+/// at `target` dimensions (no fixed sleep), or fail after `budget`.
+#[cfg(target_os = "windows")]
+pub(super) fn verify_post_resize_render(
+    capturer: &mut dyn v2_vision::Capturer,
+    target: (i32, i32),
+    stop: &AtomicBool,
+    budget: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + budget;
+    let mut last_health = None;
+    while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout = remaining.as_millis().clamp(1, 120) as u32;
+        let frame = match capturer.next_frame_with_quality(timeout) {
+            Ok(Some((frame, _))) => frame,
+            Ok(None) => {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+        };
+        let health = capture_recovery::analyze_frame_render_completeness(
+            &frame.bgra, frame.w, frame.h, frame.stride, Some(target),
+        );
+        capturer.recycle(frame.bgra);
+        if health == capture_recovery::RenderHealth::Complete {
+            return Ok(());
+        }
+        last_health = Some(health);
+        thread::sleep(Duration::from_millis(25));
+    }
+    match last_health {
+        Some(capture_recovery::RenderHealth::TopLeftCropped { active_w_ratio, active_h_ratio }) => {
+            Err(format!(
+                "检测到画面疑似左上角裁切（有效区约 {:.0}%×{:.0}%）",
+                active_w_ratio * 100.0,
+                active_h_ratio * 100.0
+            ))
+        }
+        Some(capture_recovery::RenderHealth::Black) => Err("调整后持续黑屏".into()),
+        Some(capture_recovery::RenderHealth::InvalidGeometry) => Err("调整后帧尺寸与目标客户区不一致".into()),
+        _ => Err("调整后未在时限内收到完整画面".into()),
+    }
+}
+
 /// 后台线程入口：Windows 走真机循环，Linux 走降级循环。
 /// 降级循环本身不分平台（Windows 上外设装配失败时也退到它），
 /// 只是失败原因不同：Linux 是捕获不可用，Windows 是装配中某步失败。
@@ -335,7 +384,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     // 旧版首选失败就直接降级，WGC 偶发失败（如窗口最小化）会让整轮挂机空转。
     // 注意：引擎锁与状态锁不嵌套（见文件头注释），先放引擎锁再记日志。
     let mut via_auto = false;
-    let capturer: Box<dyn Capturer> = {
+    let mut capturer: Box<dyn Capturer> = {
         let guard = lock(&engine);
         let Some(e) = guard.as_ref() else {
             return;
@@ -374,6 +423,87 @@ fn worker_loop_windows(deps: LoopDeps) {
             capturer.backend_name()
         ),
     );
+    // Henry 22:02 ready-driven startup window optimization: if the window already
+    // matches a native game preset (or target) and renders completely on 2 consecutive
+    // frames, reuse or switch immediately with zero fixed sleep, then verify the
+    // rendered canvas after resize (rolling back safely on crop/black).
+    let mut resize_pending = resize;
+    if resize_pending && !stop.load(Ordering::Acquire) {
+        let target_pid = crate::window720::window_pid(hwnd);
+        let monitor = crate::window720::monitor_size_of(hwnd);
+        let mut tracker = capture_recovery::StartupWindowTracker::new(
+            hwnd, target_pid, target, Instant::now(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
+            let Ok(Some((frame, _black))) = capturer.next_frame_with_quality(120) else {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            let client = client_size_of(hwnd).unwrap_or((frame.w as i32, frame.h as i32));
+            let health = capture_recovery::analyze_frame_render_completeness(
+                &frame.bgra, frame.w, frame.h, frame.stride, Some(client),
+            );
+            capturer.recycle(frame.bgra);
+            let framed = crate::window720::is_framed_window(hwnd);
+            let action = tracker.observe(
+                hwnd,
+                crate::window720::window_pid(hwnd),
+                client,
+                framed,
+                monitor,
+                health,
+                false,
+                false,
+                Instant::now(),
+            );
+            match action {
+                capture_recovery::StartupWindowAction::ReuseAlreadyMatched => {
+                    resize_pending = false;
+                    lock(&state).push_log(
+                        "info",
+                        format!("游戏窗口已匹配目标挂机尺寸 {}×{} 且画面完整，直接复用", target.0, target.1),
+                    );
+                    break;
+                }
+                capture_recovery::StartupWindowAction::SwitchNow => {
+                    match window720.bind(hwnd) {
+                        Ok(()) => match verify_post_resize_render(
+                            capturer.as_mut(), target, &stop, Duration::from_millis(2500),
+                        ) {
+                            Ok(()) => {
+                                resize_pending = false;
+                                lock(&state).push_log(
+                                    "info",
+                                    format!("启动检测原生窗口就绪，已切换并核验 {}×{} 画面完整", target.0, target.1),
+                                );
+                            }
+                            Err(err) => {
+                                resize_pending = false;
+                                let _ = window720.rollback_and_release();
+                                lock(&state).push_log(
+                                    "warn",
+                                    format!("窗口切换后渲染核验失败，已回滚原窗口（不重试）：{err}"),
+                                );
+                            }
+                        },
+                        Err(e) => {
+                            resize_pending = false;
+                            lock(&state).push_log("warn", format!("启动切换挂机窗口失败，保留当前窗口：{e}"));
+                        }
+                    }
+                    break;
+                }
+                capture_recovery::StartupWindowAction::GiveUpKeepCurrent(reason) => {
+                    resize_pending = false;
+                    lock(&state).push_log("warn", reason.to_string());
+                    break;
+                }
+                capture_recovery::StartupWindowAction::DeferInMatch
+                | capture_recovery::StartupWindowAction::WaitBounded => {}
+            }
+        }
+    }
     if stop.load(Ordering::Acquire) {
         finish_worker(&state, &stop, StopReason::UserStop);
         return;
@@ -665,7 +795,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         park_target,
         window720,
         resize_target: resize.then_some(target),
-        resize_pending: resize,
+        resize_pending,
         resize_sample: None,
         park_after_resize,
         park_interval,

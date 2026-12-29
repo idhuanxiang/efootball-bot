@@ -46,7 +46,7 @@ pub(super) fn ready_to_resize(sample: &mut ResizeSample, seq: u64, page: v2_bot:
             return false;
         }
     }
-    let valid = seq != 0 && matches!(page, TitleScreen | MainMenu | MatchHub | LeaguePage | PointsPage | DifficultyPage | ItemList | InMatch | FullTime);
+    let valid = seq != 0 && matches!(page, TitleScreen | MainMenu | MatchHub | LeaguePage | PointsPage | DifficultyPage | ItemList | FullTime);
     if !valid || size.is_none() {
         *sample = Some((seq, None));
         return false;
@@ -442,5 +442,332 @@ mod tests {
 
         p.recovered();
         assert_eq!(p.cooldown(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn render_completeness_detects_top_left_crop_and_preserves_modals_and_letterbox() {
+        let make_canvas = |w: u32, h: u32| vec![0u8; (w * h * 4) as usize];
+        let fill_rect = |buf: &mut [u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32, v: u8| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = ((y * w + x) * 4) as usize;
+                    buf[idx] = v;
+                    buf[idx + 1] = v;
+                    buf[idx + 2] = v;
+                    buf[idx + 3] = 255;
+                }
+            }
+        };
+
+        // Full rendered frame -> Complete.
+        let (w, h) = (320u32, 180u32);
+        let mut full = make_canvas(w, h);
+        fill_rect(&mut full, w, 0, 0, w, h, 80);
+        assert_eq!(
+            analyze_frame_render_completeness(&full, w, h, w * 4, Some((320, 180))),
+            RenderHealth::Complete
+        );
+
+        // Pure black loading frame -> Black.
+        let black = make_canvas(w, h);
+        assert_eq!(
+            analyze_frame_render_completeness(&black, w, h, w * 4, Some((320, 180))),
+            RenderHealth::Black
+        );
+
+        // Mismatched client rect -> InvalidGeometry.
+        assert_eq!(
+            analyze_frame_render_completeness(&full, w, h, w * 4, Some((640, 360))),
+            RenderHealth::InvalidGeometry
+        );
+
+        // 1280x720-in-2560x1440 top-left crop (top-left quadrant only, rest pure black) -> TopLeftCropped.
+        let mut cropped = make_canvas(w, h);
+        fill_rect(&mut cropped, w, 0, 0, w / 2, h / 2, 120);
+        assert!(matches!(
+            analyze_frame_render_completeness(&cropped, w, h, w * 4, Some((320, 180))),
+            RenderHealth::TopLeftCropped { .. }
+        ));
+
+        // Centered modal dialog on black background -> Complete (NOT top-left cropped).
+        let mut modal = make_canvas(w, h);
+        fill_rect(&mut modal, w, w / 4, h / 4, (w * 3) / 4, (h * 3) / 4, 180);
+        assert_eq!(
+            analyze_frame_render_completeness(&modal, w, h, w * 4, Some((320, 180))),
+            RenderHealth::Complete
+        );
+
+        // Symmetric top/bottom letterbox bars -> Complete.
+        let mut letterbox = make_canvas(w, h);
+        fill_rect(&mut letterbox, w, 0, h / 8, w, (h * 7) / 8, 90);
+        assert_eq!(
+            analyze_frame_render_completeness(&letterbox, w, h, w * 4, Some((320, 180))),
+            RenderHealth::Complete
+        );
+    }
+
+    #[test]
+    fn startup_window_tracker_reuses_matched_switches_native_and_defers_in_match() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+
+        // Already matching target + framed + 2 complete frames -> ReuseAlreadyMatched.
+        let mut reuse = StartupWindowTracker::new(100, 200, (1280, 720), t0);
+        assert_eq!(
+            reuse.observe(100, 200, (1280, 720), true, Some((2560, 1440)), RenderHealth::Complete, false, false, at(0)),
+            StartupWindowAction::WaitBounded
+        );
+        assert_eq!(
+            reuse.observe(100, 200, (1280, 720), true, Some((2560, 1440)), RenderHealth::Complete, false, false, at(50)),
+            StartupWindowAction::ReuseAlreadyMatched
+        );
+
+        // Native 2560x1440 + 2 complete frames -> immediate SwitchNow (no fixed sleep!).
+        let mut native = StartupWindowTracker::new(100, 200, (1280, 720), t0);
+        assert_eq!(
+            native.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Complete, false, false, at(0)),
+            StartupWindowAction::WaitBounded
+        );
+        assert_eq!(
+            native.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Complete, false, false, at(40)),
+            StartupWindowAction::SwitchNow
+        );
+
+        // InMatch always defers.
+        assert_eq!(
+            native.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Complete, true, false, at(80)),
+            StartupWindowAction::DeferInMatch
+        );
+
+        // Cropped / Black resets stability and times out cleanly after 15s.
+        let mut stuck = StartupWindowTracker::new(100, 200, (1280, 720), t0);
+        assert_eq!(
+            stuck.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::TopLeftCropped { active_w_ratio: 0.5, active_h_ratio: 0.5 }, false, false, at(1000)),
+            StartupWindowAction::WaitBounded
+        );
+        assert!(matches!(
+            stuck.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Black, false, false, at(15_000)),
+            StartupWindowAction::GiveUpKeepCurrent(_)
+        ));
+
+        // PID/HWND mismatch resets stability.
+        let mut mismatch = StartupWindowTracker::new(100, 200, (1280, 720), t0);
+        mismatch.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Complete, false, false, at(0));
+        assert_eq!(
+            mismatch.observe(100, 999, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Complete, false, false, at(50)),
+            StartupWindowAction::WaitBounded
+        );
+        assert_eq!(
+            mismatch.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Complete, false, false, at(100)),
+            StartupWindowAction::WaitBounded
+        );
+        assert_eq!(
+            mismatch.observe(100, 200, (2560, 1440), false, Some((2560, 1440)), RenderHealth::Complete, false, false, at(150)),
+            StartupWindowAction::SwitchNow
+        );
+    }
+}
+
+/// Render completeness health for a captured BGRA frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum RenderHealth {
+    Complete,
+    Black,
+    TopLeftCropped { active_w_ratio: f32, active_h_ratio: f32 },
+    InvalidGeometry,
+}
+
+/// Inspect a BGRA frame using a coarse 48×27 grid to detect pure black frames,
+/// mismatched client geometry, and broken top-left swapchain crops (while
+/// allowing centered black-background modals and symmetric letterbox bars).
+pub(crate) fn analyze_frame_render_completeness(
+    bgra: &[u8],
+    w: u32,
+    h: u32,
+    stride: u32,
+    expected_client: Option<(i32, i32)>,
+) -> RenderHealth {
+    if w == 0 || h == 0
+        || w.checked_mul(4).is_none_or(|row| row > stride)
+        || (stride as usize).checked_mul(h as usize).is_none_or(|len| len > bgra.len())
+    {
+        return RenderHealth::InvalidGeometry;
+    }
+    if let Some((ew, eh)) = expected_client {
+        if ew <= 0 || eh <= 0 || (w as i32 - ew).abs() > 8 || (h as i32 - eh).abs() > 8 {
+            return RenderHealth::InvalidGeometry;
+        }
+    }
+    const COLS: usize = 48;
+    const ROWS: usize = 27;
+    let mut total = 0usize;
+    let mut near_black = 0usize;
+    let mut non_black = 0usize;
+    let mut min_c = COLS;
+    let mut max_c = 0usize;
+    let mut min_r = ROWS;
+    let mut max_r = 0usize;
+    let mut tl_active = 0usize;
+    let mut tl_total = 0usize;
+    let mut right_black = 0usize;
+    let mut right_total = 0usize;
+    let mut bottom_black = 0usize;
+    let mut bottom_total = 0usize;
+
+    for r in 0..ROWS {
+        let y = ((r as u64 * h as u64) / ROWS as u64).min(h as u64 - 1) as usize;
+        for c in 0..COLS {
+            let x = ((c as u64 * w as u64) / COLS as u64).min(w as u64 - 1) as usize;
+            let idx = y * stride as usize + x * 4;
+            let luma = (u32::from(bgra[idx]) * 114
+                + u32::from(bgra[idx + 1]) * 587
+                + u32::from(bgra[idx + 2]) * 299)
+                / 1000;
+            total += 1;
+            let is_black = luma <= 4;
+            if is_black {
+                near_black += 1;
+            } else if luma > 12 {
+                non_black += 1;
+                min_c = min_c.min(c);
+                max_c = max_c.max(c);
+                min_r = min_r.min(r);
+                max_r = max_r.max(r);
+            }
+            if c < COLS / 2 && r < ROWS / 2 {
+                tl_total += 1;
+                if luma > 12 {
+                    tl_active += 1;
+                }
+            }
+            if c >= (COLS * 4) / 5 {
+                right_total += 1;
+                if is_black {
+                    right_black += 1;
+                }
+            }
+            if r >= (ROWS * 4) / 5 {
+                bottom_total += 1;
+                if is_black {
+                    bottom_black += 1;
+                }
+            }
+        }
+    }
+    if total == 0 || near_black * 1000 >= total * 985 {
+        return RenderHealth::Black;
+    }
+    if non_black > 0 {
+        let min_x = min_c as f32 / COLS as f32;
+        let max_x = (max_c + 1) as f32 / COLS as f32;
+        let min_y = min_r as f32 / ROWS as f32;
+        let max_y = (max_r + 1) as f32 / ROWS as f32;
+        let tl_has_content = tl_total > 0 && tl_active * 100 >= tl_total * 12;
+        let right_empty = right_total > 0 && right_black * 100 >= right_total * 98;
+        let bottom_empty = bottom_total > 0 && bottom_black * 100 >= bottom_total * 98;
+        if tl_has_content && right_empty && bottom_empty && min_x <= 0.05 && min_y <= 0.05 && max_x <= 0.80 && max_y <= 0.80 {
+            return RenderHealth::TopLeftCropped {
+                active_w_ratio: max_x,
+                active_h_ratio: max_y,
+            };
+        }
+    }
+    RenderHealth::Complete
+}
+
+pub(crate) fn is_native_game_resolution(client: (i32, i32), monitor: Option<(i32, i32)>) -> bool {
+    const NATIVE_PRESETS: &[(i32, i32)] = &[
+        (1280, 720),
+        (1600, 900),
+        (1920, 1080),
+        (2240, 1260),
+        (2560, 1440),
+        (3840, 2160),
+    ];
+    let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 2 && (a.1 - b.1).abs() <= 2;
+    NATIVE_PRESETS.iter().any(|&p| near(client, p)) || monitor.is_some_and(|m| near(client, m))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupWindowAction {
+    ReuseAlreadyMatched,
+    SwitchNow,
+    WaitBounded,
+    DeferInMatch,
+    GiveUpKeepCurrent(&'static str),
+}
+
+pub(crate) struct StartupWindowTracker {
+    expected_hwnd: isize,
+    expected_pid: u32,
+    target_size: (i32, i32),
+    started_at: Instant,
+    stable_complete_samples: u8,
+    last_client: Option<(i32, i32)>,
+}
+
+impl StartupWindowTracker {
+    pub(crate) const MAX_WAIT: Duration = Duration::from_secs(15);
+
+    pub(crate) fn new(expected_hwnd: isize, expected_pid: u32, target_size: (i32, i32), started_at: Instant) -> Self {
+        Self {
+            expected_hwnd,
+            expected_pid,
+            target_size,
+            started_at,
+            stable_complete_samples: 0,
+            last_client: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe(
+        &mut self,
+        hwnd: isize,
+        pid: u32,
+        client_size: (i32, i32),
+        is_framed: bool,
+        monitor_size: Option<(i32, i32)>,
+        render_health: RenderHealth,
+        in_match: bool,
+        loading: bool,
+        now: Instant,
+    ) -> StartupWindowAction {
+        if hwnd == 0 || pid == 0 || hwnd != self.expected_hwnd || pid != self.expected_pid {
+            self.stable_complete_samples = 0;
+            self.last_client = None;
+            return StartupWindowAction::WaitBounded;
+        }
+        if in_match {
+            self.stable_complete_samples = 0;
+            return StartupWindowAction::DeferInMatch;
+        }
+        if render_health != RenderHealth::Complete || loading || client_size.0 <= 100 || client_size.1 <= 100 {
+            self.stable_complete_samples = 0;
+            self.last_client = None;
+            if now.saturating_duration_since(self.started_at) >= Self::MAX_WAIT {
+                return StartupWindowAction::GiveUpKeepCurrent("等待完整稳定画面超时，保留当前窗口");
+            }
+            return StartupWindowAction::WaitBounded;
+        }
+        if self.last_client == Some(client_size) {
+            self.stable_complete_samples = self.stable_complete_samples.saturating_add(1);
+        } else {
+            self.last_client = Some(client_size);
+            self.stable_complete_samples = 1;
+        }
+        if self.stable_complete_samples < 2 {
+            return StartupWindowAction::WaitBounded;
+        }
+        if client_size == self.target_size && is_framed {
+            return StartupWindowAction::ReuseAlreadyMatched;
+        }
+        if is_native_game_resolution(client_size, monitor_size) {
+            return StartupWindowAction::SwitchNow;
+        }
+        if now.saturating_duration_since(self.started_at) >= Self::MAX_WAIT {
+            return StartupWindowAction::GiveUpKeepCurrent("窗口尺寸非原生预设且等待超时，保留当前窗口");
+        }
+        StartupWindowAction::WaitBounded
     }
 }
