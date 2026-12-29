@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   这不是「建议」，是硬约束：违反任意一条，dotnet build 直接失败。
-  规则来源：AGENTS.md / docs/MODULES.md §7、§8。
+  规则来源：AGENTS.md / docs/MODULES-legacy-csharp.md §7、§8。
   单测 ArchitectureTests 会真的跑一次本脚本，保证规则只有一份来源。
 
   挂机侧 Core/Bot：
@@ -225,10 +225,10 @@ if ($violations.Count -eq 0) {
 }
 
 Write-Host ''
-Write-Host '[arch-guard] 架构锁被触发——以下写法违反了 AGENTS.md / docs/MODULES.md 的分层规则：'
+Write-Host '[arch-guard] 架构锁被触发——以下写法违反了 AGENTS.md / docs/MODULES-legacy-csharp.md 的分层规则：'
 Write-Host '（这些规则是硬约束；只有用户明确要求更换写法时才可修改规则本身）'
 Write-Host ''
 foreach ($v in $violations) { Write-Host ('  ' + $v) }
 Write-Host ''
-Write-Host ('共 {0} 处。修法见 docs/MODULES.md §7/§8。' -f $violations.Count)
+Write-Host ('共 {0} 处。修法见 docs/MODULES-legacy-csharp.md §7/§8。' -f $violations.Count)
 exit 1

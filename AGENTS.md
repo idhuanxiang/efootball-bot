@@ -51,6 +51,7 @@
 | 入口 | 职责与边界 |
 | --- | --- |
 | [场景注册表](v2/crates/v2-bot/src/scenarios/mod.rs) · [Scenario](v2/crates/v2-bot/src/scenario.rs) | `MODULES` 定义模块，`all_scenarios()` 创建[各场景](v2/crates/v2-bot/src/scenarios/)。场景通过接口接入引擎，彼此不直接依赖。 |
+| [模块边界](docs/MODULES.md) · [Rust 架构护栏](tools/arch-guard/rust-arch-guard.ps1) | 记录 v2 分层现状与目标、`RUST-ARCH-*` 边界规则和遗留例外清单；改动跨层依赖时同步更新并运行护栏。 |
 | [判页](v2/crates/v2-bot/src/match_brain/) · [弹窗](v2/crates/v2-bot/src/popup_brain/) · [引擎](v2/crates/v2-bot/src/engine.rs) | [公共逻辑](v2/crates/v2-bot/src/engine/)处理比赛节奏与场次记账。[同帧复核](v2/crates/v2-bot/src/engine/frame_review.rs)只补必要区域，[输入复核](v2/crates/v2-bot/src/engine/input_review.rs)检查推进。切页后用新帧核对焦点。 |
 | [捕获与视觉](v2/crates/v2-vision/) · [探针](v2/crates/v2-bot/src/probes.rs) | 保留捕获和推理的降级路径。加载判断复用 `ScreenProbes::loading_veto`。角落亮点可被独立页面证据排除，已确认加载环时禁止依据残留画面发键。未知页、无可靠焦点的赛前过场和短标题弹窗保守等待。 |
 | [输入端](v2/crates/v2-input/src/pad.rs) · [Rust 代理](rust/xinput-proxy/) · [VIIPER](v2/crates/v2-input/src/viiper.rs) | 默认 XInputProxy，读写共用 [Rust ABI](rust/xinput-proxy/src/pad_abi.rs)。同一静态库按两份导出表链接正式 DLL，C 版供对照。VIIPER 使用本地服务。验证手动输入、调用方隔离和停止后的释放。 |
@@ -98,4 +99,4 @@ cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test spinner_audit
 2. 发布前跑完整回归、前端测试与构建，并执行 `cargo clippy --locked --manifest-path v2/Cargo.toml --workspace --all-targets -- -D warnings`。[CI](.github/workflows/v2-ci.yml) 的 `--lib` 检查不能代替严格检查。核对[共享回归](.github/actions/v2-release-gate/action.yml)和[发布工作流](.github/workflows/v2-release.yml)的必检项，当前阶段未通过就停止发布。不得弱化断言或绕过保护。
 3. 差量更新同时验证[补丁生成](v2/crates/v2-patchgen/README.md)、[客户端解码](v2/src-tauri/src/delta_patch.rs)和完整下载回退。发布中断按[恢复说明](docs/releases/v2-release-recovery.md)核对原运行及归档。不得移动已用标签、覆盖已发布资产或以同版本重编产物替代原件。
 
-仅维护或迁移旧 C# 应用时查[模块约定第 7、8 节](docs/MODULES.md)、[架构检查](tools/arch-guard/arch-guard.ps1)和 [WPF 规范存档](https://github.com/idhuanxiang/efootball-bot/blob/b99e108e30ea33feecab38703beb478f1aa14475/DESIGN.md)。日常开发无需构建旧应用。
+仅维护或迁移旧 C# 应用时查[模块约定第 7、8 节](docs/MODULES-legacy-csharp.md)、[架构检查](tools/arch-guard/arch-guard.ps1)和 [WPF 规范存档](https://github.com/idhuanxiang/efootball-bot/blob/b99e108e30ea33feecab38703beb478f1aa14475/DESIGN.md)。日常开发无需构建旧应用。
