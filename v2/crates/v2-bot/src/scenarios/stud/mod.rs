@@ -2434,6 +2434,18 @@ impl Scenario for StudScenario {
         {
             return a;
         }
+        // 熔断（B11）：按墙钟计——放在启动引导之前，防止引导早返回绕过超时熔断。
+        let now = Instant::now();
+        if self.started_at.is_none() {
+            self.started_at = Some(now);
+            self.screen_since = Some(now);
+            self.last_progress_at = Some(now);
+        }
+        if let Some(started) = self.started_at {
+            if now.duration_since(started) > MAX_ROUNDS_DURATION {
+                return self.abort("流程轮数超限");
+            }
+        }
         // G07：启动引导——停在别的模块页时 B 收敛回主菜单；本模块流程页
         // （合约/球员列表/筛选/培训页）命中即跳过，半途续接。
         // Stud 没有共享比赛页磁贴行，`is_match_hub` 恒 false（只收到主菜单）。
@@ -2452,19 +2464,6 @@ impl Scenario for StudScenario {
             false,
         ) {
             return a;
-        }
-        // 熔断（B11）：按墙钟计——流程总时长 / 同屏停滞 / 无实质进展。
-        // 旧实现按 tick 计，且排空拍不计、单拍墙钟远超 200ms，熔断比 C# 松 2~5 倍。
-        let now = Instant::now();
-        if self.started_at.is_none() {
-            self.started_at = Some(now);
-            self.screen_since = Some(now);
-            self.last_progress_at = Some(now);
-        }
-        if let Some(started) = self.started_at {
-            if now.duration_since(started) > MAX_ROUNDS_DURATION {
-                return self.abort("流程轮数超限");
-            }
         }
         let progress_key = (
             self.gk_left,

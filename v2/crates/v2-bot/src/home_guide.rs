@@ -18,10 +18,13 @@ use crate::BotAction;
 pub struct ReturnToHomeGuide {
     guiding: bool,
     escape_attempts: u32,
+    total_escape_attempts: u32,
 }
 
 /// 连续 B 退的最大次数（C# 同款：超 6 次暂停 8s 后重试）。
 pub const MAX_ESCAPE_ATTEMPTS: u32 = 6;
+/// 单次未离开本引导链的总 B 退硬上限（防止 8s 暂停后无限复活）。
+pub const MAX_TOTAL_ESCAPE_ATTEMPTS: u32 = 12;
 /// 引导中每按一次 B 后的等待（C# `StepAsync` 返回 2400ms）。
 pub const GUIDE_BACK_WAIT_MS: u64 = 2400;
 /// 6 次未退出后的暂停时长（C# 同款 8000ms）。
@@ -38,6 +41,7 @@ impl ReturnToHomeGuide {
     pub fn reset(&mut self) {
         self.guiding = false;
         self.escape_attempts = 0;
+        self.total_escape_attempts = 0;
     }
 
     /// 是否正在引导中（测试与日志用）。
@@ -52,6 +56,12 @@ impl ReturnToHomeGuide {
         self.escape_attempts
     }
 
+    /// 本轮引导累计 B 退总数（测试用）。
+    #[must_use]
+    pub fn total_escape_attempts(&self) -> u32 {
+        self.total_escape_attempts
+    }
+
     /// 每轮在场景 `step` 开头调用。
     ///
     /// 返回 `Some(action)` = 本轮由引导接管；`None` = 不接管，继续正常流程。
@@ -64,38 +74,28 @@ impl ReturnToHomeGuide {
         is_match_hub: bool,
         shared_match_flow: bool,
     ) -> Option<BotAction> {
-        if shared_match_flow {
-            // 赛前/赛中画面绝不能当成“其他模块残留页”按 B 踢回主页。
-            if self.guiding {
-                self.guiding = false;
-                self.escape_attempts = 0;
-            }
+        if shared_match_flow || is_main_menu || is_match_hub || is_own_module_page {
+            self.reset();
             return None;
         }
-        if is_main_menu || is_match_hub {
-            if self.guiding {
-                self.guiding = false;
-            }
-            self.escape_attempts = 0;
+        // Require fresh current-frame other-module evidence; never keep firing
+        // blind B on unknown/fade/transition frames solely from a stale flag.
+        if !is_other_module_page {
+            self.guiding = false;
             return None;
         }
-        if is_own_module_page {
-            if self.guiding {
-                self.guiding = false;
-                self.escape_attempts = 0;
-            }
+        if self.total_escape_attempts >= MAX_TOTAL_ESCAPE_ATTEMPTS {
+            self.guiding = false;
             return None;
         }
-        if !is_other_module_page && !self.guiding {
-            return None;
-        }
-        // 进入引导：连续 B 退，带预算防死循环。
+        // 进入引导：连续 B 退，带单轮与总预算防死循环。
         self.guiding = true;
         self.escape_attempts += 1;
         if self.escape_attempts > MAX_ESCAPE_ATTEMPTS {
             self.escape_attempts = 0;
             return Some(BotAction::Wait(GUIDE_STUCK_WAIT_MS));
         }
+        self.total_escape_attempts += 1;
         Some(BotAction::WaitAfter(
             Box::new(BotAction::Back),
             GUIDE_BACK_WAIT_MS,

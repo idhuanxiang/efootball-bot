@@ -899,16 +899,26 @@ impl MatchBrain {
         // 见过 FullTime 或结算证据页即进链；回到菜单/主界面即出链。
         // 链上 HasConfirm 禁周期性 B 逃生（见 decide_has_confirm），
         // 链上也不走过场快跳（见下面的 cutsceneWaiting）。
+        let is_division_home = !is_settlement_evidence(obs)
+            && (obs.contains_joined("前往比赛") || obs.contains_joined("前往比賽"))
+            && (obs.contains_joined("组别分布")
+                || obs.contains_joined("比赛场次")
+                || obs.contains_joined("当前积分"));
         if page == PageKind::FullTime || is_settlement_evidence(obs) {
             self.in_settlement_chain = true;
-        } else if matches!(
-            page,
-            PageKind::MainMenu
-                | PageKind::MatchHub
-                | PageKind::LeaguePage
-                | PageKind::TitleScreen
-                | PageKind::BootSplash
-        ) {
+        } else if is_division_home
+            || matches!(
+                page,
+                PageKind::MainMenu
+                    | PageKind::MatchHub
+                    | PageKind::LeaguePage
+                    | PageKind::TitleScreen
+                    | PageKind::BootSplash
+                    | PageKind::MatchStartPage
+                    | PageKind::DifficultyPage
+                    | PageKind::InMatch
+            )
+        {
             self.in_settlement_chain = false;
         }
     }

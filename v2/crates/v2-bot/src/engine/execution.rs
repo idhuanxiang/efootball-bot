@@ -166,7 +166,7 @@ impl BotEngine {
             BotAction::Wait(ms) => {
                 pad.publish(&PadState::neutral());
                 pad.heartbeat(pad_tick_ms());
-                self.sleep_interruptible(ms);
+                self.sleep_interruptible_with_heartbeat(ms, pad);
             }
             BotAction::IdleTap => {
                 if !self.input_gap_left(Instant::now()).is_zero() || !self.idle_tap_due() {
@@ -185,7 +185,7 @@ impl BotEngine {
                     return;
                 }
                 let gap = self.jitter_ms(self.cfg.timing.tap_gap_ms.max(0) as u64);
-                self.sleep_interruptible(gap);
+                self.sleep_interruptible_with_heartbeat(gap, pad);
                 pad.heartbeat(pad_tick_ms());
                 self.last_idle_tap_at = Some(Instant::now());
                 self.idle_tap_next_interval_ms = self.next_idle_tap_interval_ms();
@@ -194,15 +194,15 @@ impl BotEngine {
                 pad.publish(&PadState::neutral());
                 pad.heartbeat(pad_tick_ms());
             }
-            // G03：按键 + 等待（等待可被 stop_flag 中断，切 ≤50ms 片）。
+            // G03：按键 + 等待（等待可被 stop_flag 中断，切 ≤50ms 片并在中性期每 ≤200ms 续心跳）。
             BotAction::WaitAfter(inner, wait_ms) => {
                 let inner_action = (*inner).clone();
                 self.execute(inner_action, pad);
-                self.sleep_interruptible(wait_ms);
+                self.sleep_interruptible_with_heartbeat(wait_ms, pad);
             }
             _ => {
                 if let Some((_, gap)) = self.press_and_release(&action, pad) {
-                    self.sleep_interruptible(gap.as_millis() as u64);
+                    self.sleep_interruptible_with_heartbeat(gap.as_millis() as u64, pad);
                 }
             }
         }

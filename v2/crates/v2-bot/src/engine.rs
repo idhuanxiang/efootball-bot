@@ -771,6 +771,32 @@ impl BotEngine {
         self.step_interrupted()
     }
 
+    /// 中性等待期可中断睡眠：≤50ms 分片检查暂停/停机，并每 ≤200ms 刷新一次
+    /// 手柄心跳（不改变代理超时，也不延长按键按住时长）。
+    pub(super) fn sleep_interruptible_with_heartbeat(&self, ms: u64, pad: &mut dyn PadSink) -> bool {
+        let mut left = ms;
+        let mut since_hb = Instant::now();
+        while left > 0 {
+            if self.step_interrupted() {
+                return true;
+            }
+            if !self.cfg.dry_run && since_hb.elapsed() >= Duration::from_millis(200) {
+                pad.heartbeat(pad_tick_ms());
+                since_hb = Instant::now();
+            }
+            let chunk = left.min(50);
+            std::thread::sleep(Duration::from_millis(chunk));
+            left -= chunk;
+        }
+        if self.step_interrupted() {
+            return true;
+        }
+        if !self.cfg.dry_run && since_hb.elapsed() >= Duration::from_millis(200) {
+            pad.heartbeat(pad_tick_ms());
+        }
+        false
+    }
+
     /// 在配置区间内抽下一个 IdleTap 间隔（xorshift64，种子取纳秒时间戳；
     /// 智能模式下根据稳态比赛持续帧数自动在「过场/切换快速区间」与「稳态低频区间」间切换；
     /// 自定义模式下沿用配置区间并钳制，间隔下限 200ms 防同拍连按）。
