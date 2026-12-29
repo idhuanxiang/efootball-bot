@@ -43,6 +43,8 @@
 
 use crate::{BotAction, Observation};
 
+pub use crate::contracts::PopupButton;
+
 /// HasConfirm 弹窗连续该轮数仍无进展时周期性按 B 逃生
 /// （C# `MatchBrain.Types.ConfirmEscapeStreak`，正常奖励弹窗链 9+ 页远到不了该值）。
 pub const CONFIRM_ESCAPE_STREAK: u32 = 30;
@@ -164,29 +166,6 @@ const FOREIGN_DIALOG_TITLES: &[&str] = &[
     "注意",
     "请稍候",
 ];
-
-/// 弹窗里识别到的一枚按钮（C# `PopupButton`）。
-#[derive(Debug, Clone, PartialEq)]
-pub struct PopupButton {
-    /// 规范化后的标签（词芯）。
-    pub label: String,
-    /// 是否推进键。
-    pub is_confirm: bool,
-    /// 中心 x（归一化）。
-    pub center_x: f32,
-    /// 中心 y（归一化）。
-    pub center_y: f32,
-    /// 字宽（归一化，供青蓝/亮带探针使用）。
-    pub w: f32,
-    /// 字高（归一化）。
-    pub h: f32,
-    /// 按钮带亮度中位数（C# `BandLuma`，聚焦白底 230~255、未聚焦深色 <120；
-    /// -1 = 无像素输入，未读出）。
-    pub luma: i32,
-    /// 青蓝填充占比（C# `AccentShare`，浅色弹窗聚焦青蓝 ≥0.35；
-    /// 0.0 = 无像素输入，未读出）。
-    pub accent: f32,
-}
 
 /// 词块的规范化词芯：繁简归一、去空白与标点、去尾部数字残留（OCR 常把图标读进词尾，如「OK7」「确定2」）。
 fn core(text: &str) -> String {

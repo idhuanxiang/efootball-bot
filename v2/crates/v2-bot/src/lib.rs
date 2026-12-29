@@ -9,6 +9,7 @@
 //! `human_pacer` + `hub_tiles` + `max_level`（满级读数）。
 
 pub mod action;
+pub mod contracts;
 pub mod home_guide;
 pub mod hub_tiles;
 pub mod human_pacer;
@@ -31,6 +32,7 @@ pub mod title_grace;
 pub mod ui_ocr;
 
 pub use action::BotAction;
+pub use contracts::{DecisionReason, InputReceipt, PopupButton};
 pub use perception::{Detect, Observation, Word};
 pub use scenario::Scenario;
 pub mod engine;

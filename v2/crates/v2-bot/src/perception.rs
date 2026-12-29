@@ -2,7 +2,7 @@
 //!
 //! 对应 C# 侧 `OcrResult` + YOLO 检测 + `Frame.mostly_black`：
 //! - `words`：OCR 词块，坐标归一化到 0..1（与 `v2_vision::Word` 同语义）；
-//! - `detects`：YOLO 检测，`c` 为类别 id（见 `v2_vision::YOLO_CLASSES`），
+//! - `detects`：YOLO 检测，`c` 为类别 id（见 `v2_vision::YOLO_CLASSES_11`），
 //!   坐标归一化到 0..1（与 `v2_vision::Detect` 同语义）；
 //! - `mostly_black`：是否基本全黑（与 `v2_vision::Frame::mostly_black` 同口径）。
 
@@ -10,7 +10,7 @@ pub use v2_vision::{Detect, Word};
 
 use std::sync::OnceLock;
 
-use crate::popup_brain::PopupButton;
+use crate::contracts::PopupButton;
 use crate::probes::ScreenProbes;
 
 /// Exact label geometry, from one word or from adjacent words on the same UI row.
@@ -296,7 +296,7 @@ impl Observation {
         merge_line_words(&self.words)
     }
 
-    /// 是否检出指定 YOLO 类别（`class_id` 见 `v2_vision::YOLO_CLASSES` 顺序）。
+    /// 是否检出指定 YOLO 类别（`class_id` 见 `v2_vision::YOLO_CLASSES_11` 顺序）。
     #[must_use]
     pub fn has_detect(&self, class_id: i32) -> bool {
         self.detects.iter().any(|d| d.c == class_id)
