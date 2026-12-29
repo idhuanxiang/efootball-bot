@@ -127,6 +127,7 @@ pub(super) fn do_restart_game(
     }
     drop(tick.parker.take());
     tick.resize_pending = tick.resize_target.is_some();
+    tick.resize_started_at = Instant::now();
     tick.resize_sample = None;
     tick.park_after_resize |= was_parked && tick.resize_pending;
     // ⑤ 重绑捕获/停靠（偏好文件落真实数据目录，与首选打开同口径）。

@@ -473,9 +473,11 @@ impl Window720 {
         if !self.owned {
             return Ok(());
         }
+        // Clear bound_hwnd before recover so a transient failure keeps the
+        // recovery journal even when restore_on_stop is false.
+        self.bound_hwnd = None;
         recover(&self.dir)?;
         self.owned = false;
-        self.bound_hwnd = None;
         Ok(())
     }
 

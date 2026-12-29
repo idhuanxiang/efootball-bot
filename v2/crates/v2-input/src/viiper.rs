@@ -613,6 +613,7 @@ impl ViiperPad {
         if let Err(e) = stream.write_all(&report(state)) {
             // A partial packet must never be followed by another packet.
             self.connected.store(false, Ordering::Release);
+        self.last_submit_ok = None;
             let _ = stream.shutdown(Shutdown::Both);
             return Err(failure(format!("状态发送失败：{e}")));
         }
@@ -623,6 +624,7 @@ impl ViiperPad {
             let _ = self.submit(&PadState::neutral());
         }
         self.connected.store(false, Ordering::Release);
+        self.last_submit_ok = None;
         if let Some(stream) = self.stream.take() {
             let _ = stream.shutdown(Shutdown::Both);
         }
@@ -692,6 +694,7 @@ impl PadSink for ViiperPad {
             if !crate::pad_probe::is_slot_occupied(0) {
                 let _ = self.submit(&PadState::neutral());
                 self.connected.store(false, Ordering::Release);
+        self.last_submit_ok = None;
                 if let Some(stream) = self.stream.as_ref() {
                     let _ = stream.shutdown(Shutdown::Both);
                 }
@@ -703,6 +706,7 @@ impl PadSink for ViiperPad {
     }
     fn panic_release(&mut self) {
         self.publish(&PadState::neutral());
+        self.last_submit_ok = None;
     }
 }
 

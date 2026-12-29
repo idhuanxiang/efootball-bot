@@ -389,47 +389,59 @@ pub(super) fn worker_loop_windows_tick(
             let had_error = error_desc.is_some();
             if tick.resize_pending && !stopped && !stop.load(Ordering::Acquire) {
                 let (seq, page) = counters.12;
-                // A failed inference or pause cannot lend old OCR evidence to
-                // a later size poll. Keep the pending resize, not its baseline.
-                let size = if had_error || counters.4 || (observed && !live.0) || (!observed && tick.resize_sample.is_none()) {
-                    None
-                } else {
-                    client_size_of(tick.hwnd)
-                };
-                if capture_recovery::ready_to_resize(&mut tick.resize_sample, seq, page, size) {
+                if page != v2_bot::match_brain::PageKind::InMatch
+                    && tick.resize_started_at.elapsed() >= capture_recovery::StartupWindowTracker::MAX_WAIT
+                {
                     tick.resize_pending = false;
-                    let target = tick.resize_target.expect("pending resize has a target");
-                    match tick.window720.bind(tick.hwnd) {
-                        Ok(()) => match super::verify_post_resize_render(
-                            &mut tick.capturer, target, stop, Duration::from_millis(2500),
-                        ) {
-                            Ok(()) => {
-                                lock(state).push_log("info", format!("游戏已加载，挂机窗口已核验 {}×{} 且画面完整", target.0, target.1));
-                                if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
-                            }
-                            Err(err) => {
-                                let _ = tick.window720.rollback_and_release();
-                                lock(state).push_log("warn", format!("调整挂机窗口后渲染核验失败，已回滚原窗口（不重试）：{err}"));
-                            }
-                        },
-                        Err(e) => lock(state).push_log("warn", format!("无法调整挂机窗口，保留当前画面：{e}")),
-                    }
-                    if std::mem::take(&mut tick.park_after_resize) && matches!(tick.capturer.backend_name(), "wgc" | "gdi") {
-                        let park_target = if matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough)
-                            && tick.capturer.backend_name() != "wgc"
-                        {
-                            parker::ParkTarget::Offscreen
-                        } else {
-                            tick.park_target
-                        };
-                        match parker::Parker::start_with_options(tick.hwnd, &tick.data_dir, park_target, tick.park_interval) {
-                            Ok(p) => {
-                                if let Some(err) = p.record_save_error() {
-                                    lock(state).push_log("error", format!("停靠记录保存失败：{err}"));
+                    tick.park_after_resize = false;
+                    lock(state).push_log("warn", "等待游戏加载及稳定画面超时，保留当前窗口尺寸");
+                } else {
+                    // A failed inference or pause cannot lend old OCR evidence to
+                    // a later size poll. Keep the pending resize, not its baseline.
+                    let size = if had_error || counters.4 || (observed && !live.0) || (!observed && tick.resize_sample.is_none()) {
+                        None
+                    } else {
+                        client_size_of(tick.hwnd)
+                    };
+                    if capture_recovery::ready_to_resize(&mut tick.resize_sample, seq, page, size) {
+                        tick.resize_pending = false;
+                        let target = tick.resize_target.expect("pending resize has a target");
+                        let mut resize_ok = false;
+                        match tick.window720.bind(tick.hwnd) {
+                            Ok(()) => match super::verify_post_resize_render(
+                                &mut tick.capturer, target, stop, Duration::from_millis(2500),
+                            ) {
+                                Ok(()) => {
+                                    resize_ok = true;
+                                    lock(state).push_log("info", format!("游戏已加载，挂机窗口已核验 {}×{} 且画面完整", target.0, target.1));
+                                    if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
                                 }
-                                tick.parker = Some(p);
+                                Err(err) => {
+                                    let _ = tick.window720.rollback_and_release();
+                                    lock(state).push_log("warn", format!("调整挂机窗口后渲染核验失败，已回滚原窗口（不重试）：{err}"));
+                                }
+                            },
+                            Err(e) => lock(state).push_log("warn", format!("无法调整挂机窗口，保留当前画面：{e}")),
+                        }
+                        if resize_ok && std::mem::take(&mut tick.park_after_resize) && matches!(tick.capturer.backend_name(), "wgc" | "gdi") {
+                            let park_target = if matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough)
+                                && tick.capturer.backend_name() != "wgc"
+                            {
+                                parker::ParkTarget::Offscreen
+                            } else {
+                                tick.park_target
+                            };
+                            match parker::Parker::start_with_options(tick.hwnd, &tick.data_dir, park_target, tick.park_interval) {
+                                Ok(p) => {
+                                    if let Some(err) = p.record_save_error() {
+                                        lock(state).push_log("error", format!("停靠记录保存失败：{err}"));
+                                    }
+                                    tick.parker = Some(p);
+                                }
+                                Err(e) => lock(state).push_log("warn", format!("停靠失败，继续前台挂机：{e}")),
                             }
-                            Err(e) => lock(state).push_log("warn", format!("停靠失败，继续前台挂机：{e}")),
+                        } else if !resize_ok {
+                            tick.park_after_resize = false;
                         }
                     }
                 }

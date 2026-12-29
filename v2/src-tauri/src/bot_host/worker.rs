@@ -75,7 +75,11 @@ pub(super) fn verify_post_resize_render(
             }
         };
         let health = capture_recovery::analyze_frame_render_completeness(
-            &frame.bgra, frame.w, frame.h, frame.stride, Some(target),
+            &frame.bgra,
+            frame.w,
+            frame.h,
+            frame.stride,
+            (capturer.backend_name() == "wgc").then_some(target),
         );
         capturer.recycle(frame.bgra);
         if health == capture_recovery::RenderHealth::Complete {
@@ -96,6 +100,40 @@ pub(super) fn verify_post_resize_render(
         Some(capture_recovery::RenderHealth::InvalidGeometry) => Err("调整后帧尺寸与目标客户区不一致".into()),
         _ => Err("调整后未在时限内收到完整画面".into()),
     }
+}
+
+/// Lightweight pixel-only pitch check for the startup probe (before Vision/OCR loads).
+/// Conservative: avoids resizing the window mid-match if the user starts during gameplay.
+#[cfg(target_os = "windows")]
+fn frame_looks_like_live_pitch(frame: &v2_vision::Frame) -> bool {
+    if frame.w == 0 || frame.h == 0 || frame.stride < frame.w * 4 {
+        return false;
+    }
+    let (mut green, mut total) = (0usize, 0usize);
+    let y0 = frame.h / 4;
+    let y1 = (frame.h * 3) / 4;
+    let x0 = frame.w / 6;
+    let x1 = (frame.w * 5) / 6;
+    let sy = ((y1 - y0) / 12).max(1);
+    let sx = ((x1 - x0) / 16).max(1);
+    let mut y = y0;
+    while y < y1 {
+        let row = y as usize * frame.stride as usize;
+        let mut x = x0;
+        while x < x1 {
+            let i = row + x as usize * 4;
+            if i + 2 < frame.bgra.len() {
+                let (b, g, r) = (frame.bgra[i], frame.bgra[i + 1], frame.bgra[i + 2]);
+                if g >= 85 && g > r.saturating_add(18) && g > b.saturating_add(18) {
+                    green += 1;
+                }
+                total += 1;
+            }
+            x += sx;
+        }
+        y += sy;
+    }
+    total > 0 && green * 10 >= total * 3
 }
 
 /// 后台线程入口：Windows 走真机循环，Linux 走降级循环。
@@ -175,6 +213,7 @@ pub(super) struct WindowsTickState {
     pub(super) window720: crate::window720::Window720,
     pub(super) resize_target: Option<(i32, i32)>,
     pub(super) resize_pending: bool,
+    pub(super) resize_started_at: Instant,
     pub(super) resize_sample: capture_recovery::ResizeSample,
     pub(super) park_after_resize: bool,
     park_interval: Duration,
@@ -428,12 +467,14 @@ fn worker_loop_windows(deps: LoopDeps) {
     // frames, reuse or switch immediately with zero fixed sleep, then verify the
     // rendered canvas after resize (rolling back safely on crop/black).
     let mut resize_pending = resize;
+    let resize_started_at = Instant::now();
     if resize_pending && !stop.load(Ordering::Acquire) {
         let target_pid = crate::window720::window_pid(hwnd);
         let monitor = crate::window720::monitor_size_of(hwnd);
         let mut tracker = capture_recovery::StartupWindowTracker::new(
-            hwnd, target_pid, target, Instant::now(),
+            hwnd, target_pid, target, resize_started_at,
         );
+        let check_exact_client = capturer.backend_name() == "wgc";
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
             let Ok(Some((frame, _black))) = capturer.next_frame_with_quality(120) else {
@@ -442,8 +483,14 @@ fn worker_loop_windows(deps: LoopDeps) {
             };
             let client = client_size_of(hwnd).unwrap_or((frame.w as i32, frame.h as i32));
             let health = capture_recovery::analyze_frame_render_completeness(
-                &frame.bgra, frame.w, frame.h, frame.stride, Some(client),
+                &frame.bgra,
+                frame.w,
+                frame.h,
+                frame.stride,
+                check_exact_client.then_some(client),
             );
+            let loading = v2_bot::probes::corner_loading_spinner(&frame, false, false);
+            let in_match = frame_looks_like_live_pitch(&frame);
             capturer.recycle(frame.bgra);
             let framed = crate::window720::is_framed_window(hwnd);
             let action = tracker.observe(
@@ -453,8 +500,8 @@ fn worker_loop_windows(deps: LoopDeps) {
                 framed,
                 monitor,
                 health,
-                false,
-                false,
+                in_match,
+                loading,
                 Instant::now(),
             );
             match action {
@@ -745,7 +792,7 @@ fn worker_loop_windows(deps: LoopDeps) {
                     park_target = parker::ParkTarget::TransparentClickThrough;
                 }
                 park_interval = Duration::from_millis(watchdog_ms.clamp(500, 60_000) as u64);
-                if resize {
+                if resize_pending {
                     park_after_resize = true;
                 } else {
                 match parker::Parker::start_with_options(
@@ -796,6 +843,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         window720,
         resize_target: resize.then_some(target),
         resize_pending,
+        resize_started_at,
         resize_sample: None,
         park_after_resize,
         park_interval,

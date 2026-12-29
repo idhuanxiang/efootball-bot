@@ -204,6 +204,7 @@ pub(super) struct InputProbe<'a, 'm> {
     pad: &'a mut WorkerPad<'m>,
     hwnd: isize,
     pressed: Option<(u32, u32)>,
+    last_seq: Option<u64>,
     pub(super) at: Option<i64>,
     pub(super) failed: bool,
     pub(super) read: Option<bool>,
@@ -212,7 +213,7 @@ pub(super) struct InputProbe<'a, 'm> {
 #[cfg(windows)]
 impl<'a, 'm> InputProbe<'a, 'm> {
     pub(super) fn new(pad: &'a mut WorkerPad<'m>, hwnd: isize) -> Self {
-        Self { pad, hwnd, pressed: None, at: None, failed: false, read: None }
+        Self { pad, hwnd, pressed: None, last_seq: None, at: None, failed: false, read: None }
     }
 
     pub(super) fn sample(&mut self) {
@@ -258,6 +259,10 @@ fn proxy_publish_does_not_imply_a_game_read() {
     assert_eq!(probe.submission_evidence(), Some((true, Some(true))));
     probe.publish(&PadState::neutral().with_button(2));
     assert_eq!(probe.read, None);
+    let submitted_seq = probe.last_pad_sequence();
+    assert!(submitted_seq.is_some());
+    probe.publish(&PadState::neutral());
+    assert_eq!(probe.last_pad_sequence(), submitted_seq);
 }
 
 #[cfg(windows)]
@@ -266,7 +271,7 @@ impl PadSink for InputProbe<'_, '_> {
         Some((self.at.is_some() && !self.failed, self.read))
     }
     fn last_pad_sequence(&self) -> Option<u64> {
-        self.pressed.map(|(seq, _)| u64::from(seq))
+        self.last_seq
     }
     fn publish(&mut self, state: &v2_input::PadState) {
         self.sample();
@@ -278,7 +283,10 @@ impl PadSink for InputProbe<'_, '_> {
             WorkerPad::Proxy(w) => {
                 let before = active.then(|| w.proxy_reply().state_calls);
                 let seq = w.publish(state);
-                if active { self.read = None; } // A new key needs its own receipt.
+                if active {
+                    self.read = None; // A new key needs its own receipt.
+                    self.last_seq = Some(u64::from(seq as u32));
+                }
                 self.pressed = before.map(|calls| (seq as u32, calls));
             }
             WorkerPad::Viiper(v) => {
