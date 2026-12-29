@@ -1644,9 +1644,8 @@ impl Scenario for WeeklyScenario {
             self.footer_stall = None;
             self.popup_focus_wait = None;
             return self.track_confirm.advance(obs, Instant::now(),
-                &mut self.logs).map(|action| {
+                &mut self.logs).inspect(|action| {
                     self.track_confirm_pending = action.is_confirm();
-                    action
                 }).unwrap_or_else(|reason| {
                     self.track_confirm_pending = false;
                     self.stop_requested = true;
