@@ -201,19 +201,24 @@ $allowedReadOnly = @("classify_weekly", "is_weekly_only", "WkScreen", "classify_
 $scenarioModules = @("my_league", "weekly", "ai_ladder", "stud")
 
 if (Test-Path -LiteralPath $scenariosDir -PathType Container) {
-    $scenFiles = Get-ChildItem -LiteralPath $scenariosDir -Recurse -Filter "*.rs" -File |
-        Where-Object { $_.Name -notlike "tests*.rs" }
-    foreach ($f in $scenFiles) {
-        $rel = (Rel-Path $f.FullName)
-        $sub = $rel -replace '^v2/crates/v2-bot/src/scenarios/', ''
-        $owner = ""
-        foreach ($m in $scenarioModules) {
-            if ($sub -eq "${m}.rs" -or $sub.StartsWith("${m}/")) {
-                $owner = $m
-                break
-            }
+    # Enumerate each known owner directly. FileInfo.FullName can canonicalize
+    # path aliases (including 8.3 temp paths), so deriving the owner by
+    # stripping a string prefix from FullName can silently skip violations.
+    $scenFiles = foreach ($owner in $scenarioModules) {
+        $moduleFile = Join-Path $scenariosDir ($owner + ".rs")
+        $moduleDir = Join-Path $scenariosDir $owner
+        if (Test-Path -LiteralPath $moduleFile -PathType Leaf) {
+            [pscustomobject]@{ Owner = $owner; File = Get-Item -LiteralPath $moduleFile }
         }
-        if ([string]::IsNullOrEmpty($owner)) { continue }
+        if (Test-Path -LiteralPath $moduleDir -PathType Container) {
+            Get-ChildItem -LiteralPath $moduleDir -Recurse -Filter "*.rs" -File |
+                Where-Object { $_.Name -notlike "tests*.rs" } |
+                ForEach-Object { [pscustomobject]@{ Owner = $owner; File = $_ } }
+        }
+    }
+    foreach ($ownedFile in $scenFiles) {
+        $owner = $ownedFile.Owner
+        $f = $ownedFile.File
 
         foreach ($entry in (Get-ProdLines $f.FullName)) {
             $text = $entry.Text

@@ -303,6 +303,12 @@ fn rust_arch_guard_blocks_injected_violations_and_ignores_comments() {
             "RUST-ARCH-SCENARIO-NO-CROSS-WRITE",
         ),
         (
+            "cross_scenario_nested",
+            "v2/crates/v2-bot/src/scenarios/my_league/nested/navigation.rs",
+            "let _ = crate::scenarios::weekly::WeeklyScenario::new();",
+            "RUST-ARCH-SCENARIO-NO-CROSS-WRITE",
+        ),
+        (
             "engine_weekly",
             "v2/crates/v2-bot/src/engine.rs",
             "let _ = crate::scenarios::weekly::is_pause_without_skip(obs);",
@@ -324,7 +330,9 @@ fn rust_arch_guard_blocks_injected_violations_and_ignores_comments() {
 
     for (tag, rel, body, expected_rule) in cases {
         let dir = make_dir(tag);
-        std::fs::write(dir.join(rel), body).unwrap();
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
         let output = run_rust_arch_guard(&dir);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
