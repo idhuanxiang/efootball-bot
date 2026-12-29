@@ -158,3 +158,157 @@ fn scenario_trait_dispatch_preserves_screen_labels_and_defaults() {
     assert!(!ladder.is_rating_receipt_override(&Observation::default()));
     assert!(!find("intl").is_rating_receipt_override(&Observation::default()));
 }
+
+#[cfg(windows)]
+fn run_rust_arch_guard(repo_root: &std::path::Path) -> std::process::Output {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("../../../tools/arch-guard/rust-arch-guard.ps1");
+    std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            script.to_str().expect("utf-8 script path"),
+            "-RepoRoot",
+            repo_root.to_str().expect("utf-8 repo root path"),
+        ])
+        .output()
+        .expect("failed to execute rust-arch-guard.ps1")
+}
+
+#[cfg(windows)]
+fn write_clean_guard_mirror(root: &std::path::Path) {
+    let files = [
+        ("docs/MODULES.md", "# v2"),
+        ("docs/MODULES-legacy-csharp.md", "# legacy"),
+        ("tools/arch-guard/arch-guard.ps1", "# legacy guard"),
+        ("v2/crates/v2-bot/src/contracts.rs", "pub struct PopupButton;"),
+        ("v2/crates/v2-bot/src/perception.rs", "use crate::contracts::PopupButton;"),
+        ("v2/crates/v2-bot/src/screen_predicates.rs", "pub fn pure() -> bool { true }"),
+        ("v2/crates/v2-bot/src/post_match.rs", "pub fn pm() -> bool { crate::screen_predicates::pure() }"),
+        ("v2/crates/v2-bot/src/engine.rs", "pub fn run() {}"),
+        ("v2/crates/v2-bot/src/engine/side_channels.rs", "pub fn poll() {}"),
+        (
+            "v2/crates/v2-bot/src/scenarios/my_league.rs",
+            "pub fn check() -> bool { let _ = crate::scenarios::weekly::classify_weekly; true }",
+        ),
+        (
+            "v2/crates/v2-vision/src/lib.rs",
+            "pub use vision_core::infer::YOLO_CLASSES_11; fn compatible_yolo_classes() {}",
+        ),
+    ];
+    for (rel, content) in files {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn rust_arch_guard_passes_on_real_repo() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.join("../../..");
+    let output = run_rust_arch_guard(&repo_root);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "rust-arch-guard.ps1 failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn rust_arch_guard_blocks_injected_violations_and_ignores_comments() {
+    let make_dir = |tag: &str| {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-arch-guard-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_clean_guard_mirror(&dir);
+        dir
+    };
+
+    // Baseline mirror + comment-only mention must pass.
+    let comment_dir = make_dir("comment");
+    std::fs::write(
+        comment_dir.join("v2/crates/v2-bot/src/scenarios/my_league.rs"),
+        "// crate::scenarios::weekly::WeeklyScenario::new()\n/* crate::scenarios::weekly::foo() */\npub fn ok() {}\n",
+    )
+    .unwrap();
+    let comment_out = run_rust_arch_guard(&comment_dir);
+    let _ = std::fs::remove_dir_all(&comment_dir);
+    assert!(
+        comment_out.status.success(),
+        "comment-only mention must not fail: {}",
+        String::from_utf8_lossy(&comment_out.stdout)
+    );
+
+    let cases = [
+        (
+            "contracts",
+            "v2/crates/v2-bot/src/contracts.rs",
+            "use crate::scenarios::weekly;",
+            "RUST-ARCH-CONTRACTS-LEAF",
+        ),
+        (
+            "perception_cycle",
+            "v2/crates/v2-bot/src/perception.rs",
+            "use crate::popup_brain::PopupButton;",
+            "RUST-ARCH-NO-PERCEPTION-POPUP-CYCLE",
+        ),
+        (
+            "post_match",
+            "v2/crates/v2-bot/src/post_match.rs",
+            "let _ = crate::scenarios::weekly::classify_weekly;",
+            "RUST-ARCH-POST-MATCH-NO-SCENARIO",
+        ),
+        (
+            "cross_scenario_new",
+            "v2/crates/v2-bot/src/scenarios/my_league.rs",
+            "let _ = crate::scenarios::weekly::WeeklyScenario::new();",
+            "RUST-ARCH-SCENARIO-NO-CROSS-WRITE",
+        ),
+        (
+            "cross_scenario_symbol",
+            "v2/crates/v2-bot/src/scenarios/my_league.rs",
+            "let _ = crate::scenarios::weekly::foo();",
+            "RUST-ARCH-SCENARIO-NO-CROSS-WRITE",
+        ),
+        (
+            "engine_weekly",
+            "v2/crates/v2-bot/src/engine.rs",
+            "let _ = crate::scenarios::weekly::is_pause_without_skip(obs);",
+            "RUST-ARCH-ENGINE-TRAIT-DISPATCH",
+        ),
+        (
+            "vision_legacy9",
+            "v2/crates/v2-vision/src/lib.rs",
+            "pub use vision_core::infer::{YOLO_CLASSES, YOLO_CLASSES_11}; fn compatible_yolo_classes() {}",
+            "RUST-ARCH-VISION-11-CLASS-ONLY",
+        ),
+    ];
+
+    for (tag, rel, body, expected_rule) in cases {
+        let dir = make_dir(tag);
+        std::fs::write(dir.join(rel), body).unwrap();
+        let output = run_rust_arch_guard(&dir);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !output.status.success(),
+            "case {tag} should have been rejected by rust-arch-guard.ps1"
+        );
+        assert!(
+            stdout.contains(expected_rule) || stderr.contains(expected_rule),
+            "case {tag} expected rule {expected_rule}, got:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+}
