@@ -255,11 +255,11 @@ pub(super) fn stall_observation(
 fn stable_non_menu_text(obs: &Observation) -> String {
     let mut parts = Vec::with_capacity(obs.words.len());
     for w in &obs.words {
-        let lower = w.text.trim().to_ascii_lowercase();
-        if lower.is_empty() || is_overlay_noise_token(&lower) {
+        let norm = crate::ocr_norm::normalize_text(&w.text).to_ascii_lowercase();
+        if norm.is_empty() || is_overlay_noise_token(&norm) {
             continue;
         }
-        parts.push(lower);
+        parts.push(norm);
     }
     parts.join("")
 }
@@ -273,9 +273,10 @@ fn is_overlay_noise_token(lower: &str) -> bool {
     has_digit && (compact.contains("fps")
         || compact.contains("gpu")
         || compact.contains("cpu")
+        || compact.contains("ram")
+        || compact.contains("vram")
         || compact.contains("°c")
-        || compact.ends_with("ms")
-        || compact.ends_with('%'))
+        || compact.ends_with("ms"))
 }
 
 fn same_non_menu_anchors(a: &str, b: &str) -> bool {
@@ -292,7 +293,24 @@ fn same_non_menu_anchors(a: &str, b: &str) -> bool {
     if !any_anchor || a.is_empty() || b.is_empty() {
         return false;
     }
-    let shared = a.chars().filter(|c| b.contains(*c)).count();
+    // Genuine numeric updates (e.g. rating 1800 -> 1805, EXP 1200 -> 2100, 55% -> 58%)
+    // must always reset the stagnation budget.
+    if !a.chars().filter(|c| c.is_numeric()).eq(b.chars().filter(|c| c.is_numeric())) {
+        return false;
+    }
+    let mut counts_b: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
+    for ch in b.chars() {
+        *counts_b.entry(ch).or_insert(0) += 1;
+    }
+    let mut shared = 0usize;
+    for ch in a.chars() {
+        if let Some(cnt) = counts_b.get_mut(&ch) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                shared += 1;
+            }
+        }
+    }
     let max_len = a.chars().count().max(b.chars().count()).max(1);
     shared * 100 >= max_len * 85
 }
@@ -336,6 +354,13 @@ mod tests {
             p.observe(PageKind::HasConfirm, &make(&["实力评分", "OK"]), at(48)),
             Status::Running
         ));
+        assert_eq!(p.actions, 0);
+
+        // Genuine numeric / percentage updates MUST reset stagnation budget.
+        p.observe(PageKind::FullTime, &make(&["全场", "比赛统计", "控球率55%", "下一步", "实力评分1800"]), at(50));
+        p.note_press(at(51));
+        assert_eq!(p.actions, 1);
+        p.observe(PageKind::FullTime, &make(&["全场", "比赛统计", "控球率58%", "下一步", "实力评分1805"]), at(52));
         assert_eq!(p.actions, 0);
     }
 

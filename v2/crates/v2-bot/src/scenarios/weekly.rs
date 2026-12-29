@@ -139,6 +139,7 @@ pub struct WeeklyScenario {
     home_ok_wait: Option<Instant>,
     footer_stall: Option<(String, Instant)>,
     track_confirm: crate::post_match::RewardTrackGate,
+    track_confirm_pending: bool,
     slot_press_queued: bool,
     slot_submitted: Option<Instant>,
     final_card_submitted: bool,
@@ -246,6 +247,7 @@ impl WeeklyScenario {
             home_ok_wait: None,
             footer_stall: None,
             track_confirm: crate::post_match::RewardTrackGate::default(),
+            track_confirm_pending: false,
             slot_press_queued: false,
             slot_submitted: None,
             final_card_submitted: false,
@@ -1460,7 +1462,21 @@ impl Scenario for WeeklyScenario {
         }
     }
 
+    fn reward_track_confirm_pending(&self) -> bool {
+        self.track_confirm_pending
+    }
+
+    fn finish_reward_track_confirm(&mut self, submitted: bool) {
+        if self.track_confirm_pending {
+            self.track_confirm_pending = false;
+            if !submitted {
+                self.track_confirm.reject_last();
+            }
+        }
+    }
+
     fn clear_dialog_navigation(&mut self) {
+        self.track_confirm_pending = false;
         self.seq.clear();
         self.seq_screen = None;
         self.slot_press_queued = false;
@@ -1628,7 +1644,11 @@ impl Scenario for WeeklyScenario {
             self.footer_stall = None;
             self.popup_focus_wait = None;
             return self.track_confirm.advance(obs, Instant::now(),
-                &mut self.logs).unwrap_or_else(|reason| {
+                &mut self.logs).map(|action| {
+                    self.track_confirm_pending = action.is_confirm();
+                    action
+                }).unwrap_or_else(|reason| {
+                    self.track_confirm_pending = false;
                     self.stop_requested = true;
                     self.stop_reason = Some(format!("每周活动：{reason}"));
                     BotAction::Nothing
@@ -1638,6 +1658,7 @@ impl Scenario for WeeklyScenario {
             || matches!(ml, MenuScreen::InMatch | MenuScreen::MatchStartPage | MenuScreen::MainMenu))
         {
             self.track_confirm.clear();
+            self.track_confirm_pending = false;
         }
         // Two home observations can advance Flow to AtHome before the points
         // animation opens. In either phase the verified receipt owns input.

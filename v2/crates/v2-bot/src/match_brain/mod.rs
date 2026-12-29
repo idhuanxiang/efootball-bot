@@ -900,13 +900,23 @@ impl MatchBrain {
         // 链上 HasConfirm 禁周期性 B 逃生（见 decide_has_confirm），
         // 链上也不走过场快跳（见下面的 cutsceneWaiting）。
         let is_division_home = !is_settlement_evidence(obs)
+            && !obs.probes.dialog_panel_on_black
+            && !obs.probes.unlabelled_popup_button
+            && obs.popup_buttons.is_empty()
+            && !has_ok_button(obs)
+            && !obs.contains_any(&[
+                "取消", "确认", "确定", "跳过剩余比赛", "已升级至组别", "新的一轮开始了",
+            ])
             && (obs.contains_joined("前往比赛") || obs.contains_joined("前往比賽"))
             && (obs.contains_joined("组别分布")
                 || obs.contains_joined("比赛场次")
                 || obs.contains_joined("当前积分"));
+        let confirmed_live_in_match = page == PageKind::InMatch
+            && (has_live_match_hud(obs) || has_scoreboard(obs));
         if page == PageKind::FullTime || is_settlement_evidence(obs) {
             self.in_settlement_chain = true;
         } else if is_division_home
+            || confirmed_live_in_match
             || matches!(
                 page,
                 PageKind::MainMenu
@@ -916,7 +926,6 @@ impl MatchBrain {
                     | PageKind::BootSplash
                     | PageKind::MatchStartPage
                     | PageKind::DifficultyPage
-                    | PageKind::InMatch
             )
         {
             self.in_settlement_chain = false;

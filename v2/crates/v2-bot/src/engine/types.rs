@@ -314,6 +314,7 @@ pub(super) struct PageTransition {
     pub(super) menu_settle: Option<input_review::MenuSettleReview>,
     pub(super) cadence: input_review::MenuCadence,
     pub(super) observation: Option<NavigationEvent>,
+    pub(super) observation_receipt_seq: Option<u64>,
     pub(super) trace: Option<ActionTiming>,
     pub(super) capture_not_before: Option<Instant>,
 }

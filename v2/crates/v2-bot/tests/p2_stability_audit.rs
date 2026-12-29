@@ -115,6 +115,25 @@ fn match_brain_clears_settlement_chain_on_division_home_and_new_match_start() {
     // Also cleared directly on MatchStartPage.
     brain.observe_page(PageKind::FullTime, &full_time);
     assert!(brain.in_settlement_chain());
+    // HUD-less InMatch frame MUST NOT clear settlement chain prematurely.
+    let hudless_in_match = Observation {
+        words: vec![word("动画", 0.45, 0.50, 0.10, 0.04)],
+        ..Default::default()
+    };
+    brain.observe_page(PageKind::InMatch, &hudless_in_match);
+    assert!(brain.in_settlement_chain());
+    // Modal-covered DivisionHome MUST NOT clear settlement chain prematurely.
+    let modal_div_home = Observation {
+        words: vec![
+            word("前往比赛", 0.12, 0.28, 0.12, 0.04),
+            word("当前积分", 0.18, 0.45, 0.12, 0.04),
+            word("OK", 0.47, 0.78, 0.06, 0.04),
+        ],
+        ..Default::default()
+    };
+    brain.observe_page(PageKind::Unknown, &modal_div_home);
+    assert!(brain.in_settlement_chain());
+
     let match_start = Observation {
         words: vec![word("下一步", 0.85, 0.90, 0.10, 0.04)],
         ..Default::default()

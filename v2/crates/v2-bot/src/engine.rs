@@ -1193,7 +1193,7 @@ impl BotEngine {
             self.clear_liveness();
             pad.publish(&PadState::neutral());
             pad.heartbeat(pad_tick_ms());
-            self.sleep_interruptible(2500);
+            self.sleep_interruptible_with_heartbeat(2500, pad);
             return Ok(BotAction::Nothing);
         }
         let t0 = Instant::now();
@@ -1201,7 +1201,7 @@ impl BotEngine {
         let total = t0.elapsed();
         if let Err(error) = &result {
             let backoff_ms = self.step_failure(error);
-            self.sleep_interruptible(backoff_ms);
+            self.sleep_interruptible_with_heartbeat(backoff_ms, pad);
         }
         // G32：PerfTrace 每 60s 一条（总耗时；分段耗时见 `run_step_inner` 内计时）。
         if self.perf_trace_due() {
@@ -1302,6 +1302,7 @@ impl BotEngine {
         self.observation_sequence = self.observation_sequence.saturating_add(1);
         let mut feedback_observation = None;
         let mut feedback_progress = false;
+        let observation_receipt_seq = self.page_transition.observation_receipt_seq.take();
         if let Some(mut event) = self.page_transition.observation.take() {
             if obs.evidence_stale || obs.mostly_black {
                 event.ignored_frames = event.ignored_frames.saturating_add(1);
@@ -1309,6 +1310,7 @@ impl BotEngine {
                     self.navigation_events.push(event.clone());
                 }
                 self.page_transition.observation = Some(event);
+                self.page_transition.observation_receipt_seq = observation_receipt_seq;
             } else {
                 event.observed_frame = Some(self.observation_sequence);
                 event.observed_at_ms = Some(captured_at_ms);
@@ -1435,6 +1437,7 @@ impl BotEngine {
         self.dialog_review.clear_pending_confirm();
         let action = self.reviewed_decision(&frame_page, fresh_ocr, &mut reread);
         let reserved_stud = self.active.filter(|&i| !self.cfg.dry_run && self.scenarios[i].stud_debit_requested());
+        let reserved_weekly_track = self.active.filter(|&i| !self.cfg.dry_run && self.scenarios[i].reward_track_confirm_pending());
         let reserved_notice = self.foreground_notice_confirm_this_tick;
         let reserved_dialog = !self.cfg.dry_run && action.is_confirm()
             && self.dialog_review.has_pending_confirm();
@@ -1469,6 +1472,9 @@ impl BotEngine {
             if let Some(i) = reserved_stud {
                 self.scenarios[i].finish_stud_debit(crate::scenario::StudDelivery::BlockedBeforePress);
             }
+            if let Some(i) = reserved_weekly_track {
+                self.scenarios[i].finish_reward_track_confirm(false);
+            }
             if reserved_notice { self.popup.finish_notice_input(false); }
             if reserved_dialog { self.dialog_review.reject_confirmation(); }
             return Ok(BotAction::Nothing);
@@ -1486,24 +1492,32 @@ impl BotEngine {
         let execute_cost = t_exec.elapsed();
         let delivery = pad.submission_evidence();
         if feedback_observation.is_some() {
-            if let Some(pending) = self.input_receipts.pending() {
-                self.input_receipts.reconcile_game_observation(
-                    pending.session_id,
-                    pending.sequence,
-                    self.observation_sequence,
-                    feedback_progress,
-                );
+            if let (Some(pending), Some(obs_seq)) = (self.input_receipts.pending(), observation_receipt_seq) {
+                if pending.sequence == obs_seq {
+                    self.input_receipts.reconcile_game_observation(
+                        pending.session_id,
+                        pending.sequence,
+                        self.observation_sequence,
+                        feedback_progress,
+                    );
+                }
             }
         }
-        let proxy_read = delivery.filter(|_| self.last_feedback_submitted).and_then(|(_, read)| read);
         let accepted = self.last_feedback_submitted && delivery.is_none_or(|(sent, _)| sent);
+        let proxy_read = delivery.filter(|_| accepted).and_then(|(_, read)| read);
         if self.last_feedback_submitted || (requested_input && !self.cfg.dry_run) {
-            self.input_receipts.record_submission(
+            let receipt = self.input_receipts.record_submission(
                 now_ms(),
                 accepted,
                 proxy_read,
                 accepted.then(|| pad.last_pad_sequence()).flatten(),
             );
+            if self.page_transition.observation.is_some() && receipt.accepted {
+                self.page_transition.observation_receipt_seq = Some(receipt.sequence);
+            }
+        }
+        if let Some(i) = reserved_weekly_track {
+            self.scenarios[i].finish_reward_track_confirm(accepted && action.is_confirm());
         }
         if let Some(i) = reserved_stud {
             let outcome = Self::stud_delivery(self.last_feedback_submitted, delivery);

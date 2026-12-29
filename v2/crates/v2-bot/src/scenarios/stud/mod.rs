@@ -2434,12 +2434,11 @@ impl Scenario for StudScenario {
         {
             return a;
         }
-        // 熔断（B11）：按墙钟计——放在启动引导之前，防止引导早返回绕过超时熔断。
+        // 熔断（B11）：总时长放在启动引导之前，防止引导早返回绕过超时；
+        // 同屏停留/无进展计时在引导退出后才懒初始化，避免返回引导耗时误触发 90s 熔断。
         let now = Instant::now();
         if self.started_at.is_none() {
             self.started_at = Some(now);
-            self.screen_since = Some(now);
-            self.last_progress_at = Some(now);
         }
         if let Some(started) = self.started_at {
             if now.duration_since(started) > MAX_ROUNDS_DURATION {
@@ -2465,6 +2464,8 @@ impl Scenario for StudScenario {
         ) {
             return a;
         }
+        self.screen_since.get_or_insert(now);
+        self.last_progress_at.get_or_insert(now);
         let progress_key = (
             self.gk_left,
             self.outfield_left,

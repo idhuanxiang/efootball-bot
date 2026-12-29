@@ -105,6 +105,10 @@ pub trait Scenario: Send {
 
     fn stud_debit_requested(&self) -> bool { false }
     fn finish_stud_debit(&mut self, _delivery: StudDelivery) {}
+    /// Whether this scenario just emitted a reward-track Confirm awaiting pad delivery.
+    fn reward_track_confirm_pending(&self) -> bool { false }
+    /// Commit or roll back a pending reward-track Confirm after hardware submission.
+    fn finish_reward_track_confirm(&mut self, _submitted: bool) {}
     fn on_pause_changed(&mut self, _paused: bool, _at: std::time::Instant) {}
 
     /// Expected panel before the decision and its bounds in client percentages.

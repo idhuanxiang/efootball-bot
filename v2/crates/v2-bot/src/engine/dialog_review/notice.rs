@@ -316,10 +316,15 @@ impl BotEngine {
         }
         // The focused Continue can appear before the login grid finishes
         // loading. Corner decoration alone must not block an actionable page.
+        // Bound the wait to 8s so a persistent corner artifact cannot spin forever.
         if frame.obs.probes.corner_loading_verified
             && crate::screen_predicates::has_reward_grid_footer(frame.obs)
         {
+            let since = *self.dialog_review.inbox_pending.get_or_insert(now);
             self.wait_watch.force_read = true;
+            if now.saturating_duration_since(since) >= Duration::from_secs(8) {
+                return Some(self.stop_dialog("登录奖励页加载圈持续超过 8 秒，已停止按键"));
+            }
             return Some(BotAction::Wait(VERIFIED_POPUP_RECHECK_MS));
         }
         self.review_dialog_controls(frame, page, fresh, now)
@@ -337,10 +342,10 @@ impl BotEngine {
         // foreground control may preempt it. Scenario-owned dialogs still win.
         let compact = matches!(active, "intl" | "intlweekly" | "intlladder")
             && !self.match_active && !crate::match_brain::has_live_match_hud(obs) && compact_heading(obs).is_some();
-        let centered = compact || obs.popup_buttons.iter().any(|button| ordinary(button)
+        let centered = !obs.probes.loading_veto(true) && (compact || obs.popup_buttons.iter().any(|button| ordinary(button)
             && (0.46..=0.96).contains(&button.center_y)
             && (obs.popup_buttons.len() > 1 || (0.38..=0.62).contains(&button.center_x))
-            && title(obs, button).is_some());
+            && title(obs, button).is_some()));
         let safe_receipt_page = !matches!(page, PageKind::PurchaseDialog | PageKind::PaymentConfirmDialog
                 | PageKind::DifficultyPage | PageKind::KeyMatchDialog | PageKind::MatchPause)
             && !crate::match_brain::has_live_match_hud(obs);

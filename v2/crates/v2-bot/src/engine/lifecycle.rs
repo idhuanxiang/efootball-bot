@@ -32,6 +32,9 @@ impl BotEngine {
 
     pub(super) fn clear_liveness(&mut self) {
         if self.session.paused { self.dialog_review.pause_reset(); }
+        self.input_receipts.begin_session();
+        self.page_transition.observation = None;
+        self.page_transition.observation_receipt_seq = None;
         self.clear_black_transition_liveness();
         self.last_luma_grid = None;
         self.page_stabilizer.reset();

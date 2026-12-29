@@ -98,7 +98,7 @@ pub(crate) struct RewardTrackGate {
 
 fn reward_track_fingerprint(obs: &Observation) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut tokens: Vec<(u8, String)> = Vec::new();
     for w in &obs.words {
         if w.score.is_finite() && w.score < 0.55 {
             continue;
@@ -107,14 +107,24 @@ fn reward_track_fingerprint(obs: &Observation) -> u64 {
         if norm.is_empty() {
             continue;
         }
-        if norm.contains("奖励") || norm.contains("格子") || norm.contains("距离")
+        let x = cx(w);
+        let y = cy(w);
+        let is_keyword = norm.contains("奖励") || norm.contains("格子") || norm.contains("距离")
             || norm.contains("还差") || norm.contains("剩余") || norm.contains("总积分")
-            || norm.contains("下一步") || norm.contains("前进") || norm.contains("条件")
-        {
-            norm.hash(&mut hasher);
-            ((w.x * 10.0) as i32).hash(&mut hasher);
-            ((w.y * 10.0) as i32).hash(&mut hasher);
+            || norm.contains("下一步") || norm.contains("前进") || norm.contains("条件");
+        let is_band_number = (0.18..=0.45).contains(&y)
+            && norm.chars().any(|c| c.is_ascii_digit())
+            && norm.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '+' | '-' | '×' | 'x'));
+        if is_keyword || is_band_number {
+            let zone = if x < 0.33 { 0 } else if x < 0.66 { 1 } else { 2 };
+            tokens.push((zone, norm));
         }
+    }
+    tokens.sort();
+    tokens.dedup();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for item in tokens {
+        item.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -799,5 +809,14 @@ mod tests {
 
         // Distinct reward track immediately gets a fresh budget.
         assert!(gate.advance(&track_b, at(6500), &mut logs).unwrap().is_confirm());
+
+        // Word-order swap and 1px jitter keep identical fingerprint.
+        let j1 = obs(vec![w("奖励", 0.79, 0.08), w("下一步", 0.89, 0.92), w("2", 0.45, 0.25)]);
+        let j2 = obs(vec![w("2", 0.46, 0.251), w("下一步", 0.90, 0.92), w("奖励", 0.80, 0.08)]);
+        assert_eq!(reward_track_fingerprint(&j1), reward_track_fingerprint(&j2));
+
+        // Split numeric count change produces distinct fingerprint.
+        let j3 = obs(vec![w("奖励", 0.79, 0.08), w("下一步", 0.89, 0.92), w("5", 0.45, 0.25)]);
+        assert_ne!(reward_track_fingerprint(&j1), reward_track_fingerprint(&j3));
     }
 }
