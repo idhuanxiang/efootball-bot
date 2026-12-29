@@ -90,3 +90,139 @@ fn degraded_ocr_only_never_confirms_unverified_league_exp_purchase() {
         "degraded OCR-only 4x EXP debit without focus/price must never confirm: {action:?}"
     );
 }
+
+#[test]
+fn stale_timeout_and_black_frames_never_drive_sensitive_confirm() {
+    use v2_bot::engine::BotEngine;
+
+    let base_words = vec![
+        word("付款确认", 0.45, 0.25, 0.12, 0.04),
+        word("取消", 0.35, 0.65, 0.08, 0.04),
+        word("OK", 0.55, 0.65, 0.08, 0.04),
+    ];
+    let base_button = vec![PopupButton {
+        label: "ok".into(),
+        is_confirm: true,
+        center_x: 0.59,
+        center_y: 0.67,
+        w: 0.08,
+        h: 0.04,
+        luma: 240,
+        accent: 0.8,
+    }];
+
+    for (tag, stale, timeout, black) in [
+        ("stale", true, false, false),
+        ("yolo_timeout", false, true, false),
+        ("black", false, false, true),
+    ] {
+        let mut engine = BotEngine::new(AppConfig::default());
+        for s in v2_bot::scenarios::all_scenarios() {
+            engine.register(s);
+        }
+        assert!(engine.set_active("intl"));
+
+        let obs = Observation {
+            words: base_words.clone(),
+            popup_buttons: base_button.clone(),
+            evidence_stale: stale,
+            yolo_timed_out: timeout,
+            mostly_black: black,
+            ..Default::default()
+        };
+        let action = engine.tick(&obs);
+        assert!(
+            !action.is_confirm(),
+            "case {tag} must never confirm sensitive dialog via BotEngine::tick: {action:?}"
+        );
+    }
+}
+
+#[test]
+fn same_geometry_popup_with_changed_text_must_reevaluate() {
+    use v2_bot::engine::BotEngine;
+    use v2_bot::match_brain::{MatchBrain, PageKind};
+
+    let shared_buttons = vec![PopupButton {
+        label: "ok".into(),
+        is_confirm: true,
+        center_x: 0.50,
+        center_y: 0.67,
+        w: 0.12,
+        h: 0.05,
+        luma: 240,
+        accent: 0.85,
+    }];
+
+    let benign_notice = Observation {
+        words: vec![
+            word("活动奖励", 0.45, 0.25, 0.12, 0.04),
+            word("OK", 0.46, 0.65, 0.08, 0.04),
+        ],
+        popup_buttons: shared_buttons.clone(),
+        ..Default::default()
+    };
+    let payment_dialog = Observation {
+        words: vec![
+            word("付款确认", 0.45, 0.25, 0.12, 0.04),
+            word("取消", 0.34, 0.65, 0.08, 0.04),
+            word("OK", 0.46, 0.65, 0.08, 0.04),
+        ],
+        popup_buttons: shared_buttons,
+        ..Default::default()
+    };
+
+    let match_brain = MatchBrain::new();
+    let mut engine = BotEngine::new(AppConfig::default());
+    for s in v2_bot::scenarios::all_scenarios() {
+        engine.register(s);
+    }
+    assert!(engine.set_active("intl"));
+
+    assert_eq!(match_brain.classify(&benign_notice), PageKind::HasConfirm);
+    let _first = engine.tick(&benign_notice);
+
+    // Same button geometry/luma/accent, different semantic text -> must re-evaluate.
+    assert_eq!(match_brain.classify(&payment_dialog), PageKind::PaymentConfirmDialog);
+    let second = engine.tick(&payment_dialog);
+    assert!(
+        !second.is_confirm(),
+        "changed text on same-geometry popup must never reuse confirm: {second:?}"
+    );
+}
+
+#[test]
+fn blue_advance_button_or_corner_confirm_is_candidate_only() {
+    use v2_bot::match_brain::{MatchBrain, PageKind};
+    use v2_bot::Detect;
+
+    let mut pitch_with_blue = Observation {
+        words: vec![word("38:28", 0.05, 0.05, 0.08, 0.03)],
+        detects: vec![Detect {
+            c: 2, // btn_confirm
+            s: 0.92,
+            x: 0.80,
+            y: 0.88,
+            w: 0.16,
+            h: 0.07,
+        }],
+        ..Default::default()
+    };
+    pitch_with_blue.probes.has_pixels = true;
+    pitch_with_blue.probes.pitch_like = true;
+    pitch_with_blue.probes.blue_advance_button = true;
+
+    let brain = MatchBrain::new();
+    assert_eq!(
+        brain.classify_with_probes(&pitch_with_blue, &pitch_with_blue.probes),
+        PageKind::InMatch
+    );
+
+    let mut unknown_blue_only = Observation::default();
+    unknown_blue_only.probes.has_pixels = true;
+    unknown_blue_only.probes.blue_advance_button = true;
+    assert_eq!(
+        brain.classify_with_probes(&unknown_blue_only, &unknown_blue_only.probes),
+        PageKind::Unknown
+    );
+}
