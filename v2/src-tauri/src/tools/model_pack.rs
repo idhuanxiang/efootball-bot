@@ -172,14 +172,20 @@ pub(super) fn ensure_model_pack_inner(app: AppHandle, host: &BotHost) -> Result<
         notes.push(format!("OCR 模型包已下载并恢复 {restored} 个文件"));
     }
     if yolo.is_file() && yolo_classes.is_file() {
-        // A complete custom pair is allowed; actual graph/class compatibility
-        // is enforced by the production Vision loader, not guessed from names.
+        // A complete custom pair is allowed only if its class table matches the
+        // formal 11-class runtime contract; graph dimensions are validated by Vision.
         let official = sha256_file(&yolo)?.eq_ignore_ascii_case(YOLO_ONNX_SHA256)
             && sha256_file(&yolo_classes)?.eq_ignore_ascii_case(YOLO_CLASSES_SHA256);
         notes.push(if official {
             "YOLO 正式模型对齐（模型及类别 SHA-256 已校验）".to_string()
         } else {
-            "YOLO 本地模型和类别文件均存在（非正式哈希，兼容性由加载器校验）".to_string()
+            let classes_text = fs::read_to_string(&yolo_classes).unwrap_or_default();
+            match classify_local_yolo_classes(&classes_text) {
+                Ok(()) => "YOLO 本地模型和类别文件均为 11 类（非正式哈希，维度兼容性由加载器校验）".to_string(),
+                Err(reason) => format!(
+                    "本地 YOLO 类别不符合正式 11 类契约（{reason}；生产已移除旧九类兼容，禁止混放九类文件），运行时将拒载 YOLO 并降级仅 OCR"
+                ),
+            }
         });
     } else {
         // Never combine half of a custom pair with an official download.
@@ -215,6 +221,24 @@ pub(super) fn ensure_model_pack_inner(app: AppHandle, host: &BotHost) -> Result<
         ok: true,
         message: notes.join("；"),
     })
+}
+
+fn classify_local_yolo_classes(text: &str) -> Result<(), String> {
+    let labels: Vec<&str> = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if labels == v2_vision::YOLO_CLASSES_11 {
+        Ok(())
+    } else if labels.len() == 9 {
+        Err("检测到 9 类标签".to_string())
+    } else if labels.len() == 16 {
+        Err("检测到 16 类候选标签".to_string())
+    } else {
+        Err(format!("实际 {} 类或顺序不匹配", labels.len()))
+    }
 }
 
 fn bundled_yolo_dirs() -> Vec<PathBuf> {
@@ -726,6 +750,35 @@ pub(super) fn ensure_ort_dll(app: &AppHandle) -> Result<String, String> {
                 Err(e2) => Err(format!("ORT 动态库下载失败（PyPI：{e}；NuGet：{e2}）")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod yolo_class_guard_tests {
+    use super::classify_local_yolo_classes;
+
+    #[test]
+    fn accepts_only_exact_formal_11_classes() {
+        let formal = v2_vision::YOLO_CLASSES_11.join("\n");
+        assert!(classify_local_yolo_classes(&formal).is_ok());
+        assert!(classify_local_yolo_classes(&format!("\u{feff}{formal}\r\n")).is_ok());
+
+        let mut swapped = v2_vision::YOLO_CLASSES_11;
+        swapped.swap(0, 1);
+        assert!(classify_local_yolo_classes(&swapped.join("\n")).is_err());
+
+        let legacy9 = [
+            "player_card", "btn_back", "btn_confirm", "coin_bar", "main_menu",
+            "item_row", "skill_slot_empty", "sort_arrow_up", "sort_arrow_down",
+        ].join("\n");
+        let err9 = classify_local_yolo_classes(&legacy9).unwrap_err();
+        assert!(err9.contains("9 类"), "{err9}");
+
+        let cand16 = (0..16).map(|i| format!("c{i}")).collect::<Vec<_>>().join("\n");
+        let err16 = classify_local_yolo_classes(&cand16).unwrap_err();
+        assert!(err16.contains("16 类"), "{err16}");
+
+        assert!(classify_local_yolo_classes("").is_err());
     }
 }
 

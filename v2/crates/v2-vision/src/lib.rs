@@ -677,9 +677,18 @@ impl Vision {
         // 线程数只是尽力而为，Windows 上的主杠杆仍是 EP（DML）。
         let yolo = match &paths.yolo {
             Some(model) => match YoloEngine::new_on_adapter(model, paths.classes.as_deref(), threads, ep, options.yolo_device) {
-                Ok(engine) if compatible_yolo_classes(&engine.classes) => Some(engine.without_output_diagnostics()),
-                Ok(_) => {
-                    eprintln!("[v2-vision] YOLO classes.txt 顺序不匹配（须为正式十一类），仅使用 OCR");
+                Ok(engine) if {
+                    let spec = engine.model_spec();
+                    compatible_yolo_classes(&engine.classes)
+                        && (spec.input_w, spec.input_h, spec.classes)
+                            == (YOLO_INPUT_SIZE, YOLO_INPUT_SIZE, YOLO_CLASS_COUNT_11)
+                } => Some(engine.without_output_diagnostics()),
+                Ok(engine) => {
+                    let spec = engine.model_spec();
+                    eprintln!(
+                        "[v2-vision] YOLO 契约不匹配（须为 {YOLO_INPUT_SIZE}x{YOLO_INPUT_SIZE} 正式十一类，实际 {}x{} / {} 类），仅使用 OCR",
+                        spec.input_w, spec.input_h, spec.classes
+                    );
                     None
                 }
                 Err(e) => {

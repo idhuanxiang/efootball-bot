@@ -136,6 +136,115 @@ fn from_models_dir_rejects_non_11_class_and_loads_formal_11_class() {
 }
 
 #[test]
+fn from_models_dir_rejects_wrong_dimensions_even_with_formal_11_classes() {
+    fn varint(mut value: u64, out: &mut Vec<u8>) {
+        while value >= 128 {
+            out.push((value as u8) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    fn number(out: &mut Vec<u8>, key: u64, value: u64) {
+        varint(key << 3, out);
+        varint(value, out);
+    }
+    fn bytes(out: &mut Vec<u8>, key: u64, value: &[u8]) {
+        varint((key << 3) | 2, out);
+        varint(value.len() as u64, out);
+        out.extend_from_slice(value);
+    }
+    fn info(name: &[u8], dims: &[usize]) -> Vec<u8> {
+        let mut shape = Vec::new();
+        for &dim in dims {
+            let mut field = Vec::new();
+            number(&mut field, 1, dim as u64);
+            bytes(&mut shape, 1, &field);
+        }
+        let mut tensor = Vec::new();
+        number(&mut tensor, 1, 1);
+        bytes(&mut tensor, 2, &shape);
+        let mut kind = Vec::new();
+        bytes(&mut kind, 1, &tensor);
+        let mut value = Vec::new();
+        bytes(&mut value, 1, name);
+        bytes(&mut value, 2, &kind);
+        value
+    }
+    fn synthetic_onnx(in_dims: &[usize], out_dims: &[usize], names_meta: &str) -> Vec<u8> {
+        let data = vec![0.0_f32; out_dims.iter().product()];
+        let mut initializer = Vec::new();
+        for &dim in out_dims {
+            number(&mut initializer, 1, dim as u64);
+        }
+        number(&mut initializer, 2, 1);
+        bytes(&mut initializer, 8, b"constant");
+        let raw = data.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        bytes(&mut initializer, 9, &raw);
+        let mut node = Vec::new();
+        bytes(&mut node, 1, b"constant");
+        bytes(&mut node, 2, b"predictions");
+        bytes(&mut node, 4, b"Identity");
+        let mut graph = Vec::new();
+        bytes(&mut graph, 1, &node);
+        bytes(&mut graph, 2, b"synthetic_bad_yolo");
+        bytes(&mut graph, 5, &initializer);
+        bytes(&mut graph, 11, &info(b"image", in_dims));
+        bytes(&mut graph, 12, &info(b"predictions", out_dims));
+        let mut opset = Vec::new();
+        number(&mut opset, 2, 13);
+        let mut model = Vec::new();
+        number(&mut model, 1, 8);
+        bytes(&mut model, 7, &graph);
+        bytes(&mut model, 8, &opset);
+        for (key, value) in [("names", names_meta), ("end2end", "false")] {
+            let mut entry = Vec::new();
+            bytes(&mut entry, 1, key.as_bytes());
+            bytes(&mut entry, 2, value.as_bytes());
+            bytes(&mut model, 14, &entry);
+        }
+        model
+    }
+
+    let names_11 = format!(
+        "{{{}}}",
+        YOLO_CLASSES_11
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("{i}: '{n}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let classes_txt = YOLO_CLASSES_11.join("\n");
+
+    for (tag, in_dims, out_dims) in [
+        ("bad_input_320", vec![1, 3, 320, 320], vec![1, 15, 16]),
+        ("bad_output_9class", vec![1, 3, 640, 640], vec![1, 13, 16]),
+    ] {
+        let dir = std::env::temp_dir().join(format!(
+            "v2-vision-baddim-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("yolo")).unwrap();
+        std::fs::write(
+            dir.join("yolo/yolo26n.onnx"),
+            synthetic_onnx(&in_dims, &out_dims, &names_11),
+        )
+        .unwrap();
+        std::fs::write(dir.join("yolo/classes.txt"), &classes_txt).unwrap();
+        let res = Vision::from_models_dir(&dir, default_ep(), VisionOptions::default());
+        assert!(
+            res.is_err(),
+            "case {tag} must reject mismatched ONNX dimensions without panic"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
 fn box_iou_identical_is_one_and_disjoint_is_zero() {
     assert!((box_iou((0.1, 0.1, 0.2, 0.2), (0.1, 0.1, 0.2, 0.2)) - 1.0).abs() < 1e-6);
     assert_eq!(box_iou((0.0, 0.0, 0.1, 0.1), (0.9, 0.9, 0.1, 0.1)), 0.0);
