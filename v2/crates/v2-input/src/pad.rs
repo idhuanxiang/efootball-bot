@@ -147,6 +147,8 @@ pub trait PadSink {
     /// Per-step evidence for the last active input. Unknown is not a failed read.
     /// The second field indicates a matching proxy sequence, never game acceptance.
     fn submission_evidence(&self) -> Option<(bool, Option<bool>)> { None }
+    /// Sequence number of the last non-neutral submission on a proxy writer, if tracked.
+    fn last_pad_sequence(&self) -> Option<u64> { None }
     /// 发布一次完整手柄状态。
     fn publish(&mut self, state: &PadState);
     /// 写心跳（代理后端用；VIIPER 无心跳概念，实现为空操作）。
@@ -156,6 +158,9 @@ pub trait PadSink {
 }
 
 impl PadSink for PadWriter<'_> {
+    fn last_pad_sequence(&self) -> Option<u64> {
+        (self.seq > 0).then_some(self.seq as u64)
+    }
     fn publish(&mut self, state: &PadState) {
         let _ = self.publish(state);
     }

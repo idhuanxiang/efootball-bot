@@ -14,6 +14,7 @@ pub(super) struct SessionState {
 
 impl BotEngine {
     pub(super) fn stop_for_fault(&mut self, message: String) {
+        self.input_receipts.begin_session();
         self.session.faulted = true;
         self.session.stopped = true;
         self.session.task_completed = false;
@@ -242,6 +243,7 @@ impl BotEngine {
     /// 与 IdleTap 节流状态；场次计数不清零（会话统计由调用方在新建引擎时起算）。
     /// 外部停机信号（`set_stop_flag`）不清除——那是宿主的句柄，不是会话状态。
     pub fn reset_session(&mut self) {
+        self.input_receipts.begin_session();
         self.end_daily_session();
         self.capture_rebound();
         self.pending_ui_refresh = false;

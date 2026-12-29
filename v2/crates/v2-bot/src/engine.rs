@@ -490,6 +490,7 @@ pub struct BotEngine {
     last_loop_diag_at: Option<Instant>,
     diag: DiagState,
     observed_page_seq: u64,
+    input_receipts: crate::contracts::InputReceiptTracker,
 }
 
 impl BotEngine {
@@ -625,6 +626,11 @@ impl BotEngine {
             last_loop_diag_at: None,
             diag: DiagState::default(),
             observed_page_seq: 0,
+            input_receipts: {
+                let mut tracker = crate::contracts::InputReceiptTracker::default();
+                tracker.begin_session();
+                tracker
+            },
         }
     }
 
@@ -663,6 +669,16 @@ impl BotEngine {
     }
 
     #[must_use]
+    pub fn last_input_receipt(&self) -> Option<crate::contracts::InputReceipt> {
+        self.input_receipts.last()
+    }
+
+    #[must_use]
+    pub fn input_session_id(&self) -> u64 {
+        self.input_receipts.session_id()
+    }
+
+    #[must_use]
     pub fn stud_progress(&self) -> Option<crate::scenario::StudProgress> {
         self.scenarios.get(self.active?)?.stud_progress()
     }
@@ -685,6 +701,7 @@ impl BotEngine {
         match self.scenarios.iter().position(|s| s.id() == id) {
             Some(i) => {
                 self.clear_liveness();
+                self.input_receipts.begin_session();
                 self.active = Some(i);
                 self.last_screen_label = None;
                 self.last_logged_screen = None;
@@ -1445,6 +1462,26 @@ impl BotEngine {
             self.execute_on_observation(action, &obs, evidence, captured_at_ms, captured.source, pad);
         let execute_cost = t_exec.elapsed();
         let delivery = pad.submission_evidence();
+        if feedback_observation.is_some() {
+            if let Some(pending) = self.input_receipts.pending() {
+                self.input_receipts.reconcile_game_observation(
+                    pending.session_id,
+                    pending.sequence,
+                    self.observation_sequence,
+                    feedback_progress,
+                );
+            }
+        }
+        let proxy_read = delivery.filter(|_| self.last_feedback_submitted).and_then(|(_, read)| read);
+        let accepted = self.last_feedback_submitted && delivery.is_none_or(|(sent, _)| sent);
+        if self.last_feedback_submitted || (requested_input && !self.cfg.dry_run) {
+            self.input_receipts.record_submission(
+                now_ms(),
+                accepted,
+                proxy_read,
+                accepted.then(|| pad.last_pad_sequence()).flatten(),
+            );
+        }
         if let Some(i) = reserved_stud {
             let outcome = Self::stud_delivery(self.last_feedback_submitted, delivery);
             self.scenarios[i].finish_stud_debit(outcome);

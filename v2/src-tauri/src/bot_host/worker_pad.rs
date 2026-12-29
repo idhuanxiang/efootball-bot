@@ -265,6 +265,9 @@ impl PadSink for InputProbe<'_, '_> {
     fn submission_evidence(&self) -> Option<(bool, Option<bool>)> {
         Some((self.at.is_some() && !self.failed, self.read))
     }
+    fn last_pad_sequence(&self) -> Option<u64> {
+        self.pressed.map(|(seq, _)| u64::from(seq))
+    }
     fn publish(&mut self, state: &v2_input::PadState) {
         self.sample();
         let active = *state != v2_input::PadState::neutral();
@@ -329,6 +332,9 @@ pub(super) struct SteamGuardedPad<'a> {
 impl PadSink for SteamGuardedPad<'_> {
     fn submission_evidence(&self) -> Option<(bool, Option<bool>)> {
         if self.blocked { Some((false, None)) } else { self.inner.submission_evidence() }
+    }
+    fn last_pad_sequence(&self) -> Option<u64> {
+        if self.blocked { None } else { self.inner.last_pad_sequence() }
     }
     fn publish(&mut self, pad: &v2_input::PadState) {
         if *pad == v2_input::PadState::neutral() {

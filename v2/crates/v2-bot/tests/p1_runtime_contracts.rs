@@ -226,3 +226,58 @@ fn blue_advance_button_or_corner_confirm_is_candidate_only() {
         PageKind::Unknown
     );
 }
+
+#[test]
+fn input_receipt_tracker_separates_stages_and_rejects_stale_receipts() {
+    use v2_bot::InputReceiptTracker;
+
+    let mut tracker = InputReceiptTracker::default();
+    tracker.begin_session();
+    let s1 = tracker.session_id();
+    assert_eq!(s1, 1);
+
+    // Stage 1 + Stage 2: proxy_read == Some(true) never implies game_changed.
+    let first = tracker.record_submission(1_000, true, Some(true), Some(6));
+    assert!(first.submitted && first.accepted);
+    assert_eq!(first.proxy_read, Some(true));
+    assert_eq!(first.pad_sequence, Some(6));
+    assert_eq!(first.game_changed, None);
+    assert_eq!(first.game_observed_frame, None);
+
+    // Wrong sequence (late) is rejected.
+    assert!(!tracker.reconcile_game_observation(s1, first.sequence + 99, 10, true));
+    // Matching session & sequence reconciles once.
+    assert!(tracker.reconcile_game_observation(s1, first.sequence, 10, true));
+    let reconciled = tracker.last().expect("last receipt");
+    assert_eq!(reconciled.game_observed_frame, Some(10));
+    assert_eq!(reconciled.game_changed, Some(true));
+    // Duplicate reconciliation is rejected.
+    assert!(!tracker.reconcile_game_observation(s1, first.sequence, 11, false));
+
+    // Disconnected/missing proxy records None, and session restart invalidates old receipts.
+    let second = tracker.record_submission(2_000, true, None, Some(8));
+    assert_eq!(second.proxy_read, None);
+    assert_eq!(second.game_changed, None);
+    tracker.begin_session();
+    assert_eq!(tracker.session_id(), s1 + 1);
+    assert!(tracker.pending().is_none());
+    assert!(!tracker.reconcile_game_observation(s1, second.sequence, 20, true));
+}
+
+#[test]
+fn engine_bumps_input_session_id_on_scenario_switch_and_reset() {
+    use v2_bot::engine::BotEngine;
+
+    let mut engine = BotEngine::new(AppConfig::default());
+    for s in v2_bot::scenarios::all_scenarios() {
+        engine.register(s);
+    }
+    let initial = engine.input_session_id();
+    assert!(initial >= 1);
+    assert!(engine.set_active("intl"));
+    let after_active = engine.input_session_id();
+    assert!(after_active > initial);
+    engine.reset_session();
+    assert!(engine.input_session_id() > after_active);
+    assert!(engine.last_input_receipt().is_none());
+}

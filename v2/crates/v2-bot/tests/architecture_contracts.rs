@@ -55,12 +55,22 @@ fn input_receipt_defaults_and_json_contract() {
     assert!(!default_receipt.accepted);
     assert_eq!(default_receipt.sequence, 0);
     assert_eq!(default_receipt.submitted_at_ms, 0);
+    assert_eq!(default_receipt.session_id, 0);
+    assert_eq!(default_receipt.proxy_read, None);
+    assert_eq!(default_receipt.pad_sequence, None);
+    assert_eq!(default_receipt.game_observed_frame, None);
+    assert_eq!(default_receipt.game_changed, None);
 
     let receipt = contracts::InputReceipt {
         submitted: true,
         accepted: false,
         sequence: 42,
         submitted_at_ms: 123_456,
+        session_id: 7,
+        proxy_read: Some(true),
+        pad_sequence: Some(12),
+        game_observed_frame: Some(99),
+        game_changed: None,
     };
     let value = serde_json::to_value(receipt).expect("serialize InputReceipt");
     assert_eq!(
@@ -70,6 +80,11 @@ fn input_receipt_defaults_and_json_contract() {
             "accepted": false,
             "sequence": 42,
             "submitted_at_ms": 123456,
+            "session_id": 7,
+            "proxy_read": true,
+            "pad_sequence": 12,
+            "game_observed_frame": 99,
+            "game_changed": null,
         })
     );
 }

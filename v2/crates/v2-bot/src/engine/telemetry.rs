@@ -162,6 +162,7 @@ impl BotEngine {
                 }),
             },
             "proxy_read": delivery.filter(|_| self.last_feedback_submitted).and_then(|(_, read)| read),
+            "input_receipt": self.last_input_receipt(),
             "notice": self.popup.notice_status().map(|(title, count, limit, expired)| serde_json::json!({
                 "title": title, "submitted": count, "limit": limit, "expired": expired,
                 "waiting": if self.last_feedback_submitted { "" } else { self.popup.notice_wait() }

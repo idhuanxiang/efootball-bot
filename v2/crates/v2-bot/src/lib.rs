@@ -32,7 +32,7 @@ pub mod title_grace;
 pub mod ui_ocr;
 
 pub use action::BotAction;
-pub use contracts::{DecisionReason, InputReceipt, PopupButton};
+pub use contracts::{DecisionReason, InputReceipt, InputReceiptTracker, PopupButton};
 pub use perception::{Detect, Observation, Word};
 pub use scenario::Scenario;
 pub mod engine;

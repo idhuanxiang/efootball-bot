@@ -493,6 +493,7 @@ pub struct ViiperPad {
     feedback: Option<JoinHandle<()>>,
     connected: Arc<AtomicBool>,
     submit_failures: u32,
+    last_submit_ok: Option<bool>,
     last_submit_error: Option<String>,
     #[cfg(windows)]
     last_slot_check: Option<std::time::Instant>,
@@ -548,6 +549,7 @@ impl ViiperPad {
             feedback: None,
             connected: Arc::new(AtomicBool::new(false)),
             submit_failures: 0,
+            last_submit_ok: None,
             last_submit_error: None,
             #[cfg(windows)]
             last_slot_check: None,
@@ -660,9 +662,23 @@ impl Drop for ViiperPad {
     }
 }
 impl PadSink for ViiperPad {
+    fn submission_evidence(&self) -> Option<(bool, Option<bool>)> {
+        self.last_submit_ok.map(|ok| (ok, None))
+    }
     fn publish(&mut self, state: &PadState) {
-        if let Err(e) = self.submit(state) {
-            self.record_failure(e);
+        let active = *state != PadState::neutral();
+        match self.submit(state) {
+            Ok(()) => {
+                if active {
+                    self.last_submit_ok = Some(true);
+                }
+            }
+            Err(e) => {
+                if active {
+                    self.last_submit_ok = Some(false);
+                }
+                self.record_failure(e);
+            }
         }
     }
     fn heartbeat(&mut self, _now_ms: u64) {
@@ -695,6 +711,30 @@ mod tests {
     use super::*;
     use std::io::BufRead;
     use std::net::TcpListener;
+
+    #[test]
+    fn disconnected_viiper_pad_records_failed_submission_and_neutral_release_is_safe() {
+        let mut pad = ViiperPad {
+            addr: SocketAddr::from(([127, 0, 0, 1], 3241)),
+            bus: None,
+            stream: None,
+            feedback: None,
+            connected: Arc::new(AtomicBool::new(false)),
+            submit_failures: 0,
+            last_submit_ok: None,
+            last_submit_error: None,
+            #[cfg(windows)]
+            last_slot_check: None,
+            #[cfg(windows)]
+            owned_server: None,
+        };
+        assert_eq!(pad.submission_evidence(), None);
+        pad.publish(&PadState::neutral().with_button(crate::pad::buttons::A));
+        assert_eq!(pad.submission_evidence(), Some((false, None)));
+        assert!(pad.pending_submit_failures() >= 1);
+        pad.panic_release();
+        assert_eq!(pad.last_pad_sequence(), None);
+    }
 
     #[test]
     fn xbox360_report_layout() {

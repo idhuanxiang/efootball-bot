@@ -44,14 +44,109 @@ impl DecisionReason {
     }
 }
 
-/// 输入边界的一次提交结果。
+/// 输入边界的三段关联回执：宿主提交 -> 代理读取 -> 游戏页面变化。
 ///
-/// 这是“代理收到写入”与“游戏已经响应”的边界记录。`accepted` 只代表
-/// 代理或共享内存接受了提交，不能被上层当作游戏确认。
+/// `accepted` 只代表宿主/共享内存接受了写入，`proxy_read == Some(true)` 只代表
+/// 代理读取到了该序号；二者都**不能**被当作游戏已经响应。只有后续新帧观测到
+/// 真实页面或焦点推进时，`game_changed` 才会被置为 `Some(true)`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct InputReceipt {
     pub submitted: bool,
     pub accepted: bool,
     pub sequence: u64,
     pub submitted_at_ms: u64,
+    pub session_id: u64,
+    pub proxy_read: Option<bool>,
+    pub pad_sequence: Option<u64>,
+    pub game_observed_frame: Option<u64>,
+    pub game_changed: Option<bool>,
+}
+
+/// 按会话与序号严格关联三段输入回执的状态跟踪器。
+///
+/// 迟到（旧序号）、重复（已核销）以及断线/重启/切场景后遗留的旧会话回执
+/// 一律被拒绝，防止旧回执驱动下一次动作。
+#[derive(Clone, Debug, Default)]
+pub struct InputReceiptTracker {
+    session_id: u64,
+    next_sequence: u64,
+    pending: Option<InputReceipt>,
+    last: Option<InputReceipt>,
+}
+
+impl InputReceiptTracker {
+    /// 开始新会话（或重启/断线/切场景/捕获重连）：自增 `session_id` 并清空待核销回执。
+    pub fn begin_session(&mut self) {
+        self.session_id = self.session_id.saturating_add(1);
+        self.pending = None;
+    }
+
+    #[must_use]
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    #[must_use]
+    pub fn last(&self) -> Option<InputReceipt> {
+        self.last
+    }
+
+    #[must_use]
+    pub fn pending(&self) -> Option<InputReceipt> {
+        self.pending
+    }
+
+    /// 记录一次宿主提交（阶段 1）与可选的代理读取证据（阶段 2）。
+    /// `game_changed` 恒为 `None`，绝不会因 `proxy_read == Some(true)` 而提前置真。
+    pub fn record_submission(
+        &mut self,
+        submitted_at_ms: u64,
+        accepted: bool,
+        proxy_read: Option<bool>,
+        pad_sequence: Option<u64>,
+    ) -> InputReceipt {
+        if self.session_id == 0 {
+            self.session_id = 1;
+        }
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        let receipt = InputReceipt {
+            submitted: true,
+            accepted,
+            sequence: self.next_sequence,
+            submitted_at_ms,
+            session_id: self.session_id,
+            proxy_read,
+            pad_sequence,
+            game_observed_frame: None,
+            game_changed: None,
+        };
+        self.pending = accepted.then_some(receipt);
+        self.last = Some(receipt);
+        receipt
+    }
+
+    /// 用后续新帧的观测结果核销待确认回执（阶段 3）。
+    /// 仅当 `pending` 存在且 `(session_id, sequence)` 精确匹配、尚未核销时返回 `true`。
+    pub fn reconcile_game_observation(
+        &mut self,
+        session_id: u64,
+        sequence: u64,
+        observed_frame: u64,
+        changed: bool,
+    ) -> bool {
+        let Some(mut pending) = self.pending else {
+            return false;
+        };
+        if pending.session_id != session_id
+            || pending.sequence != sequence
+            || pending.game_changed.is_some()
+        {
+            return false;
+        }
+        pending.game_observed_frame = Some(observed_frame);
+        pending.game_changed = Some(changed);
+        self.pending = None;
+        self.last = Some(pending);
+        true
+    }
 }

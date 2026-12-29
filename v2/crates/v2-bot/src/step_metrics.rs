@@ -131,6 +131,9 @@ pub(crate) struct MeasuredPad<'a> {
 }
 
 impl PadSink for MeasuredPad<'_> {
+    fn last_pad_sequence(&self) -> Option<u64> {
+        self.sink.last_pad_sequence()
+    }
     fn publish(&mut self, state: &PadState) {
         let start = Instant::now();
         self.sink.publish(state);
