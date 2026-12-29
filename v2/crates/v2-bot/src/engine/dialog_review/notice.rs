@@ -106,7 +106,7 @@ fn shared_inbox_safe(obs: &Observation) -> bool {
 
 pub(super) fn verified_shared_inbox_receipt(obs: &Observation) -> bool {
     if !shared_inbox_heading(obs) || obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
-        || obs.probes.pitch_like || obs.probes.unlabelled_popup_button
+        || obs.probes.pitch_like || obs.probes.loading_veto(true) || obs.probes.unlabelled_popup_button
         || obs.probes.weekly_footer_unlabelled_button || !shared_inbox_safe(obs)
     { return false; }
     let [ok] = obs.popup_buttons.as_slice() else { return false; };
@@ -125,6 +125,7 @@ pub(super) fn verified_shared_inbox_receipt(obs: &Observation) -> bool {
 // full-screen footer. Its title/body are arranged in the opposite order.
 pub(super) fn verified_league_inbox_panel(obs: &Observation) -> bool {
     if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
+        || obs.probes.loading_veto(true)
         || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
         || protected(obs) || obs.contains_joined("取消")
         || crate::engine::popup_safety::sensitive_reason(obs).is_some()
