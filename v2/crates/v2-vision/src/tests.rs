@@ -41,18 +41,98 @@ fn ep_diagnostic_line_reports_effective_eps_and_missing_engines() {
 fn yolo_classes_match_classes_txt_order() {
     let shipped = include_str!("../../../../src/EfootballBot/models/yolo/classes.txt");
     assert_eq!(shipped.lines().collect::<Vec<_>>(), YOLO_CLASSES_11);
-    let mut swapped = YOLO_CLASSES_11.map(str::to_owned);
-    swapped.swap(6, 7);
-    assert!(!compatible_yolo_classes(&swapped));
-    assert!(!compatible_yolo_classes(&swapped[..6]));
+    let mut swapped_6_7 = YOLO_CLASSES_11.map(str::to_owned);
+    swapped_6_7.swap(6, 7);
+    let mut swapped_0_1 = YOLO_CLASSES_11.map(str::to_owned);
+    swapped_0_1.swap(0, 1);
+    let mut extra_12 = YOLO_CLASSES_11.map(str::to_owned).to_vec();
+    extra_12.push("extra_label".to_owned());
+
+    assert!(!compatible_yolo_classes(&swapped_6_7));
+    assert!(!compatible_yolo_classes(&swapped_0_1));
+    assert!(!compatible_yolo_classes(&swapped_6_7[..6]));
+    assert!(!compatible_yolo_classes(&[]));
     assert!(!compatible_yolo_classes(&YOLO_CLASSES_11.map(str::to_owned)[..10]));
+    assert!(!compatible_yolo_classes(&extra_12));
     assert!(compatible_yolo_classes(&YOLO_CLASSES_11.map(str::to_owned)));
-    assert!(compatible_yolo_classes(&YOLO_CLASSES.map(str::to_owned)));
-    assert!(!compatible_yolo_classes(&vision_core::infer::YOLO_CLASSES_16.map(str::to_owned)), "candidate classes must never enter live bot decisions");
+    assert!(
+        !compatible_yolo_classes(&vision_core::infer::YOLO_CLASSES.map(str::to_owned)),
+        "legacy 9-class table must be rejected by live runtime"
+    );
+    assert!(
+        !compatible_yolo_classes(&vision_core::infer::YOLO_CLASSES_16.map(str::to_owned)),
+        "candidate 16-class table must never enter live bot decisions"
+    );
     assert_eq!(YOLO_CLASSES_11.len(), 11);
     assert_eq!(YOLO_CLASSES_11[0], "player_card");
     assert_eq!(YOLO_CLASSES_11[3], "main_menu");
     assert_eq!(YOLO_CLASSES_11[10], "skip_prompt");
+}
+
+#[test]
+fn from_models_dir_rejects_non_11_class_and_loads_formal_11_class() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let shipped_onnx = manifest.join("../../../src/EfootballBot/models/yolo/yolo26n.onnx");
+    let shipped_classes = manifest.join("../../../src/EfootballBot/models/yolo/classes.txt");
+    if !shipped_onnx.is_file() || !shipped_classes.is_file() {
+        panic!("missing shipped yolo26n.onnx or classes.txt at {}", shipped_onnx.display());
+    }
+
+    let make_temp_dir = |tag: &str| {
+        let dir = std::env::temp_dir().join(format!(
+            "v2-vision-11class-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("yolo")).unwrap();
+        dir
+    };
+    let copy_onnx = |dir: &Path| {
+        let dst = dir.join("yolo/yolo26n.onnx");
+        if std::fs::hard_link(&shipped_onnx, &dst).is_err() {
+            std::fs::copy(&shipped_onnx, &dst).unwrap();
+        }
+    };
+
+    let mut swapped_11 = YOLO_CLASSES_11;
+    swapped_11.swap(0, 1);
+    let legacy_9 = vision_core::infer::YOLO_CLASSES.join("\n");
+    let swapped_11_txt = swapped_11.join("\n");
+    let candidate_16 = vision_core::infer::YOLO_CLASSES_16.join("\n");
+
+    for (tag, classes_txt) in [
+        ("legacy9", Some(legacy_9.as_str())),
+        ("swapped11", Some(swapped_11_txt.as_str())),
+        ("missing_classes", None),
+        ("candidate16", Some(candidate_16.as_str())),
+    ] {
+        let dir = make_temp_dir(tag);
+        copy_onnx(&dir);
+        if let Some(txt) = classes_txt {
+            std::fs::write(dir.join("yolo/classes.txt"), txt).unwrap();
+        }
+        let res = Vision::from_models_dir(&dir, default_ep(), VisionOptions::default());
+        assert!(
+            res.is_err(),
+            "case {tag} must reject YOLO and error when OCR is also missing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Positive control: shipped 11-class model loads with 640x640x11 spec.
+    let dir = make_temp_dir("positive11");
+    copy_onnx(&dir);
+    std::fs::copy(&shipped_classes, dir.join("yolo/classes.txt")).unwrap();
+    let vision = Vision::from_models_dir(&dir, default_ep(), VisionOptions::default())
+        .expect("formal 11-class YOLO should load cleanly");
+    let yolo = vision.yolo.as_ref().expect("formal 11-class YOLO engine must be Some");
+    assert_eq!(yolo.classes, YOLO_CLASSES_11);
+    let spec = yolo.model_spec();
+    assert_eq!((spec.input_w, spec.input_h, spec.classes), (640, 640, 11));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

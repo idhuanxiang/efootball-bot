@@ -36,25 +36,16 @@ pub use capture::{DxgiCapturer, GdiCapturer, WgcCapturer};
 #[cfg(windows)]
 pub use vision_core::capture_wgc::wgc_is_supported;
 
-/// YOLO26n 的类别表（兼容 9 类、11 类与 16 类契约）。
-pub use vision_core::infer::{YOLO_CLASSES, YOLO_CLASSES_11};
+/// 生产推理唯一使用的 YOLO26n 类别表。
+///
+/// 旧九类模型仍可在底层工具中读取历史文件，但 v2 运行时不再加载或
+/// 转换它们。这样可以避免旧类别 id 被误解释成新的业务类别。
+pub use vision_core::infer::YOLO_CLASSES_11;
 /// 正式 11 类 YOLO 类别数唯一数据源。
 pub const YOLO_CLASS_COUNT_11: usize = YOLO_CLASSES_11.len();
 
 fn compatible_yolo_classes(labels: &[String]) -> bool {
-    labels == YOLO_CLASSES_11 || labels == YOLO_CLASSES
-}
-
-// The business layer consumes only the live vocabulary, including on rollback.
-fn legacy_live_id(id: i32) -> Option<i32> {
-    let name = YOLO_CLASSES.get(id as usize)?;
-    YOLO_CLASSES_11.iter().position(|label| label == name).map(|n| n as i32)
-}
-
-#[test]
-fn legacy_classes_never_alias_new_controls() {
-    assert_eq!((0..9).map(legacy_live_id).collect::<Vec<_>>(),
-        [Some(0), Some(1), Some(2), None, Some(3), Some(4), None, None, None]);
+    labels == YOLO_CLASSES_11
 }
 
 /// 官方模型的标准边长。推理时校验模型实际声明的固定宽高。
@@ -495,7 +486,7 @@ pub struct Vision {
     line_reread: bool,
     /// 单帧最多重读行数（见 [`VisionOptions::max_lines`]）。
     max_lines: usize,
-    /// 业务类别名。已提供的类别文件必须与 [`YOLO_CLASSES`] 一致。
+    /// 业务类别名。已提供的类别文件必须与 [`YOLO_CLASSES_11`] 一致。
     pub classes: Vec<String>,
     /// 模型目录（`src/EfootballBot/models`）。
     pub models_dir: PathBuf,
@@ -688,7 +679,7 @@ impl Vision {
             Some(model) => match YoloEngine::new_on_adapter(model, paths.classes.as_deref(), threads, ep, options.yolo_device) {
                 Ok(engine) if compatible_yolo_classes(&engine.classes) => Some(engine.without_output_diagnostics()),
                 Ok(_) => {
-                    eprintln!("[v2-vision] YOLO classes.txt 顺序不匹配（须为正式十一类或九类），仅使用 OCR");
+                    eprintln!("[v2-vision] YOLO classes.txt 顺序不匹配（须为正式十一类），仅使用 OCR");
                     None
                 }
                 Err(e) => {
@@ -883,14 +874,7 @@ impl Vision {
         let Some(yolo) = self.yolo.as_mut() else {
             return Err("YOLO 模型未加载（models/yolo/yolo26n.onnx 缺失）".into());
         };
-        let mut boxes = yolo.detect(img, score_thresh, iou_thresh)?;
-        if yolo.classes.len() == YOLO_CLASSES.len() {
-            boxes.retain_mut(|d| {
-                let Some(id) = legacy_live_id(d.c) else { return false; };
-                d.c = id;
-                true
-            });
-        }
+        let boxes = yolo.detect(img, score_thresh, iou_thresh)?;
         Ok(boxes)
     }
 
