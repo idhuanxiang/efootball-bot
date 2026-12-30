@@ -140,26 +140,6 @@ pub(crate) fn settings_proxy_module(pids: &[u32]) -> (Option<bool>, bool) {
     (proven.or(loaded), restart)
 }
 
-#[cfg(test)]
-mod settings_status_tests {
-    use super::*;
-    #[test]
-    fn selects_actual_window_or_only_live_game_without_guessing() {
-        assert_eq!(select_status_pid(&[11, 22], Some(22)), Some(22));
-        assert_eq!(select_status_pid(&[11, 22], None), None);
-        assert_eq!(select_status_pid(&[11, 22], Some(33)), None);
-        assert_eq!(select_status_pid(&[22], None), Some(22));
-    }
-
-    #[test]
-    fn historic_reads_only_prove_the_same_current_process_loaded_proxy() {
-        assert!(read_belongs_to_process(22, 22, 5, 10_000, 15_000, 8_000));
-        assert!(!read_belongs_to_process(22, 23, 5, 10_000, 15_000, 8_000));
-        assert!(!read_belongs_to_process(22, 22, 5, 10_000, 15_000, 3_000));
-        assert!(!read_belongs_to_process(22, 22, 0, 10_000, 15_000, 8_000));
-        assert!(!read_belongs_to_process(22, 22, 5, 16_000, 15_000, 8_000));
-    }
-}
 
 /// 代理 DLL 的写入时间是否晚于游戏进程启动时间（C# `ProxyDeployedAfterGameStart`）。
 /// 任一信息取不到时返回 false（不做快速失败判定）。
@@ -281,5 +261,26 @@ pub(super) fn check_pad_backend_gate(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_status_tests {
+    use super::*;
+    #[test]
+    fn selects_actual_window_or_only_live_game_without_guessing() {
+        assert_eq!(select_status_pid(&[11, 22], Some(22)), Some(22));
+        assert_eq!(select_status_pid(&[11, 22], None), None);
+        assert_eq!(select_status_pid(&[11, 22], Some(33)), None);
+        assert_eq!(select_status_pid(&[22], None), Some(22));
+    }
+
+    #[test]
+    fn historic_reads_only_prove_the_same_current_process_loaded_proxy() {
+        assert!(read_belongs_to_process(22, 22, 5, 10_000, 15_000, 8_000));
+        assert!(!read_belongs_to_process(22, 23, 5, 10_000, 15_000, 8_000));
+        assert!(!read_belongs_to_process(22, 22, 5, 10_000, 15_000, 3_000));
+        assert!(!read_belongs_to_process(22, 22, 0, 10_000, 15_000, 8_000));
+        assert!(!read_belongs_to_process(22, 22, 5, 16_000, 15_000, 8_000));
     }
 }
