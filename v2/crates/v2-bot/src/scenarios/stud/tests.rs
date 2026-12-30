@@ -2326,8 +2326,11 @@ fn stud_main_menu_banner_down_probes_are_bounded_and_cold_unknown_waits() {
     }
     assert_eq!(s.step(&frame, &cfg), BotAction::Wait(350));
     assert_eq!(s.step(&frame, &cfg), BotAction::Wait(350));
-    // Re-arm via top tab, settle once, step through banner, then land on target bottom tile.
+    // Returning to the top tab after ambiguous frames is not progress.
     frame.probes.stud_top_focus_verified = true;
+    assert_eq!(s.step(&frame, &cfg), BotAction::Wait(350));
+    // A genuinely new navigation session may traverse the banner and land on the target.
+    s.reset();
     assert_eq!(s.step(&frame, &cfg), BotAction::DpadDown.with_wait(350));
     frame.probes.stud_top_focus_verified = false;
     assert_eq!(s.step(&frame, &cfg), BotAction::Wait(350));
@@ -2364,4 +2367,44 @@ fn stud_submenu_unknown_focused_card_steps_toward_visible_target_without_confirm
     no_outline.probes.stud_submenu_focus_x = None;
     assert_eq!(s.buy_go_normal(super::StudScreen::ContractHome, &no_outline), BotAction::Wait(350));
     assert_eq!(s.review_reason, Some("子菜单未核实当前卡片焦点边框"));
+}
+#[test]
+fn release_replay_stud_same_top_focus_never_refills_down_budget() {
+    use crate::BotAction;
+    let mut s = StudScenario::buy();
+    let cfg = v2_core::AppConfig::default();
+    let mut top = submenu("游戏主菜单", &[
+        ("比赛", 0.147, 0.82), ("我的球队", 0.323, 0.82), ("合约", 0.50, 0.82),
+    ]);
+    top.probes.has_pixels = true;
+    top.probes.stud_top_focus_verified = true;
+    let mut banner = top.clone();
+    banner.probes.stud_top_focus_verified = false;
+    let mut unknown = banner.clone();
+    unknown.replace_words(Vec::new());
+    let mut stale = top.clone();
+    stale.evidence_stale = true;
+    let down = BotAction::DpadDown.with_wait(350);
+    let mut sent = 0;
+    for frame in [&top, &top, &top, &stale, &unknown, &top, &banner,
+        &top, &banner, &top, &unknown, &top, &top, &banner, &top] {
+        let a = s.step(frame, &cfg);
+        assert!(!a.is_confirm(), "no confirmed bottom focus: {a:?}");
+        sent += usize::from(a == down);
+    }
+    assert_eq!(sent, 4, "one initial Down plus at most three retries across repeated/lost focus");
+    for _ in 0..3 {
+        assert_eq!(s.step(&top, &cfg), BotAction::Wait(350));
+    }
+    // A dialog/navigation clear or simultaneous conflicting outlines is not progress.
+    s.clear_dialog_navigation();
+    let mut conflict = top.clone();
+    conflict.probes.stud_main_focus_x = Some(0.50);
+    assert_eq!(s.step(&conflict, &cfg), BotAction::Wait(350));
+    assert_eq!(s.step(&top, &cfg), BotAction::Wait(350));
+    // Proven bottom focus is real progress, not a momentary lost label.
+    let mut bottom = banner;
+    bottom.probes.stud_main_focus_x = Some(0.50);
+    assert_eq!(s.step(&bottom, &cfg), BotAction::Confirm.with_wait(1800));
+    assert_eq!(s.step(&top, &cfg), down);
 }

@@ -104,6 +104,7 @@ $expectedLibReplays = @(
     'engine::dialog_review::tests::release_replay_six_layer_submenu_allows_one_retry_and_still_caps',
     'scenarios::stud::other_module_nav::tests::release_replay_stud_reverse_navigation_real_frames',
     'scenarios::stud::is_at_menu_tests::release_replay_stud_forward_navigation_both_tiers',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_same_top_focus_never_refills_down_budget',
     'popup_brain::tests::release_replay_same_layout_reward_changes_require_fresh_reads_and_keep_budget',
     'engine::dialog_review::tests::release_replay_handoff_handles_late_league_notice_without_spending',
     'engine::static_menu::release_replay_heavy_repaints_preserve_post_input_priority',

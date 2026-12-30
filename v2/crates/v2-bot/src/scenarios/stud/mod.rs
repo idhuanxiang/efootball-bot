@@ -766,6 +766,8 @@ pub struct StudScenario {
     seq_screen: Option<StudScreen>,
     /// 主菜单从顶部页签下移后允许的有界单步下移复核次数（防中间横幅死等 90s）。
     main_menu_down_probes: u8,
+    // Armed persists across OCR dropout and conflicting focus until proven navigation progress.
+    main_menu_down_armed: bool,
     /// 下移后先等待一帧复核再决定是否继续单步下移（避开动画过渡帧）。
     main_menu_down_settled: bool,
 }
@@ -856,6 +858,7 @@ impl StudScenario {
             journal: None,
             seq_screen: None,
             main_menu_down_probes: 0,
+            main_menu_down_armed: false,
             main_menu_down_settled: false,
         }
     }
@@ -1284,19 +1287,25 @@ impl StudScenario {
         if !Self::verified_navigation_frame(obs) {
             return BotAction::Wait(350);
         }
-        if obs.probes.stud_top_focus_verified && obs.probes.stud_main_focus_x.is_none() {
-            self.main_menu_down_probes = 3;
-            self.main_menu_down_settled = false;
-            self.review_reason = None;
-            return BotAction::DpadDown.with_wait(350);
+        // A conflicting pair of outlines is not proof of progress.
+        if obs.probes.stud_top_focus_verified && obs.probes.stud_main_focus_x.is_some() {
+            return BotAction::Wait(350);
         }
-        if obs.probes.stud_main_focus_x.is_some() {
+        if obs.probes.stud_main_focus_x.is_some_and(f32::is_finite) {
+            self.main_menu_down_armed = false;
             self.main_menu_down_probes = 0;
             self.main_menu_down_settled = false;
             let action = Self::stud_main_menu_action(obs, target);
             self.review_reason = matches!(action, BotAction::Wait(_))
                 .then_some("主菜单底部焦点标签未命中，等待重读");
             return action;
+        }
+        if obs.probes.stud_top_focus_verified && !self.main_menu_down_armed {
+            self.main_menu_down_armed = true;
+            self.main_menu_down_probes = 3;
+            self.main_menu_down_settled = false;
+            self.review_reason = None;
+            return BotAction::DpadDown.with_wait(350);
         }
         if self.main_menu_down_probes > 0 {
             if !self.main_menu_down_settled {
@@ -1309,7 +1318,11 @@ impl StudScenario {
             self.review_reason = Some("主菜单下移后暂未见底栏焦点，继续单步下移复核");
             return BotAction::DpadDown.with_wait(350);
         }
-        self.review_reason = Some("主菜单未核实当前焦点边框，等待重读");
+        self.review_reason = Some(if self.main_menu_down_armed {
+            "主菜单下移复核次数已用完，等待真实焦点变化"
+        } else {
+            "主菜单未核实当前焦点边框，等待重读"
+        });
         BotAction::Wait(350)
     }
 
@@ -2535,7 +2548,7 @@ impl Scenario for StudScenario {
     fn clear_dialog_navigation(&mut self) {
         self.seq.clear();
         self.seq_screen = None;
-        self.main_menu_down_probes = 0;
+        // A notice/rebind or OCR dropout is not a new navigation episode.
         self.main_menu_down_settled = false;
     }
 
@@ -2802,7 +2815,10 @@ impl Scenario for StudScenario {
         ) {
             return a;
         }
-        if screen != StudScreen::MainMenu {
+        if !matches!(screen, StudScreen::MainMenu | StudScreen::Unknown)
+            && Self::verified_navigation_frame(obs)
+        {
+            self.main_menu_down_armed = false;
             self.main_menu_down_probes = 0;
             self.main_menu_down_settled = false;
         }
