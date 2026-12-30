@@ -278,7 +278,9 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_APP_VERSION=$ver"
           ./tools/package-v2.ps1 -Version $ver -AssetsDir release-v2 -ProxyAlreadyVerified
 
-115
+      - name: Verify real portable and NSIS install/upgrade/uninstall
+        shell: pwsh
+        timeout-minutes: 15
         run: |
           $ver = $env:GITHUB_REF_NAME.TrimStart('v')
           ./tools/verify-v2-install-upgrade.ps1 -Version $ver -AssetsDir release-v2

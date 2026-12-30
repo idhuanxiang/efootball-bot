@@ -144,7 +144,9 @@ jobs:
           $ver = (Get-Content v2/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           ./tools/package-v2.ps1 -Version $ver -AssetsDir release-v2 -ProxyAlreadyVerified
 
-115
+      - name: Verify real portable and NSIS install/upgrade/uninstall
+        shell: pwsh
+        timeout-minutes: 15
         run: |
           $ver = (Get-Content v2/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           ./tools/verify-v2-install-upgrade.ps1 -Version $ver -AssetsDir release-v2
