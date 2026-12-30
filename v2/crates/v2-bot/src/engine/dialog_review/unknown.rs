@@ -87,7 +87,9 @@ fn safe_navigation_frame_with_verified_footer(obs: &Observation, verified_footer
 
 impl BotEngine {
     pub(in crate::engine) fn review_unknown_menu(&mut self, obs: &Observation, fresh: bool, now: Instant) -> Option<BotAction> {
-        let next = DialogReview::has_next_footer(obs);
+        let league_postmatch_footer = self.active_scenario_id() == Some("intl")
+            && crate::screen_predicates::verified_league_postmatch_next(obs);
+        let next = DialogReview::has_next_footer(obs) || league_postmatch_footer;
         // Only extend navigation on the three shared tasks. A detector class
         // or an ambiguous caption (including "skip") is never sufficient.
         let shared = matches!(self.active_scenario_id(), Some("intl" | "intlweekly" | "intlladder"));
@@ -97,12 +99,12 @@ impl BotEngine {
                 && matches!(w.text.trim().to_ascii_lowercase().as_str(), "next" | "continue" | "繼續")));
         if self.collection_guard || self.match_active || (!next && self.match_brain.in_match_recently())
             || !obs.probes.has_pixels || !matches!(self.active_scenario_id()?, "intl" | "intlweekly" | "intlladder" | "intlstudbuy" | "intlstudtrain" | "intlstud")
-            || crate::match_brain::has_live_match_hud(obs) || (!next && crate::match_brain::is_settlement_evidence(obs))
-            || obs.probes.pitch_like || obs.mostly_black
+            || (crate::match_brain::has_live_match_hud(obs) && !league_postmatch_footer) || (!next && crate::match_brain::is_settlement_evidence(obs))
+            || (obs.probes.pitch_like && !league_postmatch_footer) || obs.mostly_black
         { return None; }
-        // Only the exact MyLeague experience results layout gets this exception.
+        // The exact MyLeague experience results layout is independently verified.
         // An experience purchase/item page, competing modal, stale frame, or
-        // any other unknown menu still uses the existing safety checks.
+        // an unverified menu still uses the existing safety checks.
         let league_exp_footer = self.active_scenario_id() == Some("intl")
             && next && obs.probes.blue_advance_button
             && obs.words.iter().any(|w| {
@@ -142,8 +144,18 @@ impl BotEngine {
                         && !footer("B返回",0.0,0.22)
                         && !footer("Back",0.0,0.22)
                 });
-        let verified_footer = league_exp_footer || stud_training_footer;
-        let safe = fresh && safe_navigation_frame_with_verified_footer(obs, verified_footer);
+        let verified_footer = league_exp_footer || league_postmatch_footer || stud_training_footer;
+        // The matchday table is surrounded by grass, so a resized frame
+        // may trigger the pixel-only pitch heuristic. Clear only this
+        // contradicted cue for the shared safety checks; all loading,
+        // stale, modal, sensitive, and observed match guards stay intact.
+        let checked_obs = (league_postmatch_footer && obs.probes.pitch_like).then(|| {
+            let mut checked=obs.clone();
+            checked.probes.pitch_like=false;
+            checked
+        });
+        let safe = fresh && safe_navigation_frame_with_verified_footer(
+            checked_obs.as_ref().unwrap_or(obs), verified_footer);
         let state = self.dialog_review.unknown.get_or_insert_with(Default::default);
         if safe && next {
             let cur_sig = unknown_page_signature(obs);

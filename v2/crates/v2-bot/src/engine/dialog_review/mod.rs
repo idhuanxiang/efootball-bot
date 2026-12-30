@@ -8,11 +8,13 @@ mod campaign;
 mod league_debit;
 mod notice;
 mod submenu;
+mod stud_exit;
 mod unknown;
 #[cfg(test)]
 mod tests;
 
 pub(super) use self::notice::compact_heading;
+pub(super) use self::stud_exit::{verified_stud_exit, StudExit};
 use self::campaign::CampaignPage;
 use self::league_debit::LeagueDebitReview;
 use self::notice::Notice;

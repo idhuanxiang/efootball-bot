@@ -163,6 +163,16 @@ pub(super) fn submenu_normal_anchor(id: &str, obs: &Observation, page: PageKind)
 }
 
 impl BotEngine {
+    pub(in crate::engine) fn stud_departure_intent(&self, obs: &Observation) -> Option<super::StudExit> {
+        let id=self.active_scenario_id()?;
+        if self.collection_guard || self.match_active || self.session.paused {
+            return None;
+        }
+        let idle_destination = matches!(id,"intl"|"intlweekly"|"intlladder")
+            && self.active.is_some_and(|i|self.scenarios[i].permits_unrelated_submenu_exit());
+        idle_destination.then(||super::verified_stud_exit(obs)).flatten()
+    }
+
     pub(in crate::engine) fn leave_wrong_submenu(&mut self, obs: &Observation, page: PageKind, fresh: bool, now: Instant) -> Option<BotAction> {
         self.dialog_review.submenu.sync_match_progress(self.matches_done, self.skipped_matches);
         let action = self.leave_wrong_submenu_inner(obs, page, fresh, now);
@@ -186,6 +196,17 @@ impl BotEngine {
 
     fn leave_wrong_submenu_inner(&mut self, obs: &Observation, page: PageKind, fresh: bool, now: Instant) -> Option<BotAction> {
         let id = self.active_scenario_id()?;
+        if let Some(intent)=self.stud_departure_intent(obs) {
+            return match intent {
+                super::StudExit::Back(_) if matches!(page, PageKind::InMatch | PageKind::MatchPause) => None,
+                super::StudExit::Back(menu) if !obs.probes.loading_veto(true) =>
+                    self.leave_verified_submenu(obs,menu,fresh,now),
+                _ => {
+                    self.wait_watch.force_read=true;
+                    Some(BotAction::Wait(250))
+                }
+            };
+        }
         if shared_inbox_heading(obs) && crate::engine::popup_safety::sensitive_reason(obs).is_none()
             && !obs.contains_joined("取消")
         { return None; }
@@ -195,6 +216,16 @@ impl BotEngine {
             || !matches!(id, "intl" | "intlweekly" | "intlladder" | "intlstudbuy" | "intlstudtrain" | "intlstud")
             || matches!(page, PageKind::InMatch | PageKind::MatchPause | PageKind::PurchaseDialog | PageKind::PaymentConfirmDialog)
         { return None; }
+        if id == "intl" && crate::screen_predicates::verified_league_postmatch_next(obs) {
+            return None;
+        }
+        if id == "intl" && crate::screen_predicates::verified_league_overview_back(obs) {
+            if obs.probes.loading_veto(true) || protected(obs)
+                || crate::engine::popup_safety::sensitive_reason(obs).is_some() {
+                return Some(BotAction::Wait(250));
+            }
+            return self.leave_verified_submenu(obs, "联赛排名总览", fresh, now);
+        }
         let ladder_free = id == "intlladder"
             && self.scenarios[self.active?].permits_unrelated_submenu_exit()
             && crate::scenarios::ai_ladder::classify_ai_ladder(obs)

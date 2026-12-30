@@ -97,10 +97,16 @@ $expectedLibReplays = @(
     'visual_signals::tests::release_replay_470_caption_overrides_class_and_never_authorizes_input',
     'engine::dialog_review::tests::release_replay_stud_league_challenge_receipts_are_navigation_only',
     'engine::dialog_review::tests::release_replay_queue_needs_the_same_destination_after_rebind',
+    'engine::queue_return::loader_handoff_tests::release_replay_verified_loader_breaks_destination_confirmation_for_four_modules',
+    'engine::queue_return::loader_handoff_tests::release_replay_verified_loader_blocks_queue_return_actions_without_spending_budget',
+    'engine::queue_return::loader_handoff_tests::release_replay_four_module_ordered_handoffs_reject_stale_or_sensitive_frames',
+    'scenarios::stud::other_module_nav::tests::release_replay_stud_reverse_navigation_real_frames',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_forward_navigation_both_tiers',
     'popup_brain::tests::release_replay_same_layout_reward_changes_require_fresh_reads_and_keep_budget',
     'engine::dialog_review::tests::release_replay_handoff_handles_late_league_notice_without_spending',
     'engine::static_menu::release_replay_heavy_repaints_preserve_post_input_priority',
     'scenarios::weekly::tests::release_replay_team_notice_single_ok_is_not_team_choice',
+    'scenarios::weekly::tests::release_replay_weekly_workshop_exit_is_only_entry_navigation',
     'engine::detection::release_replay_yolo_recovery_needs_real_detection_after_reload',
     'scenarios::my_league::league_difficulty_route_tests::release_replay_key_difficulty_uses_visible_names_and_checks_footer',
     'engine::dialog_review::tests::release_replay_missing_heading_keeps_original_retry_budget',
@@ -181,6 +187,8 @@ $expectedLibReplays = @(
     'scenarios::weekly::tests::release_replay_delayed_and_consecutive_notices',
     'engine::dialog_review::tests::release_replay_unknown_footer_retries_then_relocates_and_stops',
     'engine::dialog_review::tests::release_replay_league_exp_footer_ignores_false_left_spinner_and_late_first_read',
+    'engine::dialog_review::tests::release_replay_league_standings_footer_weak_hint_not_loading',
+    'engine::dialog_review::tests::release_replay_league_matchday_and_overview_structural_routing',
     'probes::tests::release_replay_loading_ring_separates_weak_decorations_and_real_spinner',
     'page_lite::tests::release_replay_loading_evidence_rich_background_cannot_override_real_loader',
     'engine::dialog_review::tests::release_replay_campaign_weak_corner_alternation_does_not_block_verified_receipts',
@@ -441,3 +449,9 @@ Invoke-ReplaySuite -CargoArgs (@(
     'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-input', '--lib',
     '--', '--exact', '--test-threads=1', '--format', 'pretty', '--color', 'never'
 ) + $expectedV502Pad) -ExpectedTests $expectedV502Pad
+
+# Workshop exit must be proven on actual screenshots, in both OCR tiers.
+Invoke-ReplaySuite -CargoArgs @(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'stud_shared_navigation_replay',
+    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) -ExpectedTests @('release_replay_stud_to_match_modules_focus_exit', 'release_replay_stud_exit_low_resolution_never_confirms')

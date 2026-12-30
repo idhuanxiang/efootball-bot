@@ -113,10 +113,6 @@ impl Seq {
         Some(BotAction::Wait(500))
     }
 
-    pub(crate) fn main_menu_lowered(&self) -> bool {
-        self.main_menu_lowered
-    }
-
     pub(crate) fn clear_main_menu_position(&mut self) {
         self.main_menu_lowered = false;
     }

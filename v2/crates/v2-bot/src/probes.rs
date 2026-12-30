@@ -236,6 +236,12 @@ pub struct ScreenProbes {
     pub stud_player_actions_first_focused: bool,
     /// Center of the unique white row in the training filter panel.
     pub stud_filter_focus_y: Option<f32>,
+    /// Workshop navigation: verified bottom tile centre, not a guessed slot.
+    pub stud_main_focus_x: Option<f32>,
+    /// Workshop navigation: actual outlined card centre (including stacked rows).
+    pub stud_submenu_focus_x: Option<f32>,
+    pub stud_submenu_focus_y: Option<f32>,
+    pub stud_top_focus_verified: bool,
     /// 种马培育筛选页是否已高亮选中「未完成培育」行。
     pub stud_training_uncompleted_selected: bool,
 }
@@ -307,6 +313,7 @@ pub struct ButtonProbe {
 
 mod bgra;
 mod league;
+mod stud_nav_focus;
 mod weekly;
 mod swap;
 

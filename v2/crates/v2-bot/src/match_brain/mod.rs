@@ -572,6 +572,12 @@ impl MatchBrain {
         if crate::screen_predicates::is_league_squad_page_text(obs) {
             return PageKind::LeagueSquadPage;
         }
+        if crate::screen_predicates::verified_league_postmatch_next(obs) {
+            return PageKind::HasConfirm;
+        }
+        if crate::screen_predicates::verified_league_overview_back(obs) {
+            return PageKind::LeagueInfoPage;
+        }
         if match_start_from_text(obs, contains_text, |label| {
             lines.iter().any(|line| line.center_y > 0.80 && line.text.contains(label))
         }) {
@@ -958,6 +964,12 @@ impl MatchBrain {
     pub(crate) fn decide_classified(
         &mut self, obs: &Observation, probes: &ScreenProbes, page: PageKind,
     ) -> BotAction {
+        if crate::screen_predicates::verified_league_postmatch_next(obs)
+            && (obs.probes.corner_loading_verified || obs.evidence_stale)
+        {
+            return BotAction::Wait(350);
+        }
+
         let now = Instant::now();
         self.observe_page(page, obs);
         // P1-2：同名界面但 OCR 内容变了（结算多页链 / 卡片翻页）也要重置 streak：

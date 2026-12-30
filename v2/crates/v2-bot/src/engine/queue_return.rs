@@ -1,7 +1,7 @@
 //! Bounded handoff to the next queued task after a verified goal. The completed
 //! scenario cannot consume inputs during this phase.
 use super::*;
-use super::dialog_review::{DialogReview, label_score, ordinary, protected, title};
+use super::dialog_review::{DialogReview, StudExit, verified_stud_exit, label_score, ordinary, protected, title};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HandoffTarget {
@@ -106,6 +106,7 @@ impl BotEngine {
         if !fresh || obs.evidence_stale || !obs.probes.has_pixels || obs.mostly_black
             || !gap.is_zero() || self.match_active || obs.probes.pitch_like || obs.probes.dialog_panel_on_black
             || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
+            || obs.probes.loading_veto(true)
             || state.last.is_some_and(|at| now.duration_since(at) < Duration::from_millis(950))
         {
             state.target_seen = None;
@@ -188,6 +189,28 @@ impl BotEngine {
             return BotAction::Nothing;
         }
         state.target_seen = None;
+        // The cold-start and queued handoff paths use the same verified
+        // workshop departure contract. A live receipt cannot be skipped as a
+        // generic navigation page. Existing foreground receipt review ran
+        // above, preserving completed-task acknowledgement behavior.
+        if let Some(intent)=verified_stud_exit(obs) {
+            if state.presses >= max_presses || obs.probes.loading_veto(true) {
+                return wait;
+            }
+            if let StudExit::Back(_) = intent {
+                if state.last_back == Some(page)
+                    && state.last.is_some_and(|at|now.duration_since(at)<Duration::from_millis(1800)) {
+                    return wait;
+                }
+                state.presses += 1;
+                state.last=Some(now);
+                state.last_back=Some(page);
+                self.diag_logs.push("[任务接力] 已核实工坊返回控件，按 B 等待新画面".into());
+                return BotAction::Back;
+            }
+            return wait;
+        }
+
         let has_back = obs.words.iter().any(|w|
             w.text.trim() == "返回" && w.score >= 0.85 && crate::scenarios::cx(w) < 0.25
                 && crate::scenarios::cy(w) > 0.84);
@@ -265,5 +288,124 @@ impl BotEngine {
         state.last = Some(now);
         self.diag_logs.push(format!("[任务接力] {} → {action:?}，等待页面变化", page.describe()));
         action
+    }
+}
+
+#[cfg(test)]
+mod loader_handoff_tests {
+    use super::*;
+
+    fn queued(completed: &str, next: &str) -> BotEngine {
+        let mut e = BotEngine::new(AppConfig::default());
+        for scenario in crate::scenarios::all_scenarios() {
+            e.register(scenario);
+        }
+        assert!(e.set_active(completed));
+        e.queue_return = Some(QueueReturn::for_chain(completed.into(), next.into()));
+        e
+    }
+
+    fn word(text: &str, x: f32, y: f32) -> crate::Word {
+        crate::Word { text: text.into(), x, y, w: 0.08, h: 0.04, score: 0.99 }
+    }
+
+    #[test]
+    fn release_replay_verified_loader_blocks_queue_return_actions_without_spending_budget() {
+        for (page, label, x, expected) in [
+            (PageKind::LeaguePage, "返回", 0.08, BotAction::Back),
+            (PageKind::FullTime, "下一步", 0.85, BotAction::Confirm),
+        ] {
+            let mut e = queued("intl", "intlstudtrain");
+            let mut o = Observation::default();
+            o.probes.has_pixels = true;
+            o.probes.blue_advance_button = expected.is_confirm();
+            o.replace_words(vec![word(label, x, 0.9)]);
+            o.probes.corner_loading_verified = true;
+            o.probes.corner_loading_spinner = true;
+            let now = Instant::now();
+            assert!(matches!(e.review_queue_return(&o, page, true, now), BotAction::Wait(_)));
+            assert_eq!(e.queue_return.as_ref().unwrap().presses, 0);
+            assert_eq!(e.active_scenario_id(), Some("intl"));
+            // Weak corner hints must not override independently verified footer controls.
+            o.probes.corner_loading_verified = false;
+            assert_eq!(e.review_queue_return(&o, page, true, now + Duration::from_millis(350)), expected);
+            assert_eq!(e.queue_return.as_ref().unwrap().presses, 1);
+        }
+    }
+
+    #[test]
+    fn release_replay_verified_loader_breaks_destination_confirmation_for_four_modules() {
+        for next in ["intl", "intlweekly", "intlladder", "intlstudtrain"] {
+            let completed = if next == "intl" { "intlstudtrain" } else { "intl" };
+            let mut e = queued(completed, next);
+            let mut main = Observation::default();
+            main.probes.has_pixels = true;
+            main.replace_words(vec![word("比赛", 0.15, 0.82), word("我的球队", 0.45, 0.82), word("合约", 0.65, 0.82)]);
+            let now = Instant::now();
+            assert!(matches!(e.review_queue_return(&main, PageKind::MainMenu, true, now), BotAction::Wait(_)));
+            assert_eq!(e.queue_return.as_ref().unwrap().target_seen, Some(PageKind::MainMenu));
+            main.probes.corner_loading_verified = true;
+            main.probes.corner_loading_spinner = true;
+            assert!(matches!(e.review_queue_return(&main, PageKind::MainMenu, true, now + Duration::from_millis(350)), BotAction::Wait(_)));
+            assert_eq!(e.queue_return.as_ref().unwrap().target_seen, None);
+            assert_eq!(e.active_scenario_id(), Some(completed));
+            main.probes.corner_loading_verified = false;
+            assert!(matches!(e.review_queue_return(&main, PageKind::MainMenu, true, now + Duration::from_millis(700)), BotAction::Wait(_)));
+            assert_eq!(e.active_scenario_id(), Some(completed));
+            assert!(matches!(e.review_queue_return(&main, PageKind::MainMenu, true, now + Duration::from_millis(1050)), BotAction::Wait(_)));
+            assert_eq!(e.active_scenario_id(), Some(next));
+            assert!(e.queue_return.is_none());
+        }
+    }
+
+    #[test]
+    fn release_replay_four_module_ordered_handoffs_reject_stale_or_sensitive_frames() {
+        let ids = ["intl", "intlweekly", "intlladder", "intlstudtrain"];
+        for completed in ids {
+            for next in ids.into_iter().filter(|&id| id != completed) {
+                let mut e = queued(completed, next);
+                let now = Instant::now();
+                let mut hub = Observation::default();
+                hub.probes.has_pixels = true;
+                hub.replace_words(vec![word("我的联赛", 0.25, 0.45), word("活动", 0.55, 0.45), word("返回", 0.08, 0.90)]);
+                assert!(crate::hub_tiles::is_real_match_hub(&hub, true));
+                let mut main = Observation::default();
+                main.probes.has_pixels = true;
+                main.replace_words(vec![word("比赛", 0.15, 0.82), word("我的球队", 0.45, 0.82), word("合约", 0.65, 0.82)]);
+                // MatchHub cannot adopt a workshop task. Only normal Back is allowed.
+                let (destination, frame, start) = if next == "intlstudtrain" {
+                    assert_eq!(e.review_queue_return(&hub, PageKind::MatchHub, true, now), BotAction::Back);
+                    assert_eq!(e.active_scenario_id(), Some(completed));
+                    (PageKind::MainMenu, main, now + Duration::from_millis(1200))
+                } else {
+                    (PageKind::MatchHub, hub, now)
+                };
+                assert!(matches!(e.review_queue_return(&frame, destination, true, start), BotAction::Wait(_)));
+                assert_eq!(e.queue_return.as_ref().unwrap().target_seen, Some(destination));
+                let mut sensitive = frame.clone();
+                let mut words = frame.words.clone();
+                words.push(word("取消", 0.52, 0.78));
+                sensitive.replace_words(words);
+                assert!(matches!(e.review_queue_return(&sensitive, destination, true, start + Duration::from_millis(350)), BotAction::Wait(_)));
+                assert_eq!(e.queue_return.as_ref().unwrap().target_seen, None);
+                assert_eq!(e.active_scenario_id(), Some(completed));
+                assert!(matches!(e.review_queue_return(&frame, destination, true, start + Duration::from_millis(700)), BotAction::Wait(_)));
+                let mut stale = frame.clone();
+                stale.evidence_stale = true;
+                assert!(matches!(e.review_queue_return(&stale, destination, true, start + Duration::from_millis(1050)), BotAction::Wait(_)));
+                assert_eq!(e.queue_return.as_ref().unwrap().target_seen, None);
+                assert_eq!(e.active_scenario_id(), Some(completed));
+                assert!(matches!(e.review_queue_return(&frame, destination, false, start + Duration::from_millis(1400)), BotAction::Wait(_)));
+                assert_eq!(e.queue_return.as_ref().unwrap().target_seen, None);
+                assert!(matches!(e.review_queue_return(&frame, destination, true, start + Duration::from_millis(1750)), BotAction::Wait(_)));
+                assert_eq!(e.active_scenario_id(), Some(completed));
+                assert!(matches!(e.review_queue_return(&frame, destination, true, start + Duration::from_millis(2100)), BotAction::Wait(_)));
+                assert_eq!(e.active_scenario_id(), Some(next));
+                assert!(e.queue_return.is_none());
+                let status = e.poll_side_channels();
+                assert_eq!(status.handoff_switched.as_deref(), Some(next));
+                assert_eq!(status.queue_task_completed.as_deref(), Some(completed));
+            }
+        }
     }
 }

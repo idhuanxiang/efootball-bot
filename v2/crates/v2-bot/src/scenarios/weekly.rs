@@ -1377,6 +1377,14 @@ impl Scenario for WeeklyScenario {
         )
     }
 
+    // Off-route workshop recovery is allowed only while seeking weekly
+    // activity navigation. A real weekly lineup/intro/settings may reuse
+    // the same player UI, so the shared workshop exit must not own them.
+    fn permits_unrelated_submenu_exit(&self) -> bool {
+        self.phase == WkPhase::Flow && self.seq.is_empty()
+            && self.pending_ui_transition().is_none()
+    }
+
     fn reset(&mut self) {
         *self = Self::new();
     }

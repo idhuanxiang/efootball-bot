@@ -400,7 +400,12 @@ impl BotEngine {
                 || (page == PageKind::PurchaseDialog && !spend_prompt)
                 || (page == PageKind::HasConfirm && self.dialog_review.league_debit_active()
                     && obs.contains_joined("取消") && !spend_prompt));
-        if matches!(page, PageKind::PurchaseDialog | PageKind::HasConfirm) && spend_prompt {
+        // A recognized workshop foreground belongs to off-route navigation,
+        // not to the new league task's purchase UI. Its exit arbiter handles
+        // visible B / cancel or waits for the previous receipt; do not send A.
+        let studio_departure = self.stud_departure_intent(obs);
+        if matches!(page, PageKind::PurchaseDialog | PageKind::HasConfirm) && spend_prompt
+            && studio_departure.is_none() {
             if !fresh_ocr || obs.evidence_stale {
                 self.sync_observed_page(page, obs);
                 return BotAction::Wait(150);
@@ -675,7 +680,9 @@ impl BotEngine {
 
         let next_footer = matches!(page, PageKind::HasConfirm | PageKind::Unknown | PageKind::FullTime
             | PageKind::LeaguePage | PageKind::MatchHub | PageKind::MainMenu)
-            && dialog_review::DialogReview::has_next_footer(obs);
+            && (dialog_review::DialogReview::has_next_footer(obs)
+                || (self.active_scenario_id() == Some("intl")
+                    && crate::screen_predicates::verified_league_postmatch_next(obs)));
         if fresh_ocr && page != PageKind::Unknown && !next_footer { self.dialog_review.clear_unknown(); }
         // 赛后统计/回放页的右下角「下一步」属于比赛收尾推进，不走未知页
         // 的普通菜单重试。这样同一张回放帧不会被当成普通未知页反复确认。
@@ -708,6 +715,17 @@ impl BotEngine {
         }
 
         if let Some(action) = self.review_foreground_notice(obs, page, fresh_ocr) {
+            return action;
+        }
+
+        // A positive league results layout owns ordinary navigation before
+        // generic start/confirm fallbacks, including during real loading.
+        if self.active_scenario_id() == Some("intl")
+            && crate::screen_predicates::verified_league_postmatch_next(obs)
+        {
+            let action = self.review_unknown_menu(obs, fresh_ocr, now)
+                .unwrap_or(BotAction::Wait(350));
+            self.diagnostic_reason("league_postmatch_footer", "赛后积分榜或比赛日结果页，核验底栏后推进。");
             return action;
         }
 

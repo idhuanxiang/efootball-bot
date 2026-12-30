@@ -1227,6 +1227,8 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         let text = crate::ocr_norm::normalize_text(&w.text);
         text.contains("挑战") || text.contains("战清单") || text.contains("比赛次数上限")
     });
+    let (stud_main_focus_x, stud_submenu_focus_x, stud_top_focus_verified, stud_submenu_focus_y) =
+        super::stud_nav_focus::stud_nav_focus(frame, words);
     let stud_skill_panel = skill_result_panel(frame, &v, words);
     let (stud_player_actions_panel, stud_player_actions_first_focused) =
         stud_player_actions_probes(frame, words);
@@ -1301,6 +1303,10 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         stud_player_actions_panel,
         stud_player_actions_first_focused,
         stud_filter_focus_y: stud_filter_focus_y(&v, words),
+        stud_main_focus_x,
+        stud_submenu_focus_x,
+        stud_submenu_focus_y,
+        stud_top_focus_verified,
         stud_training_uncompleted_selected: stud_is_uncompleted_training_selected(frame, words),
     }
 }

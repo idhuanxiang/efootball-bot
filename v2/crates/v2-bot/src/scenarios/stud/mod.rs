@@ -38,6 +38,7 @@ use crate::scenarios::{cx, cy, norm, word_contains, Seq};
 use crate::{BotAction, Observation, Scenario};
 use crate::scenario::StudDelivery;
 mod journal;
+mod other_module_nav;
 pub use journal::{reconcile_guard, discard_reconciled_guard, acknowledge_completed_guard, guard_summary, StudGuardSummary};
 use journal::Pending;
 
@@ -431,6 +432,14 @@ pub fn classify_stud(obs: &Observation) -> StudScreen {
     {
         return StudScreen::ContractPlayerList;
     }
+    if obs.probes.stud_submenu_focus_x.is_some() && obs.probes.stud_submenu_focus_y.is_some()
+        && !obs.evidence_stale && !obs.mostly_black && !obs.probes.dialog_panel_on_black {
+        let title = |label: &str| obs.words.iter().any(|w|
+            cx(w) < 0.29 && (0.04..=0.17).contains(&cy(w))
+                && crate::ocr_norm::normalize_text(&w.text) == label);
+        if title("合约") { return StudScreen::ContractHome; }
+        if title("我的球队") { return StudScreen::MyTeamHome; }
+    }
     if obs.contains_joined("我的球队") && obs.contains_joined("比赛计划") {
         return StudScreen::MyTeamHome;
     }
@@ -755,8 +764,6 @@ pub struct StudScenario {
     journal: Option<journal::Binding>,
     /// 待发动作队列创建时的界面（B8 守卫：排空期间分类变了就清队列交回决策）。
     seq_screen: Option<StudScreen>,
-    /// 左归位结束后必须在同一子菜单重新读卡片。
-    submenu_homing: Option<StudScreen>,
 }
 
 impl StudScenario {
@@ -844,7 +851,6 @@ impl StudScenario {
             start_config: None,
             journal: None,
             seq_screen: None,
-            submenu_homing: None,
         }
     }
 
@@ -1063,7 +1069,6 @@ impl StudScenario {
             self.player_index = 0;
             self.training_entry_retries = 0;
             self.stop_requested = false;
-            self.submenu_homing = None;
             self.seq.clear();
             self.seq_screen = None;
             if let Err(e) = self.persist_guard(None) { return self.abort(&e); }
@@ -1076,30 +1081,7 @@ impl StudScenario {
     }
 
     fn is_other_module_menu(obs: &Observation) -> bool {
-        if crate::hub_tiles::is_real_match_hub(
-            obs,
-            crate::scenarios::classify_menu(obs) == crate::scenarios::MenuScreen::MatchHub,
-        ) && !obs.probes.unlabelled_popup_button
-            && !obs.contains_any(&["购买", "付款", "消耗", "删除", "解约", "取消", "确认"])
-        {
-            return true;
-        }
-        let has_back = obs.words.iter().any(|w| {
-            w.text.trim() == "返回" && cx(w) < 0.25 && cy(w) > 0.84
-        });
-        has_back
-            && !obs.probes.unlabelled_popup_button
-            && !obs.contains_any(&["购买", "付款", "消耗", "删除", "解约", "取消", "确认"])
-            && obs.contains_any(&[
-                "前往比赛",
-                "我的联赛",
-                "每周活动",
-                "巡回活动",
-                "挑战活动",
-                "联赛·对阵AI",
-                "eFootball 联赛",
-                "比赛计划",
-            ])
+        other_module_nav::verified_other_module_back(obs).is_some()
     }
 
     /// 培训结束（C# `FinishTrainingAsync`）。
@@ -1121,7 +1103,6 @@ impl StudScenario {
         if self.skill_completed { self.credit_training(); }
         self.clear_dialog_navigation();
         self.seq.clear_main_menu_position();
-        self.submenu_homing = None;
         self.guide = ReturnToHomeGuide::new();
         self.pm = PostMatchActivityController::new();
         self.phase = if self.training { Phase::TrainGoMyTeam } else { Phase::BuyGoContract };
@@ -1278,7 +1259,7 @@ impl StudScenario {
                 self.phase = Phase::BuySortOpen;
                 BotAction::Wait(300)
             }
-            StudScreen::MainMenu => self.seq.enter_main_menu_tile(obs, "合约", 2, 1800),
+            StudScreen::MainMenu => Self::stud_main_menu_action(obs, "合约"),
             StudScreen::Unknown if Self::is_other_module_menu(obs) => {
                 BotAction::Back.with_wait(1200)
             }
@@ -1286,54 +1267,87 @@ impl StudScenario {
         }
     }
 
-    /// 复刻 C# 子菜单定位：只计入卡片区域内的独立卡片标题。
-    fn submenu_card_offset(obs: &Observation, screen: StudScreen, target: &str) -> Option<usize> {
-        let labels = match screen {
-            StudScreen::ContractHome => ["特殊球员名单", "组合包", "可自定义物品", "普通球员"],
-            StudScreen::MyTeamHome => ["比赛计划", "球员", "球衣", "自定义球场"],
-            _ => return None,
-        };
-        let mut cards: Vec<(f32, &str)> = Vec::new();
-        for word in &obs.words {
-            let (x, y) = (cx(word), cy(word));
-            if !(0.25..=0.92).contains(&y) || !x.is_finite() || x > 0.99 {
-                continue;
-            }
-            let normalized = crate::ocr_norm::normalize_text(&word.text);
-            let label = labels.iter().copied().find(|label| normalized == *label).or_else(|| {
-                (screen == StudScreen::MyTeamHome && normalized == "球场").then_some("自定义球场")
-            });
-            if let Some(label) = label {
-                if !cards.iter().any(|(px, _)| (*px - x).abs() < 0.04) {
-                    cards.push((x, label));
-                }
-            }
-        }
-        cards.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let &(left_x, left_label) = cards.first()?;
-        if left_x > 0.35 || !cards.iter().any(|(_, label)| *label != left_label) {
-            return None;
-        }
-        cards.iter().position(|(_, label)| *label == target)
+    fn verified_navigation_frame(obs: &Observation) -> bool {
+        !obs.evidence_stale && !obs.mostly_black && obs.probes.has_pixels
+            && !obs.probes.dialog_panel_on_black && !obs.probes.unlabelled_popup_button
+            && !obs.probes.corner_loading_verified
+            && !obs.popup_buttons.iter().any(|b| (0.24..0.83).contains(&b.center_y))
     }
 
-    fn enter_submenu_tile(
-        &mut self,
-        screen: StudScreen,
-        obs: &Observation,
-        target: &str,
-        fallback: usize,
-    ) -> BotAction {
-        if self.submenu_homing.take() == Some(screen) {
-            let offset = Self::submenu_card_offset(obs, screen, target).unwrap_or(fallback);
-            self.seq.push_n(BotAction::DpadRight, offset);
-            self.seq.push(BotAction::Confirm.with_wait(1600));
-        } else {
-            self.submenu_homing = Some(screen);
-            self.seq.push_n(BotAction::DpadLeft, 8);
-            self.seq.push(BotAction::DpadLeft.with_wait(350));
+    /// Main menu navigation is closed-loop: every move must be derived from
+    /// the current outlined bottom card or a verified white top-tab pill.
+    fn stud_main_menu_action(obs: &Observation, target: &str) -> BotAction {
+        if !Self::verified_navigation_frame(obs) { return BotAction::Wait(350); }
+        if obs.probes.stud_top_focus_verified {
+            return if obs.probes.stud_main_focus_x.is_none() {
+                BotAction::DpadDown.with_wait(350)
+            } else { BotAction::Wait(350) };
         }
-        self.seq.next().unwrap_or(BotAction::Nothing)
+        let Some(x) = obs.probes.stud_main_focus_x.filter(|x| x.is_finite()) else {
+            return BotAction::Wait(350);
+        };
+        let labels = ["比赛", "我的球队", "合约", "任务", "每日小游戏"];
+        let Some(target_rank) = labels.iter().position(|label| *label == target) else {
+            return BotAction::Wait(350);
+        };
+        let matching: Vec<usize> = obs.words.iter().filter_map(|word| {
+            if !(0.79..=0.86).contains(&cy(word)) || (cx(word) - x).abs() > 0.075 {
+                return None;
+            }
+            let normalized = crate::ocr_norm::normalize_text(&word.text);
+            labels.iter().position(|label| *label == normalized)
+        }).collect();
+        let Some(&rank) = matching.first() else { return BotAction::Wait(350); };
+        if matching.iter().any(|&other| other != rank) { return BotAction::Wait(350); }
+        match rank.cmp(&target_rank) {
+            std::cmp::Ordering::Less => BotAction::DpadRight.with_wait(350),
+            std::cmp::Ordering::Greater => BotAction::DpadLeft.with_wait(350),
+            std::cmp::Ordering::Equal => BotAction::Confirm.with_wait(1800),
+        }
+    }
+
+    /// Recognize the actual focused card by both its X and Y rectangle.
+    /// In particular, a Normal Manager directly under Normal Players must
+    /// never send A merely because the X coordinates match.
+    fn enter_submenu_tile(screen: StudScreen, obs: &Observation, target: &str) -> BotAction {
+        if !Self::verified_navigation_frame(obs) { return BotAction::Wait(350); }
+        let (Some(x), Some(y)) = (obs.probes.stud_submenu_focus_x.filter(|x| x.is_finite()),
+            obs.probes.stud_submenu_focus_y.filter(|y| y.is_finite())) else { return BotAction::Wait(350); };
+        let labels: &[(&str, usize)] = match screen {
+            StudScreen::ContractHome => &[("特殊球员名单", 0), ("组合包", 1), ("可自定义物品", 2),
+                ("普通球员", 3), ("普通主教练", 3)],
+            StudScreen::MyTeamHome => &[("比赛计划", 0), ("球员", 1), ("球衣", 2), ("自定义球场", 2)],
+            _ => return BotAction::Wait(350),
+        };
+        let Some((_, target_rank)) = labels.iter().find(|(label, _)| *label == target) else {
+            return BotAction::Wait(350);
+        };
+        let half_height = if (y - 0.522).abs() < 0.04 { 0.35 } else { 0.16 };
+        let focused: Vec<(&str, usize)> = obs.words.iter().filter_map(|word| {
+            let (wx, wy) = (cx(word), cy(word));
+            if !(0.24..=0.87).contains(&wy) || (wx - x).abs() > 0.145
+                || (wy - y).abs() > half_height { return None; }
+            let normalized = crate::ocr_norm::normalize_text(&word.text);
+            labels.iter().copied().find(|(label, _)| *label == normalized).or_else(||
+                (screen == StudScreen::MyTeamHome && normalized == "球场").then_some(("自定义球场", 2)))
+        }).collect();
+        let Some(&(label, rank)) = focused.first() else { return BotAction::Wait(350); };
+        if focused.iter().any(|&other| other != (label, rank)) { return BotAction::Wait(350); }
+        if label == target {
+            // Confirm only the actual upper Normal Players half-card or
+            // the actual full-height Players card; reject conflicting Y.
+            let correct_y = if screen == StudScreen::ContractHome {
+                (0.30..=0.39).contains(&y)
+            } else { (0.48..=0.56).contains(&y) };
+            return if correct_y { BotAction::Confirm.with_wait(1600) } else { BotAction::Wait(350) };
+        }
+        match rank.cmp(target_rank) {
+            std::cmp::Ordering::Less => BotAction::DpadRight.with_wait(350),
+            std::cmp::Ordering::Greater => BotAction::DpadLeft.with_wait(350),
+            std::cmp::Ordering::Equal if label == "普通主教练" && (0.66..=0.74).contains(&y)
+                => BotAction::DpadUp.with_wait(350),
+            _ => BotAction::Wait(350),
+        }
     }
 
     fn buy_go_normal(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
@@ -1342,7 +1356,7 @@ impl StudScenario {
                 self.phase = Phase::BuySortOpen;
                 BotAction::Wait(300)
             }
-            StudScreen::ContractHome => self.enter_submenu_tile(screen, obs, "普通球员", 3),
+            StudScreen::ContractHome => Self::enter_submenu_tile(screen, obs, "普通球员"),
             StudScreen::MainMenu => {
                 self.phase = Phase::BuyGoContract;
                 BotAction::Wait(200)
@@ -1665,7 +1679,7 @@ impl StudScenario {
                 self.phase = Phase::TrainFilterReset;
                 BotAction::Wait(300)
             }
-            StudScreen::MainMenu => self.seq.enter_main_menu_tile(obs, "我的球队", 1, 1800),
+            StudScreen::MainMenu => Self::stud_main_menu_action(obs, "我的球队"),
             StudScreen::Unknown if Self::is_other_module_menu(obs) => {
                 BotAction::Back.with_wait(1200)
             }
@@ -1688,7 +1702,7 @@ impl StudScenario {
                 self.phase = Phase::TrainFilterReset;
                 BotAction::Wait(300)
             }
-            StudScreen::MyTeamHome => self.enter_submenu_tile(screen, obs, "球员", 1),
+            StudScreen::MyTeamHome => Self::enter_submenu_tile(screen, obs, "球员"),
             StudScreen::MainMenu => {
                 self.phase = Phase::TrainGoMyTeam;
                 BotAction::Wait(200)
@@ -2434,7 +2448,6 @@ impl Scenario for StudScenario {
             || !matches!(self.phase, Phase::BuyGoContract | Phase::BuyGoNormal
                 | Phase::TrainGoMyTeam | Phase::TrainGoPlayers)
         { return false; }
-        self.submenu_homing = None;
         self.clear_dialog_navigation();
         true
     }
@@ -2571,7 +2584,7 @@ impl Scenario for StudScenario {
 
     fn wants_fresh_ocr(&self) -> bool {
         self.resume_review || self.seq.is_empty() && (matches!(self.phase, Phase::BuySortConfirm | Phase::BuyDetail | Phase::BuyPayment | Phase::BuyAcquired
-            | Phase::TrainSkillConfirm | Phase::TrainSkillResult | Phase::TrainSkillBackPage) || self.submenu_homing.is_some() || (self.training
+            | Phase::TrainSkillConfirm | Phase::TrainSkillResult | Phase::TrainSkillBackPage) || matches!(self.phase, Phase::BuyGoContract | Phase::BuyGoNormal | Phase::TrainGoMyTeam | Phase::TrainGoPlayers) || (self.training
             && matches!(self.phase, Phase::TrainOpenAction | Phase::TrainOpenFilter
                 | Phase::TrainFilterComplete | Phase::TrainApplied | Phase::TrainPickPlayer
                 | Phase::TrainPlayerDetail | Phase::TrainPlayerActions)))
@@ -2668,21 +2681,12 @@ impl Scenario for StudScenario {
             }
             // C# 种马允许共享层确认主菜单；下移后顶部标题暂不可见时，
             // 只在这次入口导航中接受由 C# 底栏条件确认的目标行。
-            let target = match self.phase {
-                Phase::BuyGoContract => Some("合约"),
-                Phase::TrainGoMyTeam => Some("我的球队"),
-                _ => None,
-            };
             if page == PageKind::MainMenu
-                || (self.seq.main_menu_lowered() && target.is_some_and(|label|
-                    crate::hub_tiles::main_menu_tile_offset(obs, label).is_some()))
+                || (matches!(self.phase, Phase::BuyGoContract | Phase::TrainGoMyTeam)
+                    && (obs.probes.stud_main_focus_x.is_some() || obs.probes.stud_top_focus_verified))
             {
                 screen = StudScreen::MainMenu;
             }
-        }
-        if self.submenu_homing.is_some_and(|home| home != screen) {
-            self.submenu_homing = None;
-            self.seq.clear();
         }
         if screen != StudScreen::MainMenu {
             self.seq.clear_main_menu_position();

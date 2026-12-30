@@ -397,6 +397,12 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     if crate::screen_predicates::is_league_squad_page_text(obs) {
         return MenuScreen::LeagueSquadPage;
     }
+    if crate::screen_predicates::verified_league_postmatch_next(obs) {
+        return MenuScreen::HasConfirm;
+    }
+    if crate::screen_predicates::verified_league_overview_back(obs) {
+        return MenuScreen::LeagueInfoPage;
+    }
     if crate::match_brain::has_match_start_text(obs) {
         return MenuScreen::MatchStartPage;
     }

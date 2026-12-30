@@ -1087,6 +1087,157 @@
     }
 
     #[test]
+    fn release_replay_league_standings_footer_weak_hint_not_loading() {
+        let make_engine = |mode: &str| {
+            let mut e = BotEngine::new(AppConfig::default());
+            e.cfg.dry_run = false;
+            for s in crate::scenarios::all_scenarios() { e.register(s); }
+            assert!(e.set_active(mode));
+            e
+        };
+        let word = |text: &str, x, y, w, h| crate::Word {
+            text: text.into(), x, y, w, h, score: 0.98,
+        };
+        // Synthetic header positions from the normal standings layout only;
+        // private user's feedback screenshots and names stay out of the repo.
+        let mut table = Observation::default();
+        table.probes.has_pixels = true;
+        table.probes.blue_advance_button = true;
+        table.probes.corner_loading_spinner = true;
+        table.replace_words(vec![
+            word("排名", 0.09, 0.18, 0.04, 0.04),
+            word("球队", 0.32, 0.18, 0.04, 0.04),
+            word("场数", 0.53, 0.18, 0.04, 0.04),
+            word("胜", 0.59, 0.18, 0.02, 0.04),
+            word("净胜球", 0.82, 0.18, 0.05, 0.04),
+            word("积分", 0.88, 0.18, 0.04, 0.04),
+            word("下一步", 0.88, 0.92, 0.07, 0.03),
+        ]);
+        // Actual engine path, not only the predicate.
+        let mut cold = make_engine("intl");
+        let a = cold.tick(&table);
+        assert!(a.is_confirm(), "verified standings should advance, got {a:?}");
+        assert!(!cold.tick(&table).is_confirm(), "same frame respects cooldown");
+        let start = Instant::now();
+        let run = |e: &mut BotEngine, obs: &Observation, fresh, secs| {
+            e.review_unknown_menu(obs, fresh, start + Duration::from_secs(secs)).unwrap()
+        };
+        for omit in [0,1,2,3,4,5] {
+            let mut e = make_engine("intl");
+            let mut partial = table.clone();
+            let mut words = partial.words.clone();
+            words.remove(omit);
+            partial.replace_words(words);
+            assert!(run(&mut e,&partial,true,0).is_confirm(), "one header miss {omit}");
+        }
+        let mut e = make_engine("intl");
+        assert!(!run(&mut e,&table,false,0).is_confirm());
+        assert!(run(&mut e,&table,true,9).is_confirm(), "late first verified frame");
+        assert!(!run(&mut e,&table,true,10).is_confirm());
+        assert!(!run(&mut e,&table,true,12).is_confirm(), "late first press remains bounded");
+        assert_eq!(run(&mut e,&table,true,30),BotAction::Nothing);
+        for variant in 0..8 {
+            let mut blocked=table.clone();
+            match variant {
+                0 => blocked.probes.corner_loading_verified=true,
+                1 => blocked.evidence_stale=true,
+                2 => blocked.probes.dialog_panel_on_black=true,
+                3 => blocked.probes.blue_advance_button=false,
+                4 => blocked.probes.back_only_footer=true,
+                5 => { let mut words=blocked.words.clone(); words.retain(|w| !matches!(w.text.as_str(),"排名"|"球队")); blocked.replace_words(words); },
+                6 => { let mut words=blocked.words.clone(); for w in &mut words { if matches!(w.text.as_str(),"积分"|"净胜球") { w.y=0.31; }} blocked.replace_words(words); },
+                7 => blocked=blocked.with_additional_words([word("购买",0.42,0.58,0.12,0.05)]),
+                _ => unreachable!(),
+            }
+            let mut e=make_engine("intl");
+            assert!(!e.tick(&blocked).is_confirm(), "blocked variant {variant}");
+        }
+        // Resized feedback: weak but exact rank OCR, clear points header,
+        // and three same-row numeric columns are independent corroboration.
+        let mut low = table.clone();
+        let mut words = low.words.clone();
+        words.retain(|w| matches!(w.text.as_str(), "排名" | "积分" | "下一步"));
+        words[0].score = 0.54;
+        low.replace_words(words.clone());
+        assert!(!make_engine("intl").tick(&low).is_confirm());
+        for y in [0.28, 0.34, 0.40] {
+            for x in [0.53,0.74,0.88] {
+                words.push(word("6",x,y,0.01,0.02));
+            }
+        }
+        low.replace_words(words);
+        assert!(make_engine("intl").tick(&low).is_confirm());
+        low.probes.corner_loading_verified=true;
+        assert!(!make_engine("intl").tick(&low).is_confirm());
+        // A partial footer ("一步") only advances with strong header and
+        // numeric-row corroboration. A bare partial text must still wait.
+        let mut partial=low.clone();
+        partial.probes.corner_loading_verified=false;
+        let mut words=partial.words.clone();
+        for w in &mut words {
+            if w.text=="排名" { w.score=0.81; }
+            if w.text=="下一步" { w.text="一步".into();w.score=0.78; }
+        }
+        partial.replace_words(words.clone());
+        assert!(make_engine("intl").tick(&partial).is_confirm());
+        words.retain(|w| !w.text.bytes().all(|b| b.is_ascii_digit()));
+        partial.replace_words(words);
+        assert!(!make_engine("intl").tick(&partial).is_confirm());
+        let mut e=make_engine("intlweekly");
+        assert!(!run(&mut e,&table,true,0).is_confirm(), "other scenarios unchanged");
+    }
+
+    #[test]
+    fn release_replay_league_matchday_and_overview_structural_routing() {
+        let make_engine = || {
+            let mut e=BotEngine::new(AppConfig::default());
+            for s in crate::scenarios::all_scenarios(){e.register(s);}
+            assert!(e.set_active("intl"));e
+        };
+        let word=|text:&str,x,y,w,h|crate::Word{text:text.into(),x,y,w,h,score:0.98};
+        let mut result=Observation::default();
+        result.probes.has_pixels=true;
+        result.probes.blue_advance_button=true;
+        result.probes.corner_loading_spinner=true;
+        result.probes.pitch_like=true;
+        result.replace_words(vec![
+            word("比赛日24",0.46,0.17,0.08,0.04),
+            word("Home Club",0.30,0.30,0.10,0.04),word("Away Club",0.61,0.30,0.10,0.04),
+            word("North Club",0.30,0.36,0.10,0.04),word("South Club",0.61,0.36,0.10,0.04),
+            word("East Club",0.30,0.42,0.10,0.04),word("West Club",0.61,0.42,0.10,0.04),
+            word("下一步",0.88,0.92,0.07,0.03),
+        ]);
+        let mut e=make_engine();
+        assert!(e.tick(&result).is_confirm());
+        assert_eq!(e.last_page_label(),"确认/下一步页");
+        assert!(!e.tick(&result).is_confirm());
+        let mut strong=result.clone();strong.probes.corner_loading_verified=true;
+        let mut e=make_engine();
+        assert!(!e.tick(&strong).is_confirm());
+        let mut incomplete=result.clone();
+        let mut words=incomplete.words.clone();words.remove(0);incomplete.replace_words(words);
+        assert!(!crate::screen_predicates::verified_league_postmatch_next(&incomplete));
+        let mut modal=result.clone();modal.probes.dialog_panel_on_black=true;
+        assert!(!crate::screen_predicates::verified_league_postmatch_next(&modal));
+        let mut overview=Observation::default();
+        overview.probes.has_pixels=true;overview.probes.back_only_footer=true;overview.probes.corner_loading_spinner=true;
+        let mut words=vec![
+            word("联赛排名",0.08,0.21,0.10,0.04),word("最佳射手",0.38,0.23,0.10,0.04),
+            word("助攻王",0.68,0.23,0.10,0.04),word("返回",0.08,0.92,0.06,0.03),
+        ];
+        overview.replace_words(words.clone());
+        assert!(!crate::screen_predicates::verified_league_overview_back(&overview));
+        assert!(!make_engine().tick(&overview).is_confirm());
+        for x in [0.15,0.45,0.75] {for y in [0.50,0.60]{words.push(word("Team name",x,y,0.1,0.04));}}
+        overview.replace_words(words);
+        let mut e=make_engine();assert!(e.tick(&overview).is_back());
+        assert_eq!(e.last_page_label(),"联赛说明页");
+        assert!(!e.tick(&overview).is_back());
+        overview.probes.corner_loading_verified=true;
+        let a=make_engine().tick(&overview);assert!(!a.is_back()&&!a.is_confirm());
+    }
+
+    #[test]
     fn unknown_footer_resets_budget_on_verified_next_page_after_confirm() {
         let mut e = BotEngine::new(AppConfig::default());
         e.cfg.dry_run = false;

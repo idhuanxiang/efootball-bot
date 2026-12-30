@@ -1019,33 +1019,83 @@ fn ai_ladder_check_match_stop_threshold() {
 // ---------- Stud：夹具 ----------
 
 fn st_main_menu() -> Observation {
-    obs(vec![
-        w("游戏主菜单", 0.50, 0.05),
-        w("比赛", 0.20, 0.80),
-        w("我的球队", 0.40, 0.80),
-        w("合约", 0.60, 0.80),
-    ])
+    let mut o = obs(vec![
+        w("游戏主菜单", 0.24, 0.06),
+        w2("比赛", 0.13, 0.80, 0.034, 0.04),
+        w2("我的球队", 0.29, 0.80, 0.066, 0.04),
+        w2("合约", 0.48, 0.80, 0.04, 0.04),
+    ]);
+    o.probes.has_pixels = true;
+    o.probes.stud_top_focus_verified = true;
+    o
 }
 
-// 两个合成子菜单均把目标排在左锚点后的一格。
-fn assert_stud_submenu_entry(s: &mut StudScenario, o: &Observation, c: &AppConfig) {
-    for _ in 0..8 {
-        assert_eq!(s.step(o, c), BotAction::DpadLeft);
-    }
-    assert!(!s.wants_fresh_ocr());
-    assert_eq!(s.step(o, c), BotAction::DpadLeft.with_wait(350));
+fn st_main_focus(x: f32) -> Observation {
+    let mut o = st_main_menu();
+    o.probes.stud_top_focus_verified = false;
+    o.probes.stud_main_focus_x = Some(x);
+    o
+}
+
+fn assert_stud_main_entry(s: &mut StudScenario, c: &AppConfig, train: bool) {
+    assert_eq!(s.step(&st_main_menu(), c), BotAction::DpadDown.with_wait(350));
     assert!(s.wants_fresh_ocr());
-    assert_eq!(s.step(o, c), BotAction::DpadRight);
-    assert!(!s.wants_fresh_ocr());
-    assert_eq!(s.step(o, c), BotAction::Confirm.with_wait(1600));
+    let mut unknown = st_main_focus(0.147);
+    unknown.probes.stud_main_focus_x = None;
+    assert_eq!(s.step(&unknown, c), BotAction::Wait(350));
+    assert_eq!(s.step(&st_main_focus(0.147), c), BotAction::DpadRight.with_wait(350));
+    assert!(s.wants_fresh_ocr());
+    if !train {
+        assert_eq!(s.step(&st_main_focus(0.323), c), BotAction::DpadRight.with_wait(350));
+        assert!(s.wants_fresh_ocr());
+    }
+    let mut stale = st_main_focus(if train { 0.323 } else { 0.5 });
+    stale.evidence_stale = true;
+    assert_eq!(s.step(&stale, c), BotAction::Wait(350));
+    stale.evidence_stale = false;
+    assert_eq!(s.step(&stale, c), BotAction::Confirm.with_wait(1800));
+}
+
+fn assert_stud_submenu_entry(s: &mut StudScenario, o: &Observation, c: &AppConfig) {
+    assert_eq!(s.step(o, c), BotAction::DpadRight.with_wait(350));
+    assert!(s.wants_fresh_ocr());
+    let mut unknown = o.clone();
+    unknown.probes.stud_submenu_focus_x = None;
+    assert_eq!(s.step(&unknown, c), BotAction::Wait(350));
+    let mut reached = o.clone();
+    if o.contains_joined("合约") {
+        // Same focus geometry as stud_03 and stud_04: three horizontal
+        // moves, with the upper normal-player card reached after scrolling.
+        for x in [0.5, 0.8] {
+            reached.probes.stud_submenu_focus_x = Some(x);
+            assert_eq!(s.step(&reached, c), BotAction::DpadRight.with_wait(350));
+            assert!(s.wants_fresh_ocr());
+        }
+        reached.words = vec![
+            w2("合约", 0.056, 0.066, 0.082, 0.093),
+            w2("组合包", 0.08, 0.70, 0.08, 0.06),
+            w2("可自定义物品", 0.38, 0.70, 0.14, 0.06),
+            w2("普通球员", 0.67, 0.34, 0.11, 0.06),
+            w2("普通主教练", 0.67, 0.77, 0.12, 0.05),
+        ];
+        reached.probes.stud_submenu_focus_y = Some(0.344);
+    } else {
+        reached.probes.stud_submenu_focus_x = Some(0.5);
+    }
+    assert_eq!(s.step(&reached, c), BotAction::Confirm.with_wait(1600));
 }
 
 fn st_contract_home() -> Observation {
-    obs(vec![
-        w("合约", 0.20, 0.30),
-        w("特殊球员名单", 0.12, 0.30),
-        w("普通球员", 0.60, 0.30),
-    ])
+    let mut o = obs(vec![
+        w2("合约", 0.056, 0.066, 0.082, 0.093),
+        w2("特殊球员名单", 0.07, 0.70, 0.15, 0.06),
+        w2("组合包", 0.38, 0.70, 0.08, 0.06),
+        w2("可自定义物品", 0.68, 0.70, 0.14, 0.06),
+    ]);
+    o.probes.has_pixels = true;
+    o.probes.stud_submenu_focus_x = Some(0.2);
+    o.probes.stud_submenu_focus_y = Some(0.522);
+    o
 }
 
 fn st_contract_list() -> Observation {
@@ -1119,11 +1169,17 @@ fn st_post_acquire() -> Observation {
 }
 
 fn st_myteam_home() -> Observation {
-    obs(vec![
-        w("我的球队", 0.20, 0.20),
-        w("比赛计划", 0.12, 0.50),
-        w("球员", 0.60, 0.50),
-    ])
+    let mut o = obs(vec![
+        w2("我的球队", 0.057, 0.07, 0.14, 0.08),
+        w2("比赛计划", 0.07, 0.70, 0.10, 0.06),
+        w2("球员", 0.37, 0.61, 0.06, 0.06),
+        w2("球衣", 0.67, 0.42, 0.06, 0.06),
+        w2("自定义球场", 0.67, 0.78, 0.12, 0.06),
+    ]);
+    o.probes.has_pixels = true;
+    o.probes.stud_submenu_focus_x = Some(0.2);
+    o.probes.stud_submenu_focus_y = Some(0.522);
+    o
 }
 
 fn st_squad_list() -> Observation {
@@ -1270,7 +1326,7 @@ fn stud_read_skill_result_name() {
 fn stud_fuse_no_progress_after_90s_aborts() {
     let mut s = StudScenario::buy();
     let c = cfg();
-    assert_eq!(s.step(&st_main_menu(), &c), BotAction::DpadDown);
+    assert_eq!(s.step(&st_main_menu(), &c), BotAction::DpadDown.with_wait(350));
     s.fast_forward_clock(Duration::from_secs(91));
     assert_eq!(s.step(&st_main_menu(), &c), BotAction::Nothing);
     assert_eq!(s.aborted_reason(), Some("流程长时间无进展"));
@@ -1282,7 +1338,7 @@ fn stud_fuse_no_progress_after_90s_aborts() {
 fn stud_fuse_total_duration_after_1500s_aborts() {
     let mut s = StudScenario::buy();
     let c = cfg();
-    assert_eq!(s.step(&st_main_menu(), &c), BotAction::DpadDown);
+    assert_eq!(s.step(&st_main_menu(), &c), BotAction::DpadDown.with_wait(350));
     s.fast_forward_clock(Duration::from_secs(1501));
     assert_eq!(s.step(&st_main_menu(), &c), BotAction::Nothing);
     assert_eq!(s.aborted_reason(), Some("流程轮数超限"));
@@ -1312,7 +1368,7 @@ fn stud_buy_full_chain_one_outfield() {
     let mut s = StudScenario::buy();
     let c = cfg();
     assert_eq!(s.id(), "intlstudbuy");
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm.with_wait(1800));
+    assert_stud_main_entry(&mut s, &c, false);
     // 合约主页首拍：阶段切换（BuyGoContract → BuyGoNormal），等 300ms。
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
     assert_stud_submenu_entry(&mut s, &st_contract_home(), &c);
@@ -1341,7 +1397,7 @@ fn stud_buy_goalkeeper_first_then_outfield() {
     let mut c = cfg();
     c.stud_training.buy_goalkeeper_count = 1;
     c.stud_training.buy_outfield_count = 1;
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm.with_wait(1800));
+    assert_stud_main_entry(&mut s, &c, false);
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
     assert_stud_submenu_entry(&mut s, &st_contract_home(), &c);
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
@@ -1391,7 +1447,7 @@ fn stud_conflicting_sort_detections_use_directional_pixels() {
 fn stud_buy_sort_arrow_down_flips_twice_then_stops() {
     let mut s = StudScenario::buy();
     let c = cfg();
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm.with_wait(1800));
+    assert_stud_main_entry(&mut s, &c, false);
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
     assert_stud_submenu_entry(&mut s, &st_contract_home(), &c);
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
@@ -1416,7 +1472,7 @@ fn stud_train_full_chain_one_skill_card() {
     c.stud_training.train_goalkeepers = false;
     assert_eq!(s.id(), "intlstudtrain");
     // 我的球队槽位 1：下×4 左×6 右×1 A（12 键）。
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 12), BotAction::Confirm.with_wait(1800));
+    assert_stud_main_entry(&mut s, &c, true);
     // 我的球队主页首拍：阶段切换（TrainGoMyTeam → TrainGoPlayers），等 300ms。
     assert_eq!(s.step(&st_myteam_home(), &c), BotAction::Wait(300));
     // 球员槽位 1：左×9 等 350ms，重新读卡，右×1 再确认。
@@ -1502,7 +1558,7 @@ fn stud_buy_and_train_transitions_from_buy_to_train_and_stops_on_empty_list() {
     c.stud_training.train_goalkeepers = false;
     assert_eq!(s.id(), "intlstud");
     // 购买阶段：主菜单 → 合同 → 球员列表 → 排序价格升序 → 购买 1 名非门将。
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm.with_wait(1800));
+    assert_stud_main_entry(&mut s, &c, false);
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
     assert_stud_submenu_entry(&mut s, &st_contract_home(), &c);
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
@@ -1521,7 +1577,7 @@ fn stud_buy_and_train_transitions_from_buy_to_train_and_stops_on_empty_list() {
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Back);
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Back);
     // 主菜单 → 我的球队 → 球员列表 → 空列表安全停机。
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 12), BotAction::Confirm.with_wait(1800));
+    assert_stud_main_entry(&mut s, &c, true);
     assert_eq!(s.step(&st_myteam_home(), &c), BotAction::Wait(300));
     assert_stud_submenu_entry(&mut s, &st_myteam_home(), &c);
     assert_eq!(s.step(&st_squad_list(), &c), BotAction::Wait(300));
@@ -1743,7 +1799,7 @@ fn real_frame_stud_contract_home_starts_normal_nav() {
     // stud_05 帧的 OCR 只够认出合约主页（ContractHome），不是球员列表：
     // 首拍阶段切换等 300ms，次拍左×9 归位进「普通球员」。
     let root = repo_root();
-    let frame = frame_observation(&root, "stud/stud_05_contract_normal_list.png");
+    let frame = frame_observation_with_probes(&root, "stud/stud_05_contract_normal_list.png");
     assert_eq!(
         classify_stud(&frame),
         v2_bot::scenarios::stud::StudScreen::ContractHome
@@ -1751,7 +1807,9 @@ fn real_frame_stud_contract_home_starts_normal_nav() {
     let mut s = StudScenario::buy();
     let c = cfg();
     assert_eq!(s.step(&frame, &c), BotAction::Wait(300));
-    assert_eq!(s.step(&frame, &c), BotAction::DpadLeft);
+    assert!(frame.probes.stud_submenu_focus_x.is_some_and(|x| (x - 0.5).abs() < 0.02));
+    assert!(frame.probes.stud_submenu_focus_y.is_some_and(|y| (y - 0.344).abs() < 0.02));
+    assert_eq!(s.step(&frame, &c), BotAction::Confirm.with_wait(1600));
 }
 
 #[test]
@@ -1767,7 +1825,7 @@ fn real_frame_stud_sort_popup_navigates_up() {
     assert_eq!(sort_arrow_up(&sort), Some(true));
     let mut s = StudScenario::buy();
     let c = cfg();
-    assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm.with_wait(1800));
+    assert_stud_main_entry(&mut s, &c, false);
     assert_eq!(s.step(&st_contract_home(), &c), BotAction::Wait(300));
     assert_stud_submenu_entry(&mut s, &st_contract_home(), &c);
     assert_eq!(s.step(&st_contract_list(), &c), BotAction::Wait(300));
@@ -1837,10 +1895,12 @@ fn real_frame_stud_skill_result_reads_name() {
 #[test]
 fn real_frame_stud_main_menu_starts_contract_nav() {
     let root = repo_root();
-    let frame = frame_observation(&root, "stud/stud_01_main_menu.png");
+    let frame = frame_observation_with_probes(&root, "stud/stud_01_main_menu.png");
+    assert!(frame.probes.stud_main_focus_x.is_some_and(|x| (x - 0.5).abs() < 0.02),
+        "real selected contract tile: {:?}", frame.words);
     let mut s = StudScenario::buy();
     let c = cfg();
-    assert_eq!(s.step(&frame, &c), BotAction::DpadDown);
+    assert_eq!(s.step(&frame, &c), BotAction::Confirm.with_wait(1800));
 }
 
 // ---------- 周活动残留页：启动时停在该页必须 B 退回 ----------

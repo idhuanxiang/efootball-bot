@@ -983,33 +983,36 @@ fn submenu(header: &str, rows: &[(&str, f32, f32)]) -> Observation {
     frame
 }
 
-fn home_submenu(scenario: &mut StudScenario, frame: &Observation, cfg: &v2_core::AppConfig) {
-    use crate::BotAction;
-    for _ in 0..8 {
-        assert_eq!(scenario.step(frame, cfg), BotAction::DpadLeft);
-        assert!(!scenario.wants_fresh_ocr());
-    }
-    assert_eq!(scenario.step(frame, cfg), BotAction::DpadLeft.with_wait(350));
-    assert!(scenario.wants_fresh_ocr());
+fn focused_submenu(header: &str, rows: &[(&str, f32, f32)], x: f32, y: f32) -> Observation {
+    let mut frame = submenu(header, rows);
+    frame.probes.has_pixels = true;
+    frame.probes.stud_submenu_focus_x = Some(x);
+    frame.probes.stud_submenu_focus_y = Some(y);
+    frame
 }
 
 #[test]
-fn buy_submenu_locates_normal_players_only_after_homing() {
+fn buy_submenu_requires_each_fresh_focus_and_target_card() {
     use crate::BotAction;
     let cfg = v2_core::AppConfig::default();
     let mut scenario = StudScenario::buy();
     scenario.phase = super::Phase::BuyGoNormal;
-    let initial = submenu("合约", &[("普通球员", 0.08, 0.6), ("特殊球员名单", 0.25, 0.6)]);
-    let settled = submenu(
-        "合约",
-        &[("普通球员", 0.04, 0.08), ("特殊球员名单", 0.08, 0.6),
-          ("特殊球员名单", 0.092, 0.65), ("组合包", 0.29, 0.6), ("普通球员", 0.50, 0.6)],
-    );
-    home_submenu(&mut scenario, &initial, &cfg);
-    assert_eq!(scenario.step(&settled, &cfg), BotAction::DpadRight);
-    assert!(!scenario.wants_fresh_ocr());
-    assert_eq!(scenario.step(&initial, &cfg), BotAction::DpadRight);
-    assert_eq!(scenario.step(&initial, &cfg), BotAction::Confirm.with_wait(1600));
+    let rows = [("特殊球员名单", 0.08, 0.72), ("组合包", 0.42, 0.72),
+        ("可自定义物品", 0.69, 0.72), ("普通球员", 0.98, 0.35)];
+    let first = focused_submenu("合约", &rows, 0.2, 0.522);
+    assert_eq!(scenario.step(&first, &cfg), BotAction::DpadRight.with_wait(350));
+    assert!(scenario.wants_fresh_ocr());
+    let mut stale = first.clone();
+    stale.evidence_stale = true;
+    assert_eq!(scenario.step(&stale, &cfg), BotAction::Wait(350));
+    let middle = focused_submenu("合约", &rows, 0.5, 0.522);
+    assert_eq!(scenario.step(&middle, &cfg), BotAction::DpadRight.with_wait(350));
+    let final_rows = [("可自定义物品", 0.42, 0.72), ("普通球员", 0.69, 0.35),
+        ("普通主教练", 0.69, 0.79)];
+    let manager = focused_submenu("合约", &final_rows, 0.8, 0.6995);
+    assert_eq!(scenario.step(&manager, &cfg), BotAction::DpadUp.with_wait(350));
+    let players = focused_submenu("合约", &final_rows, 0.8, 0.344);
+    assert_eq!(scenario.step(&players, &cfg), BotAction::Confirm.with_wait(1600));
 }
 
 #[test]
@@ -1018,40 +1021,102 @@ fn train_submenu_uses_exact_player_label_and_stadium_alias() {
     let cfg = v2_core::AppConfig::default();
     let mut scenario = StudScenario::train();
     scenario.phase = super::Phase::TrainGoPlayers;
-    let initial = submenu("我的球队", &[("比赛计划", 0.08, 0.6), ("球员", 0.27, 0.6)]);
-    let settled = submenu(
-        "我的球队",
-        &[("储备球员", 0.03, 0.6), ("比赛计划", 0.08, 0.6),
-          ("球场", 0.30, 0.6), ("球员", 0.50, 0.6)],
-    );
-    home_submenu(&mut scenario, &initial, &cfg);
-    assert_eq!(scenario.step(&settled, &cfg), BotAction::DpadRight);
-    assert_eq!(scenario.step(&initial, &cfg), BotAction::DpadRight);
-    assert_eq!(scenario.step(&initial, &cfg), BotAction::Confirm.with_wait(1600));
+    let rows = [("比赛计划", 0.08, 0.72), ("球员", 0.42, 0.64),
+        ("球衣", 0.69, 0.44), ("球场", 0.69, 0.79)];
+    let plan = focused_submenu("我的球队", &rows, 0.2, 0.522);
+    assert_eq!(scenario.step(&plan, &cfg), BotAction::DpadRight.with_wait(350));
+    let stadium = focused_submenu("我的球队", &rows, 0.8, 0.6995);
+    assert_eq!(scenario.step(&stadium, &cfg), BotAction::DpadLeft.with_wait(350));
+    let players = focused_submenu("我的球队", &rows, 0.5, 0.522);
+    assert_eq!(scenario.step(&players, &cfg), BotAction::Confirm.with_wait(1600));
 }
 
 #[test]
-fn submenu_weak_ocr_uses_c_defaults_and_page_exit_cancels_homing() {
+fn weak_ocr_and_stacked_card_mismatch_never_confirm() {
     use crate::BotAction;
-    let cfg = v2_core::AppConfig::default();
-    let mut buy = StudScenario::buy();
-    buy.phase = super::Phase::BuyGoNormal;
-    let contract = submenu("合约", &[("特殊球员名单", 0.4, 0.6), ("普通球员", 0.62, 0.6)]);
-    home_submenu(&mut buy, &contract, &cfg);
-    for _ in 0..3 {
-        assert_eq!(buy.step(&contract, &cfg), BotAction::DpadRight);
-    }
-    assert_eq!(buy.step(&contract, &cfg), BotAction::Confirm.with_wait(1600));
+    let rows = [("特殊球员名单", 0.08, 0.72), ("普通球员", 0.69, 0.35)];
+    let mut frame = focused_submenu("合约", &rows, 0.8, 0.6995);
+    assert_eq!(StudScenario::enter_submenu_tile(super::StudScreen::ContractHome, &frame, "普通球员"), BotAction::Wait(350));
+    frame.probes.stud_submenu_focus_y = Some(0.344);
+    frame.probes.stud_submenu_focus_x = None;
+    assert_eq!(StudScenario::enter_submenu_tile(super::StudScreen::ContractHome, &frame, "普通球员"), BotAction::Wait(350));
+}
 
-    let mut train = StudScenario::train();
-    train.phase = super::Phase::TrainGoPlayers;
-    let team = submenu("我的球队", &[("比赛计划", 0.1, 0.6)]);
-    home_submenu(&mut train, &team, &cfg);
-    assert!(!train.step(&obs(&[]), &cfg).is_confirm());
-    assert!(!train.wants_fresh_ocr());
-    home_submenu(&mut train, &team, &cfg);
-    assert_eq!(train.step(&team, &cfg), BotAction::DpadRight);
-    assert_eq!(train.step(&team, &cfg), BotAction::Confirm.with_wait(1600));
+#[test]
+fn workshop_main_focus_navigation_never_uses_fixed_queue() {
+    use crate::BotAction;
+    let mut frame = submenu("游戏主菜单", &[("比赛", 0.117, 0.80),
+        ("我的球队", 0.293, 0.80), ("合约", 0.47, 0.80)]);
+    frame.probes.has_pixels = true;
+    frame.probes.stud_top_focus_verified = true;
+    assert_eq!(StudScenario::stud_main_menu_action(&frame, "合约"), BotAction::DpadDown.with_wait(350));
+    frame.probes.stud_top_focus_verified = false;
+    assert_eq!(StudScenario::stud_main_menu_action(&frame, "合约"), BotAction::Wait(350));
+    frame.probes.stud_main_focus_x = Some(0.323);
+    assert_eq!(StudScenario::stud_main_menu_action(&frame, "合约"), BotAction::DpadRight.with_wait(350));
+    assert_eq!(StudScenario::stud_main_menu_action(&frame, "我的球队"), BotAction::Confirm.with_wait(1800));
+    frame.probes.stud_main_focus_x = Some(0.50);
+    assert_eq!(StudScenario::stud_main_menu_action(&frame, "合约"), BotAction::Confirm.with_wait(1800));
+    frame.evidence_stale = true;
+    assert_eq!(StudScenario::stud_main_menu_action(&frame, "合约"), BotAction::Wait(350));
+}
+
+#[test]
+fn release_replay_stud_forward_navigation_both_tiers() {
+    use crate::BotAction;
+    use v2_core::config::OcrModelTier;
+    use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let model = root.join("src/EfootballBot/models");
+    let samples = root.join("tests/EfootballBot.Tests/TestData/stud");
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let cfg = v2_core::AppConfig { ocr_tier: tier, ..Default::default() };
+        let mut vision = Vision::from_models_dir(&model, Ep::Cpu, VisionOptions { tier, ..Default::default() }).unwrap();
+        for (sample, screen, target, expected) in [
+            ("stud_01_main_menu.png", super::StudScreen::MainMenu, "合约", BotAction::Confirm.with_wait(1800)),
+            ("stud_02_main_menu_myteam.png", super::StudScreen::MainMenu, "我的球队", BotAction::DpadDown.with_wait(350)),
+            ("stud_12_main_menu_after.png", super::StudScreen::MainMenu, "合约", BotAction::DpadRight.with_wait(350)),
+            ("stud_12_main_menu_after.png", super::StudScreen::MainMenu, "我的球队", BotAction::Confirm.with_wait(1800)),
+            ("stud_03_contract_home.png", super::StudScreen::ContractHome, "普通球员", BotAction::DpadRight.with_wait(350)),
+            ("stud_04_contract_normal.png", super::StudScreen::ContractHome, "普通球员", BotAction::Confirm.with_wait(1600)),
+            ("stud_13_myteam_home.png", super::StudScreen::MyTeamHome, "球员", BotAction::DpadRight.with_wait(350)),
+            ("stud_14_myteam_players.png", super::StudScreen::MyTeamHome, "球员", BotAction::Confirm.with_wait(1600)),
+        ] {
+            let mut e = crate::engine::BotEngine::new(cfg.clone());
+            e.register(Box::new(StudScenario::buy()));
+            let (bgra, w, h) = load_image_bgra(&samples.join(sample)).unwrap();
+            let frame = Frame { bgra, w, h, stride: w * 4, dbg: sample.to_owned() };
+            let obs = e.observe(&frame, &mut vision).unwrap();
+            let decide = |o: &Observation| if screen == super::StudScreen::MainMenu {
+                StudScenario::stud_main_menu_action(o, target)
+            } else {
+                StudScenario::enter_submenu_tile(screen, o, target)
+            };
+            let action = decide(&obs);
+            println!("{tier:?} {sample} {target}: actual={action:?}; page={:?}; main={:?}; sub={:?}/{:?}; top={}; OCR={:?}",
+                super::classify_stud(&obs), obs.probes.stud_main_focus_x,
+                obs.probes.stud_submenu_focus_x, obs.probes.stud_submenu_focus_y, obs.probes.stud_top_focus_verified,
+                obs.words.iter().map(|w| (&w.text, w.x, w.y, w.w, w.h)).collect::<Vec<_>>());
+            assert_eq!(action, expected, "{tier:?} {sample} {target}");
+            let mut stale = obs.clone(); stale.evidence_stale = true;
+            assert_eq!(decide(&stale), BotAction::Wait(350));
+            if expected.is_confirm() {
+                let mut missing = obs.clone();
+                missing.words.retain(|w| crate::ocr_norm::normalize_text(&w.text) != target);
+                assert!(!decide(&missing).is_confirm(), "{tier:?} {sample} missing target");
+                let mut nofocus = obs.clone();
+                nofocus.probes.stud_main_focus_x = None;
+                nofocus.probes.stud_submenu_focus_x = None;
+                nofocus.probes.stud_submenu_focus_y = None;
+                assert!(!decide(&nofocus).is_confirm(), "{tier:?} {sample} no focus");
+                if sample == "stud_04_contract_normal.png" {
+                    let mut manager = obs.clone();
+                    manager.probes.stud_submenu_focus_y = Some(0.6995);
+                    assert!(!decide(&manager).is_confirm(), "{tier:?} manager not normal player");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1168,9 +1233,11 @@ fn buy_and_train_chains_from_buy_to_train_and_backs_out_of_other_modules() {
     assert_eq!(s.train_go_my_team(super::StudScreen::ContractPlayerList, &obs(&[])), crate::BotAction::Back);
 
     // Started from another match module (e.g. LeaguePage with bottom-left 返回): backs out!
-    let mut other = obs(&["前往比赛", "我的联赛", "返回"]);
-    other.words[2].x = 0.05;
-    other.words[2].y = 0.90;
+    let mut other = obs(&["前往比赛", "赛程表", "联赛信息", "返回"]);
+    other.probes.has_pixels = true;
+    for (word, (x,y)) in other.words.iter_mut().zip([(0.10,0.23),(0.08,0.36),(0.08,0.72),(0.08,0.92)]) {
+        word.x=x;word.y=y;word.w=0.06;word.h=0.035;
+    }
     let back = s.train_go_my_team(super::StudScreen::Unknown, &other);
     assert!(back.is_back(), "expected Back from LeaguePage, got {back:?}");
 }

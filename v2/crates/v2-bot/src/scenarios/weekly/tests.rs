@@ -2131,3 +2131,17 @@
         assert!(!super::is_activity_completed(&obs(vec![])));
         assert!(super::is_activity_completed(&obs(vec![w("收件箱领取奖励", 0.6, 0.5)])));
     }
+
+
+#[test]
+fn release_replay_weekly_workshop_exit_is_only_entry_navigation() {
+    let mut s=WeeklyScenario::new();
+    assert!(s.permits_unrelated_submenu_exit());
+    for phase in [WkPhase::IntroPopups,WkPhase::AtHome,WkPhase::Settings,
+        WkPhase::LevelDropdown,WkPhase::LaunchReady,WkPhase::MatchPlanSetup,
+        WkPhase::Retreating,WkPhase::ChallengeList,WkPhase::CompletedChallengeReturn,
+        WkPhase::ChallengeRetreat,WkPhase::Handoff] {
+        s.set_phase(phase);
+        assert!(!s.permits_unrelated_submenu_exit(),"{phase:?}");
+    }
+}

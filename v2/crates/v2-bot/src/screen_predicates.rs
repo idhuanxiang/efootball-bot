@@ -436,3 +436,146 @@ pub(crate) fn is_weekly_reward_track(obs: &Observation) -> bool {
         && !is_challenge_unlock_popup(obs)
         && crate::post_match::is_reward_track(obs)
 }
+// A standings table has independent left, middle and right header evidence
+// on the same horizontal row. Do not treat a blue footer alone as proof;
+// a genuine loading ring, competing modal or stale frame still vetoes it.
+pub(crate) fn verified_league_postmatch_next(obs: &Observation) -> bool {
+    if !obs.probes.has_pixels || obs.mostly_black
+        || !obs.popup_buttons.is_empty() || obs.probes.dialog_panel_on_black
+        || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
+        || !obs.probes.blue_advance_button || obs.probes.back_only_footer {
+        return false;
+    }
+    let footer_text = |w: &crate::Word| {
+        cx(w) >= 0.78 && cy(w) > 0.84
+    };
+    let exact_next = obs.words.iter().any(|w| footer_text(w)
+        && matches!(w.text.trim(), "下一步" | "下一步A" | "下一步a"));
+    // The small model may see only the last two glyphs at 640x360.
+    // The partial caption needs pixel focus AND the proven numeric table
+    // below, not a generic fuzzy word match or a YOLO class alone.
+    let partial_next = obs.words.iter().any(|w| footer_text(w) && w.score >= 0.70
+        && matches!(w.text.trim(), "一步" | "下一"));
+    if !exact_next && !partial_next { return false; }
+    if league_matchday_results_layout(obs) { return true; }
+    let headers: Vec<_> = obs.words.iter()
+        .filter(|w| w.score.is_finite() && w.score >= 0.45)
+        .filter_map(|w| {
+            let y = cy(w);
+            (0.08..=0.36).contains(&y).then(|| (
+                cx(w), y, w.score, crate::ocr_norm::normalize_text(&w.text)
+            ))
+        })
+        .collect();
+    headers.iter().any(|(rx, ry, rs, right)| {
+        let row_evidence = right == "积分" && *rs >= 0.85
+            && league_standings_numeric_rows(obs, *ry);
+        let middle = headers.iter().any(|(x,y,score,label)| {
+            (0.45..=0.74).contains(x) && (y-ry).abs() <= 0.045 && *score >= 0.80
+                && (label.contains("场数") || matches!(label.as_str(), "胜" | "平" | "负"))
+        });
+        let left = headers.iter().any(|(x,y,score,label)| {
+            (0.04..=0.47).contains(x) && (y-ry).abs() <= 0.045
+                && (label.contains("排名") || label.contains("球队"))
+                && (*score >= 0.80 || (exact_next && row_evidence))
+        });
+        // An older standings sample loses BOTH left header glyphs at 640.
+        // Require clear played/points headers and three independently aligned
+        // team-name / numeric rows before accepting this missing-header case.
+        let missing_left = row_evidence && middle && league_standings_team_rows(obs,*ry);
+        (exact_next || (partial_next && row_evidence))
+            && (0.74..=0.97).contains(rx) && *rs >= 0.80
+            && (right.contains("净胜球") || right.contains("积分"))
+            && (left || missing_left) && (middle || row_evidence)
+    })
+}
+
+// At reduced resolution the header glyphs can be unreadable even though
+// the table's numeric body is clear. Prove three separate rows spanning
+// the central and right-hand columns; never rely on a low-score title alone.
+fn league_standings_numeric_rows(obs: &Observation, header_y: f32) -> bool {
+    let mut points = Vec::new();
+    for w in &obs.words {
+        let x = cx(w);
+        let y = cy(w);
+        let t = w.text.trim().trim_start_matches(['-', '+']);
+        if w.score >= 0.85 && (0.48..=0.94).contains(&x)
+            && (header_y + 0.025..=0.87).contains(&y)
+            && !t.is_empty() && t.len() <= 3 && t.bytes().all(|b| b.is_ascii_digit())
+        {
+            points.push((x,y));
+        }
+    }
+    points.sort_by(|a,b| a.1.total_cmp(&b.1));
+    let mut rows = 0;
+    let mut i = 0;
+    while i < points.len() {
+        let y = points[i].1;
+        let mut bands = 0u8;
+        while i < points.len() && points[i].1 - y <= 0.018 {
+            let x = points[i].0;
+            let band = if x < 0.56 {0} else if x < 0.66 {1}
+                else if x < 0.76 {2} else if x < 0.85 {3} else {4};
+            bands |= 1 << band;
+            i += 1;
+        }
+        if bands.count_ones() >= 3 && bands & 0b00011 != 0 && bands & 0b10000 != 0 {
+            rows += 1;
+            if rows >= 3 { return true; }
+        }
+    }
+    false
+}
+
+// Matchday results have a centered matchday heading and paired team-name
+// rows on the left and right. At reduced resolution the central numbers
+// frequently fragment or disappear, so no exact score or club name is needed.
+fn league_matchday_results_layout(obs: &Observation) -> bool {
+    if !obs.words.iter().any(|w| w.score >= 0.80 && (0.35..=0.65).contains(&cx(w))
+        && (0.07..=0.30).contains(&cy(w))
+        && crate::ocr_norm::normalize_text(&w.text).starts_with("比赛日")) {
+        return false;
+    }
+    let names: Vec<_> = obs.words.iter().filter(|w| w.score >= 0.75
+        && w.w >= 0.03 && (0.23..=0.83).contains(&cy(w))
+        && w.text.chars().filter(|c| c.is_alphabetic()).count() >= 3).collect();
+    let mut rows = Vec::<f32>::new();
+    for left in names.iter().copied().filter(|w|(0.15..=0.45).contains(&cx(w))) {
+        let y=cy(left);
+        if names.iter().any(|w| (0.55..=0.88).contains(&cx(w)) && (cy(w)-y).abs() <= 0.025)
+            && rows.iter().all(|v|(v-y).abs()>0.025) {
+            rows.push(y);
+        }
+    }
+    rows.len() >= 3
+}
+
+fn league_standings_team_rows(obs: &Observation, header_y: f32) -> bool {
+    let mut rows = Vec::<f32>::new();
+    for name in obs.words.iter().filter(|w| w.score >= 0.75 && w.w >= 0.03
+        && (0.15..=0.47).contains(&cx(w)) && (header_y+0.025..=0.87).contains(&cy(w))
+        && w.text.chars().filter(|c|c.is_alphabetic()).count() >= 3) {
+        let y=cy(name);
+        let right=obs.words.iter().any(|w| w.score>=0.85 && (0.85..=0.94).contains(&cx(w))
+            && (cy(w)-y).abs()<=0.025 && !w.text.trim().is_empty()
+            && w.text.trim().bytes().all(|b|b.is_ascii_digit()));
+        if right && rows.iter().all(|v|(v-y).abs()>0.025) {rows.push(y);}
+    }
+    rows.len() >= 3
+}
+
+/// The three-card league overview has only a focused Back control. The
+/// transitional empty cards have headings too; require populated body text.
+pub(crate) fn verified_league_overview_back(obs: &Observation) -> bool {
+    if !obs.probes.has_pixels || !obs.probes.back_only_footer || obs.probes.blue_advance_button
+        || obs.probes.pitch_like || obs.mostly_black || !obs.popup_buttons.is_empty()
+        || obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button
+        || obs.probes.weekly_footer_unlabelled_button { return false; }
+    let columns=[("联赛排名",0.03..0.35),("最佳射手",0.35..0.65),("助攻王",0.65..0.94)];
+    columns.iter().all(|(title,range)| obs.words.iter().any(|w| w.score>=0.70
+        && range.contains(&cx(w)) && (0.12..=0.40).contains(&cy(w))
+        && crate::ocr_norm::normalize_text(&w.text).contains(title)))
+        && columns.iter().all(|(_,range)| obs.words.iter().filter(|w| w.score>=0.70
+            && range.contains(&cx(w)) && (0.43..=0.85).contains(&cy(w))
+            && w.text.chars().filter(|c|c.is_alphabetic()).count()>=2).count()>=2)
+}
