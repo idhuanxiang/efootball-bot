@@ -2250,6 +2250,25 @@ fn league_wait_reopens_once_then_skips_only_with_verified_home() {
 }
 
 #[test]
+fn sustained_wait_in_engine_survives_alternating_short_and_long_waits() {
+    let cfg = AppConfig { dry_run: false, ..Default::default() };
+    let mut engine = BotEngine::new(cfg);
+    engine.register(Box::new(crate::scenarios::MyLeagueScenario::new()));
+    assert!(engine.set_active("intl"));
+    let i = engine.active.unwrap();
+    let mut obs = words_obs(&["\u{524d}\u{5f80}\u{6bd4}\u{8d5b}", "\u{6bd4}\u{8d5b}\u{8bb0}\u{5f55}", "\u{8d5b}\u{7a0b}\u{8868}", "\u{8d5b}\u{5b63}\u{7eaa}\u{5f55}"]);
+    obs.probes.has_pixels = true;
+    assert!(engine.scenarios[i].menu_wait_reason(&obs).is_some());
+    let start = Instant::now();
+    for n in 0..=90 {
+        let wait = if n % 2 == 0 { 250 } else { 1200 };
+        engine.review_short_wait(i, PageKind::LeaguePage, &obs, &BotAction::Wait(wait), start + Duration::from_secs(n));
+        assert_eq!(engine.session.stopped, n == 90, "unexpected watchdog state at {n}s");
+    }
+    assert!(engine.take_failure_dump_request());
+}
+
+#[test]
 fn navigation_faults_monitor_only_recognized_non_transactional_menus() {
     use crate::scenarios::all_scenarios;
     let mut engine = test_engine();

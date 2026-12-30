@@ -56,20 +56,23 @@ const R2_DEFAULT_BASE: &str = "https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.d
 const DEFAULT_REPO: &str = "idhuanxiang/efootball-bot";
 
 fn is_allowed_update_base(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return true;
+    let Some((_, rest)) = url.split_once("://") else { return false; };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Reject userinfo and ambiguous authority syntax even if the parser would
+    // normalize it. The parsed host, not a textual prefix, controls loopback.
+    if authority.is_empty() || authority.contains('@') || url.contains('\\')
+        || url.bytes().any(|b| b.is_ascii_control())
+    {
+        return false;
     }
-    if let Some(rest) = lower.strip_prefix("http://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        return authority == "127.0.0.1"
-            || authority.starts_with("127.0.0.1:")
-            || authority == "localhost"
-            || authority.starts_with("localhost:")
-            || authority == "[::1]"
-            || authority.starts_with("[::1]:");
+    let Ok(parsed) = tauri::Url::parse(url) else { return false; };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
     }
-    false
+    matches!(
+        (parsed.scheme(), parsed.host_str()),
+        ("https", Some(_)) | ("http", Some("localhost" | "127.0.0.1" | "[::1]"))
+    )
 }
 
 /// 更新源基址（C# `Updater` 同款优先级：环境变量 → 配置 → 内置常量）。
@@ -2142,6 +2145,23 @@ mod installability_tests {
             other => Err(format!("unexpected url: {other}")),
         });
         assert!(enriched.notes.contains("维护守卫联动"));
+    }
+
+    #[test]
+    fn update_base_rejects_authority_confusion() {
+        for url in [
+            "http://localhost:80@example.com/v2",
+            "http://127.0.0.1:80@example.com/v2",
+            "http://[::1]:80@example.com/v2",
+            "https://user:secret@example.com/v2",
+            "https://",
+            "http://localhost:bogus/v2",
+        ] {
+            assert!(!is_allowed_update_base(url), "unexpected allowed update base: {url}");
+        }
+        for url in ["https://example.com/v2", "http://localhost:8080/v2", "http://127.0.0.1:8080", "http://[::1]:8080"] {
+            assert!(is_allowed_update_base(url), "unexpected rejected update base: {url}");
+        }
     }
 
     #[test]

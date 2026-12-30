@@ -194,7 +194,9 @@ impl BotEngine {
                 .zip(focus)
                 .is_some_and(|(a, b)| a != b)
         {
-            self.wait_watch = WaitWatch::default();
+            // A changed reason/focus restarts only the short review ladder. The
+            // independent sustained timer must survive alternating wait lengths.
+            self.wait_watch.reset_short();
         }
         let stage = self.wait_watch.sample(page, action, now);
         self.wait_watch.reason = Some(reason);
