@@ -21,6 +21,10 @@ pub(super) struct Record {
     pub train_remaining: i32,
     pub trained: i32,
     pub pending: Option<Pending>,
+    /// The debit quota was durably met. Do not erase this receipt before
+    /// queue checkpoint commit; a reopened batch must not repeat purchases.
+    #[serde(default)]
+    pub completed: bool,
 }
 
 impl Record {
@@ -34,6 +38,11 @@ impl Record {
             && (0..=if self.config.4 { 50 } else { self.config.3.clamp(0,999) }).contains(&self.train_remaining)
             && (0..=if self.config.4 { 50 } else { self.config.3.clamp(0,999) }).contains(&self.trained)
             && (self.config.4 || self.trained + self.train_remaining == self.config.3.clamp(0,999))
+            && (!self.completed || self.pending.is_none()
+                && if self.training {
+                    (self.mode != "intlstud" || (self.gk_left == 0 && self.outfield_left == 0))
+                        && (self.config.4 || self.train_remaining == 0)
+                } else { self.gk_left == 0 && self.outfield_left == 0 })
             && match self.pending {
                 Some(Pending::BuyGk) => !self.training && self.gk_left > 0,
                 Some(Pending::BuyOutfield) => !self.training && self.outfield_left > 0,
@@ -113,6 +122,9 @@ impl Binding {
 #[derive(Debug, Clone, Serialize)]
 pub struct StudGuardSummary {
     pub mode: String,
+    pub config: (i32, i32, bool, i32, bool),
+    pub training: bool,
+    pub completed: bool,
     pub pending: Option<&'static str>,
     pub gk_left: i32,
     pub outfield_left: i32,
@@ -123,6 +135,9 @@ pub struct StudGuardSummary {
 pub fn guard_summary(dir:&Path, account:u32)->Result<Option<StudGuardSummary>,String> {
     Ok(load(dir,account)?.map(|r|StudGuardSummary {
         mode:r.mode,
+        config:r.config,
+        training:r.training,
+        completed:r.completed,
         pending:r.pending.map(|p|match p { Pending::BuyGk=>"buy_gk", Pending::BuyOutfield=>"buy_outfield", Pending::Train=>"train" }),
         gk_left:r.gk_left,outfield_left:r.outfield_left,
         train_remaining:r.train_remaining,trained:r.trained,
@@ -148,6 +163,18 @@ pub fn discard_reconciled_guard(dir:&Path, account:u32)->Result<(),String> {
     clear(dir,account)
 }
 
+/// Delete only the completed receipt corresponding to an already-durable
+/// queue checkpoint. Absence is idempotent, and partial/foreign evidence is
+/// never removed. Callers must first commit their exact completed task.
+pub fn acknowledge_completed_guard(dir:&Path, account:u32, mode:&str, config:(i32,i32,bool,i32,bool)) -> Result<bool,String> {
+    let Some(record) = load(dir,account)? else { return Ok(false); };
+    if !record.completed || record.pending.is_some() || record.mode != mode || record.config != config {
+        return Err("工坊完成记录与已提交队列任务不匹配，保留原记录".into());
+    }
+    clear(dir,account)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,7 +183,7 @@ mod tests {
         let dir=std::env::temp_dir().join(format!("efb-stud-guard-{}-{}",std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let mut r=Record{version:1,account:1,mode:"intlstudbuy".into(),config:(1,2,false,1,false),
-            training:false,gk_left:1,outfield_left:2,train_remaining:1,trained:0,pending:Some(Pending::BuyGk)};
+            training:false,gk_left:1,outfield_left:2,train_remaining:1,trained:0,pending:Some(Pending::BuyGk),completed:false};
         save(&dir,&r).unwrap();
         assert!(discard_reconciled_guard(&dir,1).is_err());
         assert!(load(&dir,2).unwrap().is_none());
@@ -173,5 +200,39 @@ mod tests {
         assert!(load(&dir,1).unwrap().is_none());
         fs::remove_dir(dir.join("stud-journal")).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn completion_acknowledgement_requires_exact_mode_config_and_completion() {
+        let dir=std::env::temp_dir().join(format!("efb-stud-ack-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut r=Record{version:1,account:1,mode:"intlstudbuy".into(),config:(1,2,false,1,false),
+            training:false,gk_left:0,outfield_left:1,train_remaining:1,trained:0,pending:None,completed:false};
+        save(&dir,&r).unwrap();
+        assert!(acknowledge_completed_guard(&dir,1,&r.mode,r.config).is_err());
+        assert_eq!(load(&dir,1).unwrap().unwrap().outfield_left,1);
+        r.outfield_left=0;
+        r.completed=true;
+        save(&dir,&r).unwrap();
+        assert!(acknowledge_completed_guard(&dir,1,"intlstud",r.config).is_err());
+        assert!(acknowledge_completed_guard(&dir,1,&r.mode,(1,3,false,1,false)).is_err());
+        assert!(!acknowledge_completed_guard(&dir,2,&r.mode,r.config).unwrap());
+        assert!(load(&dir,1).unwrap().unwrap().completed);
+        assert!(acknowledge_completed_guard(&dir,1,&r.mode,r.config).unwrap());
+        assert!(!acknowledge_completed_guard(&dir,1,&r.mode,r.config).unwrap());
+        fs::remove_dir(dir.join("stud-journal")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_guard_without_completion_marker_preserves_progress() {
+        let old = r#"{"version":1,"account":1,"mode":"intlstudtrain","config":[0,0,false,5,false],"training":true,"gk_left":0,"outfield_left":0,"train_remaining":3,"trained":2,"pending":null}"#;
+        let record: Record = serde_json::from_str(old).unwrap();
+        assert!(record.valid(1));
+        assert!(!record.completed);
+        assert_eq!(record.train_remaining,3);
+        let mut corrupt=record;
+        corrupt.completed=true;
+        assert!(!corrupt.valid(1));
     }
 }

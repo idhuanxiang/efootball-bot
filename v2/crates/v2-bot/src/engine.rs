@@ -451,6 +451,8 @@ pub struct BotEngine {
     key_matches_baseline: u32,
     /// 最近一次重启请求是否待回调（`note_restart_result` 消费）。
     restart_request_pending: bool,
+    /// Capture time of the most recent admissible decision, not the time it finished.
+    restart_evidence_at: Option<Instant>,
     /// 上次 PerfTrace 日志时间（G32：每 60s 一条分段耗时）。
     perf_last_log_at: Option<Instant>,
     runtime_ocr_log_at: Option<Instant>,
@@ -597,6 +599,7 @@ impl BotEngine {
             stats_key_matches_baseline: 0,
             key_matches_baseline: 0,
             restart_request_pending: false,
+            restart_evidence_at: None,
             perf_last_log_at: None,
             runtime_ocr_log_at: None,
             runtime_raw_ocr: Vec::new(),
@@ -1057,6 +1060,7 @@ impl BotEngine {
     /// `on_restarted(restarted)`，并清重启请求标记。
     pub fn note_restart_result(&mut self, restarted: bool) {
         self.restart_request_pending = false;
+        self.restart_evidence_at = None;
         if restarted {
             self.clear_liveness();
             self.capture_rebound();
@@ -1074,6 +1078,45 @@ impl BotEngine {
         }
         if let Some(i) = self.active {
             self.scenarios[i].on_restarted(restarted);
+        }
+    }
+
+    /// A host may perform a destructive restart only while the decision's
+    /// original frame is still current and the active session has not changed.
+    pub fn restart_evidence_at(&self) -> Option<Instant> {
+        if self.restart_request_pending && !self.session.stopped && !self.finish_current_requested
+            && !self.session.paused && !self.cfg.dry_run && !self.step_interrupted()
+        {
+            self.restart_evidence_at.filter(|at| !frame_health::input_evidence_expired(*at, Instant::now()))
+        } else {
+            None
+        }
+    }
+
+    /// Discard both an unpolled scenario request and a polled but unexecuted
+    /// request. Unlike a failed termination, cancellation spends no retry quota.
+    pub fn cancel_pending_restart_request(&mut self) {
+        let pending = std::mem::take(&mut self.restart_request_pending);
+        let validated = self.restart_evidence_at.take().is_some();
+        if let Some(i) = self.active {
+            let raw = self.scenarios[i].take_restart_request();
+            if pending || validated || raw {
+                self.scenarios[i].on_restart_cancelled();
+            }
+        }
+    }
+
+    fn settle_restart_evidence(&mut self, input_evidence_at: Instant, now: Instant,
+        frame_usable: bool, target_valid: impl FnOnce() -> bool) {
+        if let Some(i) = self.active.filter(|&i| self.scenarios[i].take_restart_request()) {
+            if self.step_interrupted() || self.session.paused || self.session.stopped || self.finish_current_requested
+                || self.cfg.dry_run || !frame_usable
+                || frame_health::input_evidence_expired(input_evidence_at, now) || !target_valid()
+            {
+                self.scenarios[i].on_restart_cancelled();
+            } else {
+                self.restart_evidence_at = Some(input_evidence_at);
+            }
         }
     }
 
@@ -1185,6 +1228,8 @@ impl BotEngine {
         sample: Option<impl FnOnce(TrainingFrame)>,
     ) -> Result<BotAction, EngineError> {
         self.pending_samples = [None; 2];
+        // A side effect left unconsumed by the host never survives another frame.
+        self.cancel_pending_restart_request();
         if self.step_interrupted() {
             pad.publish(&PadState::neutral());
             pad.heartbeat(pad_tick_ms());
@@ -1478,6 +1523,7 @@ impl BotEngine {
         let frame_expired = frame_health::input_evidence_expired(input_evidence_at, Instant::now());
         let target_changed = !captured.source.input_target_valid();
         if self.step_interrupted() || frame_expired || target_changed {
+            self.cancel_pending_restart_request();
             if let Some(i) = reserved_stud {
                 self.scenarios[i].finish_stud_debit(crate::scenario::StudDelivery::BlockedBeforePress);
             }
@@ -1658,6 +1704,7 @@ impl BotEngine {
             let stages = line.replace("[PerfTrace]", "[性能]");
             self.emit_perf_trace(&format!("{stages} / OCR {ocr} / YOLO {yolo}"));
         }
+        let restart_frame_usable = !obs.evidence_stale && !obs.mostly_black;
         if let Some(consume) = sample {
             if let Some(paired) = TrainingFrame::from_fresh(
                 &mut captured.frame,
@@ -1669,6 +1716,11 @@ impl BotEngine {
                 consume(paired);
             }
         }
+        // A restart is a side effect just like a press. Wait(1500), preview
+        // publication or other work may have made its evidence stale after the
+        // pre-input check; do not pass the old request to the host.
+        self.settle_restart_evidence(input_evidence_at, Instant::now(), restart_frame_usable,
+            || captured.source.input_target_valid());
         Ok(action)
     }
 }

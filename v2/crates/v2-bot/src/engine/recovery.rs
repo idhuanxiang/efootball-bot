@@ -80,6 +80,7 @@ impl BotEngine {
     /// Preserve scenario, counters and the stall deadline across backend changes.
     /// Never transfer old pixels or a pending confirmation to a new capture.
     pub fn capture_rebound(&mut self) {
+        self.cancel_pending_restart_request();
         self.input_receipts.begin_session();
         // A new capture stream has no comparable motion or page history.
         // Keep task counters, input budgets and the original handoff deadline.

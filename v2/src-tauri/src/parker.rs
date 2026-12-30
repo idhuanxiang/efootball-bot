@@ -501,9 +501,19 @@ impl Parker {
     /// 确认游戏进程已被杀掉后解除停靠状态并清记录，避免后续 `Drop` 对已死/复用句柄调 `SetWindowPos`。
     pub fn disarm_after_kill(&mut self) {
         self.stop_watchdog_only();
-        self.parked = false;
-        self.restore_failed = false;
-        clear_park_record(&self.data_dir);
+        // The restart coordinator may only disarm after independently
+        // confirming the recorded owner exited. A gone HWND or failed process
+        // inventory does not prove that the game stopped.
+        match clear_record_after_owner_exit(&self.data_dir, Some(self.owner_pid), crate::restart::journal_owner_presence) {
+            Ok(()) => {
+                self.parked = false;
+                self.restore_failed = false;
+            }
+            Err(e) => {
+                self.restore_failed = true;
+                crate::file_log::write("warn", &format!("原停靠进程未核实退出，保留恢复记录：{e}"));
+            }
+        }
     }
 
     /// 还原窗口到原位并清理记录（`SetWindowPos` 失败且窗口仍活着时保留记录，供下次启动兜底）。
@@ -526,7 +536,7 @@ impl Parker {
         let geometry = (self.orig_left, self.orig_top, self.orig_w, self.orig_h);
         let result = retry_restore(|| {
             if !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
-                return clear_verified_record(&self.data_dir);
+                return clear_record_after_owner_exit(&self.data_dir, Some(self.owner_pid), crate::restart::journal_owner_presence);
             }
             if crate::window720::window_pid(self.hwnd.0 as isize) != self.owner_pid {
                 return Err("原窗口 PID 已改变，拒绝修改新窗口".into());
@@ -930,7 +940,7 @@ impl RestoreOutcome {
 }
 
 #[cfg(target_os = "windows")]
-fn window_layered_alpha(hwnd: windows::Win32::Foundation::HWND) -> Option<u8> {
+pub(crate) fn window_layered_alpha(hwnd: windows::Win32::Foundation::HWND) -> Option<u8> {
     use windows::Win32::UI::WindowsAndMessaging::{GetLayeredWindowAttributes, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA};
     let mut alpha = 0u8;
     let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
@@ -1026,10 +1036,25 @@ pub fn install_crash_rescue_filter() {
 #[cfg(not(target_os = "windows"))]
 pub fn install_crash_rescue_filter() {}
 
+/// Clear an unresolved journal only after successful enumeration proves the
+/// original owner gone. Test callers inject the inventory; real paths never
+/// interpret an enumeration error as process exit.
+#[cfg(target_os = "windows")]
+fn clear_record_after_owner_exit(
+    data_dir: &Path,
+    owner: Option<u32>,
+    presence: impl FnOnce(Option<u32>) -> Result<bool, String>,
+) -> Result<(), String> {
+    match presence(owner) {
+        Ok(false) => clear_verified_record(data_dir),
+        Ok(true) => Err("原游戏进程仍存在，保留停靠记录".into()),
+        Err(e) => Err(format!("原游戏进程状态未核实，保留停靠记录：{e}")),
+    }
+}
 /// Crash recovery only touches the recorded window/process identity. A
 /// different game process must never inherit an old window's geometry or
-/// transparency state. Legacy records may omit PID but still need the exact
-/// live handle and process name; uncertain records are retained.
+/// transparency state. Legacy records without a PID cannot prove the owner
+/// and are retained until the game is confirmed closed.
 #[cfg(target_os = "windows")]
 pub fn restore_from_record(data_dir: &Path) -> RestoreOutcome {
     use windows::Win32::Foundation::HWND;
@@ -1061,16 +1086,12 @@ pub fn restore_from_record(data_dir: &Path) -> RestoreOutcome {
     let hwnd = HWND(rec.hwnd as isize as *mut core::ffi::c_void);
     let owner_pid = crate::window720::window_pid(hwnd.0 as isize);
     let valid = !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)).as_bool() }
-        && owner_pid != 0 && rec.owner_pid.is_none_or(|pid| pid == owner_pid)
+        && owner_pid != 0 && rec.owner_pid == Some(owner_pid)
         && !rec.process_name.is_empty() && same_process_name(&process_name_of_hwnd(hwnd), &rec.process_name);
     if !valid {
-        return match crate::restart::game_presence() {
-            Ok(false) => match clear_verified_record(data_dir) {
-                Ok(()) => RestoreOutcome::GameClosed,
-                Err(e) => RestoreOutcome::Failed(e),
-            },
-            Ok(true) => RestoreOutcome::Failed("无法核实原窗口及进程，拒绝修改当前游戏窗口；请关闭游戏后再恢复".into()),
-            Err(e) => RestoreOutcome::Failed(format!("无法确认原游戏已关闭：{e}")),
+        return match clear_record_after_owner_exit(data_dir, rec.owner_pid, crate::restart::journal_owner_presence) {
+            Ok(()) => RestoreOutcome::GameClosed,
+            Err(e) => RestoreOutcome::Failed(format!("无法核实原窗口及进程，拒绝修改当前游戏窗口：{e}")),
         };
     }
     if unsafe { IsIconic(hwnd) }.as_bool() {
@@ -1256,6 +1277,38 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn vanished_parked_window_and_unconfirmed_exit_preserve_journal() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
+        let dir = std::env::temp_dir().join(format!("efb-park-owner-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let h = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("parked owner test"),
+            WS_POPUP, 30, 40, 880, 540, None, None, None, None) }.unwrap();
+        let mut parked = Parker::start(h.0 as isize, &dir).unwrap();
+        let pid = parked.owner_pid;
+        let journal = park_record_path(&dir);
+        let before = std::fs::read(&journal).unwrap();
+        unsafe { DestroyWindow(h) }.unwrap();
+        // The dummy HWND is gone, but its owner is this still-running test process.
+        assert!(crate::restart::journal_owner_presence(Some(pid)).unwrap());
+        assert!(!parked.stop_checked());
+        parked.disarm_after_kill();
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+        assert!(matches!(restore_from_record(&dir), RestoreOutcome::Failed(_)));
+        drop(parked);
+        assert!(clear_record_after_owner_exit(&dir, Some(pid), |owner| {
+            assert_eq!(owner, Some(pid)); Err("enumeration failed".into())
+        }).is_err());
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+        // Simulate authoritative absence without killing any real process.
+        clear_record_after_owner_exit(&dir, Some(pid), |owner| {
+            assert_eq!(owner, Some(pid)); Ok(false)
+        }).unwrap();
+        assert!(!recovery_pending(&dir));
+        std::fs::remove_dir(dir).unwrap();
+    }
     #[cfg(windows)]
     #[test]
     fn real_dummy_parking_journal_identity_and_checked_restore() {

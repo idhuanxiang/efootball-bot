@@ -284,12 +284,12 @@ fn run_pad_hide_job(data_dir: &std::path::Path) -> i32 {
         v2_input::append_pad_control_log(data_dir, "pad-hide", false, "提权任务未提权运行，跳过");
         return 1;
     }
-    if !v2_input::consume_hide_request(data_dir) {
-        v2_input::append_pad_control_log(data_dir, "pad-hide", true, "无请求凭证，跳过");
-        return 0;
-    }
-    match v2_input::hide_physical_pads(data_dir) {
-        Ok(r) => {
+    match v2_input::run_delegated_pad_hide(data_dir) {
+        Ok(None) => {
+            v2_input::append_pad_control_log(data_dir, "pad-hide", true, "无有效请求或原挂机会话已结束，跳过");
+            0
+        }
+        Ok(Some(r)) => {
             v2_input::append_pad_control_log(data_dir, "pad-hide", r.success, &r.message);
             i32::from(!r.success)
         }

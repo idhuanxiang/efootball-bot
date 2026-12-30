@@ -33,6 +33,7 @@ impl BotEngine {
     }
 
     pub(super) fn clear_liveness(&mut self) {
+        self.cancel_pending_restart_request();
         if self.session.paused { self.dialog_review.pause_reset(); }
         self.input_receipts.begin_session();
         self.page_transition.observation = None;
@@ -310,6 +311,7 @@ impl BotEngine {
         self.hard_case = HardCaseWatch::default();
         self.park = ParkWatch::default();
         self.restart_request_pending = false;
+        self.restart_evidence_at = None;
         self.maxed_count = 0;
         self.last_maxed_at = None;
         self.stats_session_start = None;

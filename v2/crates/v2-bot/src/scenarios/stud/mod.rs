@@ -38,7 +38,7 @@ use crate::scenarios::{cx, cy, norm, word_contains, Seq};
 use crate::{BotAction, Observation, Scenario};
 use crate::scenario::StudDelivery;
 mod journal;
-pub use journal::{reconcile_guard, discard_reconciled_guard, guard_summary, StudGuardSummary};
+pub use journal::{reconcile_guard, discard_reconciled_guard, acknowledge_completed_guard, guard_summary, StudGuardSummary};
 use journal::Pending;
 
 /// 种马流程涉及的界面（C# `StudScreen`）。
@@ -751,6 +751,7 @@ pub struct StudScenario {
     stop_requested: bool,
     aborted: Option<String>,
     cfg_snapshot: Option<(i32, i32, bool, i32, bool)>,
+    start_config: Option<(i32, i32, bool, i32, bool)>,
     journal: Option<journal::Binding>,
     /// 待发动作队列创建时的界面（B8 守卫：排空期间分类变了就清队列交回决策）。
     seq_screen: Option<StudScreen>,
@@ -840,6 +841,7 @@ impl StudScenario {
             stop_requested: false,
             aborted: None,
             cfg_snapshot: None,
+            start_config: None,
             journal: None,
             seq_screen: None,
             submenu_homing: None,
@@ -926,6 +928,9 @@ impl StudScenario {
     }
 
     fn initialize_guard(&mut self, cfg: &AppConfig) -> Result<(), String> {
+        if self.start_config.is_some_and(|key| Some(key) != self.cfg_snapshot) {
+            return Err("工坊配置在启动审核后发生变化，请重新核对后启动".into());
+        }
         let Some(binding) = self.journal.as_mut() else { return Ok(()); };
         if cfg.dry_run {
             if binding.account.is_some() {
@@ -937,7 +942,10 @@ impl StudScenario {
         if binding.dry_seen {
             return Err("影子工坊批次不能直接切换实际交易，请停止后重新启动".into());
         }
-        if binding.account.is_some() { return Ok(()); }
+        if binding.account.is_some() {
+            binding.verified_account()?;
+            return Ok(());
+        }
         let account = binding.verified_account()?;
         let previous = journal::load(&binding.dir, account)?;
         binding.account = Some(account);
@@ -956,10 +964,25 @@ impl StudScenario {
         self.trained_runs = previous.trained;
         self.training = previous.training;
         self.phase = if self.training { Phase::TrainGoMyTeam } else { Phase::BuyGoContract };
+        if previous.completed {
+            // This completion is also evidence for an interrupted queue before
+            // its next-task checkpoint. Never submit another debit.
+            self.stop_requested = true;
+            if self.training {
+                self.phase = Phase::TrainStopped;
+                self.training_end = Some(if self.train_all { TrainingEnd::ListExhausted } else { TrainingEnd::QuotaMet });
+            } else {
+                self.phase = Phase::BuyDone;
+            }
+        }
         Ok(())
     }
 
     fn persist_guard(&self, pending: Option<Pending>) -> Result<(), String> {
+        self.persist_guard_state(pending, false)
+    }
+
+    fn persist_guard_state(&self, pending: Option<Pending>, completed: bool) -> Result<(), String> {
         let Some(binding) = &self.journal else { return Ok(()); };
         // Offline replay and dry-run do not write real transaction records.
         if binding.dry_seen { return Ok(()); }
@@ -971,17 +994,25 @@ impl StudScenario {
             version: 1, account, mode: self.id().into(), config, training: self.training,
             gk_left: self.gk_left, outfield_left: self.outfield_left,
             train_remaining: (self.train_remaining - credited).max(0),
-            trained: self.trained_runs + credited, pending,
+            trained: self.trained_runs + credited, pending, completed,
         })
     }
 
     fn finish_guard(&self) -> Result<(), String> {
+        // A completion marker outlives a process crash or queue checkpoint
+        // failure. Only explicit new-batch discard may delete it.
+        self.persist_terminal_guard(true)
+    }
+
+    fn persist_terminal_guard(&self, completed: bool) -> Result<(), String> {
         let Some(binding) = &self.journal else { return Ok(()); };
         if binding.dry_seen { return Ok(()); }
         let account = binding.verified_account()?;
         if binding.account != Some(account) { return Err("工坊交易账号未绑定".into()); }
-        // A current terminal receipt must have been persisted before deletion.
-        journal::discard_reconciled_guard(&binding.dir, account)
+        if journal::load(&binding.dir, account)?.is_some_and(|record| record.pending.is_some()) {
+            return Err("工坊交易结果仍待核对，保留旧记录".into());
+        }
+        self.persist_guard_state(None, completed)
     }
 
     /// 测试/诊断钩子：把熔断计时（流程起点/同屏起点/上次进展）往前拨
@@ -1035,6 +1066,7 @@ impl StudScenario {
             self.submenu_homing = None;
             self.seq.clear();
             self.seq_screen = None;
+            if let Err(e) = self.persist_guard(None) { return self.abort(&e); }
             return BotAction::Wait(400);
         }
         if let Err(e) = self.finish_guard() { return self.abort(&e); }
@@ -1072,14 +1104,49 @@ impl StudScenario {
 
     /// 培训结束（C# `FinishTrainingAsync`）。
     fn finish_training(&mut self, outcome: TrainingEnd) -> BotAction {
-        if self.transaction_sent_at.is_none()
-            && matches!(outcome, TrainingEnd::QuotaMet | TrainingEnd::ListExhausted) {
-            if let Err(e) = self.finish_guard() { return self.abort(&e); }
+        if self.transaction_sent_at.is_none() {
+            // A finite quota with an exhausted list is a partial batch, not
+            // completion. Keep confirmed counts across a subsequent restart.
+            let completed = outcome == TrainingEnd::QuotaMet
+                || (self.train_all && outcome == TrainingEnd::ListExhausted);
+            if let Err(e) = self.persist_terminal_guard(completed) { return self.abort(&e); }
         }
         self.training_end = Some(outcome);
         self.phase = Phase::TrainStopped;
         self.stop_requested = true;
         BotAction::Nothing
+    }
+
+    fn invalidate_unsubmitted_selection(&mut self) {
+        if self.skill_completed { self.credit_training(); }
+        self.clear_dialog_navigation();
+        self.seq.clear_main_menu_position();
+        self.submenu_homing = None;
+        self.guide = ReturnToHomeGuide::new();
+        self.pm = PostMatchActivityController::new();
+        self.phase = if self.training { Phase::TrainGoMyTeam } else { Phase::BuyGoContract };
+        self.transaction_review_since = None;
+        self.category_review_since = None;
+        self.focus_moves = 0;
+        self.review_reason = None;
+        self.wrong_candidates = 0;
+        self.filter_reset = false;
+        self.training_entry_retries = 0;
+        self.position_started = false;
+        self.position_index = 0;
+        self.training_seek_started = false;
+        self.training_seek_steps = 0;
+        self.rating_started = false;
+        self.rating_moved = false;
+        self.rating_selected = false;
+        self.player_index = 0;
+        self.list_player_count = 0;
+        self.list_count_exact = false;
+        self.consecutive_skips = 0;
+        self.skill_result_recorded = false;
+        self.skill_overlay_rechecked = false;
+        self.skill_slot_empty = false;
+        self.slot_probe_tries = 0;
     }
 
     fn wait(&self) -> BotAction {
@@ -1133,6 +1200,9 @@ impl StudScenario {
     /// proving the exact intended transaction and current focus. Allow a slow
     /// game to render, then stop with an actionable error rather than guess.
     fn verify_transaction(&mut self, obs: &Observation, next: Phase) -> BotAction {
+        // Single-step while paused cannot attest the player's identity between
+        // a manually controlled detail and a later payment/consumption modal.
+        if self.paused_at.is_some() { return BotAction::Wait(350); }
         if self.transaction_review_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(12) {
             return self.abort_transaction_review(obs);
         }
@@ -1568,6 +1638,11 @@ impl StudScenario {
         match screen {
             StudScreen::AcquiredPopup if verified_player_receipt(obs) => BotAction::Confirm,
             StudScreen::SkillResult if verified_skill_receipt(obs) => BotAction::Confirm,
+            StudScreen::SkillConfirm | StudScreen::PaymentConfirm
+                if !obs.evidence_stale && !obs.mostly_black && obs.probes.has_pixels
+                    && obs.probes.stud_transaction_focus.is_some() && self.transaction_sent_at.is_none()
+                => BotAction::Back.with_wait(800),
+            StudScreen::SkillItemSelect => BotAction::Back,
             StudScreen::PostAcquireDetail => BotAction::Confirm,
             StudScreen::TrainingPlayerDetail | StudScreen::PlayerActions
             | StudScreen::ContractHome | StudScreen::ContractPlayerList
@@ -2303,9 +2378,11 @@ impl Scenario for StudScenario {
     fn reset(&mut self) {
         let chain = self.chain_to_train;
         let training = if chain { false } else { self.training };
+        let start_config = self.start_config;
         let mut journal = self.journal.take();
         if let Some(binding) = &mut journal { binding.account = None; binding.dry_seen = false; }
         *self = Self::new_with_mode(training, chain);
+        self.start_config = start_config;
         self.journal = journal;
     }
 
@@ -2370,6 +2447,8 @@ impl Scenario for StudScenario {
     fn on_pause_changed(&mut self, paused: bool, at: Instant) {
         if paused {
             self.paused_at.get_or_insert(at);
+            self.clear_dialog_navigation();
+            self.resume_review = true;
         } else if let Some(start) = self.paused_at.take() {
             for timer in [&mut self.transaction_review_since, &mut self.transaction_sent_at,
                 &mut self.category_review_since, &mut self.started_at, &mut self.screen_since, &mut self.last_progress_at]
@@ -2384,6 +2463,10 @@ impl Scenario for StudScenario {
 
     fn configure_stud_guard(&mut self, dir: std::path::PathBuf, account_reader: journal::AccountReader) {
         self.journal = Some(journal::Binding { dir, account_reader, account: None, dry_seen: false });
+    }
+
+    fn bind_stud_start_config(&mut self, key: (i32,i32,bool,i32,bool)) {
+        self.start_config = Some(key);
     }
 
     fn stud_debit_requested(&self) -> bool { self.debit_requested }
@@ -2504,7 +2587,14 @@ impl Scenario for StudScenario {
                 return BotAction::Wait(180);
             }
             self.resume_review = false;
+            if self.transaction_sent_at.is_none() && self.paused_at.is_none() {
+                // Manual controls may have changed the player/filter while
+                // paused. The prior detail check cannot authorize this modal.
+                // Start from verified selection; never carry queued keys over.
+                self.invalidate_unsubmitted_selection();
+            }
         }
+        if self.stop_requested { return BotAction::Nothing; }
         if self.transaction_sent_at.is_some() {
             self.review_reason = Some(if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels {
                 "已请求提交，等待新画面"
@@ -2563,6 +2653,11 @@ impl Scenario for StudScenario {
             && self.train_remaining == 0 && self.trained_runs > 0
             && self.phase == Phase::TrainGoMyTeam {
             return self.finish_training(TrainingEnd::QuotaMet);
+        }
+        if self.journal.is_some() && !self.training
+            && self.gk_left == 0 && self.outfield_left == 0
+            && self.phase == Phase::BuyGoContract {
+            return self.buy_finish();
         }
         if screen == StudScreen::Unknown {
             use crate::match_brain::{MatchBrain, PageKind};

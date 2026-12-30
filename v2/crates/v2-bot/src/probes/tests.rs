@@ -707,6 +707,7 @@ use super::weekly::*;
         let probes = compute_screen_probes(&decoration, &[]);
         assert!(probes.corner_loading_spinner);
         assert!(!probes.corner_loading_verified);
+        assert!(!verified_corner_loading_ring(&decoration));
         for (w, h) in [(640, 360), (1280, 720), (1920, 1080)] {
             for side in [0.06_f32, 0.94] {
                 for angle in [0.0_f32, 0.8, 1.6, 2.4] {
@@ -730,6 +731,7 @@ use super::weekly::*;
                     let p = compute_screen_probes(&f, &[]);
                     assert!(p.corner_loading_verified, "{w}x{h} {side} {angle}");
                     assert!(corner_loading_spinner(&f,true,true));
+                    assert!(verified_corner_loading_ring(&f));
                 }
             }
         }

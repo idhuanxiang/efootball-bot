@@ -37,6 +37,8 @@ mod diagnostics;
 mod stall_summary;
 mod feedback;
 pub(crate) use feedback::{process_counts, process_memory_mb};
+#[cfg(test)]
+pub(crate) use feedback::window_recovery_history;
 mod readiness_probe;
 pub mod updates;
 

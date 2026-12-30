@@ -1,3 +1,4 @@
+import { studConfigKey } from "../studGuard";
 import { decisionHint } from "../decisionHint";
 import { isWindowRecoveryIssue } from "../windowRecovery";
 import { useQueueProgress } from "../useQueueProgress";
@@ -456,7 +457,8 @@ export default function BotPage({
   const studGuardEnabled = selected === "stud" && !!status && !status.running && !status.paused
     && !status.stop_pending && !status.steam_rotation_active && !statusError && !transition && !rescueBusy
     && (status.session_phase === "idle" || status.session_phase === "failed");
-  const studGuard = useStudGuard(studGuardEnabled, JSON.stringify([status?.session_generation ?? "", inferredStud]), inferredStud);
+  const guardConfig = studConfigKey(config);
+  const studGuard = useStudGuard(studGuardEnabled, JSON.stringify([status?.session_generation ?? "", inferredStud, guardConfig, queued]), inferredStud, guardConfig, queued);
   const studGuardBlocked = selected === "stud" && (!studGuardEnabled || !!studGuard.blockReason);
   const openTask = (id: string) => {
     if (id === "intlstudbuy" || id === "intlstudtrain" || id === "intlstud") {
@@ -473,7 +475,8 @@ export default function BotPage({
   const resumeCount = checkpoint?.resume_count ?? 0;
   const doStart = async (skipProxyCheck = false) => {
     if (!selectedModule || busy !== null || isRescueBusy() || studGuardBlocked || studGuard.isBusy()) return;
-    if (selected === "stud" && !(await studGuard.verifyBeforeStart())) return;
+    const studStartToken = selected === "stud" ? await studGuard.verifyBeforeStart() : null;
+    if (selected === "stud" && !studStartToken) return;
     if (isRescueBusy()) return;
     markTransition("starting");
     setRescueFeedback(null);
@@ -515,7 +518,7 @@ export default function BotPage({
       return;
     }
     markTransition("starting");
-    void run("start", () => botStart(selectedModule.id, false, resumeQueue.current), "启动");
+    void run("start", () => botStart(selectedModule.id, false, resumeQueue.current, studStartToken), "启动");
   };
 
   const requestStart = (resume = false) => {

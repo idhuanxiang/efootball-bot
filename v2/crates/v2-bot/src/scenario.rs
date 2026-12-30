@@ -107,6 +107,9 @@ pub trait Scenario: Send {
     /// Offline replay and non-workshop scenarios have no side effects.
     fn configure_stud_guard(&mut self, _dir: std::path::PathBuf,
         _account_reader: std::sync::Arc<dyn Fn() -> Option<u32> + Send + Sync>) {}
+    /// Host binds the exact reviewed configuration, including before the first
+    /// workshop frame (hot config may otherwise change it during startup).
+    fn bind_stud_start_config(&mut self, _key: (i32, i32, bool, i32, bool)) {}
     fn stud_debit_requested(&self) -> bool { false }
     fn finish_stud_debit(&mut self, _delivery: StudDelivery) {}
     /// Whether this scenario just emitted a reward-track Confirm awaiting pad delivery.
@@ -283,6 +286,10 @@ pub trait Scenario: Send {
     fn take_restart_request(&mut self) -> bool {
         false
     }
+
+    /// A requested restart did not reach an actual termination attempt.
+    /// Re-resolve against a fresh frame; do not charge a failed restart.
+    fn on_restart_cancelled(&mut self) {}
 
     /// 重启游戏执行完后的回调（`success` 为是否真的重启成功）。
     fn on_restarted(&mut self, _success: bool) {}

@@ -1,21 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { friendlyInvokeError, studGuardSummary, studGuardReconcile, studGuardDiscard, type StudGuardSummary } from "../../api";
+import { friendlyInvokeError, studGuardSummary, studGuardReconcile, studGuardDiscard, type StudGuardSummary, type StudGuardStartReview, type StudConfigKey } from "../../api";
 import { GhostButton, Muted } from "../../components/ui";
 import { Modal } from "../../components/Modal";
-import { applyStudGuardReview, sameStudGuardSummary, studGuardBlockReason, studGuardChoiceAllowed, studGuardChoiceText, studGuardModeLabel, studGuardPendingLabel, validStudGuardSummary, type StudGuardRead, type StudGuardChoice } from "../../studGuard";
+import { applyStudGuardReview, sameStudGuardReview, studGuardBlockReason, studGuardChoiceAllowed, studGuardChoiceText, studGuardModeLabel, studGuardPendingLabel, validStudGuardReview, type StudGuardRead, type StudGuardChoice } from "../../studGuard";
 
 type GuardChoice = { choice: StudGuardChoice; summary: StudGuardSummary; key: string };
 type Result = { key: string; read: Exclude<StudGuardRead, null> };
 
-async function readSummary(): Promise<StudGuardSummary | null> {
-  const summary = await studGuardSummary();
-  if (!validStudGuardSummary(summary)) throw new Error("工坊记录结构无法核实");
-  return summary;
+async function readReview(mode: string, config: StudConfigKey): Promise<StudGuardStartReview> {
+  const review = await studGuardSummary(mode,config);
+  if (!validStudGuardReview(review)) throw new Error("工坊记录结构无法核实");
+  return review;
 }
 
 /** Only mount/probe during an idle workshop view. Any hidden/stale read is
  * unusable. The backend repeats current-account and lifecycle checks. */
-export function useStudGuard(enabled: boolean, scope: string, configMode: string | null) {
+export function useStudGuard(enabled: boolean, scope: string, configMode: string | null, config: StudConfigKey, queued: boolean) {
   const [attempt, setAttempt] = useState(0);
   const activation = useRef({enabled:false,scope:"",revision:0});
   if (activation.current.enabled !== enabled || activation.current.scope !== scope) {
@@ -38,14 +38,16 @@ export function useStudGuard(enabled: boolean, scope: string, configMode: string
   const release = () => { lock.current = false; setBusy(false); };
   const read = key && view?.key === key ? view.read : null;
   const activeChoice = key && choice?.key === key ? choice : null;
-  const summary = read && "summary" in read ? read.summary : null;
-  const blockReason = studGuardBlockReason(read, configMode, busy || !!activeChoice);
+  const review = read && "review" in read ? read.review : null;
+  const summary = review?.summary ?? null;
+  const blockReason = studGuardBlockReason(read, configMode, config, busy || !!activeChoice, queued);
+  const readCurrent = () => readReview(configMode ?? "intlstud",config);
 
   useEffect(() => {
     if (!key) return;
     let cancelled = false;
-    void readSummary().then(summary => {
-      if (!cancelled && latestKey.current === key) setView({ key, read:{summary} });
+    void readCurrent().then(review => {
+      if (!cancelled && latestKey.current === key) setView({ key, read:{review} });
     }).catch(err => {
       if (!cancelled && latestKey.current === key) setView({ key, read:{error:friendlyInvokeError(err)} });
     });
@@ -79,11 +81,13 @@ export function useStudGuard(enabled: boolean, scope: string, configMode: string
     let committedReceipt: string | null = null;
     try {
       const result = await applyStudGuardReview(selected.summary,selected.choice,{
-        read:readSummary,reconcile:studGuardReconcile,discard:studGuardDiscard,
+        read:async()=> (await readCurrent()).summary,reconcile:studGuardReconcile,discard:studGuardDiscard,
       },() => latestKey.current === key);
       if (latestKey.current !== key || result.type === "cancelled") return;
       if (result.type === "changed") {
-        setView({key,read:{summary:result.summary}});
+        const updated = await readCurrent();
+        if (latestKey.current !== key) return;
+        setView({key,read:{review:updated}});
         setReceipt({key,text:"批次状态已变化，请重新核对后再确认",failed:true});
         return;
       }
@@ -92,8 +96,8 @@ export function useStudGuard(enabled: boolean, scope: string, configMode: string
       // Don't assume successful command means the new summary has been read.
       setView(null);
       setReceipt({key,text:committedReceipt,failed:false});
-      const updated = await readSummary();
-      if (latestKey.current === key) setView({key,read:{summary:updated}});
+      const updated = await readCurrent();
+      if (latestKey.current === key) setView({key,read:{review:updated}});
     } catch (err) {
       if (latestKey.current === key) {
         const reason = friendlyInvokeError(err);
@@ -112,26 +116,27 @@ export function useStudGuard(enabled: boolean, scope: string, configMode: string
   // Direct workshop start always rechecks; a changed record must be shown
   // before the user can proceed. Starting indirectly via a queue/Home still
   // goes through the host's equivalent admission guard.
-  const verifyBeforeStart = async (): Promise<boolean> => {
-    if (blockReason || !acquire()) return false;
+  const verifyBeforeStart = async (): Promise<string | null> => {
+    if (blockReason || !acquire()) return null;
     try {
-      const fresh = await readSummary();
-      if (latestKey.current !== key) return false;
-      setView({key,read:{summary:fresh}});
-      if (!sameStudGuardSummary(fresh,summary)) {
-        setReceipt({key,text:"批次状态已变化，已重新载入；请核对后再次开始",failed:true});
-        return false;
+      const fresh = await readCurrent();
+      if (latestKey.current !== key) return null;
+      setView({key,read:{review:fresh}});
+      if (!sameStudGuardReview(fresh,review)) {
+        setReceipt({key,text:"账号或批次状态已变化，已重新载入；请核对后再次开始",failed:true});
+        return null;
       }
-      return studGuardBlockReason({summary:fresh},configMode,false) === null;
+      return studGuardBlockReason({review:fresh},configMode,config,false,queued) === null ? fresh.start_token : null;
     } catch (err) {
       if (latestKey.current === key) {
         setView({key,read:{error:friendlyInvokeError(err)}});
       }
-      return false;
+      return null;
     } finally {
       release();
     }
   };
+
   return { enabled, read, summary, blockReason, busy, activeChoice, receipt:receipt?.key === key ? receipt : null,
     refresh, select, cancel, confirm, verifyBeforeStart, isBusy:() => lock.current };
 }
@@ -139,7 +144,7 @@ export function useStudGuard(enabled: boolean, scope: string, configMode: string
 export function StudGuardPanel({ guard }: { guard: ReturnType<typeof useStudGuard> }) {
   if (!guard.enabled) return null;
   const { read, summary, busy, blockReason, activeChoice, receipt } = guard;
-  if (!summary && read && "summary" in read && !receipt) return null;
+  if (!summary && read && "review" in read && !receipt) return null;
   const confirmText = activeChoice && studGuardChoiceText(activeChoice.summary, activeChoice.choice);
   return (
     <div className="run-resume mt-2 space-y-2 text-sm" role="status">
@@ -164,7 +169,7 @@ export function StudGuardPanel({ guard }: { guard: ReturnType<typeof useStudGuar
               <GhostButton small disabled={busy} onClick={()=>guard.select("not_completed")}>实际未完成</GhostButton>
             </div>
           </> : <>
-            <Muted>已核对旧批次，下次手动开始默认继续剩余数量，并非按完整配置重做。要主动开启新批次，必须先明确结束旧批次。</Muted>
+            <Muted>{summary.completed ? "旧批次已完成。队列恢复时只确认任务完成，不会再次交易。需要新一批时请明确结束旧批次。" : "已核对旧批次，下次手动开始默认继续剩余数量，并非按完整配置重做。要主动开启新批次，必须先明确结束旧批次。"}</Muted>
             <GhostButton small danger disabled={busy} onClick={()=>guard.select("discard")}>结束旧批次</GhostButton>
           </>}
           {blockReason && !busy && !activeChoice && <p className="text-xs" style={{color:"var(--warn)"}}>{blockReason}</p>}

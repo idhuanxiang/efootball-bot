@@ -52,7 +52,7 @@ pub struct HideResult {
     pub disabled: Vec<String>,
     /// 本次禁用是否交给了提权计划任务执行（首次授权后）：宿主据此静默，
     /// 不把“已触发提权任务”当警告反复推给用户；任务异步执行，
-    /// `success` 以触发后 8s 内 slot0 是否释放为准。
+    /// `success` 仅在提权任务完成且 slot0 已释放时为 true。
     pub delegated: bool,
     /// 给用户的结论。
     pub message: String,
@@ -211,7 +211,215 @@ fn disable_owned_node(
 /// 存在未恢复的禁用记录；无法读取也必须视为待核验，而不是空记录。
 #[must_use]
 pub fn has_pending_restore(data_dir: &Path) -> bool {
+    #[cfg(any(windows, test))]
+    {
+        // Snapshot alone is insufficient: an elevated job may have consumed
+        // the ticket but not yet written its first journal entry.
+        if pad_pending_work(data_dir).unwrap_or(true) {
+            return true;
+        }
+    }
     read_disabled_record_checked(data_dir).map_or(true, |record| !record.is_empty())
+}
+
+// Two independent OS advisory locks in the data directory:
+// - operation: serializes ticket consumption, every device call, and the
+//   corresponding journal update across host and elevated task processes;
+// - owner: held by the initiating host for the lifetime of its takeover.
+//   Restores whose scheduled invocation is delayed must never affect a later
+//   live takeover. Both locks are released by the OS on process death.
+#[cfg(any(windows, test))]
+const PAD_OPERATION_LOCK: &str = "physical-pad-operation.lock";
+#[cfg(any(windows, test))]
+const PAD_OWNER_LOCK: &str = "physical-pad-owner.lock";
+#[cfg(any(windows, test))]
+const PAD_RESTORE_REQUEST: &str = "padrestore.req";
+#[cfg(any(windows, test))]
+const PAD_LOCK_WAIT: Duration = Duration::from_secs(25);
+
+#[cfg(any(windows, test))]
+fn open_pad_lock(data_dir: &Path, name: &str) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(data_dir)?;
+    std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(data_dir.join(name))
+}
+
+#[cfg(any(windows, test))]
+fn try_pad_lock(file: &std::fs::File) -> std::io::Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn acquire_pad_operation(data_dir: &Path, timeout: Duration) -> std::io::Result<std::fs::File> {
+    let file = open_pad_lock(data_dir, PAD_OPERATION_LOCK)?;
+    let begun = Instant::now();
+    loop {
+        if try_pad_lock(&file)? {
+            return Ok(file);
+        }
+        if begun.elapsed() >= timeout {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,
+                "实体手柄操作仍在进行，恢复未核实，保留禁用记录待重试"));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(any(windows, test))]
+type LocalPadOwners = std::collections::HashMap<PathBuf, std::fs::File>;
+#[cfg(any(windows, test))]
+fn local_pad_owners() -> &'static std::sync::Mutex<LocalPadOwners> {
+    static OWNERS: std::sync::OnceLock<std::sync::Mutex<LocalPadOwners>> = std::sync::OnceLock::new();
+    OWNERS.get_or_init(|| std::sync::Mutex::new(LocalPadOwners::new()))
+}
+
+#[cfg(any(windows, test))]
+fn claim_pad_owner(data_dir: &Path) -> std::io::Result<()> {
+    // Caller holds the operation lock, so restore cannot interleave
+    // between this claim and a ticket/disable mutation.
+    let key = std::fs::canonicalize(data_dir)?;
+    let mut owners = local_pad_owners().lock().unwrap_or_else(|p| p.into_inner());
+    if owners.contains_key(&key) {
+        return Ok(());
+    }
+    let file = open_pad_lock(data_dir, PAD_OWNER_LOCK)?;
+    if !try_pad_lock(&file)? {
+        return Err(std::io::Error::other("另一个挂机会话仍持有实体手柄接管"));
+    }
+    owners.insert(key, file);
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn pad_owner_is_local(data_dir: &Path) -> std::io::Result<bool> {
+    let key = std::fs::canonicalize(data_dir)?;
+    let local = local_pad_owners().lock().unwrap_or_else(|p| p.into_inner()).contains_key(&key);
+    Ok(local)
+}
+
+#[cfg(any(windows, test))]
+fn release_pad_owner(data_dir: &Path) -> std::io::Result<()> {
+    let key = std::fs::canonicalize(data_dir)?;
+    // Explicitly drop the File; OS lock lifetime must not extend past this scope.
+    drop(local_pad_owners().lock().unwrap_or_else(|p| p.into_inner()).remove(&key));
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn pad_lock_busy(data_dir: &Path, name: &str) -> std::io::Result<bool> {
+    // Do not create files merely to inspect a possibly nonexistent journal.
+    let file = match std::fs::OpenOptions::new().read(true).write(true).open(data_dir.join(name)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(!try_pad_lock(&file)?)
+}
+
+#[cfg(any(windows, test))]
+fn checked_file_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn remove_pad_ticket(path: &Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn restore_request_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("tmp").join(PAD_RESTORE_REQUEST)
+}
+
+#[cfg(any(windows, test))]
+fn pad_pending_work(data_dir: &Path) -> std::io::Result<bool> {
+    Ok(checked_file_exists(&hide_request_path(data_dir))?
+        || checked_file_exists(&restore_request_path(data_dir))?
+        || pad_lock_busy(data_dir, PAD_OPERATION_LOCK)?
+        || pad_lock_busy(data_dir, PAD_OWNER_LOCK)?)
+}
+
+#[cfg(any(windows, test))]
+fn write_pad_ticket(path: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Never publish a partially-written credential. An old scheduled
+    // invocation might be waiting even when the new /Run has not happened.
+    let tmp = path.with_extension("req.tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    write!(file, "{}", SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()))?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(any(windows, test))]
+fn prepare_pad_hide(data_dir: &Path, cancelled: impl Fn() -> bool) -> std::io::Result<()> {
+    if cancelled() {
+        return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "本次挂机已停止，取消手柄接管"));
+    }
+    if checked_file_exists(&restore_request_path(data_dir))? {
+        return Err(std::io::Error::other("实体手柄恢复任务尚未核实，拒绝开始新的接管"));
+    }
+    let already_owned = pad_owner_is_local(data_dir)?;
+    claim_pad_owner(data_dir)?;
+    if !already_owned {
+        // A new host/owner must not accidentally authorize a leftover
+        // credential from a crashed host merely by taking its owner lock.
+        if let Err(error) = remove_pad_ticket(&hide_request_path(data_dir)) {
+            release_pad_owner(data_dir)?;
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Caller holds the operation lock. Revoke this process's ownership and any
+/// pending hide, then verify the journal. A foreign live owner is untouched.
+#[cfg(any(windows, test))]
+fn prepare_pad_restore(data_dir: &Path) -> std::io::Result<Vec<String>> {
+    release_pad_owner(data_dir)?;
+    if pad_lock_busy(data_dir, PAD_OWNER_LOCK)? {
+        return Err(std::io::Error::other("另一个挂机会话仍持有真实手柄，跳过恢复"));
+    }
+    remove_pad_ticket(&hide_request_path(data_dir))?;
+    read_disabled_record_checked(data_dir)
+}
+
+/// Claim one delegated operation while the initiating host is alive. The
+/// callback keeps the operation lock from before ticket consumption until
+/// journal/device changes are finished, so a restore cannot observe a false
+/// empty journal. If the owner crashed or stop cancelled the request, skip.
+#[cfg(any(windows, test))]
+fn with_delegated_hide<T>(
+    data_dir: &Path,
+    timeout: Duration,
+    run: impl FnOnce() -> Result<T, InputError>,
+) -> Result<Option<T>, InputError> {
+    let _operation = acquire_pad_operation(data_dir, timeout)?;
+    if !remove_pad_ticket(&hide_request_path(data_dir))? {
+        return Ok(None);
+    }
+    if !pad_lock_busy(data_dir, PAD_OWNER_LOCK)?
+        || checked_file_exists(&restore_request_path(data_dir))?
+    {
+        return Ok(None);
+    }
+    run().map(Some)
 }
 
 // ---------------- 提权计划任务（首次授权一次，之后静默触发） ----------------
@@ -557,30 +765,31 @@ pub fn pad_control_log_path(data_dir: &Path) -> PathBuf {
 /// 返回 false，调用方必须拒绝触发任务）。
 /// 内容是不透明时间戳，凭证的有效性只看文件存在与否。
 pub fn write_hide_request(data_dir: &Path) -> bool {
-    let path = hide_request_path(data_dir);
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return false;
-        }
+    #[cfg(any(windows, test))]
+    {
+        let Ok(_operation) = acquire_pad_operation(data_dir, PAD_LOCK_WAIT) else { return false; };
+        write_pad_ticket(&hide_request_path(data_dir)).is_ok()
     }
-    std::fs::write(
-        &path,
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-            .to_string(),
-    )
-    .is_ok()
+    #[cfg(not(any(windows, test)))]
+    {
+        let _ = data_dir;
+        false
+    }
 }
 
-/// 消费请求凭证：存在则删除并返回 true；不存在＝登录触发等误调用，跳过
-///（与 C# `ConsumeHideRequest` 同款）。
+/// 兼容测试用的一次性凭证消费；生产 helper 必须调用
+/// run_delegated_pad_hide，把凭证消费与真实禁用合并在同一跨进程锁中。
 pub fn consume_hide_request(data_dir: &Path) -> bool {
-    let path = hide_request_path(data_dir);
-    if !path.exists() {
-        return false;
+    #[cfg(any(windows, test))]
+    {
+        let Ok(_operation) = acquire_pad_operation(data_dir, PAD_LOCK_WAIT) else { return false; };
+        remove_pad_ticket(&hide_request_path(data_dir)).unwrap_or(false)
     }
-    std::fs::remove_file(&path).is_ok()
+    #[cfg(not(any(windows, test)))]
+    {
+        let _ = data_dir;
+        false
+    }
 }
 
 /// 往 `{data_dir}/pad-control.log` 追加一行手柄控制结论（提权子进程写、
@@ -640,17 +849,36 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// 挂机启动前请求禁用真实手柄：写一次性请求凭证 + 静默触发提权任务
 ///（无 UAC；与 C# `RequestPadHide` 同款）。
 pub fn request_pad_hide(data_dir: &Path) -> bool {
-    if !write_hide_request(data_dir) {
-        return false;
+    #[cfg(windows)]
+    {
+        request_pad_hide_checked(data_dir, || false).unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = data_dir;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn request_pad_hide_checked(data_dir: &Path, cancelled: impl Fn() -> bool) -> Result<bool, InputError> {
+    {
+        let _operation = acquire_pad_operation(data_dir, PAD_LOCK_WAIT)?;
+        prepare_pad_hide(data_dir, &cancelled)?;
+        write_pad_ticket(&hide_request_path(data_dir))?;
     }
     let launched = run_schtasks(
         &build_run_task_args(PAD_HIDE_TASK_NAME),
         Duration::from_secs(10),
     );
     if !launched {
-        let _ = std::fs::remove_file(hide_request_path(data_dir));
+        // A timeout/failed launch can still leave an already-started helper.
+        // Reacquire the operation lock before cancelling; in-flight journal
+        // writes are protected and never clear another process's records.
+        let _operation = acquire_pad_operation(data_dir, PAD_LOCK_WAIT)?;
+        remove_pad_ticket(&hide_request_path(data_dir))?;
     }
-    launched
+    Ok(launched)
 }
 
 /// 停止挂机时请求恢复真实手柄：静默触发提权任务（与 C# `RestoreAsyncFireAndForget`
@@ -1137,9 +1365,13 @@ fn select_leaves_to_disable() -> Result<Vec<HidInstance>, InputError> {
 fn disable_nodes_in_process(
     data_dir: &Path,
     leaves: &[HidInstance],
+    cancelled: impl Fn() -> bool,
 ) -> Result<HideResult, InputError> {
     // 确认设备身份与启用状态，逐节点先落盘再禁用。已禁用/未知节点不属于助手。
     let disable = |node: &HidInstance| {
+        if cancelled() {
+            return Err(InputError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "本次手柄接管已取消")));
+        }
         disable_owned_node(data_dir, &node.instance_path, || {
             win::device_id(node.dev_inst).is_some_and(|id| id.eq_ignore_ascii_case(&node.instance_path))
                 && win::disabled_status(node.dev_inst) == Ok(false)
@@ -1158,7 +1390,7 @@ fn disable_nodes_in_process(
             disabled.push(leaf.instance_path.clone());
         }
     }
-    if pad_probe::wait_slot0_free(8000).is_ok() {
+    if wait_slot0_free_or_cancelled(&cancelled, Duration::from_secs(8))? {
         let message = format!("已禁用 {} 个手柄节点：{}", disabled.len(), disabled.join(";"));
         return Ok(HideResult {
             success: true,
@@ -1196,7 +1428,7 @@ fn disable_nodes_in_process(
                 disabled_parents += 1;
             }
         }
-        if pad_probe::wait_slot0_free(8000).is_ok() {
+        if wait_slot0_free_or_cancelled(&cancelled, Duration::from_secs(8))? {
             let message = format!(
                 "已禁用手柄节点及父设备（{} 个父节点）：{}",
                 disabled_parents,
@@ -1222,29 +1454,81 @@ fn disable_nodes_in_process(
     })
 }
 
+#[cfg(windows)]
+fn wait_slot0_free_or_cancelled(cancelled: impl Fn() -> bool, timeout: Duration) -> Result<bool, InputError> {
+    let started = Instant::now();
+    loop {
+        if cancelled() {
+            return Err(InputError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "本次手柄接管已取消")));
+        }
+        if !pad_probe::is_slot_occupied(0) {
+            return Ok(true);
+        }
+        if started.elapsed() >= timeout {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Elevated scheduled-task entry: do not call the host's public hide path,
+/// which would claim ownership itself and recreate the old consume/disable gap.
+#[cfg(windows)]
+pub fn run_delegated_pad_hide(data_dir: &Path) -> Result<Option<HideResult>, InputError> {
+    if !is_elevated() {
+        return Err(InputError::NeedsElevation("提权任务未提权运行，跳过".into()));
+    }
+    with_delegated_hide(data_dir, PAD_LOCK_WAIT, || {
+        let leaves = select_leaves_to_disable()?;
+        // The host can disappear while a native operation is in flight. The
+        // durable record was written first; stop before any subsequent node.
+        disable_nodes_in_process(data_dir, &leaves,
+            || !pad_lock_busy(data_dir, PAD_OWNER_LOCK).unwrap_or(false))
+    })
+}
+
 /// 已注册的提权任务静默执行禁用：写一次性请求凭证 + `schtasks /Run` +
-/// 等 slot0 释放（8s，与进程内禁用同宽限）。
+/// 等任务消费凭证并完成全部设备与记录变更，然后核验 slot0 已释放。
 /// `None` = 触发失败（`schtasks /Run` 未成功：任务损坏/被删），调用方改走
-/// 提权助手重注册；`Some` 里 `success` 以 slot0 是否释放为准，
-/// 任务异步执行、8s 内未释放就报失败，不谎报成功。
+/// 提权助手重注册；超时取消待执行凭证，已运行任务继续保护记录供恢复。
 /// Windows-only；Linux 上无调用方。
 #[cfg(target_os = "windows")]
-fn try_delegated_hide(data_dir: &Path) -> Option<HideResult> {
-    if !request_pad_hide(data_dir) {
-        return None;
+fn try_delegated_hide(data_dir: &Path, cancelled: impl Fn() -> bool) -> Result<Option<HideResult>, InputError> {
+    if !request_pad_hide_checked(data_dir, &cancelled)? {
+        return Ok(None);
     }
-    let freed = pad_probe::wait_slot0_free(8000).is_ok();
+    // A free slot is not proof the helper finished journaling all nodes.
+    // Wait for ticket removal AND operation-lock release before connecting.
+    let begun = Instant::now();
+    let mut complete = false;
+    while !cancelled() && begun.elapsed() < PAD_LOCK_WAIT {
+        if !checked_file_exists(&hide_request_path(data_dir))?
+            && !pad_lock_busy(data_dir, PAD_OPERATION_LOCK)?
+        {
+            complete = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !complete {
+        // Prevent a queued helper from disabling a pad after a failed/cancelled
+        // takeover. A running helper has the lock and must finish recording
+        // its operations first; timeout is an explicit unresolved failure.
+        let _operation = acquire_pad_operation(data_dir, PAD_LOCK_WAIT)?;
+        remove_pad_ticket(&hide_request_path(data_dir))?;
+    }
+    let freed = complete && !cancelled() && !pad_probe::is_slot_occupied(0);
     let message = if freed {
-        "已通过提权计划任务禁用真实手柄，玩家 1 已释放".to_string()
+        "提权计划任务已结束，玩家 1 已释放".to_string()
     } else {
-        "已触发提权计划任务禁用真实手柄，但玩家 1 仍被占用（可能被非物理设备占据）".to_string()
+        "真实手柄接管尚未核实（任务未结束、已取消或玩家 1 仍被占用）".to_string()
     };
-    Some(HideResult {
+    Ok(Some(HideResult {
         success: freed,
         disabled: vec![],
         delegated: true,
         message,
-    })
+    }))
 }
 
 /// 禁用当前全部物理手柄设备节点以释放 XInput 玩家 1（与 C# `DisableAll` 同流程）。
@@ -1254,7 +1538,7 @@ fn try_delegated_hide(data_dir: &Path) -> Option<HideResult> {
 /// 1. 先枚举：没东西可禁 → 直接成功，无需提权；
 /// 2. 已提权 → 顺带注册提权计划任务（首次授权），进程内禁用；
 ///    注册失败写 `pad-control.log` 并在结论后附一句，不静默当成功；
-/// 3. 未提权但任务已注册（授权过）→ 触发任务静默执行，等 slot0 释放（8s），
+/// 3. 未提权但任务已注册（授权过）→ 触发任务静默执行，等待任务结束并核验 slot0，
 ///    返回 `delegated: true`，宿主不再当警告推给用户；
 /// 4. 未提权且任务未注册（或触发失败）→ 首次启用：提权助手重起一次
 ///    （`runas` 弹 UAC，`--pad-config tasks`）完成注册后退出，再走任务
@@ -1265,16 +1549,24 @@ fn try_delegated_hide(data_dir: &Path) -> Option<HideResult> {
 /// - 未提权且任务未注册（首次启用）→ [`InputError::NeedsElevation`]；
 /// - 设备枚举失败 → `Io`。
 pub fn hide_physical_pads(data_dir: &Path) -> Result<HideResult, InputError> {
+    hide_physical_pads_cancellable(data_dir, || false)
+}
+
+pub fn hide_physical_pads_cancellable(data_dir: &Path, cancelled: impl Fn() -> bool) -> Result<HideResult, InputError> {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = data_dir;
+        let _ = (data_dir, cancelled);
         Err(InputError::UnsupportedPlatform(
             "禁用真实手柄仅支持 Windows",
         ))
     }
     #[cfg(target_os = "windows")]
     {
-        let leaves = select_leaves_to_disable()?;
+        let leaves = {
+            let _operation = acquire_pad_operation(data_dir, PAD_LOCK_WAIT)?;
+            prepare_pad_hide(data_dir, &cancelled)?;
+            select_leaves_to_disable()?
+        };
         if leaves.is_empty() {
             return Ok(HideResult {
                 success: true,
@@ -1298,7 +1590,10 @@ pub fn hide_physical_pads(data_dir: &Path) -> Result<HideResult, InputError> {
                     "提权计划任务注册失败（schtasks /Create 未成功），下次非提权启动会弹 UAC 重试注册",
                 );
             }
-            let mut result = disable_nodes_in_process(data_dir, &leaves)?;
+            let _operation = acquire_pad_operation(data_dir, PAD_LOCK_WAIT)?;
+            prepare_pad_hide(data_dir, &cancelled)?;
+            let leaves = select_leaves_to_disable()?;
+            let mut result = disable_nodes_in_process(data_dir, &leaves, &cancelled)?;
             if !registered {
                 result.message.push_str(
                     "；提权计划任务注册失败（下次启动会弹 UAC 重试，详见 pad-control.log）",
@@ -1307,15 +1602,18 @@ pub fn hide_physical_pads(data_dir: &Path) -> Result<HideResult, InputError> {
             return Ok(result);
         }
         if task_registered(PAD_HIDE_TASK_NAME) {
-            if let Some(result) = try_delegated_hide(data_dir) {
+            if let Some(result) = try_delegated_hide(data_dir, &cancelled)? {
                 return Ok(result);
             }
             // schtasks /Run 失败（任务损坏/被删）：继续走首次启用流程，
             // 提权助手重注册（/F 覆盖）后重试，不直接报错。
         }
+        if cancelled() {
+            return Err(InputError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "本次挂机已停止，取消手柄接管")));
+        }
         match launch_elevated_task_registration(data_dir) {
             ElevatedRegistration::Registered => {
-                if let Some(result) = try_delegated_hide(data_dir) {
+                if let Some(result) = try_delegated_hide(data_dir, &cancelled)? {
                     return Ok(result);
                 }
                 Err(InputError::NeedsElevation(
@@ -1328,6 +1626,27 @@ pub fn hide_physical_pads(data_dir: &Path) -> Result<HideResult, InputError> {
                 other.failure_message()
             ))),
         }
+    }
+}
+
+/// Verify there is no queued or in-flight hide before the host connects a
+/// virtual pad. Missing directory is safe; I/O errors or another operation
+/// require the host to stop rather than create competing input.
+#[must_use]
+pub fn pad_takeover_quiescent(data_dir: &Path) -> bool {
+    #[cfg(any(windows, test))]
+    {
+        let operation = acquire_pad_operation(data_dir, Duration::ZERO);
+        let Ok(_operation) = operation else { return false; };
+        !checked_file_exists(&hide_request_path(data_dir)).unwrap_or(true)
+            && !checked_file_exists(&restore_request_path(data_dir)).unwrap_or(true)
+            && (!pad_lock_busy(data_dir, PAD_OWNER_LOCK).unwrap_or(true)
+                || pad_owner_is_local(data_dir).unwrap_or(false))
+    }
+    #[cfg(not(any(windows, test)))]
+    {
+        let _ = data_dir;
+        false
     }
 }
 
@@ -1354,7 +1673,9 @@ fn restore_owned_nodes(
 fn delegated_restore_result(data_dir: &Path) -> RestoreResult {
     match read_disabled_record_checked(data_dir) {
         Ok(record) => {
-            let success = record.is_empty();
+            let success = record.is_empty()
+                && !checked_file_exists(&restore_request_path(data_dir)).unwrap_or(true)
+                && !pad_lock_busy(data_dir, PAD_OPERATION_LOCK).unwrap_or(true);
             RestoreResult {
                 success,
                 restored: 0,
@@ -1387,9 +1708,21 @@ fn delegated_restore_result(data_dir: &Path) -> RestoreResult {
 /// - 未提权且提权助手注册失败 → [`InputError::NeedsElevation`]；
 /// - 设备枚举失败 → `Io`。
 pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputError> {
+    restore_physical_pads_if(data_dir, || true)?.ok_or_else(|| {
+        InputError::Io(std::io::Error::other("恢复真实手柄未获当前会话许可"))
+    })
+}
+
+/// Recheck the calling stop/start generation only after taking the operation
+/// lock. A newly admitted host may be preparing its own takeover while a
+/// duplicate cleanup from the previous session is waiting for the lock.
+pub fn restore_physical_pads_if(
+    data_dir: &Path,
+    allowed: impl Fn() -> bool,
+) -> Result<Option<RestoreResult>, InputError> {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = data_dir;
+        let _ = (data_dir, allowed);
         Err(InputError::UnsupportedPlatform(
             "恢复真实手柄仅支持 Windows",
         ))
@@ -1397,26 +1730,35 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
     #[cfg(target_os = "windows")]
     {
         use win::*;
-        let record = read_disabled_record_checked(data_dir)?;
+        let operation = acquire_pad_operation(data_dir, PAD_LOCK_WAIT)?;
+        if !allowed() {
+            return Ok(None);
+        }
+        let record = prepare_pad_restore(data_dir)?;
         if record.is_empty() {
-            return Ok(RestoreResult {
+            remove_pad_ticket(&restore_request_path(data_dir))?;
+            return Ok(Some(RestoreResult {
                 success: true, restored: 0, failed: vec![], deferred_missing_devices: false,
                 message: "无需恢复（无本助手禁用记录；不修改用户自行禁用的设备）".into(),
-            });
+            }));
         }
         if !is_elevated() {
+            // Fence delayed restoration against a new takeover; only the
+            // operation completing under the lock may clear this request.
+            write_pad_ticket(&restore_request_path(data_dir))?;
+            drop(operation);
             // 未提权但提权任务已注册（首次授权过）：走任务静默恢复，不再提示。
             // 任务异步执行，调用方只确认“已触发”；失败项仍留在记录里，
             // 下次启动/停止时重试（记录不清 = 恢复未完成，绝不谎报成功）。
             if task_registered(PAD_RESTORE_TASK_NAME) && request_pad_restore() {
-                return Ok(delegated_restore_result(data_dir));
+                return Ok(Some(delegated_restore_result(data_dir)));
             }
             // 任务未注册（或触发失败）：提权助手重起一次（runas 弹 UAC）
             // 注册，成功后走任务恢复；拒绝/失败则明说，不假装已恢复。
             return match launch_elevated_task_registration(data_dir) {
                 ElevatedRegistration::Registered => {
                     if request_pad_restore() {
-                        Ok(delegated_restore_result(data_dir))
+                        Ok(Some(delegated_restore_result(data_dir)))
                     } else {
                         Err(InputError::NeedsElevation(
                             "提权计划任务已注册，但触发恢复任务失败（schtasks /Run 未成功）：请以管理员身份运行一次 eFootball Bot 后重试"
@@ -1461,8 +1803,11 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
         });
         let failed: Vec<String> = failures.iter().map(|(instance, _, _)| instance.clone()).collect();
         let record_written = failed == record || write_disabled_record(data_dir, &failed).is_ok();
+        // The queued restore has now executed even if some disconnected
+        // nodes must be retried later. Keep unresolved records intact.
+        let request_cleared = remove_pad_ticket(&restore_request_path(data_dir)).is_ok();
         let total = restored;
-        let success = failed.is_empty() && record_written;
+        let success = failed.is_empty() && record_written && request_cleared;
         let mut message = if total == 0 {
             if record.is_empty() {
                 "无需恢复（无禁用记录）".to_string()
@@ -1479,7 +1824,7 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
             }
             m
         };
-        let deferred_missing_devices = restore_deferred_missing_devices(&failures, record_written);
+        let deferred_missing_devices = restore_deferred_missing_devices(&failures, record_written && request_cleared);
         if !failures.is_empty() {
             // Report the underlying CONFIGRET without leaking device instance IDs.
             let mut causes = std::collections::BTreeMap::new();
@@ -1494,13 +1839,16 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
         if !record_written {
             message.push_str("；禁用记录更新失败，原记录已保留");
         }
-        Ok(RestoreResult {
+        if !request_cleared {
+            message.push_str("；恢复凭证未清理，下一次接管前需核验");
+        }
+        Ok(Some(RestoreResult {
             success,
             restored: total,
             failed,
             deferred_missing_devices,
             message,
-        })
+        }))
     }
 }
 
@@ -1588,6 +1936,220 @@ mod tests {
         std::fs::remove_file(disabled_pads_path(&dir)).unwrap();
         assert!(delegated_restore_result(&dir).success);
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn stopped_host_cancels_queued_hide_before_delayed_helper_can_touch_devices() {
+        let dir = temp_test_dir("cancel-delayed-hide");
+        {
+            let _lock = acquire_pad_operation(&dir, PAD_LOCK_WAIT).unwrap();
+            prepare_pad_hide(&dir, || false).unwrap();
+            write_pad_ticket(&hide_request_path(&dir)).unwrap();
+        }
+        assert!(has_pending_restore(&dir), "empty journal is not quiescent when a task was queued");
+        {
+            let _lock = acquire_pad_operation(&dir, PAD_LOCK_WAIT).unwrap();
+            assert!(prepare_pad_restore(&dir).unwrap().is_empty());
+        }
+        let result: Result<Option<()>, _> = with_delegated_hide(&dir, PAD_LOCK_WAIT,
+            || panic!("delayed task touched devices after stop"));
+        assert_eq!(result.unwrap(), None);
+        assert!(pad_takeover_quiescent(&dir));
+        assert!(!has_pending_restore(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn restore_waits_for_consumed_ticket_until_disable_journal_and_device_are_complete() {
+        use std::sync::{Arc, Mutex, mpsc};
+        let dir = temp_test_dir("inflight-hide");
+        {
+            let _lock = acquire_pad_operation(&dir, PAD_LOCK_WAIT).unwrap();
+            prepare_pad_hide(&dir, || false).unwrap();
+            write_pad_ticket(&hide_request_path(&dir)).unwrap();
+        }
+        // A is enabled; B was disabled by the user before the takeover.
+        let states = Arc::new(Mutex::new(std::collections::HashMap::from([("A", true), ("B", false)])));
+        let worker_states = Arc::clone(&states);
+        let worker_dir = dir.clone();
+        let (consumed, received) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let helper = std::thread::spawn(move || with_delegated_hide(&worker_dir, PAD_LOCK_WAIT, || {
+            consumed.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            for id in ["A", "B"] {
+                disable_owned_node(&worker_dir, id,
+                    || worker_states.lock().unwrap()[id],
+                    || {
+                        assert_eq!(read_disabled_record(&worker_dir), ["A"]);
+                        *worker_states.lock().unwrap().get_mut(id).unwrap() = false;
+                        Ok(())
+                    })?;
+            }
+            Ok(())
+        }));
+        received.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(read_disabled_record(&dir).is_empty());
+        assert!(!hide_request_path(&dir).exists(), "old helper had already consumed the ticket");
+        assert!(has_pending_restore(&dir), "old false-negative window must stay pending");
+        assert!(!pad_takeover_quiescent(&dir));
+        let lock_error = acquire_pad_operation(&dir, Duration::from_millis(30)).unwrap_err();
+        assert_eq!(lock_error.kind(), std::io::ErrorKind::TimedOut);
+        resume.send(()).unwrap();
+        assert_eq!(helper.join().unwrap().unwrap(), Some(()));
+        {
+            let _lock = acquire_pad_operation(&dir, PAD_LOCK_WAIT).unwrap();
+            let record = prepare_pad_restore(&dir).unwrap();
+            assert_eq!(record, ["A"]);
+            let (restored, failures) = restore_owned_nodes(&record, |id| {
+                assert_eq!(id, "A", "user-disabled B must not be restored");
+                *states.lock().unwrap().get_mut(id).unwrap() = true;
+                Ok(())
+            });
+            assert_eq!(restored, 1);
+            assert!(failures.is_empty());
+            write_disabled_record(&dir, &[]).unwrap();
+        }
+        assert!(states.lock().unwrap()["A"]);
+        assert!(!states.lock().unwrap()["B"]);
+        assert!(!has_pending_restore(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn abandoned_owner_cancels_stale_hide_but_preserves_owned_records_for_restore() {
+        let dir = temp_test_dir("owner-crash");
+        {
+            let _lock = acquire_pad_operation(&dir, PAD_LOCK_WAIT).unwrap();
+            // Simulate an owner process that exits after writing its ticket.
+            let owner = open_pad_lock(&dir, PAD_OWNER_LOCK).unwrap();
+            assert!(try_pad_lock(&owner).unwrap());
+            write_pad_ticket(&hide_request_path(&dir)).unwrap();
+            write_disabled_record(&dir, &["owned".into()]).unwrap();
+        }
+        let result: Result<Option<()>, _> = with_delegated_hide(&dir, PAD_LOCK_WAIT,
+            || panic!("dead owner cannot authorize a new device disable"));
+        assert_eq!(result.unwrap(), None);
+        let _lock = acquire_pad_operation(&dir, PAD_LOCK_WAIT).unwrap();
+        assert_eq!(prepare_pad_restore(&dir).unwrap(), ["owned"]);
+        drop(_lock);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn new_owner_cannot_authorize_abandoned_ticket_or_publish_partial_credential() {
+        let dir = temp_test_dir("new-owner-stale-ticket");
+        {
+            let _lock = acquire_pad_operation(&dir, PAD_LOCK_WAIT).unwrap();
+            write_pad_ticket(&hide_request_path(&dir)).unwrap();
+            prepare_pad_hide(&dir, || false).unwrap();
+            assert!(!hide_request_path(&dir).exists(), "old task's credential revoked on ownership change");
+            let tmp = hide_request_path(&dir).with_extension("req.tmp");
+            std::fs::create_dir(&tmp).unwrap();
+            assert!(write_pad_ticket(&hide_request_path(&dir)).is_err());
+            assert!(!hide_request_path(&dir).exists(), "partial/failed ticket must not be published");
+            std::fs::remove_dir(tmp).unwrap();
+        }
+        let result: Result<Option<()>, _> = with_delegated_hide(&dir, PAD_LOCK_WAIT,
+            || panic!("stale helper must wait for a newly published credential"));
+        assert_eq!(result.unwrap(), None);
+        {
+            let _lock = acquire_pad_operation(&dir, PAD_LOCK_WAIT).unwrap();
+            release_pad_owner(&dir).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn delayed_restore_respects_foreign_live_owner_and_pending_restore_fences_new_hide() {
+        let dir = temp_test_dir("restore-ownership");
+        let _lock = acquire_pad_operation(&dir, PAD_LOCK_WAIT).unwrap();
+        let owner = open_pad_lock(&dir, PAD_OWNER_LOCK).unwrap();
+        assert!(try_pad_lock(&owner).unwrap());
+        write_pad_ticket(&hide_request_path(&dir)).unwrap();
+        write_disabled_record(&dir, &["owned".into()]).unwrap();
+        assert!(prepare_pad_restore(&dir).is_err());
+        assert_eq!(read_disabled_record(&dir), ["owned"]);
+        assert!(hide_request_path(&dir).exists(), "foreign session credential is intact");
+        // Even without a queued hide ticket, a foreign live owner makes
+        // this host's virtual-pad attachment unsafe.
+        remove_pad_ticket(&hide_request_path(&dir)).unwrap();
+        drop(_lock);
+        assert!(!pad_takeover_quiescent(&dir));
+        drop(owner);
+        let _lock = acquire_pad_operation(&dir, PAD_LOCK_WAIT).unwrap();
+        assert_eq!(prepare_pad_restore(&dir).unwrap(), ["owned"]);
+        write_pad_ticket(&restore_request_path(&dir)).unwrap();
+        assert!(prepare_pad_hide(&dir, || false).is_err(), "queued restore must fence new takeover");
+        assert!(remove_pad_ticket(&restore_request_path(&dir)).unwrap());
+        assert!(prepare_pad_hide(&dir, || true).is_err(), "stop during UAC must cancel later request");
+        assert!(!pad_lock_busy(&dir, PAD_OWNER_LOCK).unwrap());
+        prepare_pad_hide(&dir, || false).unwrap();
+        release_pad_owner(&dir).unwrap();
+        drop(_lock);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_same_process_stop_rechecks_generation_under_operation_lock() {
+        use std::sync::{Arc, mpsc, atomic::{AtomicU64, Ordering}};
+        let dir = temp_test_dir("stale-same-process-stop");
+        let operation = acquire_pad_operation(&dir, PAD_LOCK_WAIT).unwrap();
+        let generation = Arc::new(AtomicU64::new(1));
+        let stale_generation = Arc::clone(&generation);
+        let worker_dir = dir.clone();
+        let (begun, ready) = mpsc::channel();
+        let old_stop = std::thread::spawn(move || {
+            // Old stop is permitted at call time, but may wait behind the
+            // new host's operation lock. Must not release its new owner.
+            assert_eq!(stale_generation.load(Ordering::Acquire), 1);
+            begun.send(()).unwrap();
+            restore_physical_pads_if(&worker_dir, || stale_generation.load(Ordering::Acquire) == 1)
+        });
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        generation.store(2, Ordering::Release);
+        prepare_pad_hide(&dir, || false).unwrap();
+        write_pad_ticket(&hide_request_path(&dir)).unwrap();
+        write_disabled_record(&dir, &["new-session-owned".into()]).unwrap();
+        drop(operation);
+        assert!(old_stop.join().unwrap().unwrap().is_none(), "stale stop must be skipped");
+        assert!(pad_owner_is_local(&dir).unwrap());
+        assert_eq!(read_disabled_record(&dir), ["new-session-owned"]);
+        assert!(hide_request_path(&dir).exists());
+        {
+            let _lock = acquire_pad_operation(&dir, PAD_LOCK_WAIT).unwrap();
+            assert_eq!(prepare_pad_restore(&dir).unwrap(), ["new-session-owned"]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn os_operation_lock_fences_another_process_in_same_data_dir() {
+        const ENV: &str = "EFB_PHYSICAL_PAD_LOCK_TEST_DIR";
+        if let Some(dir) = std::env::var_os(ENV) {
+            let dir = PathBuf::from(dir);
+            assert_eq!(acquire_pad_operation(&dir, Duration::ZERO).unwrap_err().kind(),
+                std::io::ErrorKind::TimedOut);
+            assert!(pad_lock_busy(&dir, PAD_OWNER_LOCK).unwrap());
+            assert!(has_pending_restore(&dir));
+            return;
+        }
+        let dir = temp_test_dir("cross-process-operation-lock");
+        let operation = acquire_pad_operation(&dir, PAD_LOCK_WAIT).unwrap();
+        let owner = open_pad_lock(&dir, PAD_OWNER_LOCK).unwrap();
+        assert!(try_pad_lock(&owner).unwrap());
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "physical_pad::tests::os_operation_lock_fences_another_process_in_same_data_dir", "--nocapture", "--test-threads=1"])
+            .env(ENV, &dir);
+        v2_core::hide_console_window(&mut child);
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{:?}", output);
+        drop(owner);
+        drop(operation);
+        assert!(pad_takeover_quiescent(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

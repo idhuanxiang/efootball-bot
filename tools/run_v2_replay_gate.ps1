@@ -158,6 +158,13 @@ $expectedLibReplays = @(
     'scenarios::stud::is_at_menu_tests::release_replay_stud_wrong_position_and_sort_focus_never_authorize_payment',
     'scenarios::stud::is_at_menu_tests::release_replay_stud_journal_blocks_prior_pending_and_restores_confirmed_quota',
     'scenarios::stud::is_at_menu_tests::release_replay_stud_journal_unwritable_or_unknown_account_blocks_confirmation',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_partial_list_exhaustion_retains_confirmed_quota',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_pause_invalidates_pre_submit_player_identity',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_completion_survives_queue_handoff_crash',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_fifty_buys_and_skills_durable_journal_counts_every_receipt',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_first_frame_config_must_match_reviewed_start',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_paused_single_step_never_consumes_and_resume_reselects',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_account_change_after_initialization_stops_before_navigation',
     'scenarios::ai_ladder::tests::release_replay_ladder_promotion_failure_is_not_a_goal_or_repeated_approval',
     'scenarios::ai_ladder::tests::release_replay_ladder_opponent_preview_does_not_reenter_the_residual_guide',
     'engine::tests::release_replay_stud_unmodified_public_transaction_frames_use_real_ocr',
@@ -380,3 +387,57 @@ Invoke-ReplaySuite -CargoArgs @(
 ) -ExpectedTests @(
     'load_vision_with_corrupt_model_reports_vision_missing'
 )
+
+# v5.0.2 audit regressions are mandatory by exact name, not just by
+# inclusion in a broad test command. Every originally required test remains.
+$expectedV502Engine = @(
+    'engine::tests::rejected_capture_frame_cannot_publish_a_restart_request',
+    'engine::tests::stale_restart_evidence_is_cancelled_and_fresh_evidence_is_one_shot',
+    'scenarios::stud::journal::tests::completion_acknowledgement_requires_exact_mode_config_and_completion',
+    'scenarios::stud::journal::tests::legacy_guard_without_completion_marker_preserves_progress'
+)
+Invoke-ReplaySuite -CargoArgs (@(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--lib',
+    '--', '--exact', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) + $expectedV502Engine) -ExpectedTests $expectedV502Engine
+
+$expectedV502Host = @(
+    'bot_host::worker::render_tests::recovery_accepts_complete_weak_decoration_in_two_frames',
+    'bot_host::worker::render_tests::recovery_waits_for_real_ring_to_clear_and_two_new_frames',
+    'bot_host::worker::render_tests::recovery_rejects_persistent_verified_ring_black_and_wrong_geometry',
+    'bot_host::queue_progress::tests::stud_queue_ack_only_after_durable_checkpoint',
+    'bot_host::worker_restart::tests::restart_failure_requires_verified_unpark_before_any_continuation',
+    'bot_host::worker_restart::tests::restart_owner_cannot_inherit_a_replaced_host_generation',
+    'bot_host::host_state::distinct_start_refusals_preserve_the_first_window_failure_and_exact_attempt_count',
+    'tools::feedback::window_history_does_not_count_non_starting_messages_as_attempts',
+    'bot_host::commands::stud_start_review_rejects_changed_account_no_ledger_mode_config_or_generation',
+    'bot_host::commands::stud_start_review_requires_same_partial_batch_and_completed_manual_discard',
+    'bot_host::commands::stud_config_mode_reports_explicit_and_legacy_mode_changes',
+    'bot_host::commands::stud_start_review_blocks_unreviewed_real_host_start_and_running_queue_review',
+    'bot_host::commands::stud_review_token_rejects_stale_account_session_and_pending_state',
+    'bot_host::lifecycle::stud_read_only_collection_does_not_attach_production_ledger_or_request_debit',
+    'parker::tests::vanished_parked_window_and_unconfirmed_exit_preserve_journal',
+    'window720::tests::corrupt_original_record_clears_only_on_verified_game_exit',
+    'window720::tests::stale_window_record_tracks_exact_original_owner',
+    'restart::tests::bound_process_rejects_wrong_identity_and_cancel_before_termination',
+    'tools::window_ops::rescue_tests::manual_rescue_admits_minimized_without_title_only_fallback',
+    'tools::window_ops::rescue_tests::rescue_minimized_dummy_rejects_wrong_owner_then_verifies_visible'
+)
+Invoke-ReplaySuite -CargoArgs (@(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'efootball-bot', '--bin', 'efootball-bot',
+    '--', '--exact', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) + $expectedV502Host) -ExpectedTests $expectedV502Host
+
+$expectedV502Pad = @(
+    'physical_pad::tests::stopped_host_cancels_queued_hide_before_delayed_helper_can_touch_devices',
+    'physical_pad::tests::restore_waits_for_consumed_ticket_until_disable_journal_and_device_are_complete',
+    'physical_pad::tests::abandoned_owner_cancels_stale_hide_but_preserves_owned_records_for_restore',
+    'physical_pad::tests::delayed_restore_respects_foreign_live_owner_and_pending_restore_fences_new_hide',
+    'physical_pad::tests::os_operation_lock_fences_another_process_in_same_data_dir',
+    'physical_pad::tests::stale_same_process_stop_rechecks_generation_under_operation_lock',
+    'physical_pad::tests::new_owner_cannot_authorize_abandoned_ticket_or_publish_partial_credential'
+)
+Invoke-ReplaySuite -CargoArgs (@(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-input', '--lib',
+    '--', '--exact', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) + $expectedV502Pad) -ExpectedTests $expectedV502Pad

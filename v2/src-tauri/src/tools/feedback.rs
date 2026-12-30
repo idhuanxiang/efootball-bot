@@ -284,7 +284,7 @@ fn diagnostic_input_summary_rejects_unconfirmed_unknown_and_stale_page_changes()
 // Read-only classification of retained logs. Use timestamps rather than
 // scenario names as session boundaries; do not confuse matching frame numbers
 // or a later zero-second startup failure with the original window fault.
-fn window_recovery_history(logs: &[LogEntry]) -> serde_json::Value {
+pub(crate) fn window_recovery_history(logs: &[LogEntry]) -> serde_json::Value {
     let mut ordered: Vec<_> = logs.iter().filter_map(|log| {
         let at = DateTime::parse_from_rfc3339(&log.ts).ok()?;
         Some((at, log))
@@ -306,8 +306,14 @@ fn window_recovery_history(logs: &[LogEntry]) -> serde_json::Value {
             session_start = None;
             continue;
         }
-        let kind = if m.starts_with("[窗口恢复] 启动拦截")
-            || (log.level == "error" && m.starts_with("存在尚未核实的停靠恢复记录")) {
+        // New start refusals carry an explicit lifecycle action. Preserve the
+        // known unstructured legacy error markers without counting warnings
+        // or other structured actions that happen to mention a start gate.
+        let startup_blocked = log.level == "error"
+            && matches!(log.action.as_deref(), None | Some("start_refused"))
+            && (m.starts_with("[窗口恢复] 启动拦截")
+                || m.starts_with("存在尚未核实的停靠恢复记录"));
+        let kind = if startup_blocked {
             blocked_count += 1;
             if first_fault.is_some() { blocked_after_fault += 1; }
             "startup_blocked"
@@ -364,6 +370,27 @@ fn historical_window_fault_and_four_blocked_restarts_are_separated() {
     assert_eq!(events[2]["kind"],"original_window_restore_result");
     assert_ne!(events[1]["session_start_at_ms"],events[3]["session_start_at_ms"]);
     assert!(events[4]["session_start_at_ms"].is_null(),"early admission gate may precede a session marker");
+}
+
+#[test]
+fn window_history_does_not_count_non_starting_messages_as_attempts() {
+    let msg = "[窗口恢复] 启动拦截：记录清理未核实";
+    let logs = [
+        ("info", None),
+        ("warn", None),
+        ("error", Some("stop")),
+        ("error", Some("start_refused")),
+        ("error", None),
+    ].into_iter().enumerate().map(|(i, (level, action))| LogEntry {
+        ts: format!("2026-12-30T07:52:0{i}+08:00"),
+        level: level.into(), module: None, kind: None,
+        action: action.map(str::to_string), session_id: None,
+        match_id: None, message: msg.into(),
+    }).collect::<Vec<_>>();
+    let history = window_recovery_history(&logs);
+    assert_eq!(history["blocked_start_count"], 2);
+    assert_eq!(history["blocked_after_first_failure_count"], 0);
+    assert!(history["first_observed_failure"].is_null());
 }
 
 fn triage(unchanged: usize, pending: usize, ignored: u64, diverged: bool) -> (&'static str, &'static str) {

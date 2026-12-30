@@ -1466,16 +1466,21 @@ fn release_replay_stud_last_token_does_not_hide_pending_result() {
 
 #[test]
 fn release_replay_stud_twenty_buys_then_twenty_skills_one_session() {
-    workshop_sequence(20);
+    workshop_sequence(20, false);
 }
 
 #[test]
 fn release_replay_stud_fifty_buys_then_fifty_skills_one_session() {
-    workshop_sequence(50);
+    workshop_sequence(50, false);
 }
 
-fn workshop_sequence(total: i32) {
-    use super::Phase;
+#[test]
+fn release_replay_stud_fifty_buys_and_skills_durable_journal_counts_every_receipt() {
+    workshop_sequence(50, true);
+}
+
+fn workshop_sequence(total: i32, durable: bool) {
+    use super::{journal, Phase};
     use crate::BotAction;
     let mut cfg = v2_core::AppConfig::default();
     cfg.stud_training.buy_goalkeeper_count = 0;
@@ -1484,6 +1489,12 @@ fn workshop_sequence(total: i32) {
     cfg.stud_training.skill_card_count = total;
     cfg.stud_training.skill_card_all = false;
     let mut s = StudScenario::buy_and_train();
+    let dir = durable.then(|| std::env::temp_dir().join(format!("efb-stud-50x50-{}-{}",std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())));
+    if let Some(dir) = &dir {
+        cfg.dry_run = false;
+        s.configure_stud_guard(dir.clone(),std::sync::Arc::new(||Some(1)));
+    }
     let list = obs(&["普通球员", "排序", "筛选"]);
     let mut sort = obs(&["排序", "价格", "取消"]);
     sort.probes.swap.sort_arrow_up = Some(true);
@@ -1500,6 +1511,7 @@ fn workshop_sequence(total: i32) {
         let mut dialog = Observation { words: transaction_words(training), ..Default::default() };
         dialog.probes.has_pixels = true;
         dialog.probes.stud_transaction_focus = Some(false);
+        if !training { dialog.probes.stud_amount_review = Some("0"); }
         assert_eq!(s.step(&dialog, &cfg), BotAction::DpadUp.with_wait(500));
         assert_eq!(s.focus_moves, 1);
         dialog.probes.stud_transaction_focus = Some(true);
@@ -1526,6 +1538,11 @@ fn workshop_sequence(total: i32) {
         s.step(&receipt, &cfg);
         assert!(s.step(&receipt, &cfg).is_confirm());
         assert_eq!(s.stud_progress().unwrap().bought, n);
+        if let Some(dir) = &dir {
+            let ledger = journal::guard_summary(dir,1).unwrap().unwrap();
+            assert_eq!(ledger.outfield_left,total-n);
+            assert!(ledger.pending.is_none() && !ledger.completed);
+        }
         assert!(s.step(&detail_frame(true), &cfg).is_confirm());
         s.step(&list, &cfg);
     }
@@ -1581,6 +1598,12 @@ fn workshop_sequence(total: i32) {
         assert_eq!(s.step(&card, &cfg), BotAction::Wait(300));
         assert!(s.step(&card, &cfg).is_confirm());
         assert_eq!(s.stud_progress().unwrap().trained, n);
+        if let Some(dir) = &dir {
+            let ledger = journal::guard_summary(dir,1).unwrap().unwrap();
+            assert_eq!(ledger.trained,n);
+            assert_eq!(ledger.train_remaining,total-n);
+            assert!(ledger.pending.is_none() && !ledger.completed);
+        }
         assert_eq!(s.step(&slots, &cfg), BotAction::Back);
         assert_eq!(s.step(&detail_frame(false), &cfg), BotAction::Back);
         s.step(&squad, &cfg);
@@ -1590,6 +1613,15 @@ fn workshop_sequence(total: i32) {
     assert_eq!(s.skill_results["假摔"], total / 2);
     assert_eq!(s.skill_results["守门员低弹道凌空球"], total / 2);
     assert_eq!(s.stud_progress().unwrap().bought, total);
+    if let Some(dir) = &dir {
+        let ledger = journal::guard_summary(dir,1).unwrap().unwrap();
+        assert!(ledger.completed && ledger.pending.is_none());
+        assert_eq!((ledger.trained,ledger.train_remaining,ledger.outfield_left),(total,0,0));
+        assert!(journal::acknowledge_completed_guard(dir,1,&ledger.mode,ledger.config).unwrap());
+        assert!(journal::guard_summary(dir,1).unwrap().is_none());
+        std::fs::remove_dir(dir.join("stud-journal")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
     s.reset();
     assert!(s.skill_results.is_empty() && !s.is_training());
 }
@@ -1631,7 +1663,13 @@ fn release_replay_stud_delivery_and_pause_never_repeat_possible_debit() {
             assert_eq!(s.remaining(), remaining);
             o.probes.stud_transaction_focus = Some(true);
             if delivery == BlockedBeforePress {
+                // Pause invalidates the unsubmitted selection even after a
+                // definite pre-press rejection. Re-enter a verified selection
+                // before riskier confirmation; the retry bound still applies.
+                assert!(!s.step(&o, &cfg).is_confirm());
+                assert!(s.transaction_sent_at.is_none());
                 for _ in 0..2 {
+                    s.phase = if training { super::Phase::TrainSkillConfirm } else { super::Phase::BuyPayment };
                     assert_eq!(s.step(&o, &cfg), BotAction::Confirm);
                     s.finish_stud_debit(BlockedBeforePress);
                 }
@@ -1919,11 +1957,19 @@ fn release_replay_stud_journal_blocks_prior_pending_and_restores_confirmed_quota
     assert_eq!(reopened.buy_acquired(StudScreen::AcquiredPopup,&receipt),BotAction::Confirm);
     assert_eq!(journal::guard_summary(&dir,1).unwrap().unwrap().outfield_left,0);
     assert_eq!(reopened.buy_finish(),BotAction::Nothing);
-    assert!(journal::guard_summary(&dir,1).unwrap().is_none());
+    let completed = journal::guard_summary(&dir,1).unwrap().unwrap();
+    assert!(completed.completed && completed.pending.is_none());
     reopened.reset();
     reopened.ensure_cfg(&cfg);
     reopened.initialize_guard(&cfg).unwrap();
-    assert_eq!(reopened.outfield_left,2); // explicitly completed batch: new batch allowed.
+    assert_eq!(reopened.outfield_left,0);
+    assert!(reopened.goal_completed() && reopened.should_stop());
+    journal::discard_reconciled_guard(&dir,1).unwrap(); // explicitly start a new batch
+    reopened.reset();
+    reopened.ensure_cfg(&cfg);
+    reopened.initialize_guard(&cfg).unwrap();
+    assert_eq!(reopened.outfield_left,2);
+    assert!(!reopened.goal_completed());
     std::fs::remove_dir(dir.join("stud-journal")).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
@@ -1958,4 +2004,187 @@ fn release_replay_stud_journal_unwritable_or_unknown_account_blocks_confirmation
     assert_eq!(s.step(&payment,&cfg),BotAction::Nothing);
     assert!(s.should_stop());
     std::fs::remove_file(dir).unwrap();
+}
+
+
+#[test]
+fn release_replay_stud_partial_list_exhaustion_retains_confirmed_quota() {
+    use super::{journal, StudScreen};
+    use std::sync::Arc;
+    for chained in [false, true] {
+        let dir = std::env::temp_dir().join(format!("efb-offline-audit-{}-{}-{}", std::process::id(),chained,std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut cfg = v2_core::AppConfig { dry_run: false, ..Default::default() };
+        cfg.stud_training.buy_outfield_count=2;
+        cfg.stud_training.buy_goalkeeper_count=0;
+        cfg.stud_training.skill_card_all=false;
+        cfg.stud_training.skill_card_count=5;
+        let start=|| {
+            let mut s=if chained {StudScenario::buy_and_train()} else {StudScenario::train()};
+            s.configure_stud_guard(dir.clone(),Arc::new(||Some(1)));
+            s.ensure_cfg(&cfg);
+            s.initialize_guard(&cfg).unwrap();
+            s
+        };
+        let mut s=start();
+        s.training=true;
+        s.outfield_left=0;
+        s.list_count_exact=true;
+        s.list_player_count=2;
+        for _ in 0..2 {
+            s.skill_completed=true;
+            s.persist_guard(None).unwrap();
+            let entry=journal::guard_summary(&dir,1).unwrap().unwrap();
+            println!("chain={chained}: saved trained={}, remaining={}",entry.trained,entry.train_remaining);
+            s.train_skill_back_list(StudScreen::SquadList,&obs(&[]));
+        }
+        let exists=journal::guard_summary(&dir,1).unwrap().is_some();
+        let r=start();
+        println!("goal={} stop={} ledger_exists={} reopened train={} trained={} remaining={} outfield_left={}",s.goal_completed(),s.should_stop(),exists,r.training,r.trained_runs,r.train_remaining,r.outfield_left);
+        assert!(!s.goal_completed() && s.should_stop());
+        assert!(exists && r.train_remaining==3 && r.trained_runs==2 && r.training && r.outfield_left==0);
+        assert!(!journal::guard_summary(&dir,1).unwrap().unwrap().completed);
+        journal::clear(&dir,1).unwrap();
+        std::fs::remove_dir(dir.join("stud-journal")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+}
+
+#[test]
+fn release_replay_stud_pause_invalidates_pre_submit_player_identity() {
+    use super::{journal, StudScreen};
+    use std::{sync::Arc,time::{Duration,Instant}};
+    let dir = std::env::temp_dir().join(format!("efb-offline-pause-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let mut cfg = v2_core::AppConfig { dry_run: false, ..Default::default() };
+    cfg.stud_training.buy_outfield_count=0;
+    cfg.stud_training.buy_goalkeeper_count=1;
+    let mut s=StudScenario::buy();
+    s.configure_stud_guard(dir.clone(),Arc::new(||Some(1)));
+    s.ensure_cfg(&cfg);
+    s.initialize_guard(&cfg).unwrap();
+    s.buying_gk=true;
+    s.phase=super::Phase::BuyDetail;
+    assert!(s.buy_detail(StudScreen::ContractDetail,&contract_detail(true)).is_confirm());
+    let now=Instant::now();
+    s.on_pause_changed(true, now - Duration::from_secs(24));
+    s.on_pause_changed(false, now);
+    let mut d=debit_dialog(false);
+    d.probes.stud_amount_review=Some("0");
+    let action=s.step(&d,&cfg);
+    println!("fresh 0 GP payment only after pause: action={action:?}, journal={:?}",journal::guard_summary(&dir,1));
+    assert!(!action.is_confirm());
+    assert!(journal::guard_summary(&dir,1).unwrap().is_none());
+    // Fresh verified category and stage are needed to authorize payment again.
+    s.phase=super::Phase::BuyDetail;
+    assert!(s.buy_detail(StudScreen::ContractDetail,&contract_detail(true)).is_confirm());
+    assert!(s.step(&d,&cfg).is_confirm());
+    assert_eq!(journal::guard_summary(&dir,1).unwrap().unwrap().pending,Some("buy_gk"));
+    journal::clear(&dir,1).unwrap();
+    std::fs::remove_dir(dir.join("stud-journal")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+
+#[test]
+fn release_replay_stud_completion_survives_queue_handoff_crash() {
+    use super::{journal,StudScreen};
+    use std::sync::Arc;
+    let dir=std::env::temp_dir().join(format!("efb-audit-queue-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let mut cfg=v2_core::AppConfig { dry_run:false, ..Default::default() };
+    cfg.stud_training.skill_card_all=false;
+    cfg.stud_training.skill_card_count=1;
+    let start=|| {
+        let mut s=StudScenario::train();
+        s.configure_stud_guard(dir.clone(),Arc::new(||Some(1)));
+        s.ensure_cfg(&cfg);
+        s.initialize_guard(&cfg).unwrap();
+        s
+    };
+    let mut s=start();
+    s.skill_completed=true;
+    s.persist_guard(None).unwrap();
+    assert_eq!(journal::guard_summary(&dir,1).unwrap().unwrap().train_remaining,0);
+    s.train_skill_back_list(StudScreen::SquadList,&obs(&[]));
+    assert!(s.goal_completed());
+    let mut engine=crate::engine::BotEngine::new(cfg.clone());
+    engine.register(Box::new(s));
+    engine.set_queue_chain(vec!["intlweekly".into()]);
+    let out=engine.poll_side_channels();
+    let ledger=journal::guard_summary(&dir,1).unwrap();
+    println!("queue: ledger={ledger:?}, delivered_completion={:?}, stop_requested={}, returning_to_menu={}",out.queue_task_completed,out.stop_requested,out.logs.iter().any(|l|l.contains("任务接力")));
+    assert!(ledger.as_ref().is_some_and(|r| r.completed && r.train_remaining == 0 && r.pending.is_none()));
+    assert!(out.queue_task_completed.is_none() && !out.stop_requested);
+    drop(engine);
+    let reopened=start();
+    println!("if old queue reopens workshop: trained={} remaining={}",reopened.trained_runs,reopened.train_remaining);
+    assert_eq!(reopened.train_remaining,0);
+    assert_eq!(reopened.trained_runs,1);
+    assert!(reopened.goal_completed() && reopened.should_stop());
+    journal::discard_reconciled_guard(&dir,1).unwrap();
+    let new=start();
+    assert_eq!(new.train_remaining,1);
+    assert_eq!(new.trained_runs,0);
+    assert!(!new.goal_completed());
+    std::fs::remove_dir(dir.join("stud-journal")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+
+#[test]
+fn release_replay_stud_first_frame_config_must_match_reviewed_start() {
+    use super::Phase;
+    use crate::BotAction;
+    let cfg = v2_core::AppConfig::default();
+    let mut s = StudScenario::buy();
+    let review = (cfg.stud_training.buy_goalkeeper_count, cfg.stud_training.buy_outfield_count,
+        cfg.stud_training.train_goalkeepers, cfg.stud_training.skill_card_count,
+        cfg.stud_training.skill_card_all);
+    s.bind_stud_start_config(review);
+    s.reset();
+    let mut changed = cfg.clone();
+    changed.stud_training.buy_outfield_count = review.1 + 1;
+    s.phase = Phase::BuyPayment;
+    assert_eq!(s.step(&debit_dialog(false),&changed),BotAction::Nothing);
+    assert!(s.should_stop());
+    assert!(s.stop_reason().unwrap().contains("配置在启动审核后发生变化"));
+}
+
+#[test]
+fn release_replay_stud_paused_single_step_never_consumes_and_resume_reselects() {
+    use super::Phase;
+    let cfg = v2_core::AppConfig::default();
+    let now = std::time::Instant::now();
+    for training in [false,true] {
+        let mut s = if training { StudScenario::train() } else { StudScenario::buy() };
+        s.phase = if training { Phase::TrainSkillConfirm } else { Phase::BuyPayment };
+        let dialog = debit_dialog(training);
+        s.on_pause_changed(true,now);
+        assert!(!s.step(&dialog,&cfg).is_confirm());
+        assert!(!s.stud_debit_requested());
+        s.on_pause_changed(false,now);
+        assert!(!s.step(&dialog,&cfg).is_confirm());
+        assert!(s.transaction_sent_at.is_none());
+    }
+}
+
+
+#[test]
+fn release_replay_stud_account_change_after_initialization_stops_before_navigation() {
+    use crate::BotAction;
+    use std::sync::{Arc,atomic::{AtomicU32,Ordering}};
+    let dir=std::env::temp_dir().join(format!("efb-stud-account-binding-{}-{}",std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let mut cfg = v2_core::AppConfig { dry_run:false, ..Default::default() };
+    cfg.stud_training.buy_outfield_count=1;
+    let current = Arc::new(AtomicU32::new(1));
+    let reader=Arc::clone(&current);
+    let mut s = StudScenario::buy();
+    s.configure_stud_guard(dir.clone(),Arc::new(move||Some(reader.load(Ordering::SeqCst))));
+    let list=obs(&["普通球员","排序","筛选"]);
+    assert!(!s.step(&list,&cfg).is_confirm());
+    assert!(!s.should_stop());
+    current.store(2,Ordering::SeqCst);
+    assert_eq!(s.step(&list,&cfg),BotAction::Nothing);
+    assert!(s.should_stop());
+    assert!(s.stop_reason().unwrap().contains("账号已发生变化"));
+    assert!(super::journal::guard_summary(&dir,2).unwrap().is_none());
 }

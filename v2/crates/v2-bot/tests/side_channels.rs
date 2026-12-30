@@ -198,6 +198,7 @@ fn poll_side_channels_handoff_wins_over_stop_and_restart() {
     assert_eq!(out.handoff_switched.as_deref(), Some("b"));
     assert_eq!(e.active_scenario_id(), Some("b"));
     assert!(!out.stop_requested);
+    assert!(!out.restart_requested);
     assert!(!e.is_stopped());
     assert_eq!(*restarted_with.lock().unwrap(), None);
 }

@@ -2,7 +2,7 @@
 //!
 //! 编排（停捕获 → 杀整棵进程树 → 拉起 → 等窗口 → 重绑）放在 `bot_host.rs` 的
 //! worker 循环里（它持有捕获器/停靠器/引擎）；这里只放可单测的 Win32 助手：
-//! - `kill_game_tree_stop_aware`：taskkill 杀整棵进程树，等 15s（C# `KILL_WAIT_MS`）；
+//! - `BoundGameProcess`：仅终止事先核实并保留句柄的游戏进程，等 15s；
 //! - `wait_for_game_window_stop_aware`：可取消地等窗口 120s 且客户区 >100×100（C# `WINDOW_WAIT_MS`）；
 //! - `is_elevated`：是否提权（未提权时杀进程/移窗口可能被 UIPI 挡，报错要明说）。
 //!
@@ -41,6 +41,22 @@ pub fn is_game_running() -> bool {
 /// successfully checked, never when enumeration failed.
 #[cfg(target_os = "windows")]
 pub(crate) fn game_presence() -> Result<bool, String> {
+    process_inventory_matches(|_, name| crate::tools::GAME_PROCESS_NAMES.iter().any(|candidate| candidate.eq_ignore_ascii_case(name)))
+}
+
+/// A journal with a known owner is tied to the exact original PID, not any
+/// game with a matching name. Any surviving PID (even reused by a different
+/// executable) is treated as present; an uncertain inventory may not erase it.
+#[cfg(target_os = "windows")]
+pub(crate) fn journal_owner_presence(owner: Option<u32>) -> Result<bool, String> {
+    match owner.filter(|pid| *pid != 0) {
+        Some(pid) => process_inventory_matches(|current, _| current == pid),
+        None => game_presence(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn process_inventory_matches(matches: impl Fn(u32, &str) -> bool) -> Result<bool, String> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32, TH32CS_SNAPPROCESS,
     };
@@ -63,7 +79,7 @@ pub(crate) fn game_presence() -> Result<bool, String> {
     loop {
         let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
         let name_bytes: Vec<u8> = entry.szExeFile[..end].iter().map(|&c| c as u8).collect();
-        if crate::tools::GAME_PROCESS_NAMES.iter().any(|name| name.eq_ignore_ascii_case(&String::from_utf8_lossy(&name_bytes))) {
+        if matches(entry.th32ProcessID, &String::from_utf8_lossy(&name_bytes)) {
             return Ok(true);
         }
         if let Err(e) = unsafe { Process32Next(snap, &mut entry) } {
@@ -78,51 +94,133 @@ pub fn is_game_running() -> bool {
     false
 }
 
-/// 杀整棵进程树并等进程退出；等待期间每 300ms 检查一次 `should_stop`。
-/// 用户点停止时立刻返回，不再把 worker 拖满 15s（G11 唯一不可中断的等待）。
-/// 返回第二个元素以「已取消」开头时，调用方应直接放弃重启而不是当成失败。
+/// A retained Windows process handle is the identity of the process that
+/// supplied the captured frame. A later process with the same name or reused
+/// PID cannot inherit this handle, and the title alone is never sufficient.
+#[cfg(target_os = "windows")]
+pub(crate) struct BoundGameProcess {
+    handle: windows::Win32::Foundation::HANDLE,
+    hwnd: isize,
+    pid: u32,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for BoundGameProcess {
+    fn drop(&mut self) {
+        unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.handle); }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl BoundGameProcess {
+    pub(crate) fn bind(hwnd: isize, pid: u32) -> Result<Self, String> {
+        Self::bind_checked(hwnd, pid, |name| {
+            crate::tools::GAME_PROCESS_NAMES.iter().any(|candidate| candidate.eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn bind_checked(hwnd: isize, pid: u32, allowed_image: impl FnOnce(&str) -> bool) -> Result<Self, String> {
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        };
+        if pid == 0 || hwnd == 0 || crate::window720::window_pid(hwnd) != pid {
+            return Err("原游戏窗口身份已改变".into());
+        }
+        let handle = unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid)
+        }.map_err(|e| format!("绑定原游戏进程失败：{e}"))?;
+        let bound = Self { handle, hwnd, pid };
+        let mut buf = vec![0u16; 32768];
+        let mut length = buf.len() as u32;
+        unsafe {
+            QueryFullProcessImageNameW(handle, PROCESS_NAME_FORMAT(0), windows::core::PWSTR(buf.as_mut_ptr()), &mut length)
+        }.map_err(|e| format!("核实游戏进程路径失败：{e}"))?;
+        let image = String::from_utf16_lossy(&buf[..length as usize]);
+        let name = std::path::Path::new(&image).file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !allowed_image(name) || !bound.still_matches(hwnd, pid) {
+            return Err("无法确认原游戏进程与窗口身份".into());
+        }
+        Ok(bound)
+    }
+
+    pub(crate) fn still_matches(&self, hwnd: isize, pid: u32) -> bool {
+        use windows::Win32::Foundation::{HWND, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::{GetProcessId, WaitForSingleObject};
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+        self.hwnd == hwnd && self.pid == pid && pid != 0 && hwnd != 0
+            && unsafe { GetProcessId(self.handle) } == pid
+            && unsafe { WaitForSingleObject(self.handle, 0) } == WAIT_TIMEOUT
+            && unsafe { IsWindow(Some(HWND(hwnd as _))) }.as_bool()
+            && crate::window720::window_pid(hwnd) == pid
+    }
+
+    /// Shut down only the captured process, not every executable with this
+    /// name. A handle-based termination avoids a PID-reuse race. Do not
+    /// terminate unbound descendants: parent PIDs alone aren't a reliable
+    /// identity after a process exits, and killing the wrong process is worse.
+    pub(crate) fn terminate_stop_aware(&self, admit: impl Fn() -> bool, should_stop: impl Fn() -> bool) -> (bool, bool, String) {
+        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+        if should_stop() {
+            return (false, false, "已取消（用户停止，不结束游戏进程）".into());
+        }
+        if !self.still_matches(self.hwnd, self.pid) {
+            return (false, false, "原游戏窗口或进程身份已失效，取消重启".into());
+        }
+        if should_stop() {
+            return (false, false, "已取消（用户停止，不结束游戏进程）".into());
+        }
+        if !admit() {
+            return (false, false, "重启决策已失效，取消旧请求".into());
+        }
+        if let Err(e) = unsafe { TerminateProcess(self.handle, 1) } {
+            // A concurrent natural exit is safe only when confirmed by the
+            // retained handle, never by a failed process enumeration.
+            if unsafe { WaitForSingleObject(self.handle, 0) } != WAIT_OBJECT_0 {
+                return (false, true, format!("终止原游戏进程失败：{e}"));
+            }
+        }
+        let deadline = Instant::now() + KILL_WAIT;
+        loop {
+            if should_stop() {
+                return (false, true, "已取消（用户停止，不等游戏退出）".into());
+            }
+            match unsafe { WaitForSingleObject(self.handle, 100) } {
+                WAIT_OBJECT_0 => return (true, true, "已核验原游戏进程退出".into()),
+                WAIT_TIMEOUT if Instant::now() < deadline => {}
+                WAIT_TIMEOUT => return (false, true, "15s 内原游戏进程未退出，放弃重启".into()),
+                other => return (false, true, format!("原游戏进程退出核验失败：{other:?}")),
+            }
+        }
+    }
+}
+
+/// Completion-time close keeps its established API but still requires a
+/// verified game identity. A windowless or uncertain process is not killed by name.
 #[cfg(target_os = "windows")]
 pub fn kill_game_tree_stop_aware<F>(should_stop: F) -> (bool, String)
 where
     F: Fn() -> bool,
 {
-    use std::process::Command;
-    // taskkill 是控制台程序：不加 CREATE_NO_WINDOW 会闪一个黑窗口。
-    // 游戏重启（G11）是挂机中途的常规操作，用户不应看到命令行闪现。
-    let mut cmd = Command::new("taskkill");
-    v2_core::hide_console_window(&mut cmd);
-    let out = cmd.args(["/F", "/T", "/IM", GAME_EXE]).output();
-    match out {
-        Ok(o) if !o.status.success() => {
-            // 128 = 找不到进程：本来就没在跑，算已退干净。
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            if o.status.code() == Some(128)
-                || stderr.contains("找不到")
-                || stderr.contains("not found")
-            {
-                return (true, "游戏进程本来就不在跑".to_string());
+    if should_stop() {
+        return (false, "已取消（用户停止）".into());
+    }
+    match crate::tools::find_game_window() {
+        Some(hwnd) => {
+            let raw = hwnd.0 as isize;
+            match BoundGameProcess::bind(raw, crate::window720::window_pid(raw)) {
+                Ok(bound) => { let (ok, _, message) = bound.terminate_stop_aware(|| true, should_stop); (ok, message) },
+                Err(e) => (false, e),
             }
-            // taskkill 失败仍继续等：可能进程正在自己退出。
         }
-        Err(e) => return (false, format!("taskkill 启动失败：{e}")),
-        _ => {}
+        None => match game_presence() {
+            Ok(false) => (true, "游戏进程本来就不在跑".into()),
+            Ok(true) => (false, "未找到可核实的游戏窗口，拒绝按名称结束进程".into()),
+            Err(e) => (false, format!("游戏进程状态未核实：{e}")),
+        },
     }
-    let deadline = Instant::now() + KILL_WAIT;
-    while Instant::now() < deadline {
-        if !is_game_running() {
-            return (true, "游戏进程已退出".to_string());
-        }
-        if should_stop() {
-            return (false, "已取消（用户停止，不等游戏退出）".to_string());
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
-    (
-        false,
-        "15s 内游戏进程未退干净（可能卡在写存档/子进程），放弃重启".to_string(),
-    )
 }
-
 /// 当前进程是否已提权（管理员）。未提权时杀高权限游戏进程 / 移窗口
 /// 可能被 UIPI 挡住，调用方应在报错里明说这一点。
 #[cfg(target_os = "windows")]
@@ -287,6 +385,29 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[cfg(windows)]
+    #[test]
+    fn bound_process_rejects_wrong_identity_and_cancel_before_termination() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
+        let h = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("restart identity fixture"),
+            WS_POPUP, 10, 10, 480, 270, None, None, None, None) }.unwrap();
+        let hwnd = h.0 as isize;
+        let pid = std::process::id();
+        assert!(journal_owner_presence(Some(pid)).unwrap());
+        assert!(BoundGameProcess::bind(hwnd, pid).is_err(), "a test binary is not the game");
+        assert!(BoundGameProcess::bind_checked(hwnd, pid.wrapping_add(1), |_| true).is_err());
+        let bound = BoundGameProcess::bind_checked(hwnd, pid, |_| true).unwrap();
+        assert!(bound.still_matches(hwnd, pid));
+        assert!(!bound.still_matches(hwnd, pid.wrapping_add(1)));
+        assert!(!bound.terminate_stop_aware(|| true, || true).0);
+        assert!(!bound.terminate_stop_aware(|| true, || true).1, "cancel never attempts termination");
+        assert!(!bound.terminate_stop_aware(|| false, || false).1, "stale decision must never attempt termination");
+        unsafe { DestroyWindow(h) }.unwrap();
+        assert!(!bound.still_matches(hwnd, pid));
+        let (killed, attempted, _) = bound.terminate_stop_aware(|| true, || false);
+        assert!(!killed && !attempted, "stale window must never terminate the fixture process");
+    }
     #[test]
     fn wait_returns_when_client_big_enough() {
         let calls = AtomicUsize::new(0);

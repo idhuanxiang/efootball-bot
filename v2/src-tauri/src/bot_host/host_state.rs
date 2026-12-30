@@ -75,6 +75,9 @@ pub(crate) struct HostState {
     /// 上次「动作」日志的时间（动作类型变化时记一条，1.2s 内不重复）。
     pub(super) last_action_log_at: Option<Instant>,
     pub(super) last_error: Option<String>,
+    /// Admission failures are distinct events even when the error text stays
+    /// unchanged. Set once per reserved start, not once per distinct message.
+    pub(super) start_refusal_recorded: bool,
     /// 本次停机的可读原因（「已完成 20 场…」「输入链路无响应…」）。
     /// 用户自己按停止时为空。随下一次 `bot_start` 清空。
     pub(super) stop_reason: Option<String>,
@@ -520,6 +523,7 @@ impl HostState {
         match event {
             SessionEvent::Begin => {
                 self.session_generation = self.session_generation.saturating_add(1);
+                self.start_refusal_recorded = false;
                 self.stop = Arc::new(AtomicBool::new(false));
                 self.audio_maintain.store(false, Ordering::Release);
                 self.audio_maintain = Arc::new(AtomicBool::new(false));
@@ -644,6 +648,7 @@ impl Default for HostState {
             last_action_info: None,
             last_action_log_at: None,
             last_error: None,
+            start_refusal_recorded: false,
             stop_reason: None,
             worker_phase: EnginePhaseProbe::default(),
             running: false,
@@ -878,6 +883,61 @@ impl HostState {
             self.push_log("error", message);
         }
     }
+
+    /// Log exactly one admission failure for the reserved start. Unlike
+    /// per-tick errors, identical failures on separate attempts are evidence,
+    /// not duplicates. Keep the same message/kind for the existing UI toast
+    /// coalescing; do not append a changing attempt number to the message.
+    pub(super) fn note_start_refusal(&mut self, message: String) {
+        if !self.starting || self.start_refusal_recorded {
+            return;
+        }
+        self.start_refusal_recorded = true;
+        self.last_error = Some(message.clone());
+        self.push_log_full("error", LogFields {
+            module: Some("bot_host"),
+            kind: Some("lifecycle"),
+            action: Some("start_refused"),
+            ..Default::default()
+        }, message);
+    }
+}
+
+#[test]
+fn distinct_start_refusals_preserve_the_first_window_failure_and_exact_attempt_count() {
+    let mut st = HostState::default();
+    let original = "用户激活游戏窗口：停靠恢复未核实，已保留恢复记录，停止挂机";
+    let blocked = "[窗口恢复] 启动拦截：记录清理未核实";
+    st.note_error(original.into());
+    // A call outside a reserved start cannot manufacture another attempt.
+    st.note_start_refusal(blocked.into());
+    assert_eq!(st.logs.len(), 1);
+
+    for _ in 0..4 {
+        st.transition(SessionEvent::Begin);
+        st.note_start_refusal(blocked.into());
+        // Repeated reporting within this same attempt is not another start.
+        st.note_start_refusal(blocked.into());
+        st.note_error(blocked.into());
+        st.transition(SessionEvent::StartFailed);
+        assert_eq!(st.last_error.as_deref(), Some(blocked));
+    }
+    st.note_start_refusal(blocked.into());
+    // Repeated ordinary worker errors still coalesce to one log.
+    st.note_error("普通运行错误".into());
+    st.note_error("普通运行错误".into());
+    assert_eq!(st.logs.len(), 6);
+    let attempts: Vec<_> = st.logs.iter().filter(|entry| {
+        entry.action.as_deref() == Some("start_refused")
+    }).collect();
+    assert_eq!(attempts.len(), 4);
+    assert!(attempts.iter().all(|entry| entry.message == blocked
+        && entry.level == "error" && entry.kind.as_deref() == Some("lifecycle")));
+    let history = crate::tools::window_recovery_history(
+        &st.logs.iter().cloned().collect::<Vec<_>>());
+    assert_eq!(history["blocked_start_count"], 4);
+    assert_eq!(history["blocked_after_first_failure_count"], 4);
+    assert_eq!(history["first_observed_failure"]["detail"], original);
 }
 
 #[cfg(test)]

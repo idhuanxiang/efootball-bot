@@ -12,6 +12,8 @@ use super::*;
 
 mod degraded;
 mod setup;
+#[cfg(all(test, target_os = "windows"))]
+mod render_tests;
 #[cfg(target_os = "windows")]
 mod completion;
 #[cfg(target_os = "windows")]
@@ -111,7 +113,7 @@ pub(super) fn verify_resize_render_with_loading(
                 (capturer.backend_name() == "wgc").then_some(target),
             )
         };
-        let loading = v2_bot::probes::corner_loading_spinner(&frame, false, false);
+        let loading = v2_bot::probes::verified_corner_loading_ring(&frame);
         if loading { deadline = deadline.max(started + loading_budget); }
         let unsafe_phase = loading || (before_resize && frame_looks_like_live_pitch(&frame));
         capturer.recycle(frame.bgra);
@@ -406,6 +408,8 @@ pub(super) struct WindowsTickState {
     pub(super) data_dir: PathBuf,
     pub(super) hwnd: isize,
     pub(super) capture_pid: u32,
+    /// Retained from before opening this capture, not discovered by name at restart.
+    pub(super) restart_target: Option<restart::BoundGameProcess>,
     /// 捕获后端是否为进程内 WGC（停靠后仍能取到屏外窗口画面；DXGI 整屏不行）。
     pub(super) backend_wgc: bool,
     pub(super) proxy_watch: ProxyWatch,
@@ -614,6 +618,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         finish_worker(&state, &stop, StopReason::WindowUnavailable);
         return;
     }
+    let restart_target = restart::BoundGameProcess::bind(hwnd, capture_pid).ok();
     let mut via_auto = false;
     let mut capturer: Box<dyn Capturer> = {
         let guard = lock(&engine);
@@ -696,7 +701,7 @@ fn worker_loop_windows(deps: LoopDeps) {
                     check_exact_client.then_some(client),
                 )
             };
-            let loading = v2_bot::probes::corner_loading_spinner(&frame, false, false);
+            let loading = v2_bot::probes::verified_corner_loading_ring(&frame);
             let in_match = frame_looks_like_live_pitch(&frame);
             capturer.recycle(frame.bgra);
             let framed = crate::window720::is_framed_window(hwnd);
@@ -800,7 +805,10 @@ fn worker_loop_windows(deps: LoopDeps) {
     }
     let session = lock(&state).active_scenario.clone();
     if should_hide_physical_pads(hide_physical, pad_backend) {
-        match hide_physical_pads(&data_dir) {
+        match v2_input::hide_physical_pads_cancellable(&data_dir, || {
+            stop.load(Ordering::Acquire)
+                || steam_input.as_ref().is_some_and(|s| !s.verified())
+        }) {
             Ok(r) => {
                 let level = if r.success { "info" } else { "warn" };
                 // 任务代办（首次授权后）不是故障：只记日志，不进 warnings；
@@ -847,6 +855,25 @@ fn worker_loop_windows(deps: LoopDeps) {
                 );
             }
         }
+    }
+    // Do not connect a virtual controller if a delayed task can still mutate
+    // the physical devices, or stop/account change arrived during authorization.
+    if stop.load(Ordering::Acquire) || steam_input.as_ref().is_some_and(|s| !s.verified()) {
+        restore_pads_logged(&state, &data_dir, "启动中止时");
+        let reason = if stop.load(Ordering::Acquire) {
+            StopReason::UserStop
+        } else {
+            stop_for_changed_steam_account(&state, &stop);
+            StopReason::SteamAccountChanged
+        };
+        finish_worker(&state, &stop, reason);
+        return;
+    }
+    if should_hide_physical_pads(hide_physical, pad_backend)
+        && !v2_input::pad_takeover_quiescent(&data_dir)
+    {
+        restore_pads_logged(&state, &data_dir, "接管任务仍未结束");
+        return worker_loop_degraded(deps_for_degraded(), "实体手柄接管或恢复尚未核实，请停止后重试。".into());
     }
     // W3-B(b)：按 `AppConfig.Pad.Backend` 选手柄后端（旧版无视配置、永远走代理
     // 共享内存，配了 VIIPER 也白配）。装配失败时先把刚禁的手柄恢复了再降级，
@@ -1079,6 +1106,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         data_dir: data_dir.clone(),
         hwnd,
         capture_pid,
+        restart_target: restart_target.filter(|bound| bound.still_matches(hwnd, capture_pid)),
         backend_wgc,
         proxy_watch: ProxyWatch::new(matches!(pad_backend,
             PadBackendKind::XInputProxy | PadBackendKind::Unknown(_)), Instant::now()),
@@ -1133,6 +1161,11 @@ fn worker_loop_windows(deps: LoopDeps) {
         plan,
     );
     panic_guard.armed = false;
+    // Completion may close only the same captured process, even though the
+    // earlier cleanup consumes tick_state.
+    let completion_restart_target = tick_state.restart_target.take();
+    let completion_hwnd = tick_state.hwnd;
+    let completion_pid = tick_state.capture_pid;
     let stats_saved = cleanup_before_terminal_io(
         || {
             // Release input before device/window cleanup or writes. A failed
@@ -1236,7 +1269,15 @@ fn worker_loop_windows(deps: LoopDeps) {
             })
             .unwrap_or((false, false, String::new()));
         if close_game {
-            let (ok, msg) = crate::restart::kill_game_tree_stop_aware(|| stop.load(Ordering::Acquire));
+            let (ok, msg) = completion_restart_target.as_ref()
+                .filter(|bound| bound.still_matches(completion_hwnd, completion_pid))
+                .map_or_else(|| (false, "原游戏身份未核实，不关闭新窗口".to_owned()), |bound| {
+                    let (ok, _, msg) = bound.terminate_stop_aware(
+                        || Arc::ptr_eq(&lock(&state).stop, &stop),
+                        || stop.load(Ordering::Acquire),
+                    );
+                    (ok, msg)
+                });
             lock(&state).push_log(if ok { "info" } else { "warn" }, format!("达标后关闭游戏：{msg}"));
             if stop.load(Ordering::Acquire) { return; }
         }

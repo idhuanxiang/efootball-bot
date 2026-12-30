@@ -927,6 +927,15 @@ pub fn corner_loading_spinner(frame: &Frame, blue_advance: bool, back_only: bool
     hint||verified
 }
 
+// Geometry/rebind verification is not authorization to press a button.
+// Weak bright pixels are often normal decorations on a complete game canvas.
+// Only the structurally verified ring may veto geometry or extend its wait;
+// the engine retains the original weak cue and independent-page safety gate.
+#[must_use]
+pub fn verified_corner_loading_ring(frame: &Frame) -> bool {
+    corner_loading_evidence(frame, false, false).1
+}
+
 // Keep the payment meaning even if OCR drops filler words or punctuation.
 fn gp_signing_intent(text: &str) -> bool {
     let text = text.to_ascii_uppercase();

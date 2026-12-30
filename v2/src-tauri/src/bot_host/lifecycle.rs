@@ -10,6 +10,71 @@ pub(super) fn should_refuse_missing_game(
     !auto_launch_game && !in_rotation && !dry_run && !has_game_window && !game_process_running
 }
 
+/// Dedicated collector has a read-only engine guard and zero workshop
+/// quotas. Keep it isolated from production ledger even on completion.
+fn bind_workshop_session_guard(
+    scenario: &mut dyn v2_bot::Scenario, dir: &Path,
+    account_reader: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
+    key: commands::StudConfigKey, read_only_collection: bool,
+) {
+    if !read_only_collection {
+        scenario.configure_stud_guard(dir.to_path_buf(), account_reader);
+        scenario.bind_stud_start_config(key);
+    }
+}
+
+#[test]
+fn stud_read_only_collection_does_not_attach_production_ledger_or_request_debit() {
+    use std::sync::atomic::AtomicUsize;
+    let root = std::env::temp_dir().join(format!("efb-stud-collection-isolation-{}-{}",std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let journal = root.join("stud-journal");
+    fs::create_dir_all(&journal).unwrap();
+    let record = journal.join("123.json");
+    let prior = serde_json::json!({
+        "version":1,"account":123,"mode":"intlstudbuy","config":[1,2,false,3,false],
+        "training":false,"gk_left":1,"outfield_left":2,"train_remaining":3,
+        "trained":0,"pending":"BuyGk","completed":false,
+    }).to_string();
+    fs::write(&record,&prior).unwrap();
+    assert!(v2_bot::scenarios::stud::guard_summary(&root,123).unwrap().is_some());
+    let mut real = AppConfig::default();
+    real.stud_training.buy_goalkeeper_count = 1;
+    real.stud_training.buy_outfield_count = 2;
+    real.stud_training.skill_card_count = 3;
+    real.stud_training.skill_card_all = true;
+    let cfg = collection::session_config(real);
+    let key = commands::stud_config_key(&cfg);
+    assert_eq!((key.0,key.1,key.3,key.4),(0,0,0,false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&reads);
+    let reader: Arc<dyn Fn() -> Option<u32> + Send + Sync> = Arc::new(move || {
+        count.fetch_add(1,Ordering::Relaxed); Some(123)
+    });
+    for mode in ["intlstudbuy","intlstudtrain"] {
+        let mut scenario = all_scenarios().into_iter().find(|s| s.id()==mode).unwrap();
+        bind_workshop_session_guard(scenario.as_mut(),&root,Arc::clone(&reader),key,true);
+        for _ in 0..2 {
+            scenario.step(&v2_bot::Observation::default(),&cfg);
+            assert!(!scenario.stud_debit_requested());
+        }
+    }
+    assert_eq!(reads.load(Ordering::Relaxed),0);
+    assert_eq!(fs::read_to_string(&record).unwrap(),prior);
+    // Control: real-mode registration attaches the ledger and detects the
+    // unresolved transaction instead of using the zeroed collection config.
+    let mut direct = all_scenarios().into_iter().find(|s|s.id()=="intlstudbuy").unwrap();
+    bind_workshop_session_guard(direct.as_mut(),&root,reader,key,false);
+    direct.step(&v2_bot::Observation::default(),&cfg);
+    assert!(reads.load(Ordering::Relaxed)>0);
+    assert!(direct.should_stop());
+    assert!(!direct.stud_debit_requested());
+    assert_eq!(fs::read_to_string(&record).unwrap(),prior);
+    fs::remove_file(record).unwrap();
+    fs::remove_dir(journal).unwrap();
+    fs::remove_dir(root).unwrap();
+}
+
 impl BotHost {
     /// Serialize manual recovery with session admission and terminal cleanup.
     pub(crate) fn rescue_window_checked(&self) -> Result<crate::tools::OkMessage, String> {
@@ -36,7 +101,7 @@ impl BotHost {
     /// 两次并发 `start` 只有第一次能置起 `starting` 并继续，第二
     /// 次直接返回当前状态，不会起两个 worker 线程跑同一个 engine。
     pub fn start(&self, scenario_id: &str) -> Result<BotStatus, String> {
-        self.start_impl(scenario_id, None, None, false)
+        self.start_impl(scenario_id, None, None, false, None, None)
     }
 
     #[cfg(target_os = "windows")]
@@ -45,7 +110,7 @@ impl BotHost {
         scenario_id: &str,
         run: Arc<collection::Collector>,
     ) -> Result<BotStatus, String> {
-        self.start_impl(scenario_id, Some(run), None, false)
+        self.start_impl(scenario_id, Some(run), None, false, None, None)
     }
 
     pub(super) fn start_impl(
@@ -54,11 +119,22 @@ impl BotHost {
         run: Option<Arc<collection::Collector>>,
         rotation_owner: Option<&Arc<AtomicBool>>,
         resume: bool,
+        stud_review: Option<&str>,
+        queue_stud_key: Option<commands::StudConfigKey>,
     ) -> Result<BotStatus, String> {
         if find_module(scenario_id).is_none() {
             return Err(format!("未注册的场景 id：{scenario_id}"));
         }
-        let stop = {
+        // Hold the same write/reservation lock order as config writes. The
+        // reviewed on-disk snapshot is also the exact engine startup config.
+        let config_write = lock(&self.config_write);
+        let cfg = if commands::is_stud_mode(scenario_id) {
+            let loaded = AppConfig::load_from(&config_path(self.data_dir()), false)
+                .map_err(|_| "工坊配置读取失败，请核对后重新启动")?;
+            if loaded.load_failed { return Err("工坊配置无法核实，请重新保存".into()); }
+            loaded
+        } else { self.load_config() };
+        let (stop, stud_account) = {
             let mut st = lock(&self.state);
             if st.updating {
                 return Err("正在安装更新，暂不能启动挂机".to_string());
@@ -93,6 +169,41 @@ impl BotHost {
                     return Err("上一后台线程仍在退出，请稍后再试".to_string());
                 }
             }
+            let previous_generation = st.session_generation;
+            let queue = st.rotation_owner.is_some();
+            if queue_stud_key.is_some_and(|key| key != commands::stud_config_key(&cfg)) {
+                return Err("队列工坊配置已变化，请停止并核对后重新开始".into());
+            }
+            #[cfg(windows)]
+            let bound_account = if queue { st.rotation_game_account } else if commands::is_stud_mode(scenario_id) {
+                checkpoint::account()
+            } else { None };
+            #[cfg(not(windows))]
+            let bound_account = None;
+            if commands::is_stud_mode(scenario_id) && !cfg.dry_run && run.is_none() {
+                let validate = || -> Result<(), String> {
+                    if !queue && stud_review.is_none() {
+                        return Err("请先在技巧工坊页面核对当前账号及批次后重新启动".into());
+                    }
+                    if commands::configured_stud_mode(&cfg) != Some(scenario_id) {
+                        return Err("工坊模式已变化，请重新核对后再启动".into());
+                    }
+                    let account = bound_account.ok_or("无法确认当前工坊 Steam 账号")?;
+                    if checkpoint::account() != Some(account) { return Err("Steam 账号已变化，未启动工坊".into()); }
+                    let summary = v2_bot::scenarios::stud::guard_summary(self.data_dir(), account)?;
+                    commands::verify_stud_admission(previous_generation, scenario_id,
+                        commands::stud_config_key(&cfg), account, summary.as_ref(), stud_review,
+                        if queue { commands::StudAdmissionPolicy::VerifiedQueue } else { commands::StudAdmissionPolicy::ReviewedManual })?;
+                    if checkpoint::account() != Some(account) { return Err("Steam 账号已变化，未启动工坊".into()); }
+                    Ok(())
+                };
+                if let Err(message) = validate() {
+                    st.transition(SessionEvent::Begin);
+                    st.note_start_refusal(message.clone());
+                    st.transition(SessionEvent::StartFailed);
+                    return Err(message);
+                }
+            }
             st.pending_pause = None;
             st.pending_step = false;
             st.pending_hot_config = None;
@@ -105,11 +216,16 @@ impl BotHost {
             st.power_ctrl.cancel();
             st.pending_power_action = None;
             st.pending_power_remaining_secs = None;
-            Arc::clone(&st.stop)
+            // Non-queue standalone starts must go through an explicit review
+            // before entering workshop; a queue binds every seamless task to
+            // its already verified account.
+            let stud_account = if !cfg.dry_run && (queue || commands::is_stud_mode(scenario_id)) { bound_account } else { None };
+            (Arc::clone(&st.stop), stud_account)
         };
+        drop(config_write);
         // 先停独立预览再进 start_inner，避免 worker_loop 与预览线程并发抢占游戏窗口捕获器。
         let outcome = self.stop_standalone_preview()
-            .and_then(|()| self.start_inner(scenario_id, run, &stop, resume));
+            .and_then(|()| self.start_inner(scenario_id, run, &stop, resume, cfg, stud_account));
         if outcome.is_err() {
             let mut st = lock(&self.state);
             st.transition(SessionEvent::StartFailed);
@@ -121,14 +237,14 @@ impl BotHost {
 
     /// R1 启动门禁拒绝：原因同时写进日志与 `last_error`（前端挂机页/首页
     /// 以“最近错误”展示），再随 `Err` 返回给前端（启动按钮处显示“启动失败：…”）。
-    /// 只写一次：`note_error` 本身已进环（并写文件、发事件），再补一句
-    /// `self.log("error", …)` 会让同一句话在日志里出现两行、前端弹两个
-    /// 一样的 toast（复验 §四-3）。只在 `start_inner` 开头、引擎/工作线程
+    /// 每次实际启动尝试只写一次：`note_start_refusal` 进环、写文件、发事件，
+    /// 同文案跨尝试仍保留；前端按内容合并短时间内的 toast。
+    /// 只在 `start_inner` 开头、引擎/工作线程
     /// 建出来之前调——拒绝后无半启动状态。
     /// Windows-only（门禁本身只在 Windows 编译），Linux 上无调用方。
     #[cfg(target_os = "windows")]
     pub(super) fn refuse_start(&self, msg: &str) -> String {
-        lock(&self.state).note_error(msg.to_string());
+        lock(&self.state).note_start_refusal(msg.to_string());
         msg.to_string()
     }
 
@@ -144,12 +260,20 @@ impl BotHost {
         run: Option<Arc<collection::Collector>>,
         stop: &Arc<AtomicBool>,
         resume: bool,
+        mut cfg: AppConfig,
+        stud_account: Option<u32>,
     ) -> Result<BotStatus, String> {
         let check_cancel = |st: &HostState| {
             startup_result(st, stop, run.as_deref().is_some_and(collection::Collector::is_cancelled))
         };
         check_cancel(&lock(&self.state))?;
-        let mut cfg = self.load_config();
+        let check_stud_account = || {
+            if stud_account.is_some_and(|expected| checkpoint::account() != Some(expected)) {
+                return Err("Steam 账号已变化，未启动工坊或队列".to_string());
+            }
+            Ok(())
+        };
+        check_stud_account()?;
         if lock(&self.state).rotation_owner.is_some()
             && (cfg.load_failed || cfg.dry_run || !(cfg.steam_rotation_enabled || cfg.task_queue_enabled))
         {
@@ -217,6 +341,7 @@ impl BotHost {
         // G35：AutoLaunchGame——启动时自动拉起游戏（失败只记 warn，不挡启动）。
         // Rotation already prepared a game under the verified target session.
         check_cancel(&lock(&self.state))?;
+        check_stud_account()?;
         if cfg.auto_launch_game && !cfg.dry_run && lock(&self.state).rotation_owner.is_none() {
             match crate::tools::try_launch_game(&cfg) {
                 Ok(msg) => self.log("info", format!("自动拉起游戏：{msg}")),
@@ -225,12 +350,15 @@ impl BotHost {
         }
         let muted_notice = !cfg.notify.system_notifications;
         let cfg_for_notify = cfg.clone();
+        let stud_key = commands::stud_config_key(&cfg);
         let mut engine = BotEngine::new(cfg);
         if let Some(run) = run.as_ref() {
             engine.enable_collection_guard(run.is_first_step());
         }
         for mut scenario in all_scenarios() {
-            scenario.configure_stud_guard(self.data_dir().to_path_buf(), std::sync::Arc::new(checkpoint::account));
+            bind_workshop_session_guard(scenario.as_mut(),self.data_dir(), Arc::new(move ||
+                stud_account.filter(|&account| checkpoint::account() == Some(account))
+            ),stud_key,run.is_some());
             engine.register(scenario);
         }
         if !engine.set_active(scenario_id) {
@@ -336,6 +464,7 @@ impl BotHost {
         {
             let mut st = lock(&self.state);
             check_cancel(&st)?;
+            check_stud_account()?;
             {
                 let mut ring = lock(&self.frame_ring);
                 ring.begin_session(st.session_generation, engine.config().learning.diagnostic_replay);
@@ -352,7 +481,7 @@ impl BotHost {
             st.memory_samples.clear();
             st.resource_samples.clear();
             st.active_scenario = Some(scenario_id.to_string());
-            st.resume_account = saved.as_ref().map(checkpoint::Checkpoint::account_id);
+            st.resume_account = saved.as_ref().map(checkpoint::Checkpoint::account_id).or(stud_account);
             st.resume_checkpoint = None;
             st.matches_done = engine.matches_done();
             st.key_matches = engine.key_matches_done();
@@ -724,6 +853,9 @@ impl BotHost {
     pub fn switch_scenario(&self, scenario_id: &str) -> Result<BotStatus, String> {
         if find_module(scenario_id).is_none() {
             return Err(format!("未注册的场景 id：{scenario_id}"));
+        }
+        if commands::is_stud_mode(scenario_id) {
+            return Err("请停止挂机，在技巧工坊核对当前账号及批次后重新启动".into());
         }
         let mut st = lock(&self.state);
         if st.finish_current_pending {

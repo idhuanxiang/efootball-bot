@@ -80,14 +80,22 @@ impl BotEngine {
         self.maxed_count = self.maxed_count.saturating_add(maxed_delta);
         let stop = self.scenarios[i].should_stop();
         let handoff = self.scenarios[i].take_handoff();
-        let restart = self.scenarios[i].take_restart_request();
+        // The poll may itself be delayed after a valid decision. Such evidence
+        // cannot be carried into a later tick or a finish-current request.
+        if self.restart_evidence_at.is_some_and(|at| frame_health::input_evidence_expired(at, Instant::now()))
+            || self.finish_current_requested || self.step_interrupted() || self.session.paused
+        {
+            self.cancel_pending_restart_request();
+        }
+        let raw_restart = self.scenarios[i].take_restart_request();
+        let restart = raw_restart || (!self.restart_request_pending && self.restart_evidence_at.is_some());
         if let Some(target) = handoff {
             if self.set_active(&target) {
                 out.handoff_switched = Some(target);
-                // 接力成功：停机信号属于旧场景，本轮丢弃；重启请求照常消费。
-                if restart {
-                    out.restart_requested = true;
-                }
+                // A request from the old scenario must never restart the new one.
+                // set_active already cancels validated requests via clear_liveness.
+                if raw_restart { self.scenarios[i].on_restart_cancelled(); }
+                self.restart_evidence_at = None;
                 return out;
             }
             out.handoff_unknown = Some(target);
@@ -105,9 +113,8 @@ impl BotEngine {
                         "场景请求停止，未提供具体原因；任务完成状态未确认".to_string()
                     }),
             );
-            if restart {
-                out.restart_requested = true;
-            }
+            if restart { self.scenarios[i].on_restart_cancelled(); }
+            self.restart_evidence_at = None;
             return out;
         }
         if restart {

@@ -330,6 +330,11 @@ export default function HomePage({
     setActionBusy(true);
     setActionMsg(null);
     const target = restore && resume ? resume.scenario : stats?.last_mode || "intl";
+    if (target.startsWith("intlstud")) {
+      onGoBot(target);
+      setActionBusy(false);
+      return;
+    }
     const targetName =
       modules.find((m) => m.id === target)?.display_name ?? "我的联赛";
     try {

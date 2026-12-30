@@ -20,12 +20,12 @@ pub fn list_modules() -> Vec<ModuleDto> {
 /// pause/resume/step only enqueue a request for the worker.
 /// G29：启动成功且 `monitor.enabled` 时自动起 LAN 监控服务（失败只记日志，不挡启动）。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn bot_start(app: AppHandle, scenario_id: String, resume_checkpoint: Option<bool>, resume_queue: Option<bool>) -> Result<BotStatus, String> {
+pub async fn bot_start(app: AppHandle, scenario_id: String, resume_checkpoint: Option<bool>, resume_queue: Option<bool>, stud_start_token: Option<String>) -> Result<BotStatus, String> {
     run_blocking(app, move |host| {
         let status = if resume_checkpoint == Some(true) {
-            host.start_impl(&scenario_id, None, None, true)?
+            host.start_impl(&scenario_id, None, None, true, stud_start_token.as_deref(), None)?
         } else {
-            rotation::start_from_button(host, &scenario_id, resume_queue.unwrap_or(false))?
+            rotation::start_from_button(host, &scenario_id, resume_queue.unwrap_or(false), stud_start_token.as_deref())?
         };
         if status.running {
             if let Err(e) = host.ensure_lan_server() {
@@ -50,12 +50,90 @@ pub struct StudGuardReviewSummary {
     review_token: String,
 }
 
-fn stud_review_token(account: u32, generation: u64, summary: &v2_bot::scenarios::stud::StudGuardSummary) -> String {
+pub(super) type StudConfigKey = (i32, i32, bool, i32, bool);
+
+pub(super) fn is_stud_mode(mode: &str) -> bool {
+    matches!(mode, "intlstud" | "intlstudbuy" | "intlstudtrain")
+}
+
+pub(super) fn stud_config_key(cfg: &AppConfig) -> StudConfigKey {
+    let c = &cfg.stud_training;
+    (c.buy_goalkeeper_count, c.buy_outfield_count, c.train_goalkeepers, c.skill_card_count, c.skill_card_all)
+}
+
+/// Exactly the same legacy-mode inference as the workshop controls. A
+/// concurrent enable/disable change cannot silently reuse an old mode token.
+pub(super) fn configured_stud_mode(cfg: &AppConfig) -> Option<&'static str> {
+    let c = &cfg.stud_training;
+    let saved = cfg.steam_rotation_tasks.iter().find(|id| is_stud_mode(id));
+    let buy = c.buy_enabled.or_else(|| c.extra.get("BuyEnabled").and_then(serde_json::Value::as_bool))
+        .unwrap_or_else(|| saved.map_or(c.buy_goalkeeper_count.saturating_add(c.buy_outfield_count) > 0, |id| id != "intlstudtrain"));
+    let train = c.train_enabled.or_else(|| c.extra.get("TrainEnabled").and_then(serde_json::Value::as_bool))
+        .unwrap_or_else(|| saved.map_or(c.skill_card_all || c.skill_card_count > 0, |id| id != "intlstudbuy"));
+    match (buy, train) {
+        (true, true) => Some("intlstud"),
+        (true, false) => Some("intlstudbuy"),
+        (false, true) => Some("intlstudtrain"),
+        _ => None,
+    }
+}
+
+fn opaque_stud_token(value: impl std::hash::Hash) -> String {
     use std::hash::BuildHasher;
     static KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
     let key = KEY.get_or_init(std::collections::hash_map::RandomState::new);
-    format!("{:016x}", key.hash_one((account, generation, &summary.mode, summary.pending,
-        summary.gk_left, summary.outfield_left, summary.train_remaining, summary.trained)))
+    format!("{:016x}", key.hash_one(value))
+}
+
+fn stud_ledger_key(summary: &v2_bot::scenarios::stud::StudGuardSummary) -> impl std::hash::Hash + '_ {
+    (&summary.mode, summary.config, summary.training, summary.completed, summary.pending,
+        summary.gk_left, summary.outfield_left, summary.train_remaining, summary.trained)
+}
+
+fn stud_review_token(account: u32, generation: u64, summary: &v2_bot::scenarios::stud::StudGuardSummary) -> String {
+    opaque_stud_token(("ledger", account, generation, stud_ledger_key(summary)))
+}
+
+fn stud_start_token(account: u32, generation: u64, mode: &str, config: StudConfigKey,
+    summary: Option<&v2_bot::scenarios::stud::StudGuardSummary>) -> String
+{
+    // Account is represented even when there is no record. Two different
+    // no-ledger accounts must never share a start review.
+    opaque_stud_token(("start", account, generation, mode, config, summary.map(stud_ledger_key)))
+}
+
+#[derive(serde::Serialize)]
+pub struct StudGuardStartReview {
+    summary: Option<StudGuardReviewSummary>,
+    start_token: String,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StudAdmissionPolicy {
+    ReviewedManual,
+    ReviewedQueue,
+    VerifiedQueue,
+}
+pub(super) fn verify_stud_admission(
+    generation: u64, mode: &str, key: StudConfigKey, account: u32,
+    summary: Option<&v2_bot::scenarios::stud::StudGuardSummary>,
+    review_token: Option<&str>, policy: StudAdmissionPolicy,
+) -> Result<(), String> {
+    if !matches!(policy, StudAdmissionPolicy::VerifiedQueue) && review_token != Some(stud_start_token(account, generation, mode, key, summary).as_str()) {
+        return Err("工坊账号、配置、会话或批次记录已变化，请重新核对后再启动".into());
+    }
+    if let Some(summary) = summary {
+        if summary.pending.is_some() {
+            return Err("存在未决工坊交易，请先在停止状态下人工核账".into());
+        }
+        if summary.mode != mode || summary.config != key {
+            return Err("当前工坊配置或模式与旧批次不同，请恢复原配置或明确结束旧批次".into());
+        }
+        if summary.completed && matches!(policy, StudAdmissionPolicy::ReviewedManual) {
+            return Err("旧工坊批次已完成；如需重新执行，请先明确结束旧批次".into());
+        }
+    }
+    Ok(())
 }
 
 /// The state mutex serializes read/check/write with session admission and
@@ -71,15 +149,24 @@ fn stud_review_stopped(st: &HostState) -> Result<(), String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn stud_guard_summary(app: AppHandle) -> Result<Option<StudGuardReviewSummary>, String> {
-    run_blocking(app, |host| {
+pub async fn stud_guard_summary(app: AppHandle, mode: String, config: StudConfigKey) -> Result<StudGuardStartReview, String> {
+    run_blocking(app, move |host| {
         let st = lock(&host.state);
         stud_review_stopped(&st)?;
+        if !is_stud_mode(&mode) { return Err("未知工坊模式".into()); }
         let account = checkpoint::account().ok_or("无法确认当前 Steam 账号")?;
-        Ok(v2_bot::scenarios::stud::guard_summary(host.data_dir(), account)?.map(|summary| {
-            let review_token = stud_review_token(account, st.session_generation, &summary);
-            StudGuardReviewSummary { summary, review_token }
-        }))
+        let summary = v2_bot::scenarios::stud::guard_summary(host.data_dir(), account)?;
+        let start_token = stud_start_token(account, st.session_generation, &mode, config, summary.as_ref());
+        if checkpoint::account() != Some(account) {
+            return Err("Steam 账号已变化，请重新核对".into());
+        }
+        Ok(StudGuardStartReview {
+            summary: summary.map(|summary| {
+                let review_token = stud_review_token(account, st.session_generation, &summary);
+                StudGuardReviewSummary { summary, review_token }
+            }),
+            start_token,
+        })
     }).await?
 }
 
@@ -120,7 +207,7 @@ pub async fn stud_guard_discard(app: AppHandle, review_token: String) -> Result<
 #[test]
 fn stud_review_token_rejects_stale_account_session_and_pending_state() {
     let mut summary = v2_bot::scenarios::stud::StudGuardSummary {
-        mode:"intlstudbuy".into(), pending:Some("buy_gk"), gk_left:1, outfield_left:0, train_remaining:0, trained:0
+        mode:"intlstudbuy".into(), config:(1,0,false,0,false), training:false, completed:false, pending:Some("buy_gk"), gk_left:1, outfield_left:0, train_remaining:0, trained:0
     };
     let token = stud_review_token(1, 9, &summary);
     assert_eq!(token, stud_review_token(1, 9, &summary));
@@ -128,6 +215,116 @@ fn stud_review_token_rejects_stale_account_session_and_pending_state() {
     assert_ne!(token, stud_review_token(1, 10, &summary));
     summary.pending = None;
     assert_ne!(token, stud_review_token(1, 9, &summary));
+}
+
+#[test]
+fn stud_start_review_rejects_changed_account_no_ledger_mode_config_or_generation() {
+    use StudAdmissionPolicy::*;
+    let key = (1, 2, false, 3, false);
+    let mode = "intlstud";
+    let token = stud_start_token(7, 12, mode, key, None);
+    let check = |account, generation, mode, key| verify_stud_admission(
+        generation, mode, key, account, None, Some(&token), ReviewedManual);
+    assert!(check(7, 12, mode, key).is_ok());
+    assert!(check(8, 12, mode, key).is_err());
+    assert!(check(7, 13, mode, key).is_err());
+    assert!(check(7, 12, "intlstudbuy", key).is_err());
+    assert!(check(7, 12, mode, (1, 3, false, 3, false)).is_err());
+    assert!(verify_stud_admission(12, mode, key, 7, None, None, ReviewedManual).is_err());
+}
+
+#[test]
+fn stud_start_review_requires_same_partial_batch_and_completed_manual_discard() {
+    use StudAdmissionPolicy::*;
+    let key = (1, 2, false, 3, false);
+    let mode = "intlstud";
+    let mut summary = v2_bot::scenarios::stud::StudGuardSummary { mode:mode.into(), config:key,
+        training:true, completed:false, pending:None, gk_left:0, outfield_left:0, train_remaining:2, trained:1 };
+    let check = |r: &v2_bot::scenarios::stud::StudGuardSummary, policy| {
+        let token = stud_start_token(7,12,mode,key,Some(r));
+        verify_stud_admission(12,mode,key,7,Some(r),Some(&token),policy)
+    };
+    assert!(check(&summary,ReviewedManual).is_ok());
+    let token = stud_start_token(7,12,mode,key,Some(&summary));
+    summary.trained = 2;
+    summary.train_remaining = 1;
+    assert!(verify_stud_admission(12,mode,key,7,Some(&summary),Some(&token),ReviewedManual).is_err());
+    summary.pending = Some("train");
+    for policy in [ReviewedManual, ReviewedQueue, VerifiedQueue] { assert!(check(&summary,policy).is_err()); }
+    summary.pending = None;
+    summary.config.3 = 4;
+    assert!(check(&summary,ReviewedManual).is_err());
+    summary.config = key;
+    summary.completed = true;
+    summary.train_remaining = 0;
+    summary.trained = 3;
+    assert!(check(&summary,ReviewedManual).is_err());
+    assert!(check(&summary,ReviewedQueue).is_ok());
+    assert!(verify_stud_admission(12,mode,key,7,Some(&summary),None,VerifiedQueue).is_ok());
+    assert!(verify_stud_admission(12,mode,key,7,None,Some(&token),ReviewedManual).is_err());
+    let discarded = stud_start_token(7,12,mode,key,None);
+    assert!(verify_stud_admission(12,mode,key,7,None,Some(&discarded),ReviewedManual).is_ok());
+    assert!(verify_stud_admission(12,mode,key,7,Some(&summary),Some(&discarded),ReviewedManual).is_err());
+}
+
+#[test]
+fn stud_config_mode_reports_explicit_and_legacy_mode_changes() {
+    let mut cfg = AppConfig::default();
+    cfg.steam_rotation_tasks.clear();
+    assert_eq!(configured_stud_mode(&cfg),Some("intlstudbuy"));
+    cfg.stud_training.skill_card_count = 3;
+    assert_eq!(configured_stud_mode(&cfg),Some("intlstud"));
+    cfg.stud_training.buy_enabled = Some(false);
+    assert_eq!(configured_stud_mode(&cfg),Some("intlstudtrain"));
+    cfg.stud_training.train_enabled = Some(false);
+    assert_eq!(configured_stud_mode(&cfg),None);
+    cfg.stud_training.buy_enabled = None;
+    cfg.stud_training.train_enabled = None;
+    cfg.steam_rotation_tasks.push("intlstudtrain".into());
+    assert_eq!(configured_stud_mode(&cfg),Some("intlstudtrain"));
+}
+
+#[test]
+fn stud_start_review_blocks_unreviewed_real_host_start_and_running_queue_review() {
+    // The process-wide file logger is shared by the other host tests.
+    // Initialize it through the ordinary host before using an isolated config.
+    let _logger_host = BotHost::new();
+    let dir = std::env::temp_dir().join(format!("efb-stud-admission-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir_all(&dir).unwrap();
+    let mut cfg = AppConfig {
+        file_log_enabled: true,
+        auto_launch_game: false, // A negative admission test must never launch the real game.
+        dry_run: false, steam_rotation_enabled: false, task_queue_enabled: false,
+        ..Default::default()
+    };
+    cfg.steam_rotation_tasks.clear();
+    cfg.stud_training.buy_enabled = Some(true);
+    cfg.stud_training.train_enabled = Some(false);
+    cfg.save_to(&config_path(&dir)).unwrap();
+    let host = BotHost::with_data_dir(dir.clone());
+    let result = host.start("intlstudbuy");
+    if result.is_ok() { host.stop(); }
+    assert!(result.unwrap_err().contains("核对"));
+    {
+        let st = lock(&host.state);
+        assert!(!st.running && !st.starting && st.worker.is_none());
+        assert!(stud_review_stopped(&st).is_ok());
+    }
+    {
+        let mut st = lock(&host.state);
+        st.rotation_owner = Some(Arc::new(AtomicBool::new(false)));
+        assert!(stud_review_stopped(&st).is_err());
+        st.rotation_owner = None;
+        st.transition(SessionEvent::Begin);
+        assert!(stud_review_stopped(&st).is_err());
+        st.transition(SessionEvent::StartFailed);
+        assert!(stud_review_stopped(&st).is_ok());
+    }
+    // Test did not attach a production journal, start a worker or touch game input.
+    drop(host);
+    let _ = fs::remove_file(config_path(&dir));
+    let _ = fs::remove_dir(&dir);
 }
 
 /// The running engine belongs to the worker; queue one request for the match

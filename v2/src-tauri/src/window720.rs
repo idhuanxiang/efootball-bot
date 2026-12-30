@@ -232,6 +232,15 @@ fn observed_original(h: HWND, s: &Snapshot) -> bool {
 }
 
 pub fn recover(dir: &Path) -> Result<(), String> {
+    recover_with_inventory(dir, crate::restart::journal_owner_presence)
+}
+
+/// The process inventory is a mandatory exit proof when the snapshot is
+/// unusable. Inject it for tests; never equate an absent HWND with exit.
+fn recover_with_inventory(
+    dir: &Path,
+    presence: impl Fn(Option<u32>) -> Result<bool, String>,
+) -> Result<(), String> {
     let file = path(dir);
     let raw = match std::fs::read(&file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -243,10 +252,25 @@ pub fn recover(dir: &Path) -> Result<(), String> {
     if crate::parker::recovery_pending(dir) {
         return Err("停靠记录尚未恢复，原窗口恢复延后".into());
     }
-    let s: Snapshot = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let s: Snapshot = match serde_json::from_slice(&raw) {
+        Ok(snapshot) => snapshot,
+        Err(e) => return match presence(None) {
+            Ok(false) => std::fs::remove_file(file).map_err(|e| e.to_string()),
+            Ok(true) => Err(format!("原窗口恢复记录损坏，游戏仍运行，保留记录：{e}")),
+            Err(err) => Err(format!("原窗口恢复记录损坏，游戏状态未知，保留记录：{err}")),
+        },
+    };
     let h = HWND(s.hwnd as _);
+    let same_window = || s.hwnd != 0 && s.pid != 0 && unsafe { IsWindow(Some(h)) }.as_bool() && pid(h) == s.pid;
+    if !same_window() {
+        return match presence(Some(s.pid)) {
+            Ok(false) => std::fs::remove_file(file).map_err(|e| e.to_string()),
+            Ok(true) => Err("原窗口身份失效，但原进程仍存在，保留恢复记录".into()),
+            Err(e) => Err(format!("原窗口身份失效，原进程退出未核实，保留恢复记录：{e}")),
+        };
+    }
     unsafe {
-        if IsWindow(Some(h)).as_bool() && pid(h) == s.pid {
+        if same_window() {
             if !game(h) {
                 return Err("无法确认原游戏进程，保留恢复记录".into());
             }
@@ -271,6 +295,9 @@ pub fn recover(dir: &Path) -> Result<(), String> {
                 let mut last_size = None;
                 let mut corrected_outer = None;
                 for attempt in 0..5 {
+                    if !same_window() || !game(h) || GetPropW(h, MARK).0 as usize != s.pid as usize {
+                        return Err("恢复过程中窗口身份失效，保留原记录".into());
+                    }
                     if !is_min_or_hidden && IsIconic(h).as_bool() {
                         let _ = ShowWindow(h, SW_RESTORE);
                     }
@@ -385,11 +412,19 @@ pub fn recover(dir: &Path) -> Result<(), String> {
                         "窗口尺寸恢复未生效（期望 {cw}×{ch}，实际 {aw}×{ah}）"
                     ));
                 }
+                if !same_window() || !game(h) || GetPropW(h, MARK).0 as usize != s.pid as usize {
+                    return Err("恢复完成前窗口身份失效，保留原记录".into());
+                }
                 RemovePropW(h, MARK).map_err(|e| e.to_string())?;
             } else if !observed_original(h, &s) {
                 return Err("原窗口恢复标记不存在且当前样式或尺寸与原记录不符，保留恢复记录".into());
             }
+        } else {
+            return Err("原窗口在恢复前已消失，保留记录待核实".into());
         }
+    }
+    if !same_window() || !game(h) {
+        return Err("原窗口在删除记录前身份失效，保留记录待核实".into());
     }
     std::fs::remove_file(file).map_err(|e| e.to_string())
 }
@@ -576,17 +611,31 @@ impl Window720 {
         if !self.owned {
             return;
         }
-        if let Some(hwnd) = self.bound_hwnd {
-            let h = HWND(hwnd as _);
-            unsafe {
-                if IsWindow(Some(h)).as_bool() && game(h) {
-                    let _ = RemovePropW(h, MARK);
+        let file = path(&self.dir);
+        // Even an intentional keep-size stop may only clear the exact
+        // successfully adjusted window's record; a disappeared/reused HWND
+        // must go through the same exit/restore proof as a fault.
+        let snapshot = std::fs::read(&file).ok()
+            .and_then(|raw| serde_json::from_slice::<Snapshot>(&raw).ok());
+        if let Some(snapshot) = snapshot.filter(|s| Some(s.hwnd) == self.bound_hwnd) {
+            let h = HWND(snapshot.hwnd as _);
+            if snapshot.pid != 0 && pid(h) == snapshot.pid && game(h) && unsafe {
+                IsWindow(Some(h)).as_bool() && GetPropW(h, MARK).0 as usize == snapshot.pid as usize
+            } {
+                match std::fs::remove_file(file) {
+                    Err(e) => crate::file_log::write("warn", &format!("保持窗口尺寸后记录未能清理：{e}")),
+                    Ok(()) => {
+                        if pid(h) == snapshot.pid && game(h) {
+                            let _ = unsafe { RemovePropW(h, MARK) };
+                        }
+                        self.owned = false;
+                        self.bound_hwnd = None;
+                    }
                 }
+                return;
             }
         }
-        let _ = std::fs::remove_file(path(&self.dir));
-        self.owned = false;
-        self.bound_hwnd = None;
+        self.restore_now();
     }
 }
 impl Drop for Window720 {
@@ -623,17 +672,69 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let journal = path(&dir);
         std::fs::write(&journal, b"incomplete").unwrap();
+        // Use a deterministic read failure: corrupt data alone can now
+        // be cleared safely after confirmed game exit.
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&journal).unwrap();
         let mut guard = Window720::new(&dir);
         guard.configure(true, TARGET, false);
         guard.owned = true;
         guard.restore_now();
         assert!(guard.owned);
         drop(guard);
+        drop(held);
         assert_eq!(std::fs::read(&journal).unwrap(), b"incomplete");
         std::fs::remove_file(journal).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 
+    #[test]
+    fn corrupt_original_record_clears_only_on_verified_game_exit() {
+        let dir = std::env::temp_dir().join(format!("efb-corrupt-window-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let journal = path(&dir);
+        std::fs::write(&journal, b"incomplete").unwrap();
+        for result in [Ok(true), Err("enumeration failed".into())] {
+            assert!(recover_with_inventory(&dir, |owner| {
+                assert_eq!(owner, None);
+                result.clone()
+            }).is_err());
+            assert_eq!(std::fs::read(&journal).unwrap(), b"incomplete");
+        }
+        recover_with_inventory(&dir, |owner| {
+            assert_eq!(owner, None);
+            Ok(false)
+        }).unwrap();
+        assert!(!recovery_pending(&dir));
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_window_record_tracks_exact_original_owner() {
+        let dir = std::env::temp_dir().join(format!("efb-stale-window-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let journal = path(&dir);
+        let owner = std::process::id();
+        let snapshot = Snapshot {
+            hwnd: 0, pid: owner, style: 1, show: 1, flags: 0,
+            normal: [0, 0, 800, 600], min: [0, 0], max: [0, 0], outer: None, client: None,
+        };
+        let stored = serde_json::to_vec(&snapshot).unwrap();
+        std::fs::write(&journal, &stored).unwrap();
+        assert!(recover(&dir).is_err(), "the original process still runs although HWND is invalid");
+        assert_eq!(std::fs::read(&journal).unwrap(), stored);
+        assert!(recover_with_inventory(&dir, |current| {
+            assert_eq!(current, Some(owner));
+            Err("inventory unavailable".into())
+        }).is_err());
+        assert_eq!(std::fs::read(&journal).unwrap(), stored);
+        recover_with_inventory(&dir, |current| {
+            assert_eq!(current, Some(owner));
+            Ok(false)
+        }).unwrap();
+        assert!(!recovery_pending(&dir));
+        std::fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn later_parking_journal_blocks_older_window_recovery_and_drop() {
         let dir = std::env::temp_dir().join(format!("efb-ordered-restore-{}", std::process::id()));
@@ -654,7 +755,7 @@ mod tests {
         assert_eq!(std::fs::read(&original).unwrap(), outer_before);
         assert_eq!(std::fs::read(&park).unwrap(), b"pending");
         std::fs::remove_file(park).unwrap();
-        recover(&dir).unwrap();
+        recover_with_inventory(&dir, |_| Ok(false)).unwrap();
         assert!(!recovery_pending(&dir));
         std::fs::remove_dir(dir).unwrap();
     }

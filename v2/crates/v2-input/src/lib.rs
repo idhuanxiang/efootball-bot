@@ -38,15 +38,15 @@ pub use pad_probe::{
     WitnessResult, XInputState, WITNESS_MAX_WAIT_MS, WITNESS_POLL_INTERVAL_MS,
 };
 #[cfg(target_os = "windows")]
-pub use physical_pad::launch_elevated_task_registration;
+pub use physical_pad::{launch_elevated_task_registration, run_delegated_pad_hide};
 pub use physical_pad::{
     append_pad_control_log, build_query_task_args, build_register_task_args,
     build_register_tasks_args, build_run_task_args, consume_hide_request,
     ensure_pad_tasks_registered, find_physical_gamepad_dev_nodes, has_disabled_gamepad,
-    has_pending_restore, hide_physical_pads, hide_request_path, is_elevated,
+    has_pending_restore, hide_physical_pads, hide_physical_pads_cancellable, hide_request_path, is_elevated,
     is_physical_gamepad_instance, is_virtual_bus_child, pad_control_log_path,
-    pad_takeover_tasks_registered, read_disabled_record, request_pad_hide, request_pad_restore,
-    restore_physical_pads, task_registered, write_hide_request, ElevatedRegistration, HidInstance,
+    pad_takeover_tasks_registered, pad_takeover_quiescent, read_disabled_record, request_pad_hide, request_pad_restore,
+    restore_physical_pads, restore_physical_pads_if, task_registered, write_hide_request, ElevatedRegistration, HidInstance,
     HideResult, RestoreResult, ELEVATED_REGISTRATION_WAIT_MS, HIDE_REQUEST_FILE_NAME,
     PAD_CONTROL_LOG_FILE, PAD_HIDE_TASK_NAME, PAD_RESTORE_TASK_NAME,
 };

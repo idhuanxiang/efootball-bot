@@ -234,7 +234,7 @@ pub(super) fn validate_session(
                 &frame.bgra, frame.w, frame.h, frame.stride,
                 if session.backend_name() == "wgc" { size } else { None },
             ) == RenderHealth::Complete
-            && !v2_bot::probes::corner_loading_spinner(&frame, false, false);
+            && !v2_bot::probes::verified_corner_loading_ring(&frame);
         session.recycle(frame.bgra);
         if !capture_identity_matches(hwnd, pid) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "首帧返回后游戏窗口身份已变化"));

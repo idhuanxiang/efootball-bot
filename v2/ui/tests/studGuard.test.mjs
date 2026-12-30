@@ -4,20 +4,32 @@ import {readFile} from "node:fs/promises";
 import {transformWithOxc} from "vite";
 const source=await readFile(new URL("../src/studGuard.ts",import.meta.url),"utf8");
 const {code}=await transformWithOxc(source,"fixture.ts");
-const {studGuardBlockReason,studGuardChoiceAllowed,studGuardChoiceText,sameStudGuardSummary,validStudGuardSummary,applyStudGuardReview} =
+const {studGuardBlockReason,studGuardChoiceAllowed,studGuardChoiceText,sameStudGuardSummary,validStudGuardSummary,validStudGuardReview,sameStudGuardReview,applyStudGuardReview} =
   await import("data:text/javascript;base64,"+Buffer.from(code).toString("base64"));
-const batch={mode:"intlstud",pending:null,gk_left:2,outfield_left:8,train_remaining:10,trained:5,review_token:"opaque-account-batch-token"};
-test("no startup while record is unreadable, pending, invalid, busy, or has mismatched mode",()=>{
-  assert.ok(studGuardBlockReason(null,batch.mode,false));
-  assert.ok(studGuardBlockReason({error:"当前账号无法核实"},batch.mode,false));
-  assert.ok(studGuardBlockReason({summary:batch},"intlstudtrain",false));
-  assert.ok(studGuardBlockReason({summary:batch},batch.mode,true));
-  assert.ok(studGuardBlockReason({summary:{...batch,pending:"train"}},batch.mode,false));
-  assert.ok(studGuardBlockReason({summary:{...batch,pending:"unknown"}},batch.mode,false));
-  assert.ok(studGuardBlockReason({summary:{...batch,gk_left:-1}},batch.mode,false));
-  assert.ok(studGuardBlockReason({summary:{...batch,review_token:""}},batch.mode,false));
-  assert.equal(studGuardBlockReason({summary:batch},batch.mode,false),null);
-  assert.equal(studGuardBlockReason({summary:null},batch.mode,false),null);
+const config=[2,8,false,15,false];
+const batch={training:true,completed:false,config,mode:"intlstud",pending:null,gk_left:2,outfield_left:8,train_remaining:10,trained:5,review_token:"opaque-account-batch-token"};
+const read=(summary,start_token="start-account-token")=>({review:{summary,start_token}});
+test("no startup while record is unreadable, pending, invalid, busy, or has mismatched mode/config",()=>{
+  assert.ok(studGuardBlockReason(null,batch.mode,config,false));
+  assert.ok(studGuardBlockReason({error:"当前账号无法核实"},batch.mode,config,false));
+  assert.ok(studGuardBlockReason(read(batch),"intlstudtrain",config,false));
+  assert.ok(studGuardBlockReason(read(batch),batch.mode,[2,9,false,15,false],false));
+  assert.ok(studGuardBlockReason(read(batch),batch.mode,config,true));
+  assert.ok(studGuardBlockReason(read({...batch,pending:"train"}),batch.mode,config,false));
+  assert.ok(studGuardBlockReason(read({...batch,pending:"unknown"}),batch.mode,config,false));
+  assert.ok(studGuardBlockReason(read({...batch,gk_left:-1}),batch.mode,config,false));
+  assert.ok(studGuardBlockReason(read({...batch,review_token:""}),batch.mode,config,false));
+  assert.equal(studGuardBlockReason(read(batch),batch.mode,config,false),null);
+  assert.equal(studGuardBlockReason(read(null),batch.mode,config,false),null);
+  assert.ok(studGuardBlockReason(read(null,""),batch.mode,config,false));
+});
+test("no-ledger account review must still match exact opaque token; completed manual must discard, queue skips",()=>{
+  assert.equal(validStudGuardReview({summary:null,start_token:""}),false);
+  assert.equal(sameStudGuardReview({summary:null,start_token:"a"},{summary:null,start_token:"b"}),false);
+  assert.ok(sameStudGuardReview({summary:null,start_token:"a"},{summary:null,start_token:"a"}));
+  assert.ok(studGuardBlockReason(read({...batch,completed:true}),batch.mode,config,false));
+  assert.equal(studGuardBlockReason(read({...batch,completed:true}),batch.mode,config,false,true),null);
+  assert.ok(studGuardChoiceAllowed({...batch,completed:true},"discard"));
 });
 test("only explicit reconciliation of a known pending transaction is allowed; discard needs a reconciled batch",()=>{
   for (const pending of ["buy_gk","buy_outfield","train"]) {
@@ -37,7 +49,7 @@ test("only explicit reconciliation of a known pending transaction is allowed; di
 test("a changed batch or opaque review token cannot reuse a user's confirmation",()=>{
   assert.ok(sameStudGuardSummary(batch,{...batch}));
   assert.ok(sameStudGuardSummary(null,null));
-  for (const patch of [{review_token:"different-account"},{pending:"train"},{trained:6},{mode:"intlstudbuy"},{gk_left:1},{train_remaining:9},{outfield_left:7}]) {
+  for (const patch of [{review_token:"different-account"},{pending:"train"},{trained:6},{mode:"intlstudbuy"},{gk_left:1},{train_remaining:9},{outfield_left:7},{completed:true},{training:false},{config:[2,9,false,15,false]}]) {
     assert.equal(sameStudGuardSummary(batch,{...batch,...patch}),false);
   }
   assert.equal(validStudGuardSummary({...batch,review_token:undefined}),false);

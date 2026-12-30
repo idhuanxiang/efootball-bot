@@ -110,6 +110,10 @@ pub(super) fn maybe_rebuild_capture(
                 }
                 tick.park_after_resize |= parked && tick.resize_target.is_some() && !tick.blind_unparked;
             }
+            // Open the process binding before a capture stream may provide its
+            // first decision. A failed binding disables automatic termination,
+            // but does not suppress ordinary capture recovery.
+            let restart_target = restart::BoundGameProcess::bind(hwnd, pid).ok();
             let opened = if capture_recovery::capture_identity_matches(hwnd, pid)
                 && crate::window720::verified_capture_window(hwnd).is_some()
             {
@@ -136,7 +140,8 @@ pub(super) fn maybe_rebuild_capture(
                         return Err(std::io::Error::new(std::io::ErrorKind::NotFound,
                             "首帧验证期间游戏窗口已失效，等待重新绑定"));
                     }
-                    Ok((session, hwnd, pid))
+                    let restart_target = restart_target.filter(|bound| bound.still_matches(hwnd, pid));
+                    Ok((session, hwnd, pid, restart_target))
                 });
             Some(result)
         }
@@ -174,7 +179,7 @@ pub(super) fn maybe_rebuild_capture(
         }
     };
     let outcome = match rebuilt {
-        Some(Ok((c, hwnd, pid))) => {
+        Some(Ok((c, hwnd, pid, restart_target))) => {
             if !capture_recovery::capture_identity_matches(hwnd, pid) {
                 tick.rebind_required = true;
                 tick.resize_sample = None;
@@ -190,6 +195,7 @@ pub(super) fn maybe_rebuild_capture(
             }
             tick.hwnd = hwnd;
             tick.capture_pid = pid;
+            tick.restart_target = restart_target;
             tick.rebind_required = false;
             if let Some(e) = lock(engine).as_mut() {
                 e.capture_rebound();

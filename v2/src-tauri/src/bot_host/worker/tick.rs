@@ -396,6 +396,7 @@ pub(super) fn worker_loop_windows_tick(
                 tick.proxy_watch = ProxyWatch::new(pad.pause_is_native(), Instant::now());
             }
         }
+        let restart_generation = lock(state).session_generation;
         let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut sample = None;
             let (receipt, input_session_id, observed, popup, fault, live, decision_code);
@@ -950,20 +951,15 @@ pub(super) fn worker_loop_windows_tick(
                         break StopReason::EngineStop;
                     }
                     lock(state).transition(SessionEvent::Activity(WorkerActivity::Restarting));
-                    let (ok, _) = do_restart_game(engine, state, tick, stop);
+                    let result = do_restart_game(engine, state, tick, stop, restart_generation);
+                    if let Err(reason) = result {
+                        pad.panic_release();
+                        tick.diagnostics.dump(&tick.ring, state);
+                        break reason;
+                    }
                     lock(state).transition(SessionEvent::Activity(WorkerActivity::Running));
                     tick.game_gone_since = None;
                     tick.last_game_check = Some(Instant::now());
-                    if !ok {
-                        if tick.parker.is_none() && parker::recovery_pending(&tick.data_dir) {
-                            break StopReason::WindowUnavailable;
-                        }
-                        // 杀不干净时继续跑（C# 口径：不因重启失败停机，
-                        // 场景保持请求标记、熔断 3 次后停用）；
-                        // 拉起/等窗失败时 do_restart 已记 error，引擎侧熔断后
-                        // 会自停，这里只记一条日志并继续循环。
-                        lock(state).push_log("info", "重启游戏未成功（原因见上条日志），继续挂机");
-                    }
                     // 重启后（无论成败）不补睡，直接进下一拍。
                     continue;
                 }

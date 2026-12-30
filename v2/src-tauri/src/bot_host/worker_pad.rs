@@ -555,15 +555,23 @@ mod steam_input_gate_tests {
 /// 失联节点与无法确认的记录继续保留，供下次恢复重试。
 #[cfg(target_os = "windows")]
 pub(super) fn restore_pads_logged(state: &Arc<Mutex<HostState>>, data_dir: &Path, trigger: &str) {
-    if !has_pending_restore(data_dir) {
+    restore_pads_logged_if(state, data_dir, trigger, || true);
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn restore_pads_logged_if(
+    state: &Arc<Mutex<HostState>>, data_dir: &Path, trigger: &str, allowed: impl Fn() -> bool,
+) {
+    if !allowed() || !has_pending_restore(data_dir) {
         return;
     }
     lock(state).push_log(
         "info",
         format!("检测到本助手待恢复的手柄记录，正在核验（{trigger}）…"),
     );
-    match restore_physical_pads(data_dir) {
-        Ok(r) => {
+    match v2_input::restore_physical_pads_if(data_dir, allowed) {
+        Ok(None) => {}
+        Ok(Some(r)) => {
             let level = if r.success || r.deferred_missing_devices { "info" } else { "warn" };
             lock(state).push_log(level, r.message);
         }
@@ -608,8 +616,13 @@ fn rebuild_pad(pad: &mut WorkerPad, hide_physical: bool, data_dir: &Path,
                 old.disconnect();
             }
             if hide_physical {
-                if let Err(e) = hide_physical_pads(data_dir) {
+                if let Err(e) = v2_input::hide_physical_pads_cancellable(data_dir, || {
+                    stop.load(Ordering::Acquire) || steam_input.is_some_and(|s| !s.verified())
+                }) {
                     eprintln!("[v2-input] VIIPER 重建时重藏物理手柄失败：{e}");
+                }
+                if !v2_input::pad_takeover_quiescent(data_dir) {
+                    return PadRebuildOutcome::Rebuilt(false);
                 }
                 std::thread::sleep(Duration::from_millis(300));
             }

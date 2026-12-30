@@ -1081,6 +1081,12 @@ impl Scenario for MyLeagueScenario {
         Self::take_restart_request(self)
     }
 
+    fn on_restart_cancelled(&mut self) {
+        self.restart_requested = false;
+        self.skip_requested_for_this_match = false;
+        self.skip_countdown_logged = false;
+    }
+
     fn on_restarted(&mut self, success: bool) {
         Self::on_restarted(self, success);
     }

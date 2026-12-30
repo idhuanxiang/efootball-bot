@@ -208,6 +208,21 @@ impl Progress {
         self.commit(dir, next)
     }
 
+    /// Persist the queue boundary before acknowledging any separately durable
+    /// business ledger. A failed checkpoint must leave that ledger intact;
+    /// an acknowledgement failure leaves the new checkpoint intact as well.
+    pub(super) fn record_then_ack(
+        &mut self, dir: &Path, ids: &[u32], target: u32, done: usize,
+        skipped: bool, ack: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.record(dir, ids, target, done, skipped)
+            .map_err(|e| format!("写入队列进度失败，已停止：{e}"))?;
+        if !skipped {
+            ack().map_err(|e| format!("队列断点已保存，但工坊账本清理未核实，已保留记录：{e}"))?;
+        }
+        Ok(())
+    }
+
     fn commit(&mut self, dir: &Path, mut next: Self) -> io::Result<()> {
         next.persist(dir)?;
         *self = next;
@@ -311,6 +326,44 @@ mod tests {
         assert!(p.save_matches(path, &[7], 7, 0, (1,0)).unwrap_err().to_string().contains("队列已完成"));
         assert!(p.record(path, &[7], 7, 2, false).unwrap_err().to_string().contains("越界"));
         assert_eq!(p.completed(&[7], 7), 1);
+    }
+
+    #[test]
+    fn stud_queue_ack_only_after_durable_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("efb-stud-queue-ack-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let ids = [7];
+        let tasks = ["intlstudtrain".to_owned(), "intlweekly".to_owned()];
+        let cfg = AppConfig::default();
+        let mut p = Progress::new(&cfg, &ids, &tasks);
+        let missing = dir.join("missing-parent");
+        let calls = std::cell::Cell::new(0);
+        assert!(p.record_then_ack(&missing, &ids, 7, 1, false, || {
+            calls.set(calls.get() + 1); Ok(())
+        }).is_err());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(p.completed(&ids, 7), 0);
+
+        // Crash/failure in the acknowledgement may leave the completed
+        // workshop ledger. The already-durable queue must not replay it.
+        assert!(p.record_then_ack(&dir, &ids, 7, 1, false, || {
+            calls.set(calls.get() + 1);
+            assert_eq!(Progress::read(&dir).unwrap().counts, vec![1]);
+            Err("fixture cleanup interruption".into())
+        }).is_err());
+        assert_eq!(calls.get(), 1);
+        assert_eq!(p.completed(&ids, 7), 1);
+        let mut reopened = Progress::new(&cfg, &ids, &tasks);
+        reopened.restore(&dir, 2).unwrap();
+        assert_eq!(reopened.completed(&ids, 7), 1);
+
+        // Skipped/non-successful tasks must never acknowledge business success.
+        reopened.record_then_ack(&dir, &ids, 7, 2, true, || {
+            calls.set(calls.get() + 1); Ok(())
+        }).unwrap();
+        assert_eq!(calls.get(), 1);
+        Progress::clear(&dir).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

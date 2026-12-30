@@ -3300,3 +3300,116 @@ fn local_ladder_rating_history() {
         }
     }
 }
+
+// The independently reproduced v5.0.1 counterexample: a scenario emits a
+// restart and the input gate rejects its capture identity. This is a real
+// run_step, with a synthetic frame and a neutral-only pad, never a real game.
+struct RestartProbeScenario {
+    requested: bool,
+    cancelled: Arc<std::sync::atomic::AtomicUsize>,
+    failures: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl Scenario for RestartProbeScenario {
+    fn id(&self) -> &'static str { "fake-restart" }
+    fn reset(&mut self) { self.requested = false; }
+    fn step(&mut self, _: &Observation, _: &AppConfig) -> BotAction {
+        self.requested = true;
+        BotAction::Wait(0)
+    }
+    fn take_restart_request(&mut self) -> bool { std::mem::take(&mut self.requested) }
+    fn on_restart_cancelled(&mut self) { self.cancelled.fetch_add(1, Ordering::SeqCst); }
+    fn on_restarted(&mut self, success: bool) {
+        if !success { self.failures.fetch_add(1, Ordering::SeqCst); }
+    }
+}
+
+#[test]
+fn rejected_capture_frame_cannot_publish_a_restart_request() {
+    struct Source;
+    impl Capturer for Source {
+        fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> {
+            Ok(Some(Frame { w: 1280, h: 720, stride: 5120,
+                bgra: vec![124; 1280 * 720 * 4], dbg: String::new() }))
+        }
+        fn input_target_valid(&self) -> bool { false }
+        fn backend_name(&self) -> &'static str { "test" }
+        fn recycle(&mut self, _: Vec<u8>) {}
+    }
+    struct NeutralPad;
+    impl PadSink for NeutralPad {
+        fn publish(&mut self, state: &PadState) { assert_eq!(*state, PadState::neutral()); }
+        fn heartbeat(&mut self, _: u64) {}
+        fn panic_release(&mut self) {}
+    }
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut vision = Vision::from_models_dir(repo.join("src/EfootballBot/models"),
+        v2_vision::Ep::Cpu, v2_vision::VisionOptions {
+            tier: v2_core::config::OcrModelTier::Tiny, ..Default::default()
+        }).unwrap();
+    let cancelled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut engine = BotEngine::new(AppConfig { dry_run: false, ..Default::default() });
+    engine.register(Box::new(RestartProbeScenario {
+        requested: false, cancelled: Arc::clone(&cancelled), failures: Arc::clone(&failures),
+    }));
+    let action = engine.run_step(&mut Source, &mut vision, &mut NeutralPad).unwrap();
+    assert_eq!(action, BotAction::Nothing);
+    assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+    assert_eq!(failures.load(Ordering::SeqCst), 0);
+    assert!(!engine.poll_side_channels().restart_requested);
+    assert_eq!(engine.restart_evidence_at(), None);
+}
+
+#[test]
+fn stale_restart_evidence_is_cancelled_and_fresh_evidence_is_one_shot() {
+    let cancelled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut engine = BotEngine::new(AppConfig { dry_run: false, ..Default::default() });
+    engine.register(Box::new(RestartProbeScenario {
+        requested: false, cancelled: Arc::clone(&cancelled), failures: Arc::clone(&failures),
+    }));
+    let origin = Instant::now();
+    let obs = Observation::default();
+    let cfg = engine.config().clone();
+    let i = engine.active.unwrap();
+    engine.scenarios[i].step(&obs, &cfg);
+    engine.settle_restart_evidence(origin, origin + Duration::from_millis(5001), true,
+        || panic!("stale origin must stop before target inspection"));
+    assert!(!engine.poll_side_channels().restart_requested);
+    assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+    assert_eq!(failures.load(Ordering::SeqCst), 0);
+
+    engine.scenarios[i].step(&obs, &cfg);
+    engine.settle_restart_evidence(origin, origin, true, || true);
+    assert!(engine.poll_side_channels().restart_requested);
+    assert_eq!(engine.restart_evidence_at(), Some(origin));
+    assert!(!engine.poll_side_channels().restart_requested);
+    engine.capture_rebound();
+    assert_eq!(engine.restart_evidence_at(), None);
+    assert!(!engine.poll_side_channels().restart_requested);
+    assert_eq!(cancelled.load(Ordering::SeqCst), 2);
+    assert_eq!(failures.load(Ordering::SeqCst), 0);
+
+    engine.scenarios[i].step(&obs, &cfg);
+    engine.settle_restart_evidence(origin, origin, true, || true);
+    assert!(engine.poll_side_channels().restart_requested);
+    engine.set_paused(true);
+    assert_eq!(engine.restart_evidence_at(), None);
+    assert!(!engine.poll_side_channels().restart_requested);
+    assert_eq!(cancelled.load(Ordering::SeqCst), 3);
+    assert_eq!(failures.load(Ordering::SeqCst), 0);
+
+    engine.set_paused(false);
+    engine.scenarios[i].step(&obs, &cfg);
+    engine.settle_restart_evidence(origin, origin, true, || true);
+    engine.restart_evidence_at = Some(Instant::now() - Duration::from_secs(6));
+    assert!(!engine.poll_side_channels().restart_requested);
+    assert_eq!(cancelled.load(Ordering::SeqCst), 4);
+
+    engine.scenarios[i].step(&obs, &cfg);
+    engine.settle_restart_evidence(origin, origin, true, || true);
+    engine.finish_current_requested = true;
+    assert!(!engine.poll_side_channels().restart_requested);
+    assert_eq!(cancelled.load(Ordering::SeqCst), 5);
+    assert_eq!(failures.load(Ordering::SeqCst), 0);
+}

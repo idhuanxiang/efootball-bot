@@ -104,8 +104,6 @@ const STEAM_INPUT_HELP: &str =
     "仍无效时，可在 Steam 库右键 eFootball → 属性 → 控制器 → 禁用 Steam 输入，再重启游戏。";
 
 use worker::worker_loop;
-#[cfg(target_os = "windows")]
-use worker_pad::restore_pads_logged;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -140,10 +138,7 @@ use crate::restart;
 #[cfg(target_os = "windows")]
 use v2_input::pad_probe::{describe_slot, witness_with_pad};
 #[cfg(target_os = "windows")]
-use v2_input::physical_pad::{
-    has_pending_restore, hide_physical_pads,
-    restore_physical_pads,
-};
+use v2_input::physical_pad::has_pending_restore;
 #[cfg(target_os = "windows")]
 use v2_input::viiper::{ViiperPad, IDENTITY_CODE};
 #[cfg(target_os = "windows")]
@@ -1153,7 +1148,16 @@ impl BotHost {
             let _ = (self, trigger);
         }
         #[cfg(target_os = "windows")]
-        restore_pads_logged(&self.state, &self.data_dir, trigger);
+        {
+            let generation = lock(&self.state).session_generation;
+            // User-stop may already have completed the worker join. A duplicate
+            // cleanup must not release the next admitted session's takeover.
+            worker_pad::restore_pads_logged_if(&self.state, &self.data_dir, trigger, || {
+                let st = lock(&self.state);
+                st.session_generation == generation && !st.starting && !st.running
+                    && !st.stopping && !st.worker_live() && st.rotation_owner.is_none()
+            });
+        }
     }
 
     /// 若开启了「启动时静默同步词典补丁」，在后台线程拉取远端补丁，不阻塞启动、不弹窗。

@@ -159,18 +159,26 @@ export interface BotEvent extends LogEntry {
 }
 
 /** The current real Steam account's guarded local workshop batch; null means no batch. */
+export type StudConfigKey = [number, number, boolean, number, boolean];
 export interface StudGuardSummary {
   mode: string;
   pending: string | null;
   review_token: string;
+  config: StudConfigKey;
+  completed: boolean;
+  training: boolean;
   gk_left: number;
   outfield_left: number;
   train_remaining: number;
   trained: number;
 }
 
-export function studGuardSummary(): Promise<StudGuardSummary | null> {
-  return call<StudGuardSummary | null>("stud_guard_summary");
+export interface StudGuardStartReview {
+  summary: StudGuardSummary | null;
+  start_token: string;
+}
+export function studGuardSummary(mode: string, config: StudConfigKey): Promise<StudGuardStartReview> {
+  return call<StudGuardStartReview>("stud_guard_summary", {mode, config});
 }
 
 /** Reconcile the local transaction journal only; neither action operates the game. */
@@ -193,7 +201,7 @@ export async function listSwitchableModules(): Promise<BotModule[]> {
 
 export const botStatus = singleFlight(() => call<BotStatus>("bot_status"));
 
-export async function botStart(scenarioId: string, resumeCheckpoint = false, resumeQueue = false): Promise<BotStatus> {
+export async function botStart(scenarioId: string, resumeCheckpoint = false, resumeQueue = false, studStartToken: string | null = null): Promise<BotStatus> {
   const failed = await steamQueueSaveGate.wait();
   if (failed.size > 0) {
     const cfg = await getConfig();
@@ -201,7 +209,7 @@ export async function botStart(scenarioId: string, resumeCheckpoint = false, res
       throw new Error("自动切换或换号设置未保存成功，请检查后再开始。");
     }
   }
-  return call<BotStatus>("bot_start", { scenario_id: scenarioId, resume_checkpoint: resumeCheckpoint, resume_queue: resumeQueue });
+  return call<BotStatus>("bot_start", { scenario_id: scenarioId, resume_checkpoint: resumeCheckpoint, resume_queue: resumeQueue, stud_start_token: studStartToken });
 }
 
 export async function botFinishCurrentMatch(): Promise<BotStatus> {

@@ -53,6 +53,22 @@ fn accept_completion(tasks: &[String], index: usize, id: &str) -> Result<bool, &
     }
 }
 
+// A completed workshop batch stays on disk until the host's queue boundary
+// has really been persisted. Use the captured queue plan, never live settings.
+#[cfg(windows)]
+fn acknowledge_queue_stud(
+    dir: &std::path::Path, account: u32, task: &str, cfg: &AppConfig,
+) -> Result<(), String> {
+    if !matches!(task, "intlstud" | "intlstudbuy" | "intlstudtrain") {
+        return Ok(());
+    }
+    let c = &cfg.stud_training;
+    v2_bot::scenarios::stud::acknowledge_completed_guard(dir, account, task, (
+        c.buy_goalkeeper_count, c.buy_outfield_count, c.train_goalkeepers,
+        c.skill_card_count, c.skill_card_all,
+    )).map(|_| ())
+}
+
 #[cfg(any(windows, test))]
 fn queue_prefix(switch_accounts: bool) -> &'static str {
     if switch_accounts { "[Steam 换号]" } else { "[任务接力]" }
@@ -263,19 +279,20 @@ pub(super) fn start_from_button(
     host: &BotHost,
     scenario: &str,
     resume: bool,
+    stud_review: Option<&str>,
 ) -> Result<super::BotStatus, String> {
     let cfg = host.load_config();
     if cfg.steam_rotation_enabled || cfg.task_queue_enabled {
         #[cfg(windows)]
         {
-            host.start_queue(scenario, resume)?;
+            host.start_queue(scenario, resume, stud_review)?;
             return Ok(host.status());
         }
         #[cfg(not(windows))]
         return Err("自动换号与任务队列仅支持 Windows".into());
     }
     if resume { return Err("队列已关闭，无法继续上次任务".into()); }
-    host.start(scenario)
+    host.start_impl(scenario, None, None, false, stud_review, None)
 }
 
 #[tauri::command]
@@ -643,7 +660,7 @@ mod runner {
     }
 
     impl BotHost {
-        pub(super) fn start_queue(&self, scenario: &str, resume: bool) -> Result<QueueView, String> {
+        pub(super) fn start_queue(&self, scenario: &str, resume: bool, stud_review: Option<&str>) -> Result<QueueView, String> {
             // Match write_config lock order; the saved plan cannot change under reservation.
             let _write = lock(&self.config_write);
             let cfg = self.load_config();
@@ -706,6 +723,23 @@ mod runner {
                     || st.collection.as_ref().is_some_and(|r| r.is_running())
                 {
                     return Err("请结束当前挂机、采集或更新后再开始队列".into());
+                }
+                // A workshop button is reviewed before the queue reservation;
+                // bind its current account, requested mode and exact saved
+                // config even when the old ledger is absent. Other entry
+                // points review each verified account before its task starts.
+                if super::super::commands::is_stud_mode(scenario) {
+                    if let Some(mode) = tasks.iter().find(|mode| super::super::commands::is_stud_mode(mode)) {
+                        if super::super::commands::configured_stud_mode(&cfg) != Some(mode.as_str()) {
+                            return Err("工坊模式已变化，请重新核对后再启动".into());
+                        }
+                        let account = current.ok_or("无法确认已核对的工坊 Steam 账号")?;
+                        if super::super::checkpoint::account() != Some(account) { return Err("Steam 账号已变化，请重新核对工坊".into()); }
+                        let summary = v2_bot::scenarios::stud::guard_summary(self.data_dir(), account)?;
+                        super::super::commands::verify_stud_admission(st.session_generation, mode,
+                            super::super::commands::stud_config_key(&cfg), account, summary.as_ref(), stud_review, super::super::commands::StudAdmissionPolicy::ReviewedQueue)?;
+                        if super::super::checkpoint::account() != Some(account) { return Err("Steam 账号已变化，请重新核对工坊".into()); }
+                    }
                 }
                 let app = st.emitter.clone().ok_or("应用尚未就绪")?;
                 if !resume { super::super::queue_progress::Progress::clear(&self.data_dir)?; }
@@ -991,7 +1025,9 @@ mod runner {
                         }
                         self.queue_message(switch_accounts, "running", &progress);
                         lock(&self.state).rotation_game_account = Some(target);
-                        self.start_impl(task, None, Some(cancel), false)?;
+                        let stud_key = tasks.iter().any(|mode| super::super::commands::is_stud_mode(mode))
+                            .then(|| super::super::commands::stud_config_key(cfg));
+                        self.start_impl(task, None, Some(cancel), false, None, stud_key)?;
                         loop {
                             // Keep disk writes and Steam queries outside the state lock.
                             let (seamless, sampled_status, finished, completed_ok) = {
@@ -1021,9 +1057,10 @@ mod runner {
                                     return Err("完成时账号已变化，未更新队列断点".into());
                                 }
                                 task_idx += 1;
-                                if let Err(e) = saved.record(&self.data_dir, ids, target, task_idx, false) {
+                                if let Err(e) = saved.record_then_ack(&self.data_dir, ids, target, task_idx, false,
+                                    || acknowledge_queue_stud(&self.data_dir, target, &done_id, cfg)) {
                                     self.stop();
-                                    return Err(format!("写入队列进度失败，已停止，{e}"));
+                                    return Err(e);
                                 }
                                 if let Some(next_task) = tasks.get(task_idx) {
                                     retries = 0; // Retry budget belongs to the newly active task.
@@ -1082,9 +1119,8 @@ mod runner {
                                     }
                                     task_idx += 1;
                                     task_advanced = true;
-                                    saved
-                                        .record(&self.data_dir, ids, target, task_idx, false)
-                                        .map_err(|e| format!("写入队列进度失败，已停止，{e}"))?;
+                                    saved.record_then_ack(&self.data_dir, ids, target, task_idx, false,
+                                        || acknowledge_queue_stud(&self.data_dir, target, &done_id, cfg))?;
                                 }
                                 if task_idx >= tasks.len() {
                                     break 'attempt false;
@@ -1147,8 +1183,8 @@ mod runner {
                         return Err("完成时账号已变化，未更新队列断点".into());
                     }
                     task_idx += 1;
-                    saved.record(&self.data_dir, ids, target, task_idx, skipped_task)
-                        .map_err(|e| format!("写入队列进度失败，已停止，{e}"))?;
+                    saved.record_then_ack(&self.data_dir, ids, target, task_idx, skipped_task,
+                        || acknowledge_queue_stud(&self.data_dir, target, finished_task, cfg))?;
                     let mut st = lock(&self.state);
                     let (matches_done, key_matches, maxed_count) = summary_counts(
                         &st.rotation_view, (st.matches_done, st.key_matches, st.maxed_count),
