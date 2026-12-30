@@ -168,13 +168,37 @@ pub(super) fn decode_yolo_head_into(
     let kept = nms_in_place(scratch, iou_thresh, extended);
     let inv_w = 1.0 / img.w as f32;
     let inv_h = 1.0 / img.h as f32;
+    if extended {
+        return scratch[..kept]
+            .iter()
+            .filter_map(|d| {
+                let x = (d.x * inv_w).clamp(0.0, 1.0);
+                let y = (d.y * inv_h).clamp(0.0, 1.0);
+                let w = ((d.x + d.w) * inv_w).clamp(0.0, 1.0) - x;
+                let h = ((d.y + d.h) * inv_h).clamp(0.0, 1.0) - y;
+                (w > 0.0 && h > 0.0).then_some(Detect { x, y, w, h, ..*d })
+            })
+            .collect();
+    }
+    let img_w = img.w as f32;
+    let img_h = img.h as f32;
     scratch[..kept]
         .iter()
         .filter_map(|d| {
             let x = (d.x * inv_w).clamp(0.0, 1.0);
             let y = (d.y * inv_h).clamp(0.0, 1.0);
-            let w = ((d.x + d.w) * inv_w).clamp(0.0, 1.0) - x;
-            let h = ((d.y + d.h) * inv_h).clamp(0.0, 1.0) - y;
+            let in_x = d.x >= 0.0 && d.x + d.w <= img_w;
+            let in_y = d.y >= 0.0 && d.y + d.h <= img_h;
+            let w = if in_x {
+                (d.w * inv_w).clamp(0.0, 1.0)
+            } else {
+                ((d.x + d.w) * inv_w).clamp(0.0, 1.0) - x
+            };
+            let h = if in_y {
+                (d.h * inv_h).clamp(0.0, 1.0)
+            } else {
+                ((d.y + d.h) * inv_h).clamp(0.0, 1.0) - y
+            };
             (w > 0.0 && h > 0.0).then_some(Detect { x, y, w, h, ..*d })
         })
         .collect()
@@ -499,5 +523,62 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].x, 0.0);
         assert!((out[0].w - 80.0 / 640.0).abs() < 1e-6, "got w={}", out[0].w);
+    }
+
+    #[test]
+    fn in_bounds_formal_box_matches_baseline_bits_while_clipping_off_edge() {
+        let frame = Bgra { data: &[], w: 1280, h: 720, stride: 5120 };
+        let inv_w = 1.0 / 1280.0f32;
+        let inv_h = 1.0 / 720.0f32;
+        let (x0, y0, x1, y1) = (1000.3f32, 648.3f32, 1240.1f32, 696.1f32);
+        let mapped = map_box_xyxy(x0, y0, x1, y1, 0.9, 2, 1.0, 0, 0);
+        // Guarantee we actually exercise the 1-ULP difference between
+        // ((x + w) * inv) - (x * inv) and (w * inv) for an in-bounds box.
+        assert_ne!(
+            (((mapped.x + mapped.w) * inv_w).clamp(0.0, 1.0) - (mapped.x * inv_w).clamp(0.0, 1.0))
+                .to_bits(),
+            (mapped.w * inv_w).clamp(0.0, 1.0).to_bits(),
+            "test fixture must exhibit bit-level ULP drift"
+        );
+        let mut scratch = Vec::new();
+        let data = [x0, y0, x1, y1, 0.9, 2.0];
+        for nc in [9usize, 11] {
+            let out = decode_yolo_head_into(
+                &[1, 1, 6],
+                &data,
+                0.25,
+                0.45,
+                1.0,
+                0,
+                0,
+                &frame,
+                nc,
+                &mut scratch,
+                None,
+            );
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].x.to_bits(), (mapped.x * inv_w).clamp(0.0, 1.0).to_bits(), "nc={nc}");
+            assert_eq!(out[0].y.to_bits(), (mapped.y * inv_h).clamp(0.0, 1.0).to_bits(), "nc={nc}");
+            assert_eq!(out[0].w.to_bits(), (mapped.w * inv_w).clamp(0.0, 1.0).to_bits(), "nc={nc}");
+            assert_eq!(out[0].h.to_bits(), (mapped.h * inv_h).clamp(0.0, 1.0).to_bits(), "nc={nc}");
+        }
+        // Right/bottom overflowing box is still clipped to frame bounds.
+        let overflow = [1200.0f32, 680.0, 1320.0, 760.0, 0.9, 2.0];
+        let clipped = decode_yolo_head_into(
+            &[1, 1, 6],
+            &overflow,
+            0.25,
+            0.45,
+            1.0,
+            0,
+            0,
+            &frame,
+            11,
+            &mut scratch,
+            None,
+        );
+        assert_eq!(clipped.len(), 1);
+        assert!((clipped[0].x + clipped[0].w - 1.0).abs() < 1e-6);
+        assert!((clipped[0].y + clipped[0].h - 1.0).abs() < 1e-6);
     }
 }
