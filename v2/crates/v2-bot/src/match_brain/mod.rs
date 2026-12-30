@@ -1119,7 +1119,11 @@ impl MatchBrain {
             PageKind::LeaguePage => self.decide_league_page(obs, &text, streak),
             PageKind::LeagueSquadPage => BotAction::Back.with_wait(2500),
             PageKind::FullTime => {
-                BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 1200 })
+                if crate::engine::popup_safety::fulltime_confirm_blocked(obs) {
+                    BotAction::Wait(350)
+                } else {
+                    BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 1200 })
+                }
             }
             PageKind::KeyMatchDialog => unreachable!("handled before generic decisions"),
             PageKind::MatchStartPage => {

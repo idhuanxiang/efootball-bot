@@ -1127,7 +1127,13 @@ impl Scenario for AiLadderScenario {
         match ml {
             // B1：比赛中不回 IdleTap，交给 MatchBrain（见 MyLeague 同款注释）。
             MenuScreen::InMatch => BotAction::Nothing,
-            MenuScreen::FullTime => BotAction::Confirm,
+            MenuScreen::FullTime => {
+                if crate::engine::popup_safety::fulltime_confirm_blocked(obs) {
+                    BotAction::Wait(350)
+                } else {
+                    BotAction::Confirm
+                }
+            }
             MenuScreen::HasConfirm => BotAction::Nothing,
             // B6：关键比赛弹窗与购买确认弹窗交给 MatchBrain 的专属处理
             //（Up+Confirm），本场景盲按 A 会落在取消上。

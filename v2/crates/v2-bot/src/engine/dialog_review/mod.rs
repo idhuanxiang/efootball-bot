@@ -247,7 +247,14 @@ pub(in crate::engine) fn title(obs: &Observation, button: &PopupButton) -> Optio
 
 impl BotEngine {
     pub fn queue_navigation_stalled(&self) -> bool {
-        self.session.stopped && !self.match_active() && self.dialog_review.recoverable_stop
+        self.session.stopped
+            && !self.session.task_completed
+            && !self.match_active()
+            && self.dialog_review.recoverable_stop
+    }
+
+    pub(in crate::engine) fn clear_recoverable_navigation_stop(&mut self) {
+        self.dialog_review.recoverable_stop = false;
     }
 
     /// Mark a stop as eligible for bounded queue navigation recovery only when

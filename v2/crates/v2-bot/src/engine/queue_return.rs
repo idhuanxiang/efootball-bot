@@ -162,6 +162,7 @@ impl BotEngine {
             self.queue_chain.pop_front();
         }
         if self.set_active(&next_id) {
+            self.clear_recoverable_navigation_stop();
             self.session.stopped = false;
             self.session.task_completed = false;
             self.session.stop_note = None;
@@ -175,6 +176,7 @@ impl BotEngine {
             self.diag_logs.push(format!("[任务接力] 已在{hub_name}核实入口，无缝衔接下一项：{next_id}"));
             true
         } else {
+            self.clear_recoverable_navigation_stop();
             self.session.task_completed = false;
             self.return_after_goal = false;
             self.queue_chain.clear();
@@ -224,8 +226,10 @@ impl BotEngine {
             self.queue_return = None;
             self.return_after_goal = false;
             self.queue_chain.clear();
-            // Preserve `task_completed` for the outgoing task while marking the
-            // handoff faulted so `poll_side_channels()` cannot re-arm QueueReturn.
+            // Preserve `task_completed` for the outgoing task while clearing any
+            // stale recoverable stop flag and marking the handoff faulted so
+            // `poll_side_channels()` cannot re-arm QueueReturn or retry it.
+            self.clear_recoverable_navigation_stop();
             self.session.faulted = true;
             self.session.stopped = true;
             self.session.failure_dump_requested = true;
@@ -625,8 +629,11 @@ mod loader_handoff_tests {
     fn release_replay_queue_return_timeout_faults_and_never_reenters() {
         let mut e = queued("intl", "intlweekly");
         e.set_queue_chain(vec!["intlweekly".into()]);
+        let mut safe_obs = Observation::default();
+        safe_obs.probes.has_pixels = true;
         e.session.stopped = false;
         e.session.task_completed = true;
+        e.mark_recoverable_navigation_stop(&safe_obs);
         e.queue_return.as_mut().unwrap().start = Instant::now() - Duration::from_secs(36);
         let obs = Observation::default();
         assert_eq!(
@@ -636,12 +643,30 @@ mod loader_handoff_tests {
         assert!(e.session.stopped);
         assert!(e.session.faulted);
         assert!(e.session.task_completed, "outgoing task completion must be preserved on handoff timeout");
+        assert!(!e.queue_navigation_stalled(), "handoff timeout must not be classified as recoverable stall");
+        // Ensure the underlying recoverable flag itself was cleared, not merely masked by task_completed.
+        e.session.task_completed = false;
+        assert!(!e.queue_navigation_stalled(), "handoff timeout must clear stale recoverable_stop");
+        e.session.task_completed = true;
         assert!(e.session.failure_dump_requested);
         assert!(e.queue_return.is_none());
         let out = e.poll_side_channels();
         assert!(out.stop_requested);
         assert!(e.queue_return.is_none(), "timeout must never re-arm QueueReturn");
         assert!(e.is_stopped());
+
+        // Unregistered handoff target must also clear any stale recoverable_stop flag.
+        let mut e2 = queued("intl", "unknown_task");
+        e2.set_queue_chain(vec!["unknown_task".into()]);
+        e2.mark_recoverable_navigation_stop(&safe_obs);
+        assert!(!e2.apply_queue_handoff_chain(
+            PageKind::MainMenu,
+            Some("intl".into()),
+            "unknown_task".into()
+        ));
+        assert!(e2.is_faulted());
+        assert!(!e2.task_completed());
+        assert!(!e2.queue_navigation_stalled(), "unregistered handoff target must clear stale recoverable_stop");
     }
 
     #[test]

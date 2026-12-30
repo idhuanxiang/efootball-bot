@@ -251,6 +251,18 @@ pub(crate) fn is_sensitive_generic_popup(obs: &Observation) -> bool {
     matches!(classify_generic_popup(obs), PopupSafety::SensitiveBlocked(_))
 }
 
+/// Shared FullTime confirmation veto across all match scenarios and generic
+/// fallback paths. Blocks blind Confirm when verified loading, a non-confirm
+/// popup button, cancel wording, or foreground sensitive wording is present,
+/// while allowing clean FullTime settlement frames to advance even if OCR
+/// drops the footer "下一步" text.
+pub(crate) fn fulltime_confirm_blocked(obs: &Observation) -> bool {
+    obs.probes.corner_loading_verified
+        || obs.popup_buttons.iter().any(|b| !b.is_confirm)
+        || crate::match_brain::has_cancel_words(obs)
+        || sensitive_reason(obs).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

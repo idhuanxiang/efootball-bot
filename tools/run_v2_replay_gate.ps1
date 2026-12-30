@@ -107,6 +107,7 @@ $expectedLibReplays = @(
     'engine::decision::diagnostic_reason_tests::release_replay_structural_non_reconnect_modal_never_traps_forever',
     'engine::decision::diagnostic_reason_tests::release_replay_modal_escape_never_blind_confirms_on_pixel_frame',
     'engine::decision::diagnostic_reason_tests::release_replay_reconnect_structural_flicker_budget_stays_bounded',
+    'engine::decision::diagnostic_reason_tests::release_replay_fulltime_guards_all_three_modules_with_or_without_next_word',
     'engine::dialog_review::tests::release_replay_six_layer_submenu_allows_one_retry_and_still_caps',
     'scenarios::stud::other_module_nav::tests::release_replay_stud_reverse_navigation_real_frames',
     'scenarios::stud::is_at_menu_tests::release_replay_stud_forward_navigation_both_tiers',

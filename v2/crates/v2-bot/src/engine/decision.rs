@@ -695,10 +695,8 @@ impl BotEngine {
             && (crate::match_brain::is_replay_cutscene(obs)
                 || obs.contains_any(&["比赛统计", "比赛回放", "精彩回放"]))
             && obs.popup_buttons.is_empty()
-            && !obs.probes.corner_loading_verified
+            && !popup_safety::fulltime_confirm_blocked(obs)
             && !dialog_review::protected(obs)
-            && !crate::match_brain::has_cancel_words(obs)
-            && popup_safety::sensitive_reason(obs).is_none()
         {
             self.diagnostic_reason("post_match_replay_footer", "赛后回放或统计页检测到下一步底栏，按 A 推进。");
             return BotAction::Confirm.with_wait(800);
@@ -1508,39 +1506,212 @@ mod diagnostic_reason_tests {
         blank.probes.has_pixels = true;
         blank.probes.dialog_panel_on_black = true;
         // A flicker frame with too many words drops structural matching for 1 tick.
-        let mut flicker = obs.clone();
-        let mut fw = flicker.words.clone();
+        let mut ocr_flicker = obs.clone();
+        let mut fw = ocr_flicker.words.clone();
         for i in 0..6 {
             fw.push(crate::Word { text: format!("字{i}"), x: 0.1, y: 0.1 + i as f32 * 0.05, w: 0.05, h: 0.03, score: 0.9 });
         }
-        flicker.replace_words(fw);
+        ocr_flicker.replace_words(fw);
+        // Layout-only flicker drops dialog_panel_on_black for 1 tick.
+        let mut panel_flicker = obs.clone();
+        panel_flicker.probes.dialog_panel_on_black = false;
+        // Combined flicker drops dialog_panel_on_black AND yields > 6 OCR words for 1 tick.
+        let mut combined_flicker = ocr_flicker.clone();
+        combined_flicker.probes.dialog_panel_on_black = false;
 
-        for period in [0usize, 8, 2] {
-            let mut watch = crate::popup_brain::ReconnectWatch::new();
-            let (mut act, mut pending) = (0usize, 0usize);
-            for i in 0..48usize {
-                let is_flicker = period != 0 && (i + 1) % period == 0;
-                let frame = if is_flicker { &flicker } else { &obs };
-                match watch.observe_with_probes(frame, &frame.probes).0 {
-                    crate::popup_brain::ReconnectVerdict::Act => act += 1,
-                    crate::popup_brain::ReconnectVerdict::Pending => pending += 1,
-                    crate::popup_brain::ReconnectVerdict::None => {}
+        for (mode, flicker) in [
+            ("panel_only", &panel_flicker),
+            ("ocr_only", &ocr_flicker),
+            ("combined", &combined_flicker),
+        ] {
+            for period in [0usize, 8, 2] {
+                let mut watch = crate::popup_brain::ReconnectWatch::new();
+                let (mut act, mut pending) = (0usize, 0usize);
+                for i in 0..48usize {
+                    let is_flicker = period != 0 && (i + 1) % period == 0;
+                    let frame = if is_flicker { flicker } else { &obs };
+                    match watch.observe_with_probes(frame, &frame.probes).0 {
+                        crate::popup_brain::ReconnectVerdict::Act => act += 1,
+                        crate::popup_brain::ReconnectVerdict::Pending => pending += 1,
+                        crate::popup_brain::ReconnectVerdict::None => {}
+                    }
+                }
+                assert!(act <= 6, "mode={mode} period={period} exceeded structural Act cap: act={act}, pending={pending}");
+                assert!(pending <= 6, "mode={mode} period={period} exceeded structural Pending cap: act={act}, pending={pending}");
+                if mode == "combined" && period == 8 {
+                    assert_eq!(act, 6, "mode=combined period=8 must stay at Act=6, got {act}");
                 }
             }
-            assert!(act <= 6, "period={period} exceeded structural Act cap: act={act}, pending={pending}");
-            assert!(pending <= 6, "period={period} exceeded structural Pending cap: act={act}, pending={pending}");
         }
-        // Sustained clear departure (3 non-modal frames) resets budget cleanly for a new modal.
+        // Exhaust budget, then confirm 1 or 2 combined non-modal frames do NOT reset it.
         let mut watch = crate::popup_brain::ReconnectWatch::new();
         for _ in 0..10 {
             let _ = watch.observe_with_probes(&obs, &obs.probes);
         }
-        let mut clear = Observation::default();
-        clear.probes.has_pixels = true;
-        for _ in 0..3 {
-            assert_eq!(watch.observe_with_probes(&clear, &clear.probes).0, crate::popup_brain::ReconnectVerdict::None);
+        for _ in 0..2 {
+            assert_eq!(
+                watch.observe_with_probes(&combined_flicker, &combined_flicker.probes).0,
+                crate::popup_brain::ReconnectVerdict::None
+            );
         }
         assert_eq!(watch.observe_with_probes(&obs, &obs.probes).0, crate::popup_brain::ReconnectVerdict::Pending);
-        assert_eq!(watch.observe_with_probes(&obs, &obs.probes).0, crate::popup_brain::ReconnectVerdict::Act);
+        assert_eq!(watch.observe_with_probes(&obs, &obs.probes).0, crate::popup_brain::ReconnectVerdict::None);
+        // Sustained clear departure (3 non-modal frames, plain OR combined) resets budget cleanly for a new modal.
+        let mut clear = Observation::default();
+        clear.probes.has_pixels = true;
+        for departure in [&clear, &combined_flicker] {
+            let mut w = crate::popup_brain::ReconnectWatch::new();
+            for _ in 0..10 {
+                let _ = w.observe_with_probes(&obs, &obs.probes);
+            }
+            for _ in 0..3 {
+                assert_eq!(w.observe_with_probes(departure, &departure.probes).0, crate::popup_brain::ReconnectVerdict::None);
+            }
+            assert_eq!(w.observe_with_probes(&obs, &obs.probes).0, crate::popup_brain::ReconnectVerdict::Pending);
+            assert_eq!(w.observe_with_probes(&obs, &obs.probes).0, crate::popup_brain::ReconnectVerdict::Act);
+        }
+        // Positive reconnect text immediately passes even after structural budget is exhausted.
+        let mut reconn = Observation {
+            words: vec![
+                crate::Word { text: "重新连接".into(), x: 0.42, y: 0.40, w: 0.16, h: 0.04, score: 0.98 },
+                crate::Word { text: "重试".into(), x: 0.46, y: 0.72, w: 0.08, h: 0.04, score: 0.98 },
+            ],
+            ..Default::default()
+        };
+        reconn.probes.has_pixels = true;
+        assert_eq!(
+            watch.observe_with_probes(&reconn, &reconn.probes),
+            (crate::popup_brain::ReconnectVerdict::Act, true)
+        );
+    }
+
+    #[test]
+    fn release_replay_fulltime_guards_all_three_modules_with_or_without_next_word() {
+        use std::path::Path;
+        use v2_core::config::OcrModelTier;
+        use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+
+        let make_engine = |id: &str| {
+            let mut engine = BotEngine::new(AppConfig::default());
+            for scenario in crate::scenarios::all_scenarios() {
+                engine.register(scenario);
+            }
+            assert!(engine.set_active(id), "failed to activate {id}");
+            engine
+        };
+
+        let make_frame = |with_next: bool| {
+            let mut words = vec![
+                crate::Word { text: "全场".into(), x: 0.45, y: 0.12, w: 0.10, h: 0.05, score: 0.98 },
+                crate::Word { text: "比赛统计".into(), x: 0.42, y: 0.25, w: 0.16, h: 0.05, score: 0.98 },
+            ];
+            if with_next {
+                words.push(crate::Word { text: "下一步".into(), x: 0.84, y: 0.88, w: 0.10, h: 0.05, score: 0.98 });
+            }
+            let mut obs = Observation { words, ..Default::default() };
+            obs.probes.has_pixels = true;
+            obs.probes.blue_advance_button = true;
+            obs
+        };
+
+        let with_variant = |base: &Observation, variant: &str| {
+            let mut obs = base.clone();
+            match variant {
+                "clean" => {}
+                "loading" => obs.probes.corner_loading_verified = true,
+                word => {
+                    let mut words = obs.words.clone();
+                    words.push(crate::Word { text: word.into(), x: 0.45, y: 0.60, w: 0.10, h: 0.05, score: 0.98 });
+                    obs.replace_words(words);
+                }
+            }
+            obs
+        };
+
+        for with_next in [true, false] {
+            let base = make_frame(with_next);
+            for scenario_id in ["intl", "intlweekly", "intlladder"] {
+                let clean = with_variant(&base, "clean");
+                let mut e = make_engine(scenario_id);
+                let act = e.tick_with_fragment_reread(&clean, true, &mut |_| None);
+                assert!(
+                    act.is_confirm(),
+                    "{scenario_id} with_next={with_next} clean FullTime must confirm, got {act:?}"
+                );
+                for variant in ["loading", "取消", "消耗", "购买"] {
+                    let obs = with_variant(&base, variant);
+                    let mut e = make_engine(scenario_id);
+                    let act = e.tick_with_fragment_reread(&obs, true, &mut |_| None);
+                    assert_eq!(
+                        act,
+                        BotAction::Wait(350),
+                        "{scenario_id} with_next={with_next} variant={variant} must wait, got {act:?}"
+                    );
+                }
+            }
+
+            // Generic MatchBrain FullTime fallback without scenario ownership.
+            let mut mb = crate::match_brain::MatchBrain::new();
+            let clean = with_variant(&base, "clean");
+            assert!(
+                mb.decide_classified(&clean, &clean.probes, PageKind::FullTime).is_confirm(),
+                "MatchBrain with_next={with_next} clean FullTime must confirm"
+            );
+            for variant in ["loading", "取消", "消耗"] {
+                let obs = with_variant(&base, variant);
+                let mut mb = crate::match_brain::MatchBrain::new();
+                let act = mb.decide_classified(&obs, &obs.probes, PageKind::FullTime);
+                assert_eq!(
+                    act,
+                    BotAction::Wait(350),
+                    "MatchBrain with_next={with_next} variant={variant} must wait, got {act:?}"
+                );
+            }
+        }
+
+        // Real public FullTime fixture across all three modules, unmodified and with "下一步" dropped.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let (bgra, w, h) = load_image_bgra(&repo.join("tests/EfootballBot.Tests/TestData/fulltime_user_1.png")).unwrap();
+        let frame = Frame { bgra, w, h, stride: w * 4, dbg: "fulltime_user_1.png".into() };
+        let mut vision = Vision::from_models_dir(
+            repo.join("src/EfootballBot/models"),
+            Ep::Cpu,
+            VisionOptions { tier: OcrModelTier::Tiny, ..Default::default() },
+        ).unwrap();
+        let real_obs = BotEngine::new(AppConfig::default()).observe(&frame, &mut vision).unwrap();
+        let mut dropped_obs = real_obs.clone();
+        let kept: Vec<_> = real_obs
+            .words
+            .iter()
+            .filter(|word| !word.text.contains("下一步"))
+            .cloned()
+            .collect();
+        dropped_obs.replace_words(kept);
+
+        for scenario_id in ["intl", "intlweekly", "intlladder"] {
+            let mut e_real = make_engine(scenario_id);
+            let act_real = e_real.tick_with_fragment_reread(&real_obs, true, &mut |_| None);
+            assert!(
+                act_real.is_confirm(),
+                "{scenario_id} unmodified fulltime_user_1.png must confirm, got {act_real:?}"
+            );
+
+            let mut e_drop = make_engine(scenario_id);
+            let act_drop = e_drop.tick_with_fragment_reread(&dropped_obs, true, &mut |_| None);
+            assert!(
+                act_drop.is_confirm(),
+                "{scenario_id} fulltime_user_1.png without 下一步 must confirm, got {act_drop:?}"
+            );
+
+            for variant in ["loading", "取消", "消耗"] {
+                let blocked = with_variant(&dropped_obs, variant);
+                let mut e_block = make_engine(scenario_id);
+                let act_block = e_block.tick_with_fragment_reread(&blocked, true, &mut |_| None);
+                assert!(
+                    !act_block.is_confirm(),
+                    "{scenario_id} fulltime_user_1.png without 下一步 + {variant} must not confirm, got {act_block:?}"
+                );
+            }
+        }
     }
 }

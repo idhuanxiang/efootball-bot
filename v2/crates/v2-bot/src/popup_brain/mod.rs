@@ -1449,9 +1449,7 @@ impl ReconnectWatch {
         }
         self.structural_hits = 0;
         self.structural_clear_streak = self.structural_clear_streak.saturating_add(1);
-        if self.structural_clear_streak >= STRUCTURAL_CLEAR_RESET_ROUNDS
-            || (!probes.dialog_panel_on_black && obs.word_count() > STRUCTURAL_MAX_OCR_WORDS)
-        {
+        if self.structural_clear_streak >= STRUCTURAL_CLEAR_RESET_ROUNDS {
             self.structural_act_rounds = 0;
             self.structural_pending_rounds = 0;
         }

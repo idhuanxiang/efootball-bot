@@ -24,7 +24,7 @@ impl SessionEnd {
         if !stopped || !saved || dry_run { return Self::Stopped; }
         if task_completed && !faulted {
             Self::Completed { at_home }
-        } else if !faulted && queue_navigation_stalled {
+        } else if !task_completed && queue_navigation_stalled {
             Self::NavigationStall
         } else {
             Self::Stopped
@@ -89,6 +89,42 @@ fn faulted_handoff_timeout_is_not_classified_as_completed() {
     let token = st.stop.clone();
     assert!(!outcome.publish(&mut st, &token));
     assert!(!st.rotation_completed);
+}
+
+#[test]
+fn recoverable_navigation_fault_is_classified_as_navigation_stall() {
+    // Ordinary faulted navigation stall retains bounded retry classification.
+    let recoverable = SessionEnd::classify_state(
+        true, true, false, false, true, false, true,
+    );
+    assert_eq!(recoverable, SessionEnd::NavigationStall);
+    let mut st = HostState::default();
+    let token = st.stop.clone();
+    assert!(!recoverable.publish(&mut st, &token));
+    assert!(st.rotation_view.recoverable && !st.rotation_completed && !st.rotation_view.at_home);
+
+    // Non-recoverable fault stops without retry.
+    assert_eq!(
+        SessionEnd::classify_state(true, true, false, false, true, false, false),
+        SessionEnd::Stopped
+    );
+
+    // Handoff fault (task_completed=true, faulted=true) must never complete or retry,
+    // even if a stale queue_navigation_stalled bit were passed.
+    let handoff = SessionEnd::classify_state(
+        true, true, false, true, true, true, true,
+    );
+    assert_eq!(handoff, SessionEnd::Stopped);
+    let mut st2 = HostState::default();
+    let token2 = st2.stop.clone();
+    assert!(!handoff.publish(&mut st2, &token2));
+    assert!(!st2.rotation_completed && !st2.rotation_view.recoverable);
+
+    // Clean completion remains intact.
+    assert_eq!(
+        SessionEnd::classify_state(true, true, false, true, false, true, false),
+        SessionEnd::Completed { at_home: true }
+    );
 }
 
 const DELAY_SECS: u64 = 60;

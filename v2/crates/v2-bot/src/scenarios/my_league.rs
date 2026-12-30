@@ -1670,11 +1670,7 @@ impl Scenario for MyLeagueScenario {
             MenuScreen::HasConfirm => BotAction::Nothing,
             MenuScreen::MatchStartPage => BotAction::Confirm,
             MenuScreen::FullTime => {
-                if obs.probes.has_pixels
-                    && (obs.probes.corner_loading_verified
-                        || crate::match_brain::has_cancel_words(obs)
-                        || crate::engine::popup_safety::sensitive_reason(obs).is_some())
-                {
+                if crate::engine::popup_safety::fulltime_confirm_blocked(obs) {
                     BotAction::Wait(350)
                 } else {
                     BotAction::Confirm

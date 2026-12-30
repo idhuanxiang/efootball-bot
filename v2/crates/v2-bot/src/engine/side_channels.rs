@@ -56,6 +56,7 @@ impl BotEngine {
                 out.logs.push("[任务接力] 任务达标，尝试回到主菜单".into());
                 queue_return::QueueReturn::default()
             };
+            self.clear_recoverable_navigation_stop();
             self.queue_return = Some(qr);
             self.session.stopped = false;
             out.stop_requested = false;

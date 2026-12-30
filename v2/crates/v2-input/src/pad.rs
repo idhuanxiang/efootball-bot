@@ -409,15 +409,21 @@ impl<'a> PadWriter<'a> {
         let base = self.buf.as_ptr();
         unsafe {
             // ABI v1 places proxy_seen_ms at a 4-byte aligned offset written as two u32s.
-            // Use atomic loads when 4-byte aligned (falling back to volatile reads on unaligned
-            // test slices) so LLVM cannot fold hi1/lo/hi2 into one non-atomic movq.
+            // Use Acquire atomic loads when 4-byte aligned; on unaligned slices (e.g.
+            // arbitrary test buffers), assemble each u32 from byte-wise volatile reads so
+            // no misaligned pointer dereference occurs.
             let seen_ptr = base.add(off::PROXY_SEEN_MS);
             let load_u32 = |byte_off: usize| -> u32 {
-                let p = seen_ptr.add(byte_off).cast::<u32>();
-                if (p as usize).is_multiple_of(std::mem::align_of::<std::sync::atomic::AtomicU32>()) {
-                    (*p.cast::<std::sync::atomic::AtomicU32>()).load(Ordering::Acquire)
+                let raw = seen_ptr.add(byte_off);
+                if (raw as usize).is_multiple_of(std::mem::align_of::<std::sync::atomic::AtomicU32>()) {
+                    (*raw.cast::<std::sync::atomic::AtomicU32>()).load(Ordering::Acquire)
                 } else {
-                    std::ptr::read_volatile(p)
+                    u32::from_le_bytes([
+                        std::ptr::read_volatile(raw),
+                        std::ptr::read_volatile(raw.add(1)),
+                        std::ptr::read_volatile(raw.add(2)),
+                        std::ptr::read_volatile(raw.add(3)),
+                    ])
                 }
             };
             let mut seen = 0i64;
@@ -901,5 +907,27 @@ mod tests {
         assert!(!reply.observed_after(expected - 10, expected - 1));
         assert_eq!(reply.age_ms(expected + 100), Some(100));
         assert!(reply.fresh(expected + 100, 1500));
+    }
+
+    #[test]
+    fn proxy_reply_handles_unaligned_slices_at_offsets_1_2_3() {
+        #[repr(align(4))]
+        struct AlignedBuf([u8; STRUCT_SIZE + 4]);
+        let expected: u64 = 0x0000_0001_0000_0042;
+        for rem in 0..4usize {
+            let mut backing = AlignedBuf([0u8; STRUCT_SIZE + 4]);
+            let slice = &mut backing.0[rem..rem + STRUCT_SIZE];
+            assert_eq!((slice.as_ptr() as usize) % 4, rem);
+            slice[off::PROXY_SEEN_MS..off::PROXY_SEEN_MS + 4]
+                .copy_from_slice(&(expected as u32).to_le_bytes());
+            slice[off::PROXY_SEEN_MS + 4..off::PROXY_SEEN_MS + 8]
+                .copy_from_slice(&((expected >> 32) as u32).to_le_bytes());
+            slice[off::PROXY_PID..off::PROXY_PID + 4].copy_from_slice(&777u32.to_le_bytes());
+            slice[off::PROXY_CALLS..off::PROXY_CALLS + 4].copy_from_slice(&99u32.to_le_bytes());
+            let reply = PadWriter::new(slice).unwrap().proxy_reply();
+            assert_eq!(reply.seen_at_ms, Some(expected), "rem={rem}");
+            assert_eq!(reply.pid, 777, "rem={rem}");
+            assert_eq!(reply.calls, 99, "rem={rem}");
+        }
     }
 }
