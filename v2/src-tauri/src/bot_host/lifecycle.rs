@@ -637,6 +637,8 @@ impl BotHost {
                         let panic_state = Arc::clone(&worker_state);
                         let panic_stop = Arc::clone(&worker_stop);
                         let idle_for_loop = Arc::clone(&idle_engine);
+                        #[cfg(windows)]
+                        let recovery_dir = data_dir.clone();
                         let owned = Arc::new(Mutex::new(Some(engine)));
                         let owned_for_loop = Arc::clone(&owned);
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -650,6 +652,15 @@ impl BotHost {
                             );
                         }));
                         if let Err(payload) = result {
+                            // Startup may unwind between hiding a controller
+                            // and constructing the normal session guards.
+                            #[cfg(windows)]
+                            {
+                                worker_pad::restore_pads_logged(&panic_state, &recovery_dir, "工作线程异常退出");
+                                if let Err(err) = crate::window720::recover_pending_windows(&recovery_dir) {
+                                    lock(&panic_state).push_log("warn", format!("[窗口恢复] 异常退出后恢复未核实：{err}"));
+                                }
+                            }
                             let detail = payload
                                 .downcast_ref::<&str>()
                                 .map(|s| (*s).to_string())

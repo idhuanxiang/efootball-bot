@@ -57,6 +57,72 @@ impl SessionEnd {
     }
 }
 
+/// Bind a standalone run to its original account and task before the first
+/// frame. Queue receipts belong to the durable queue checkpoint instead.
+pub(super) struct ManualStud {
+    account: u32,
+    mode: String,
+    key: commands::StudConfigKey,
+}
+
+impl ManualStud {
+    pub(super) fn capture(st: &HostState, cfg: &AppConfig, collecting: bool) -> Option<Self> {
+        if collecting || cfg.dry_run || st.rotation_owner.is_some() { return None; }
+        let mode = st.active_scenario.as_deref()?;
+        if !commands::is_stud_mode(mode) { return None; }
+        Some(Self { account: st.resume_account?, mode: mode.into(), key: commands::stud_config_key(cfg) })
+    }
+
+    pub(super) fn finish(&self, dir: &Path, current: Option<u32>) -> Result<bool, String> {
+        if current != Some(self.account) { return Err("账号已变化，保留原批次".into()); }
+        v2_bot::scenarios::stud::acknowledge_completed_guard(dir, self.account, &self.mode, self.key)
+    }
+}
+
+#[test]
+fn standalone_stud_ends_only_its_matching_completed_batch() {
+    let dir = std::env::temp_dir().join(format!("efb-manual-stud-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let ledger = dir.join("stud-journal");
+    std::fs::create_dir_all(&ledger).unwrap();
+    let path = ledger.join("123.json");
+    let mut st = HostState {
+        resume_account: Some(123),
+        ..HostState::default()
+    };
+    let mut cfg = AppConfig::default();
+    cfg.stud_training.skill_card_count = 1;
+    cfg.stud_training.skill_card_all = false;
+    cfg.stud_training.buy_outfield_count = 1;
+    for mode in ["intlstudbuy", "intlstudtrain", "intlstud"] {
+        st.active_scenario = Some(mode.into());
+        let training = mode != "intlstudbuy";
+        let mut row = serde_json::json!({
+            "version":1, "account":123, "mode":mode, "config":commands::stud_config_key(&cfg),
+            "training":training, "gk_left":0, "outfield_left":0, "train_remaining":i32::from(!training),
+            "trained":i32::from(training), "pending":null, "completed":false
+        });
+        let task = ManualStud::capture(&st, &cfg, false).unwrap();
+        std::fs::write(&path, row.to_string()).unwrap();
+        assert!(task.finish(&dir, Some(123)).is_err());
+        assert!(path.exists());
+        row["completed"] = true.into();
+        std::fs::write(&path, row.to_string()).unwrap();
+        assert!(task.finish(&dir, Some(124)).is_err());
+        assert!(task.finish(&dir, None).is_err());
+        assert!(ManualStud::capture(&st, &cfg, true).is_none());
+        st.rotation_owner = Some(Arc::new(AtomicBool::new(false)));
+        assert!(ManualStud::capture(&st, &cfg, false).is_none());
+        st.rotation_owner = None;
+        assert!(path.exists());
+        assert!(task.finish(&dir, Some(123)).unwrap());
+        assert!(!path.exists());
+        assert!(!task.finish(&dir, Some(123)).unwrap());
+    }
+    std::fs::remove_dir(ledger).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 #[test]
 fn terminal_state_rejects_stale_canceled_and_failed_workers() {
     let mut st = HostState::default();

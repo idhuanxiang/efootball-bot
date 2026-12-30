@@ -169,7 +169,12 @@ pub(super) fn maybe_rebuild_capture(
                 }
             } else {
                 tick.last_hwnd_gone = Some(now);
-                if crate::window720::restore_minimized_game(tick.hwnd) {
+                if tick.parker.is_some() && crate::window720::is_minimized(tick.hwnd) {
+                    pad.publish(&v2_input::PadState::neutral());
+                    lock(state).note_stop_reason("停靠中的游戏被最小化，停止操作并恢复窗口和输入".into());
+                    return Some(StopReason::WindowUnavailable);
+                }
+                if tick.parker.is_none() && crate::window720::restore_minimized_game(tick.hwnd) {
                     lock(state).push_log("info", "游戏窗口已最小化，已请求还原，等待捕获恢复");
                 } else {
                     lock(state).push_log("warn", "捕获重建未找到游戏窗口，最多等待 120 秒");

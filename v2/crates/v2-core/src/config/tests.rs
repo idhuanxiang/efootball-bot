@@ -4,6 +4,37 @@
     use std::time::SystemTime;
 
     #[test]
+    fn fresh_profile_uses_installed_task_preferences_without_changing_existing_files() {
+        let dir = temp_dir("fresh-task-defaults");
+        let path = dir.join("config.json");
+        let cfg = AppConfig::load_from(&path, false).unwrap();
+        assert!(!path.exists());
+        assert!(cfg.my_league.buy_exp_boost);
+        assert_eq!(cfg.my_league.exp_boost_level, "4x");
+        assert_eq!(cfg.my_league.difficulty, "传奇");
+        assert_eq!(cfg.my_league.key_match_difficulty, "超级球星");
+        assert_eq!(cfg.weekly.event_level, "传奇");
+        assert_eq!(cfg.ai_ladder.stop_after_matches, 0);
+        assert_eq!(cfg.stud_training.buy_enabled, Some(true));
+        assert_eq!(cfg.stud_training.train_enabled, Some(true));
+        assert_eq!(cfg.stud_training.buy_goalkeeper_count, 0);
+        assert_eq!(cfg.stud_training.buy_outfield_count, 1);
+        assert!(cfg.stud_training.skill_card_all);
+        assert!(!cfg.steam_rotation_enabled && !cfg.task_queue_enabled);
+        assert_eq!(cfg.steam_rotation_tasks, ["intlweekly", "intl"]);
+        assert!(cfg.steam_rotation_accounts.is_empty());
+        assert_eq!(cfg.hotkey.resume_virtual_key, 84);
+        assert_eq!(cfg.hotkey.resume_modifiers, 6);
+        let old = r#"{"MyLeague":{"BuyExpBoost":false},"StudTraining":{"SkillCardCount":5}}"#;
+        fs::write(&path, old).unwrap();
+        let saved = AppConfig::load_from(&path, false).unwrap();
+        assert!(!saved.my_league.buy_exp_boost && !saved.stud_training.skill_card_all);
+        assert_eq!(saved.stud_training.skill_card_count, 5);
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn retired_sidecar_keys_are_discarded_without_losing_in_process_settings() {
         let cfg = AppConfig::from_json(r#"{
             "CaptureMode": 1,
@@ -670,7 +701,7 @@
 
         // 缺失文件 → 默认。
         let cfg = AppConfig::load_from(&path, true).unwrap();
-        assert_eq!(cfg, AppConfig::default());
+        assert_eq!(cfg, AppConfig::new_profile());
 
         // 写盘再读回，完全相等（含未知字段）。
         let mut cfg = AppConfig {

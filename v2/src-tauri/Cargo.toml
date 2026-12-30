@@ -1,6 +1,6 @@
 [package]
 name = "efootball-bot"
-version = "5.0.3"
+version = "5.0.4"
 description = "eFootball Bot v2 — Tauri 2 shell (M0 skeleton)"
 authors = ["idhuanxiang"]
 edition = "2021"
@@ -67,6 +67,7 @@ windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Networking_WinSock",
   "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_HiDpi",
   # 提权重启（relaunch_elevated）：ShellExecuteExW 的 runas verb。
   "Win32_UI_Shell",
   "Win32_Graphics_Gdi",

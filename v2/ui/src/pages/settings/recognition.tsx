@@ -404,17 +404,19 @@ export const recognitionRows: RowDef[] = [
     id: "ocr-perf",
     section: "性能调节",
     title: "OCR 性能档",
-    desc: "默认检测长边 Tiny 800 / Small 832；选 640 可降低计算量，小字可能漏读。下次挂机生效。",
+    desc: "默认优先识别精度；选「提速」可降低计算量，小字可能漏读。下次挂机生效。",
     keywords: "ocr 性能 提速 640 检测",
     paths: ["OcrPerf.DetLimitSideLength"],
+    hideReset: true,
     render: (d, p) => (
       <SegmentedControl<number>
         layoutId="rec-ocr-perf-seg"
         ariaLabel="OCR 性能档"
+        equalWidth
         value={(d.OcrPerf?.DetLimitSideLength ?? 0) === 640 ? 640 : 0}
         options={[
           { value: 0, label: "默认" },
-          { value: 640, label: "提速 640" },
+          { value: 640, label: "提速" },
         ]}
         onChange={(value) => p((c) => { c.OcrPerf = { ...(c.OcrPerf ?? {}), DetLimitSideLength: value }; })}
       />

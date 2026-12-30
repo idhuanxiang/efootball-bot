@@ -17,6 +17,26 @@ test("queue resume labels show the effective task after a settled account and pr
   assert.match(resumeLabel({ resume_preview: { ...preview, next_task: null } }), /所有任务均已处理/);
 });
 
+test("workshop training modes initialize only empty finite quotas", async () => {
+  const { setStudMode } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
+  for (const mode of ["intlstudtrain", "intlstud"]) {
+    const cfg = { StudTraining: { BuyOutfieldCount: 1, SkillCardCount: 0 } };
+    setStudMode(cfg, mode);
+    assert.equal(inferStudTask(cfg), mode);
+    assert.equal(cfg.StudTraining.SkillCardCount, 1);
+    assert.match(taskSummary(cfg, "stud", mode), /1 次/);
+    cfg.StudTraining.SkillCardCount = 5;
+    setStudMode(cfg, "intlstudbuy");
+    setStudMode(cfg, mode);
+    assert.equal(cfg.StudTraining.SkillCardCount, 5);
+    cfg.StudTraining.SkillCardCount = 0;
+    cfg.StudTraining.SkillCardAll = true;
+    setStudMode(cfg, mode);
+    assert.equal(cfg.StudTraining.SkillCardCount, 0);
+    assert.match(taskSummary(cfg, "stud", mode), /全部/);
+  }
+});
+
 test("legacy workshop mode overrides dormant counts until explicitly changed", () => {
   for (const mode of ["intlstudbuy", "intlstudtrain", "intlstud"]) {
     const cfg = { SteamRotationTasks: ["intlweekly", mode], StudTraining: { BuyOutfieldCount: 1, SkillCardCount: 3 } };
@@ -51,7 +71,7 @@ test("dragging reorders exactly four cards without mutating the prior order", ()
   assert.equal(coreKey("intlstudtrain"), "stud");
   assert.equal(coreKey("intlstudbuy"), "stud");
   assert.equal(coreKey("intlstud"), "stud");
-  assert.equal(taskSummary({ StudTraining: { BuyGoalkeeperCount: 0, BuyOutfieldCount: 1, SkillCardCount: 2 } }, "stud", "intlstud"), "买 0+1 → 训 2 张");
+  assert.equal(taskSummary({ StudTraining: { BuyGoalkeeperCount: 0, BuyOutfieldCount: 1, SkillCardCount: 2 } }, "stud", "intlstud"), "购买 1 人 → 最多训练 2 次");
   assert.equal(taskSummary({ StudTraining: { BuyGoalkeeperCount: 0, BuyOutfieldCount: 1, SkillCardCount: 0 } }, "stud", "intlstud"), "");
   assert.deepEqual(missingTaskGoals({ StudTraining: { BuyGoalkeeperCount: 0, BuyOutfieldCount: 0, SkillCardAll: true } }, ["intlstud"]), ["intlstud"]);
 });
@@ -145,5 +165,24 @@ test("stud switches infer flow and override preserved counts when disabled", () 
   assert.equal(taskSummary({ StudTraining: { BuyEnabled: false, BuyOutfieldCount: 2 } }, "stud", "intlstudbuy"), "");
   assert.equal(taskSummary({ StudTraining: { TrainEnabled: false, SkillCardCount: 5 } }, "stud", "intlstudtrain"), "");
   assert.equal(taskSummary({ StudTraining: { BuyEnabled: false, TrainEnabled: true, BuyOutfieldCount: 2, SkillCardAll: true } }, "stud", "intlstud"), "");
-  assert.equal(taskSummary({ StudTraining: { BuyEnabled: true, TrainEnabled: true, BuyGoalkeeperCount: 1, BuyOutfieldCount: 2, SkillCardCount: 5 } }, "stud", "intlstud"), "买 1+2 → 训 5 张");
+  assert.equal(taskSummary({ StudTraining: { BuyEnabled: true, TrainEnabled: true, BuyGoalkeeperCount: 1, BuyOutfieldCount: 2, SkillCardCount: 5 } }, "stud", "intlstud"), "购买 3 人 → 最多训练 5 次");
+});
+
+
+test("workshop task summaries describe actual purchase and training goals in plain Chinese", () => {
+  const summary = (options, mode) => taskSummary({ StudTraining: options }, "stud", mode);
+  assert.equal(summary({ BuyGoalkeeperCount: 0, BuyOutfieldCount: 1, SkillCardAll: true }, "intlstud"),
+    "购买 1 人 → 训练全部");
+  assert.equal(summary({ BuyGoalkeeperCount: 2, BuyOutfieldCount: 0, SkillCardAll: true }, "intlstud"),
+    "购买 2 人 → 训练全部");
+  assert.equal(summary({ BuyGoalkeeperCount: 2, BuyOutfieldCount: 3 }, "intlstudbuy"),
+    "购买 5 人");
+  assert.equal(summary({ BuyGoalkeeperCount: 0, BuyOutfieldCount: 1 }, "intlstudbuy"),
+    "购买 1 人");
+  assert.equal(summary({ BuyGoalkeeperCount: 1, BuyOutfieldCount: 0 }, "intlstudbuy"),
+    "购买 1 人");
+  assert.equal(summary({ BuyGoalkeeperCount: 0, BuyOutfieldCount: 0 }, "intlstudbuy"), "");
+  assert.equal(summary({ SkillCardAll: true, SkillCardCount: 0 }, "intlstudtrain"), "训练全部");
+  assert.equal(summary({ SkillCardCount: 3 }, "intlstudtrain"), "最多训练 3 次");
+  assert.equal(summary({ SkillCardAll: false, SkillCardCount: 0 }, "intlstudtrain"), "");
 });

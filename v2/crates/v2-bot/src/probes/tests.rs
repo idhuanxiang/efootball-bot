@@ -291,6 +291,25 @@ use super::weekly::*;
     }
 
     #[test]
+    fn league_exp_reread_recovers_status_rows_for_direction_only() {
+        let mut frame = solid_frame(1280, 720, 0, 0, 0);
+        paint_rect(&mut frame, 0.125, 0.875, 0.68, 0.84, 254, 254, 254);
+        for (label, row) in [("状态:普通+", 1), ("状态:好+", 2), ("状态:杰出", 3)] {
+            let word = Word { text: label.into(), x: 0.23, y: 0.73, w: 0.10, h: 0.03, score: 0.98 };
+            assert_eq!(recover_league_exp_focus(&frame, &[word], |_, _| None), Some((row, None)));
+            assert_eq!(recover_league_exp_focus(&frame, &[], |_, _| Some(Word {
+                text: label.into(), x: 0., y: 0., w: 1., h: 1., score: 0.98,
+            })), Some((row, None)));
+        }
+        let ambiguous = Word { text: "状态:杰出经验值4x".into(), x: 0.23, y: 0.73, w: 0.10, h: 0.03, score: 0.98 };
+        assert_eq!(recover_league_exp_focus(&frame, &[ambiguous], |_, _| None), None);
+        paint_rect(&mut frame, 0.125, 0.875, 0.51, 0.67, 254, 254, 254);
+        assert_eq!(recover_league_exp_focus(&frame, &[], |_, _| Some(Word {
+            text: "状态:杰出".into(), x: 0., y: 0., w: 1., h: 1., score: 0.98,
+        })), None);
+    }
+
+    #[test]
     fn green_pitch_frame_is_pitch_like_and_dark_field_fallback() {
         // 亮草地：G 120, R 40, B 40。
         let f = solid_frame(640, 360, 40, 120, 40);

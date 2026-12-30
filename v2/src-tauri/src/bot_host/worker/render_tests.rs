@@ -4,6 +4,7 @@ use v2_vision::{Capturer, Frame};
 #[derive(Clone, Copy)]
 enum Corner {
     Plain,
+    Pitch,
     Decoration,
     Ring,
     Black,
@@ -25,6 +26,9 @@ impl Capturer for Fixture {
         if matches!(corner, Corner::Black) {
             f.bgra.fill(0);
             return Ok(Some(f));
+        }
+        if matches!(corner, Corner::Pitch) {
+            for px in f.bgra.as_chunks_mut::<4>().0 { px[1] = 164; }
         }
         for y in 580..710 {
             for x in 1100..1270 {
@@ -63,10 +67,26 @@ impl Capturer for Fixture {
     fn backend_name(&self) -> &'static str { "wgc" }
 }
 
+#[test]
+fn live_resize_rechecks_pitch_consistency_and_black_before_changing_geometry() {
+    let mut capture = Fixture {
+        frames: vec![Corner::Pitch, Corner::Plain, Corner::Pitch, Corner::Black,
+            Corner::Pitch, Corner::Pitch],
+        calls: 0,
+    };
+    let result = verify_resize_render(&mut capture, (1280, 720),
+        Duration::from_millis(1200), Some(true), || false, || true);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(capture.calls, 6);
+    let mut pitch = Fixture { frames: vec![Corner::Pitch], calls: 0 };
+    assert!(verify_resize_render(&mut pitch, (1280,720), Duration::from_millis(200),
+        Some(false), || false, || true).is_err());
+}
+
 fn verify(frames: Vec<Corner>, valid_geometry: bool) -> (Result<(), String>, usize) {
     let mut capture = Fixture { frames, calls: 0 };
     let result = verify_resize_render_with_loading(&mut capture, (1280, 720),
-        Duration::from_millis(300), Duration::from_millis(650), false, || false,
+        Duration::from_millis(300), Duration::from_millis(650), None, || false,
         || valid_geometry);
     (result, capture.calls)
 }
@@ -89,7 +109,7 @@ fn recovery_waits_for_real_ring_to_clear_and_two_new_frames() {
     assert!(probes.corner_loading_verified);
     fixture.calls = 0;
     let result = verify_resize_render_with_loading(&mut fixture, (1280, 720),
-        Duration::from_millis(300), Duration::from_millis(650), false, || false, || true);
+        Duration::from_millis(300), Duration::from_millis(650), None, || false, || true);
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(fixture.calls, 5);
 }

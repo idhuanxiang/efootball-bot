@@ -645,7 +645,7 @@ mod tests {
             StartupWindowAction::SwitchNow
         );
 
-        // InMatch always defers.
+        // A single pitch frame cannot inherit stability from the previous menu.
         assert_eq!(
             native.observe(100, 200, (2560, 1440), false, mon_2k, RenderHealth::Complete, true, false, at(80)),
             StartupWindowAction::DeferInMatch
@@ -938,8 +938,60 @@ pub(crate) enum StartupWindowAction {
 /// Only time eligible to attempt a resize counts against its startup budget.
 #[derive(Debug)]
 pub(super) struct ResizeWaitBudget {
+    parking_since: Instant,
     started_at: Instant,
     deferred: bool,
+}
+
+#[test]
+fn background_parking_is_not_starved_by_deferred_resize_and_respects_controls() {
+    use crate::parker::{ParkingLifecycle, ParkingTransition::*};
+    let start = Instant::now();
+    let mut budget = ResizeWaitBudget::new(start);
+    let mut parking = ParkingLifecycle::new(true, false);
+    let mut poll = |seconds, enabled| {
+        let now = start + Duration::from_secs(seconds);
+        assert!(!budget.expired(now, true));
+        if budget.parking_due(now) && enabled { parking.rearm(); }
+        parking.plan(enabled, false)
+    };
+    assert_eq!(poll(0, true), None);
+    assert_eq!(poll(15, true), TryPark);
+    assert_eq!(poll(17, false), None);
+    assert_eq!(poll(18, true), TryPark);
+    parking.complete();
+    assert_eq!(parking.plan(true, true), None);
+    assert_eq!(parking.plan(false, true), ShowDisabled);
+    assert_eq!(parking.plan(false, false), None);
+}
+
+#[test]
+fn stable_pitch_startup_requires_independent_geometry_before_switch_or_reuse() {
+    let start = Instant::now();
+    for (size, framed, expected) in [
+        ((1920, 1080), false, StartupWindowAction::SwitchNow),
+        ((1280, 720), true, StartupWindowAction::ReuseAlreadyMatched),
+    ] {
+        let mut tracker = StartupWindowTracker::new(7, 11, (1280, 720), start);
+        let mut observe = |ms, pid, health, loading| tracker.observe(
+            7, pid, size, framed, None, health, true, loading,
+            start + Duration::from_millis(ms),
+        );
+        for (ms, pid, health, loading) in [
+            (0, 11, RenderHealth::Complete, false),
+            (70, 11, RenderHealth::Black, false),
+            (160, 11, RenderHealth::Complete, false),
+            (220, 11, RenderHealth::Complete, true),
+            (310, 11, RenderHealth::Complete, false),
+            (400, 12, RenderHealth::Complete, false),
+            (500, 11, RenderHealth::Complete, false),
+            (570, 11, RenderHealth::Complete, false),
+        ] {
+            assert!(matches!(observe(ms, pid, health, loading),
+                StartupWindowAction::WaitBounded | StartupWindowAction::DeferInMatch));
+        }
+        assert_eq!(observe(650, 11, RenderHealth::Complete, false), expected);
+    }
 }
 
 #[test]
@@ -953,6 +1005,8 @@ fn startup_loading_does_not_consume_first_valid_menu_resize_budget() {
         assert!(!budget.expired(start + Duration::from_secs(seconds), !resize_page_eligible(page)));
         assert!(!ready_to_resize(&mut sample, seconds + 1, page, Some((2560, 1440))));
     }
+    assert!(!budget.parking_due(start + Duration::from_secs(14)));
+    assert!(budget.parking_due(start + Duration::from_secs(30)));
     let menu = start + Duration::from_secs(31);
     assert!(resize_page_eligible(TitleScreen));
     assert!(!budget.expired(menu, false));
@@ -962,7 +1016,13 @@ fn startup_loading_does_not_consume_first_valid_menu_resize_budget() {
 
 impl ResizeWaitBudget {
     pub(super) fn new(now: Instant) -> Self {
-        Self { started_at: now, deferred: false }
+        Self { parking_since: now, started_at: now, deferred: false }
+    }
+
+    // Unlike the menu deadline, this does not reset on match/loading frames.
+    // The parking path still checks two complete fresh frames before any move.
+    pub(super) fn parking_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.parking_since) >= StartupWindowTracker::MAX_WAIT
     }
 
     pub(super) fn expired(&mut self, now: Instant, defer: bool) -> bool {
@@ -1007,6 +1067,7 @@ pub(crate) struct StartupWindowTracker {
     target_size: (i32, i32),
     budget: ResizeWaitBudget,
     stable_complete_samples: u8,
+    pitch_since: Option<Instant>,
     last_client: Option<(i32, i32)>,
 }
 
@@ -1020,6 +1081,7 @@ impl StartupWindowTracker {
             target_size,
             budget: ResizeWaitBudget::new(started_at),
             stable_complete_samples: 0,
+            pitch_since: None,
             last_client: None,
         }
     }
@@ -1043,11 +1105,6 @@ impl StartupWindowTracker {
             return StartupWindowAction::WaitBounded;
         }
         let expired = self.budget.expired(now, in_match);
-        if in_match {
-            self.stable_complete_samples = 0;
-            self.last_client = None;
-            return StartupWindowAction::DeferInMatch;
-        }
         if render_health != RenderHealth::Complete || loading || client_size.0 <= 100 || client_size.1 <= 100 {
             self.stable_complete_samples = 0;
             self.last_client = None;
@@ -1056,11 +1113,21 @@ impl StartupWindowTracker {
             }
             return StartupWindowAction::WaitBounded;
         }
-        if self.last_client == Some(client_size) {
+        if self.last_client == Some(client_size) && self.pitch_since.is_some() == in_match {
             self.stable_complete_samples = self.stable_complete_samples.saturating_add(1);
         } else {
             self.last_client = Some(client_size);
             self.stable_complete_samples = 1;
+            self.pitch_since = in_match.then_some(now);
+        }
+        // Starting automation on an already running match is common. Do not
+        // let one green frame (or any prior menu samples) authorize a resize.
+        if let Some(since) = self.pitch_since {
+            if self.stable_complete_samples < 3
+                || now.saturating_duration_since(since) < Duration::from_millis(120)
+            {
+                return StartupWindowAction::DeferInMatch;
+            }
         }
         if self.stable_complete_samples < 2 {
             return StartupWindowAction::WaitBounded;

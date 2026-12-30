@@ -406,47 +406,51 @@ impl<'a> PadWriter<'a> {
     /// Reads diagnostic fields without altering the input payload or the ABI.
     #[must_use]
     pub fn proxy_reply(&self) -> ProxyReply {
-        let base = self.buf.as_ptr();
-        unsafe {
-            // ABI v1 places proxy_seen_ms at a 4-byte aligned offset written as two u32s.
-            // Use Acquire atomic loads when 4-byte aligned; on unaligned slices (e.g.
-            // arbitrary test buffers), assemble each u32 from byte-wise volatile reads so
-            // no misaligned pointer dereference occurs.
-            let seen_ptr = base.add(off::PROXY_SEEN_MS);
-            let load_u32 = |byte_off: usize| -> u32 {
-                let raw = seen_ptr.add(byte_off);
-                if (raw as usize).is_multiple_of(std::mem::align_of::<std::sync::atomic::AtomicU32>()) {
-                    (*raw.cast::<std::sync::atomic::AtomicU32>()).load(Ordering::Acquire)
-                } else {
-                    u32::from_le_bytes([
-                        std::ptr::read_volatile(raw),
-                        std::ptr::read_volatile(raw.add(1)),
-                        std::ptr::read_volatile(raw.add(2)),
-                        std::ptr::read_volatile(raw.add(3)),
-                    ])
-                }
-            };
-            let mut seen = 0i64;
-            for _ in 0..4 {
-                let hi1 = load_u32(4);
-                let lo = load_u32(0);
-                let hi2 = load_u32(4);
-                seen = ((u64::from(hi2) << 32) | u64::from(lo)) as i64;
-                if hi1 == hi2 {
-                    break;
-                }
+        read_proxy_reply(self.buf)
+    }
+}
+
+fn read_proxy_reply(buf: &[u8]) -> ProxyReply {
+    let base = buf.as_ptr();
+    unsafe {
+        // ABI v1 places proxy_seen_ms at a 4-byte aligned offset written as two u32s.
+        // Use Acquire atomic loads when 4-byte aligned; on unaligned slices (e.g.
+        // arbitrary test buffers), assemble each u32 from byte-wise volatile reads so
+        // no misaligned pointer dereference occurs.
+        let seen_ptr = base.add(off::PROXY_SEEN_MS);
+        let load_u32 = |byte_off: usize| -> u32 {
+            let raw = seen_ptr.add(byte_off);
+            if (raw as usize).is_multiple_of(std::mem::align_of::<std::sync::atomic::AtomicU32>()) {
+                (*raw.cast::<std::sync::atomic::AtomicU32>()).load(Ordering::Acquire)
+            } else {
+                u32::from_le_bytes([
+                    std::ptr::read_volatile(raw),
+                    std::ptr::read_volatile(raw.add(1)),
+                    std::ptr::read_volatile(raw.add(2)),
+                    std::ptr::read_volatile(raw.add(3)),
+                ])
             }
-            fence(Ordering::Acquire);
-            ProxyReply {
-                seen_at_ms: (seen > 0).then_some(seen as u64),
-                pid: read_u32(base, off::PROXY_PID),
-                calls: read_u32(base, off::PROXY_CALLS),
-                state_calls: read_u32(base, off::PROXY_STATE_CALLS),
-                query_calls: read_u32(base, off::PROXY_QUERY_CALLS),
-                set_state_calls: read_u32(base, off::PROXY_SET_STATE_CALLS),
-                last_served_seq: read_u32(base, off::PROXY_LAST_SERVED_SEQ),
-                dll_read_seq: [read_u32(base, off::READ_13), read_u32(base, off::READ_14)],
+        };
+        let mut seen = 0i64;
+        for _ in 0..4 {
+            let hi1 = load_u32(4);
+            let lo = load_u32(0);
+            let hi2 = load_u32(4);
+            seen = ((u64::from(hi2) << 32) | u64::from(lo)) as i64;
+            if hi1 == hi2 {
+                break;
             }
+        }
+        fence(Ordering::Acquire);
+        ProxyReply {
+            seen_at_ms: (seen > 0).then_some(seen as u64),
+            pid: load_u32(off::PROXY_PID - off::PROXY_SEEN_MS),
+            calls: load_u32(off::PROXY_CALLS - off::PROXY_SEEN_MS),
+            state_calls: load_u32(off::PROXY_STATE_CALLS - off::PROXY_SEEN_MS),
+            query_calls: load_u32(off::PROXY_QUERY_CALLS - off::PROXY_SEEN_MS),
+            set_state_calls: load_u32(off::PROXY_SET_STATE_CALLS - off::PROXY_SEEN_MS),
+            last_served_seq: load_u32(off::PROXY_LAST_SERVED_SEQ - off::PROXY_SEEN_MS),
+            dll_read_seq: [load_u32(off::READ_13 - off::PROXY_SEEN_MS), load_u32(off::READ_14 - off::PROXY_SEEN_MS)],
         }
     }
 }
@@ -490,6 +494,12 @@ impl<'a> PadReader<'a> {
             return Err(buf.len());
         }
         Ok(Self { buf })
+    }
+
+    /// DLL telemetry is not part of the writer's seqlock. Read it using
+    /// the same aligned Acquire/hi-lo-hi contract as the live writer.
+    pub fn proxy_reply(&self) -> ProxyReply {
+        read_proxy_reply(self.buf)
     }
 
     /// 读一次无撕裂快照：最多重试 [`READ_RETRIES`] 次；写侧正在写（奇数 `seq`）

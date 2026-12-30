@@ -55,6 +55,17 @@ export function resolveStudFlags(cfg?: AppConfig | null): { buy: boolean; train:
   return { buy, train };
 }
 
+// Explicit mode selection follows the training switch. Avoid changing
+// saved quotas on page load or replacing "all" with a fixed count.
+export function setStudMode(cfg: AppConfig, mode: StudTask) {
+  const s = cfg.StudTraining ??= {};
+  s.BuyEnabled = mode !== "intlstudtrain";
+  s.TrainEnabled = mode !== "intlstudbuy";
+  if (s.TrainEnabled && !s.SkillCardAll && !(Number(s.SkillCardCount) > 0)) {
+    s.SkillCardCount = 1;
+  }
+}
+
 export function inferStudTask(cfg?: AppConfig | null): StudTask | null {
   const { buy, train } = resolveStudFlags(cfg);
   if (buy && train) return "intlstud";
@@ -155,19 +166,20 @@ export function taskSummary(cfg: AppConfig, key: CoreTask, stud: StudTask): stri
   }
   const c = cfg.StudTraining;
   const gk = c?.BuyGoalkeeperCount ?? 0, outfield = c?.BuyOutfieldCount ?? 1;
-  const buyOk = gk + outfield > 0;
-  const trainLabel = c?.SkillCardAll ? "训全部" : positive(c?.SkillCardCount) ? `训 ${c?.SkillCardCount} 张` : "";
+  const buyCount = gk + outfield;
+  const buyOk = buyCount > 0;
+  const buyLabel = `购买 ${buyCount} 人`;
+  const trainLabel = c?.SkillCardAll ? "训练全部"
+    : positive(c?.SkillCardCount) ? `最多训练 ${c?.SkillCardCount} 次` : "";
   const buyOn = c?.BuyEnabled !== false && buyOk;
   const trainOn = c?.TrainEnabled !== false && Boolean(trainLabel);
   if (stud === "intlstud") {
-    return buyOn && trainOn ? `买 ${gk}+${outfield} → ${trainLabel}` : "";
+    return buyOn && trainOn ? `${buyLabel} → ${trainLabel}` : "";
   }
   if (stud === "intlstudbuy") {
-    return buyOn ? `购买：门将 ${gk} 名、非门将 ${outfield} 名` : "";
+    return buyOn ? buyLabel : "";
   }
-  if (!trainOn) return "";
-  return c?.SkillCardAll ? "培训：使用全部可用技巧训练道具"
-    : positive(c?.SkillCardCount) ? `培训：最多使用 ${c?.SkillCardCount} 张训练卡` : "";
+  return trainOn ? trainLabel : "";
 }
 
 // A selected current account is pinned only in the visible/effective queue.

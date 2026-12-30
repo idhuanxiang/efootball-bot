@@ -18,6 +18,9 @@ struct Shape {
 }
 
 const MAIN: Shape = Shape { top: 0.592, bottom: 0.808, half_width: 0.086, edge_span: 0.048 };
+// The home row with 社区 has six visible tiles. The focused border is
+// 89px wide at 640, while its vertical extent is unchanged.
+const COMPACT_MAIN: Shape = Shape { half_width: 0.0695, edge_span: 0.039, ..MAIN };
 const SUBMENU: [Shape; 3] = [
     Shape { top: 0.168, bottom: 0.876, half_width: 0.147, edge_span: 0.125 },
     // The contract menu stacks Normal Players above Normal Managers.
@@ -86,7 +89,7 @@ fn vertical(v: &BgraView<'_>, top_off: f32, client_h: f32, x: f32, shape: Shape,
     count as f32 / (yb - ya + 1) as f32
 }
 
-fn find(v: &BgraView<'_>, top_off: f32, client_h: f32, shapes: &[Shape]) -> Option<Candidate> {
+fn find(v: &BgraView<'_>, top_off: f32, client_h: f32, shapes: &[Shape]) -> Result<Option<Candidate>, ()> {
     let mut candidates = Vec::new();
     for &shape in shapes {
         // Sweep possible card centres; don't map a label to a fixed slot.
@@ -112,20 +115,103 @@ fn find(v: &BgraView<'_>, top_off: f32, client_h: f32, shapes: &[Shape]) -> Opti
             x += 0.002;
         }
     }
-    let best = candidates.iter().copied().max_by(|a, b| a.score.total_cmp(&b.score))?;
+    let Some(best) = candidates.iter().copied().max_by(|a, b| a.score.total_cmp(&b.score)) else {
+        return Ok(None);
+    };
     // If multiple cards (or top/bottom variants of one column) appear
     // focused, the frame is ambiguous; never send a confirmation on it.
     if candidates.iter().any(|c| (c.x - best.x).abs() > 0.025 || (c.y - best.y).abs() > 0.03) {
-        return None;
+        return Err(());
     }
-    Some(best)
+    Ok(Some(best))
+}
+
+pub(crate) const MAIN_LABELS: [&str; 6] = ["比赛", "我的球队", "合约", "任务", "每日小游戏", "社区"];
+
+/// Interpret short, misread captions only on the enlarged compact tile.
+/// Both right-hand anchors must agree on the slot and on the text drop.
+/// This is local to workshop navigation, never a transaction OCR alias.
+pub(crate) fn main_label_rank(w: &Word, words: &[Word], client_y: impl Fn(f32) -> f32) -> Option<usize> {
+    let y = client_y(cy(w));
+    if !(0.79..=0.86).contains(&y) { return None; }
+    let text = crate::ocr_norm::normalize_text(&w.text);
+    if let Some(rank) = MAIN_LABELS.iter().position(|label| *label == text) {
+        return Some(rank);
+    }
+    let rank = match text.as_str() {
+        "台约" | "合s" | "合S" => 2,
+        "我的家队" | "我的求队" => 1,
+        _ => return None,
+    };
+    let x = cx(w);
+    if !(0.22..0.47).contains(&x) { return None; }
+    let anchor = |index: usize| {
+        let expected = x + (index - rank) as f32 * (94.0 / 640.0);
+        words.iter().find_map(|peer| {
+            let dy = y - client_y(cy(peer));
+            ((cx(peer) - expected).abs() < 0.012 && (0.008..=0.030).contains(&dy)
+                && norm(&peer.text) == MAIN_LABELS[index]).then_some(dy)
+        })
+    };
+    ((anchor(3)? - anchor(4)?).abs() <= 0.006).then_some(rank)
+}
+
+/// A thin outline can disappear on a resampled WGC frame. The selected
+/// tile is also enlarged (212x148 vs 184x128 at 720p) and its caption
+/// drops below its neighbours. Require both cues on the current frame.
+fn enlarged_tile(v: &BgraView<'_>, top: f32, height: f32, words: &[Word]) -> Option<f32> {
+    let mut labels = Vec::new();
+    for w in words {
+        let y = client_cy(w, top, height, v.h);
+        if main_label_rank(w, words, |cy| (cy * v.h as f32 - top) / height).is_some() {
+            labels.push((cx(w), y));
+        }
+    }
+    let mut found = None;
+    for &(x, y) in &labels {
+        if !(0.10..=0.90).contains(&x) { continue; }
+        let mut peers = labels.iter().filter(|(px, _)| (px - x).abs() > 0.12);
+        let (_, baseline) = *peers.next()?;
+        if !(0.008..=0.032).contains(&(y - baseline))
+            || peers.any(|&(_, other)| (other - baseline).abs() > 0.008) {
+            continue;
+        }
+        let mid = 0.70 + (baseline - 0.814).clamp(-0.015, 0.015);
+        let filled = |xx: f32, yy: f32| {
+            let (b, g, r) = v.px(frac(v.w, xx), y_px(top, height, v.h, yy));
+            let hi = b.max(g).max(r);
+            hi >= 85 && hi - b.min(g).min(r) >= 55
+        };
+        // Probe outside the ordinary tile but inside the enlarged tile.
+        // Both horizontal and vertical pairs must independently agree.
+        // Use the observed label spacing to distinguish compact and wide
+        // layouts even when OCR misses the last tile.
+        let compact = labels.iter().any(|&(px, _)| (0.135..=0.157).contains(&(px - x).abs()));
+        let (inside, outside) = if compact { (0.063, 0.074) } else { (0.077, 0.09) };
+        let sides = [0.0, -0.005, 0.005].iter().any(|offset| {
+            let mid = mid + offset;
+            [-1.0, 1.0].iter().all(|&sign| {
+                let hits = (-3..=3).filter(|i| {
+                    let d = *i as f32 * 0.009;
+                    filled(x + sign * inside, mid + d) && filled(x + d, mid + sign * 0.095)
+                        && !filled(x + sign * outside, mid + d)
+                        && !filled(x + d, mid + sign * 0.114)
+                }).count();
+                hits >= 5
+            })
+        });
+        if sides {
+            if found.is_some() { return None; }
+            found = Some(x);
+        }
+    }
+    found
 }
 
 fn main_context(words: &[Word], top_off: f32, client_h: f32, h: usize) -> bool {
     // Two distinct bottom tile labels in the same row are required, including
     // at least one of the three core entrances. Header OCR alone is not focus.
-    let labels = ["比赛", "我的球队", "合约", "任务", "每日小游戏"];
-    let hits = labels.map(|label| words.iter().any(|w| {
+    let hits = MAIN_LABELS.map(|label| words.iter().any(|w| {
         (0.79..=0.86).contains(&client_cy(w, top_off, client_h, h)) && norm(&w.text) == label
     }));
     hits.iter().filter(|&&hit| hit).count() >= 2 && hits[..3].iter().any(|&hit| hit)
@@ -175,15 +261,24 @@ pub(super) fn stud_nav_focus(frame: &Frame, words: &[Word]) -> (Option<f32>, Opt
     let (top_off, client_h) = client_vertical_bounds(frame);
     let (top_off, client_h) = (top_off as f32, client_h as f32);
     if main_context(words, top_off, client_h, v.h) {
-        let bottom = find(&v, top_off, client_h, &[MAIN]);
+        // As on MatchHub, compare the enlarged tile with the outline on the
+        // same capture. A bright edge on a different card is not a tie-breaker.
+        let enlarged = enlarged_tile(&v, top_off, client_h, words);
+        let Ok(outline) = find(&v, top_off, client_h, &[MAIN, COMPACT_MAIN]) else {
+            return (None, None, false, None, true);
+        };
+        if let (Some(x), Some(card)) = (enlarged, outline) {
+            if (x - card.x).abs() > 0.025 { return (None, None, false, None, true); }
+        }
+        let bottom = enlarged.or_else(|| outline.map(|card| card.x));
         let top = top_focus(&v, top_off, client_h, words);
         if bottom.is_some() && top {
             return (None, None, false, None, true);
         }
-        return (bottom.map(|c| c.x), None, top, None, false);
+        return (bottom, None, top, None, false);
     }
     if submenu_context(words, top_off, client_h, v.h) {
-        let card = find(&v, top_off, client_h, &SUBMENU);
+        let card = find(&v, top_off, client_h, &SUBMENU).ok().flatten();
         return (None, card.map(|c| c.x), false, card.map(|c| c.y), false);
     }
     (None, None, false, None, false)
@@ -242,6 +337,75 @@ mod tests {
                 assert!(expected.map_or(main.is_none(), |x| close(main, x)), "{name} {} {main:?}", f.w);
                 assert_eq!((sub, tab, sub_y, conflict), (None, top, None, false), "{name} {}", f.w);
             }
+        }
+    }
+
+    #[test]
+    fn compact_main_row_follows_the_focused_tile_at_both_sizes() {
+        // The six visible cards on the compact home screen are spaced 94px
+        // apart at 640x360. Only the focused card has an 89x78 outline.
+        for scale in [1u32, 2] {
+            let (w, h) = (640 * scale, 360 * scale);
+            for (slot, label) in ["比赛", "我的球队", "合约", "任务", "每日小游戏", "社区"].iter().enumerate() {
+                let mut f = Frame { bgra: vec![0; (w*h*4) as usize], w, h, stride: 4*w, dbg: String::new() };
+                let center = 84 + slot as u32 * 94;
+                let mut words = vec![word("游戏主菜单", 0.28, 0.08)];
+                for (i, text) in ["比赛", "我的球队", "合约", "任务", "每日小游戏", "社区"].iter().enumerate() {
+                    let caption = if slot == 0 && i == 2 { "t9" } else { text };
+                    words.push(word(caption, (84 + i*94) as f32 / 640., if i == slot { 0.831 } else { 0.813 }));
+                }
+                for y in 213*scale..292*scale {
+                    for x in (center-45)*scale..(center+45)*scale {
+                        let i = ((y*w+x)*4) as usize;
+                        if [213,291].contains(&(y/scale)) || [center-45,center+44].contains(&(x/scale)) {
+                            f.bgra[i..i+3].fill(180);
+                        }
+                    }
+                }
+                let expected = center as f32 / 640.;
+                assert!(close(stud_nav_focus(&f,&words).0, expected), "{label} {w} outline");
+                f.bgra.fill(0);
+                for y in 215*scale..289*scale {
+                    for x in (center-42)*scale..(center+42)*scale {
+                        let i = ((y*w+x)*4) as usize;
+                        f.bgra[i..i+3].copy_from_slice(&[185,180,0]);
+                    }
+                }
+                assert!(close(stud_nav_focus(&f,&words).0, expected), "{label} {w} weak rim");
+                words[slot+1].y = words[1 + (slot+1)%6].y;
+                assert_eq!(stud_nav_focus(&f,&words).0, None, "caption did not drop");
+            }
+        }
+    }
+
+    #[test]
+    fn workshop_fix_bottom_focus_survives_wgc_clip_and_thin_outline() {
+        for (name, expected) in [("stud_01_main_menu.png", 0.5), ("stud_12_main_menu_after.png", 0.323)] {
+            let frame = image(name);
+            let mut cropped = Frame { bgra: Vec::new(), w: 1273, h: 720, stride: 1273 * 4, dbg: String::new() };
+            for row in frame.bgra.chunks_exact(frame.stride as usize) {
+                cropped.bgra.extend_from_slice(&row[7 * 4..]);
+            }
+            let mut words = words_main();
+            for word in &mut words {
+                word.x = (word.x * 1280.0 - 7.0) / 1273.0;
+                if (cx(word) - expected).abs() < 0.04 { word.y += 0.013; }
+            }
+            assert!(close(stud_nav_focus(&cropped, &words).0, expected));
+            // On the focused card dim only the narrow neutral rim. Its enlarged
+            // coloured footprint and lowered text remain visible.
+            for y in 420..585 {
+                for x in 0..1273 {
+                    let k = (y * 1273 + x) * 4;
+                    let px = &mut cropped.bgra[k..k+3];
+                    if px.iter().max().unwrap() - px.iter().min().unwrap() <= 45 {
+                        px.fill(21);
+                    }
+                }
+            }
+            assert!(close(stud_nav_focus(&cropped, &words).0, expected), "{name}");
+            for w in &mut words { w.y = 0.80; }
+            assert!(stud_nav_focus(&cropped, &words).0.is_none());
         }
     }
 

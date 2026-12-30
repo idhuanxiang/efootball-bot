@@ -123,32 +123,33 @@ export function LanPanel({
       : { label: "未启用", color: "var(--text-muted)" };
 
   return (
-    <div className="surface-stat w-full min-w-0 space-y-3 rounded-xl p-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <Toggle
-            label="局域网监控"
-            checked={enabled}
-            onChange={(v) => onPatch((m) => ({ ...m, Enabled: v }))}
-          />
+    <div className="apple-group w-full min-w-0">
+      <div className="apple-row">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="text-[13.5px] font-medium">启用局域网监控</span>
           <span
-            className="rounded-full px-2 py-0.5 text-xs font-medium"
+            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium"
             style={{
               color: badge.color,
-              border: `1px solid ${badge.color}`,
-              background: "var(--surface-subtle)",
+              border: "1px solid var(--border)",
+              background: "var(--side-left)",
             }}
           >
+            <span
+              aria-hidden="true"
+              className="h-1.5 w-1.5 shrink-0 rounded-full"
+              style={{ background: badge.color }}
+            />
             {badge.label}
           </span>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2.5">
           {status?.running ? (
             <GhostButton small onClick={() => void onStop()} disabled={busy}>
               {busy ? "处理中…" : "停止服务"}
             </GhostButton>
           ) : enabled ? (
-            <AccentButton onClick={() => void onStart()} disabled={busy}>
+            <AccentButton size="sm" onClick={() => void onStart()} disabled={busy}>
               {busy ? "启动中…" : "启动服务"}
             </AccentButton>
           ) : (
@@ -156,90 +157,100 @@ export function LanPanel({
               {busy ? "启动中…" : "启动服务"}
             </GhostButton>
           )}
+          <Toggle
+            label="局域网监控"
+            checked={enabled}
+            onChange={(v) => onPatch((m) => ({ ...m, Enabled: v }))}
+          />
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-        <div
-          className="min-w-0 rounded-lg px-3 py-2"
-          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
-        >
-          <div className="mb-1 text-[11px]" style={{ color: "var(--text-muted)" }}>监听端口</div>
-          <NumberField
-            value={port}
-            ariaLabel="局域网监控端口"
-            min={1}
-            max={65535}
-            onChange={(v) => onPatch((m) => ({ ...m, Port: v }))}
-          />
+      <div className="apple-divider" />
+      <div className="apple-row">
+        <span className="shrink-0 text-[13.5px] font-medium">监听端口</span>
+        <NumberField
+          value={port}
+          ariaLabel="局域网监控端口"
+          min={1}
+          max={65535}
+          onChange={(v) => onPatch((m) => ({ ...m, Port: v }))}
+        />
+      </div>
+
+      <div className="apple-divider" />
+      <div className="apple-row">
+        <div className="min-w-0">
+          <div className="text-[13.5px] font-medium">监控令牌（选填）</div>
+          <div className="text-xs" style={{ color: "var(--text-muted)" }}>
+            留空只读，设置后支持远程控制
+          </div>
         </div>
-        <div
-          className="min-w-0 rounded-lg px-3 py-2"
-          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
-        >
-          <label className="block text-[11px]" style={{ color: "var(--text-muted)" }}>
-            监控令牌（选填）
-          </label>
-          <input
-            value={token}
-            aria-label="局域网监控 Token"
-            placeholder="留空只读；设置后支持远程控制"
-            onChange={(e) =>
-              onPatch((m) => ({ ...m, Token: e.target.value }))
-            }
-            className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-sm outline-none"
-            style={{
-              background: "var(--side-left)",
-              color: "var(--text-primary)",
-              border: "1px solid var(--border)",
-            }}
-          />
-        </div>
+        <input
+          value={token}
+          aria-label="局域网监控 Token"
+          placeholder="选填令牌"
+          onChange={(e) =>
+            onPatch((m) => ({ ...m, Token: e.target.value }))
+          }
+          className="h-9 min-w-[12rem] max-w-xs flex-1 rounded-lg px-2.5 py-1.5 text-sm outline-none"
+          style={{
+            background: "var(--side-left)",
+            color: "var(--text-primary)",
+            border: "1px solid var(--border)",
+          }}
+        />
       </div>
 
       {status?.running && status.url ? (
-        <div
-          className="flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2"
-          style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)" }}
-        >
-          <span className="min-w-0 break-all font-mono text-xs" style={{ color: "var(--text-primary)" }}>
-            {status.url.split("?")[0]}
-          </span>
-          <div className="flex shrink-0 flex-wrap gap-2">
-            <GhostButton small onClick={() => void onCopy()}>
-              {copied ? "已复制" : "复制地址"}
-            </GhostButton>
-            <GhostButton
-              small
-              onClick={() =>
-                void openUrl(status.url).catch((err: unknown) =>
-                  setMsg(friendlyInvokeError(err)),
-                )
-              }
-            >
-              浏览器打开
-            </GhostButton>
+        <>
+          <div className="apple-divider" />
+          <div className="apple-row">
+            <span className="min-w-0 break-all font-mono text-xs" style={{ color: "var(--text-primary)" }}>
+              {status.url.split("?")[0]}
+            </span>
+            <div className="flex shrink-0 flex-wrap gap-2">
+              <GhostButton small onClick={() => void onCopy()}>
+                {copied ? "已复制" : "复制地址"}
+              </GhostButton>
+              <GhostButton
+                small
+                onClick={() =>
+                  void openUrl(status.url).catch((err: unknown) =>
+                    setMsg(friendlyInvokeError(err)),
+                  )
+                }
+              >
+                浏览器打开
+              </GhostButton>
+            </div>
           </div>
-        </div>
+        </>
       ) : null}
 
-      {statusError ? (
-        <InlineNotice level="error">{statusError}</InlineNotice>
-      ) : msg ? (
-        <InlineNotice level={msg.includes("失败") ? "warn" : "info"}>{msg}</InlineNotice>
-      ) : !enabled ? (
-        <InlineNotice level="info">
-          先打开上方开关并保存设置，再点「启动服务」（挂机启动时也会自动尝试启动）。
-        </InlineNotice>
+      {statusError || msg || !enabled ? (
+        <>
+          <div className="apple-divider" />
+          <div className="px-4 py-2.5">
+            {statusError ? (
+              <InlineNotice level="error">{statusError}</InlineNotice>
+            ) : msg ? (
+              <InlineNotice level={msg.includes("失败") ? "warn" : "info"}>{msg}</InlineNotice>
+            ) : (
+              <InlineNotice level="info">
+                打开上方开关并保存后再点「启动服务」，挂机启动时也会自动尝试启动。
+              </InlineNotice>
+            )}
+          </div>
+        </>
       ) : null}
 
-      <details className="border-t pt-2.5 text-sec text-xs leading-5" style={{ borderColor: "var(--border)" }}>
-        <summary className="cursor-pointer select-none font-medium">手机怎么打开？</summary>
-        <p className="mt-1.5">启动后点「复制地址」，用同一网络下手机的浏览器打开。若已设置令牌，打开后手动输入，地址不含令牌。只在可信局域网使用，不会上传日志或对局数据。</p>
-      </details>
-      <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-        首次开启或更新版本后可能弹出 Windows 防火墙提示，允许专用网络即可手机访问；不用遥控时可保持关闭。
-      </p>
+      <div className="apple-divider" />
+      <div className="px-4 py-2.5 text-xs" style={{ color: "var(--text-muted)" }}>
+        <details className="leading-5" style={{ color: "var(--text-secondary)" }}>
+          <summary className="cursor-pointer select-none font-medium">手机怎么打开？</summary>
+          <p className="mt-1.5">启动后点「复制地址」，用同一网络下手机浏览器打开。若设了令牌请手动输入（地址不含令牌）。首次开启若弹防火墙提示，允许专用网络即可。</p>
+        </details>
+      </div>
     </div>
   );
 }

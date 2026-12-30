@@ -204,6 +204,18 @@ impl BotEngine {
                 }
             };
         }
+        // A verified weekly list is off-route for every workshop mode.
+        // Handle its selected card's Continue footer before generic dialog
+        // arbitration, using the same bounded Back/recheck recovery as the
+        // other scenarios. Never take over an outstanding studio transaction.
+        if matches!(id, "intlstudbuy" | "intlstudtrain" | "intlstud")
+            && !self.collection_guard && !self.match_active
+            && !matches!(page, PageKind::InMatch | PageKind::MatchPause | PageKind::PurchaseDialog | PageKind::PaymentConfirmDialog)
+            && self.active.is_some_and(|i| !self.scenarios[i].suppress_popup_brain(obs))
+            && crate::scenarios::stud::verified_weekly_events_back(obs)
+        {
+            return self.leave_verified_submenu(obs, "每周活动列表", fresh, now);
+        }
         if shared_inbox_heading(obs) && crate::engine::popup_safety::sensitive_reason(obs).is_none()
             && !obs.contains_joined("取消")
         { return None; }

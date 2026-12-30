@@ -56,12 +56,14 @@ pub(crate) fn probe_proxy_module(pid: u32) -> (Option<bool>, bool) {
         dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
         ..Default::default()
     };
+    let mut complete = false;
     if unsafe { Module32FirstW(snap, &mut entry) }.is_ok() {
         loop {
             if let Some(p) = wide_to_path(&entry.szExePath) {
                 paths.push(p);
             }
-            if unsafe { Module32NextW(snap, &mut entry) }.is_err() {
+            if let Err(err) = unsafe { Module32NextW(snap, &mut entry) } {
+                complete = err.code() == windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_NO_MORE_FILES.0);
                 break;
             }
         }
@@ -84,7 +86,79 @@ pub(crate) fn probe_proxy_module(pid: u32) -> (Option<bool>, bool) {
         .iter()
         .any(|p| expected.contains(&p.to_string_lossy().to_lowercase()));
     let deployed_after_start = proxy_deployed_after_game_start(pid, dir);
-    (Some(loaded), deployed_after_start)
+    (if loaded || complete { Some(loaded) } else { None }, deployed_after_start)
+}
+
+/// Only the selected live game process may lend evidence to its settings badge.
+#[cfg(any(windows, test))]
+fn select_status_pid(pids: &[u32], window_pid: Option<u32>) -> Option<u32> {
+    window_pid.filter(|pid| pids.contains(pid))
+        .or_else(|| (pids.len() == 1).then(|| pids[0]))
+}
+
+#[cfg(any(windows, test))]
+fn read_belongs_to_process(
+    expected_pid: u32, reported_pid: u32, calls: u32, seen_tick: i64,
+    now_tick: u64, process_age_ms: u64,
+) -> bool {
+    expected_pid != 0 && expected_pid == reported_pid && calls > 0 && seen_tick > 0
+        && now_tick.checked_sub(seen_tick as u64).is_some_and(|age| age <= process_age_ms)
+}
+
+/// A prior actual GetState read proves the selected process loaded the
+/// proxy; it does not say the game is still polling or the writer is active.
+/// Validate its timestamp against the live process creation time to reject
+/// cached PID reuse. Read-only mapping access is the fallback when module
+/// enumeration is denied (e.g. different process integrity levels).
+#[cfg(windows)]
+pub(crate) fn settings_proxy_module(pids: &[u32]) -> (Option<bool>, bool) {
+    let Some(pid) = select_status_pid(pids, game_pid_from_window()) else { return (None, false); };
+    let (loaded, deployed_after_start) = probe_proxy_module(pid);
+    let started = process_start_time(pid);
+    // Limited process-image query often succeeds even when ToolHelp fails.
+    // Check this actual game's directory: a fresh replacement must not be
+    // hidden by historic reads from the still-running, old loaded image.
+    let changed = process_image_dir(pid).zip(started).is_some_and(|(dir, started)| {
+        ["xinput1_3.dll", "xinput1_4.dll", "xinput_proxy.ini"].into_iter().any(|name| {
+            std::fs::metadata(dir.join(name)).ok().and_then(|m| m.modified().ok())
+                .is_some_and(|written| written > started + Duration::from_secs(1))
+        })
+    });
+    let restart = deployed_after_start || changed;
+    if loaded == Some(true) {
+        return (loaded, restart);
+    }
+    let proven = (|| {
+        let age = SystemTime::now().duration_since(started?).ok()?.as_millis().try_into().ok()?;
+        let reply = v2_input::shm::existing_proxy_reply(v2_input::pad::SHM_NAME)?;
+        let seen = i64::try_from(reply.seen_at_ms?).ok()?;
+        let confirmed = read_belongs_to_process(
+            pid, reply.pid, reply.state_calls, seen, v2_input::shm::tick_ms(), age,
+        );
+        confirmed.then_some(true)
+    })();
+    (proven.or(loaded), restart)
+}
+
+#[cfg(test)]
+mod settings_status_tests {
+    use super::*;
+    #[test]
+    fn selects_actual_window_or_only_live_game_without_guessing() {
+        assert_eq!(select_status_pid(&[11, 22], Some(22)), Some(22));
+        assert_eq!(select_status_pid(&[11, 22], None), None);
+        assert_eq!(select_status_pid(&[11, 22], Some(33)), None);
+        assert_eq!(select_status_pid(&[22], None), Some(22));
+    }
+
+    #[test]
+    fn historic_reads_only_prove_the_same_current_process_loaded_proxy() {
+        assert!(read_belongs_to_process(22, 22, 5, 10_000, 15_000, 8_000));
+        assert!(!read_belongs_to_process(22, 23, 5, 10_000, 15_000, 8_000));
+        assert!(!read_belongs_to_process(22, 22, 5, 10_000, 15_000, 3_000));
+        assert!(!read_belongs_to_process(22, 22, 0, 10_000, 15_000, 8_000));
+        assert!(!read_belongs_to_process(22, 22, 5, 16_000, 15_000, 8_000));
+    }
 }
 
 /// 代理 DLL 的写入时间是否晚于游戏进程启动时间（C# `ProxyDeployedAfterGameStart`）。
@@ -109,6 +183,27 @@ fn proxy_deployed_after_game_start(pid: u32, game_dir: &Path) -> bool {
         Some(w) => w > started + Duration::from_secs(1),
         None => false,
     }
+}
+
+/// Read the live image path with query-only access, not a module snapshot.
+#[cfg(windows)]
+fn process_image_dir(pid: u32) -> Option<PathBuf> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut chars = vec![0u16; 32768];
+    let mut len = chars.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(chars.as_mut_ptr()), &mut len)
+    }.is_ok();
+    unsafe { let _ = CloseHandle(handle); }
+    if !ok || len == 0 || len as usize > chars.len() { return None; }
+    let image = PathBuf::from(String::from_utf16_lossy(&chars[..len as usize]));
+    image.parent().map(Path::to_path_buf)
 }
 
 /// 进程启动时间（`OpenProcess` + `GetProcessTimes`；失败返回 `None`）。

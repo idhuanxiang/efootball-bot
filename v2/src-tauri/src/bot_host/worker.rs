@@ -58,11 +58,11 @@ pub(super) fn verify_resize_render(
     capturer: &mut dyn v2_vision::Capturer,
     target: (i32, i32),
     budget: Duration,
-    before_resize: bool,
+    expected_pitch: Option<bool>,
     cancelled: impl FnMut() -> bool,
     geometry_valid: impl FnMut() -> bool,
 ) -> Result<(), String> {
-    verify_resize_render_with_loading(capturer, target, budget, budget, before_resize, cancelled, geometry_valid)
+    verify_resize_render_with_loading(capturer, target, budget, budget, expected_pitch, cancelled, geometry_valid)
 }
 
 /// Foreground yield may coincide with the next-match loading animation.
@@ -73,7 +73,7 @@ pub(super) fn verify_resize_render_with_loading(
     target: (i32, i32),
     budget: Duration,
     loading_budget: Duration,
-    before_resize: bool,
+    expected_pitch: Option<bool>,
     mut cancelled: impl FnMut() -> bool,
     mut geometry_valid: impl FnMut() -> bool,
 ) -> Result<(), String> {
@@ -115,7 +115,8 @@ pub(super) fn verify_resize_render_with_loading(
         };
         let loading = v2_bot::probes::verified_corner_loading_ring(&frame);
         if loading { deadline = deadline.max(started + loading_budget); }
-        let unsafe_phase = loading || (before_resize && frame_looks_like_live_pitch(&frame));
+        let unsafe_phase = loading
+            || expected_pitch.is_some_and(|pitch| frame_looks_like_live_pitch(&frame) != pitch);
         capturer.recycle(frame.bgra);
         last_health = Some(health);
         if health == capture_recovery::RenderHealth::Complete && !unsafe_phase && geometry_valid() {
@@ -159,14 +160,13 @@ pub(super) fn park_and_verify(
 ) -> Result<parker::Parker, String> {
     let size = client_size_of(hwnd).ok_or("停靠前无法核实游戏客户区")?;
     let pid = crate::window720::window_pid(hwnd);
-    if pid == 0 || cancelled() || parker::game_is_foreground(hwnd) {
+    if pid == 0 || cancelled() {
         return Err("游戏窗口状态已变化，暂不启用停靠".into());
     }
     let mut parked = parker::Parker::start_with_options(hwnd, data_dir, target, interval)?;
     let verified = verify_resize_render(
-        capturer, size, Duration::from_millis(2500), false,
-        || cancelled() || parked.foreground_yield_requested()
-            || parker::game_is_foreground(hwnd)
+        capturer, size, Duration::from_millis(2500), None,
+        || cancelled()
             || crate::window720::window_pid(hwnd) != pid,
         || crate::window720::window_pid(hwnd) == pid && client_size_of(hwnd) == Some(size),
     );
@@ -278,7 +278,7 @@ pub(super) fn stop_parking_checked_with_cancel(
 }
 
 /// Lightweight pixel-only pitch check for the startup probe (before Vision/OCR loads).
-/// Conservative: avoids resizing the window mid-match if the user starts during gameplay.
+/// Green frames require a longer stability check before switching dimensions.
 #[cfg(target_os = "windows")]
 fn frame_looks_like_live_pitch(frame: &v2_vision::Frame) -> bool {
     if frame.w == 0 || frame.h == 0 || frame.stride < frame.w * 4 {
@@ -504,6 +504,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         _cfg_wgc,
         pad_backend,
         hide_physical,
+        manual_stud,
     ) = {
         let guard = lock(&engine);
         let Some(e) = guard.as_ref() else {
@@ -524,6 +525,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             wgc,
             cfg.pad.backend,
             cfg.hid_hide.hide_physical_gamepad,
+            completion::ManualStud::capture(&lock(&state), cfg, collection.is_some()),
         )
     };
     plan.prepare(&state, collection.is_none());
@@ -679,7 +681,8 @@ fn worker_loop_windows(deps: LoopDeps) {
         let check_exact_client = capturer.backend_name() == "wgc";
         let mut previous_native = None;
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
+        let pause = Arc::clone(&lock(&state).pause_signal);
+        while Instant::now() < deadline && !stop.load(Ordering::Acquire) && !pause.load(Ordering::Acquire) {
             let Ok(Some((frame, black))) = capturer.next_frame_with_quality(120) else {
                 thread::sleep(Duration::from_millis(20));
                 continue;
@@ -706,6 +709,11 @@ fn worker_loop_windows(deps: LoopDeps) {
             capturer.recycle(frame.bgra);
             let framed = crate::window720::is_framed_window(hwnd);
             let monitor_bounds = crate::window720::monitor_bounds_of(hwnd);
+            // A desktop capture can show a different foreground application.
+            // Only a direct window capture can establish live pitch readiness.
+            if in_match && !matches!(capturer.backend_name(), "wgc" | "gdi") {
+                break;
+            }
             let action = tracker.observe(
                 hwnd,
                 crate::window720::window_pid(hwnd),
@@ -728,10 +736,17 @@ fn worker_loop_windows(deps: LoopDeps) {
                     break;
                 }
                 capture_recovery::StartupWindowAction::SwitchNow => {
+                    if stop.load(Ordering::Acquire) || pause.load(Ordering::Acquire)
+                        || crate::window720::window_pid(hwnd) != target_pid
+                        || client_size_of(hwnd) != Some(client)
+                    {
+                        break;
+                    }
                     resize_pending = false;
                     let result = window720.bind(hwnd).and_then(|()| verify_resize_render(
-                        capturer.as_mut(), target, Duration::from_millis(2500), false,
-                        || stop.load(Ordering::Acquire) || crate::window720::window_pid(hwnd) != target_pid,
+                        capturer.as_mut(), target, Duration::from_millis(2500), None,
+                        || stop.load(Ordering::Acquire) || pause.load(Ordering::Acquire)
+                            || crate::window720::window_pid(hwnd) != target_pid,
                         || client_size_of(hwnd) == Some(target) && crate::window720::is_framed_window(hwnd),
                     ));
                     match result {
@@ -1030,14 +1045,13 @@ fn worker_loop_windows(deps: LoopDeps) {
                 park_interval = Duration::from_millis(watchdog_ms.clamp(500, 60_000) as u64);
                 if resize_pending {
                     park_after_resize = true;
-                } else if resize_verified && parker::game_is_foreground(hwnd) {
-                    parking_lifecycle.rearm();
-                    lock(&state).push_log("info", "游戏当前在前台，等待用户离开游戏焦点后再核验停靠");
+                    lock(&state).push_log("info", "等待窗口稳定后停靠，若缩放延迟将单独核验当前尺寸");
                 } else if resize_verified {
                 let pause = Arc::clone(&lock(&state).pause_signal);
                 match with_resize_pad_keepalive(&mut pad, hwnd, &stop, &pause, || park_and_verify(
                     &mut tapping, hwnd, &data_dir, park_target, park_interval,
-                    || stop.load(Ordering::Acquire) || pause.load(Ordering::Acquire),
+                    || stop.load(Ordering::Acquire) || pause.load(Ordering::Acquire)
+                        || lock(&state).pending_hot_config.as_ref().is_some_and(|c| !c.background_parking.enabled),
                 )) {
                     Ok(p) => {
                         if matches!(park_target, parker::ParkTarget::TransparentClickThrough) {
@@ -1057,8 +1071,9 @@ fn worker_loop_windows(deps: LoopDeps) {
                             finish_worker(&state, &stop, StopReason::WindowUnavailable);
                             return;
                         }
-                        if parker::game_is_foreground(hwnd) { parking_lifecycle.rearm(); }
-                        else { parking_lifecycle.block(); }
+                        if pause.load(Ordering::Acquire)
+                            || lock(&state).pending_hot_config.as_ref().is_some_and(|c| !c.background_parking.enabled)
+                        { parking_lifecycle.rearm(); } else { parking_lifecycle.block(); }
                         lock(&state).push_log("warn", format!("停靠未启用（继续前台挂机）：{e}"))
                     }
                 }
@@ -1151,15 +1166,17 @@ fn worker_loop_windows(deps: LoopDeps) {
         data_dir: &data_dir,
         notify: &notify,
     };
+    let session_input = super::worker_pad::SessionInput(&mut pad);
     let (engine_stopped, reason) = worker_loop_windows_tick(
         &engine,
         &state,
         &stop,
         &mut tick_state,
         &mut vision,
-        &mut pad,
+        session_input.0,
         plan,
     );
+    drop(session_input);
     panic_guard.armed = false;
     // Completion may close only the same captured process, even though the
     // earlier cleanup consumes tick_state.
@@ -1168,16 +1185,19 @@ fn worker_loop_windows(deps: LoopDeps) {
     let completion_pid = tick_state.capture_pid;
     let stats_saved = cleanup_before_terminal_io(
         || {
-            // Release input before device/window cleanup or writes. A failed
-            // neutral submission is reported but does not bypass restoration.
-            pad.panic_release();
+            // Check the writer handoff separately from window restoration.
             if let WorkerPad::Proxy(writer) = &pad {
-                let released = writer.release_confirmed();
+                let released = writer.owner_epoch(std::process::id()).is_some() && writer.release_confirmed();
                 let reply = writer.proxy_reply();
                 let mut st = lock(&state);
                 let health = &mut st.diagnostic_telemetry.pad_health;
                 health.writer_released = Some(released);
                 health.dll_read_seq = reply.dll_read_seq;
+                if released {
+                    st.push_log("info", "[输入恢复] 已核实 XInput 接管关闭，虚拟按键和摇杆已归中");
+                } else {
+                    st.push_log("warn", "[输入恢复] 未核实本会话的 XInput 释放，未改写其他进程的手柄映射");
+                }
             }
             let submit_error = (pad.take_pad_submit_failures() != 0)
                 .then(|| pad.last_pad_submit_error().unwrap_or_else(|| "原因未知".into()));
@@ -1257,6 +1277,13 @@ fn worker_loop_windows(deps: LoopDeps) {
     );
     let completed = outcome.publish(&mut lock(&state), &stop);
     if completed {
+        if let Some(batch) = manual_stud {
+            match batch.finish(&data_dir, checkpoint::account()) {
+                Ok(true) => lock(&state).push_log("info", "技巧工坊批次已自动结束，下次手动开始将按当前设置执行"),
+                Ok(false) => {}
+                Err(err) => lock(&state).push_log("warn", format!("工坊批次自动结束未核实，已保留记录：{err}")),
+            }
+        }
         let (auto_close, close_game, power_action) = lock(&engine)
             .as_ref()
             .map(|e| {

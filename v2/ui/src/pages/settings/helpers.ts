@@ -249,6 +249,8 @@ export interface RowDef {
   warn?: string;
   /** 宽表单条目：说明在上、控件在下（C# 版整块卡片形态）。 */
   stack?: boolean;
+  /** 隐藏行尾“恢复默认”按钮（用于本身已是二选一分段控件的设置项）。 */
+  hideReset?: boolean;
   details?: RowDef["render"];
   keywords: string;
   /** 参与 dirty 比较与恢复默认的配置路径（点分，如 Timing.HumanPacingEnabled）。 */

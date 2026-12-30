@@ -1043,6 +1043,157 @@ fn weak_ocr_and_stacked_card_mismatch_never_confirm() {
 }
 
 #[test]
+fn workshop_fix_sort_close_keeps_one_verified_sort_and_exact_slots() {
+    use super::{Phase, StudScreen};
+    use crate::BotAction::*;
+    for (gk, out, slots) in [(0, 1, vec![2]), (2, 0, vec![1,1]), (2, 3, vec![1,1,2,2,2])] {
+        for linger in [0, 1, 3] {
+            let mut s = StudScenario::buy();
+            let mut cfg = v2_core::AppConfig::default();
+            cfg.stud_training.buy_goalkeeper_count = gk;
+            cfg.stud_training.buy_outfield_count = out;
+            let mut list = obs(&["普通球员", "排序", "筛选"]);
+            list.probes.has_pixels = true;
+            let mut sort = obs(&["排序", "价格", "取消"]);
+            sort.probes.has_pixels = true;
+            sort.probes.stud_sort_price_focused = true;
+            sort.probes.swap.sort_arrow_up = Some(true);
+            assert_eq!(super::classify_stud(&list), StudScreen::ContractPlayerList);
+            let _ = s.step(&list, &cfg);
+            assert_eq!(s.step(&list, &cfg), PressX);
+            for _ in 0..9 { assert_eq!(s.step(&sort, &cfg), DpadUp); }
+            for _ in 0..3 { assert_eq!(s.step(&sort, &cfg), DpadDown); }
+            assert_eq!(s.step(&sort, &cfg), Confirm);
+            assert_eq!(s.step(&sort, &cfg), Back);
+            for _ in 0..linger { assert!(matches!(s.step(&sort, &cfg), Wait(_))); }
+            for &slot in &slots {
+                let mut keys = vec![];
+                for _ in 0..8 {
+                    let key = s.step(&list, &cfg);
+                    if key == Confirm { break; }
+                    if !matches!(key, Wait(_)) { keys.push(key); }
+                }
+                assert_eq!(keys, if slot == 1 { vec![DpadUp,DpadUp] } else { vec![DpadUp,DpadUp,DpadDown] }, "linger={linger}");
+                assert_eq!(s.phase, Phase::BuyDetail);
+                assert_eq!(s.buying_gk, slot == 1);
+                s.count_acquired_once();
+                s.count_acquired_once();
+                s.phase = Phase::BuyAfterList;
+            }
+            assert_eq!((s.gk_left, s.outfield_left), (0,0));
+        }
+    }
+}
+
+#[test]
+fn workshop_fix_missing_or_stuck_sort_cannot_pick_or_reopen_after_confirmation() {
+    use super::{Phase, StudScreen};
+    use crate::BotAction::*;
+    let mut s = StudScenario::buy();
+    let mut sort = obs(&["排序", "价格", "取消"]);
+    sort.probes.has_pixels = true;
+    sort.probes.stud_sort_price_focused = true;
+    sort.probes.swap.sort_arrow_up = Some(true);
+    s.phase = Phase::BuySortConfirm;
+    assert_eq!(s.buy_sort_confirm(StudScreen::ContractPlayerList, &sort), Wait(300));
+    assert_eq!(s.phase, Phase::BuySortOpen);
+    s.phase = Phase::BuySortConfirm;
+    assert_eq!(s.buy_sort_confirm(StudScreen::SortPopup, &sort), Confirm);
+    assert_eq!(s.buy_sort_close(StudScreen::SortPopup), Back);
+    for _ in 0..8 { assert_eq!(s.buy_sort_close(StudScreen::SortPopup), Wait(250)); }
+    assert_eq!(s.buy_sort_close(StudScreen::SortPopup), Nothing);
+    assert!(s.stop_requested && !s.debit_requested);
+}
+
+#[test]
+fn workshop_fix_wrong_position_reanchors_without_skipping_slots() {
+    use super::{Phase, StudScreen};
+    use crate::BotAction::*;
+    let mut s = StudScenario::buy();
+    let cfg = v2_core::AppConfig::default();
+    let list = obs(&["普通球员", "排序", "筛选"]);
+    s.ensure_cfg(&cfg);
+    s.phase = Phase::BuyDetail;
+    assert_eq!(s.buy_detail(StudScreen::ContractDetail, &contract_detail(true)), Back.with_wait(600));
+    let keys = (0..4).map(|_| s.step(&list, &cfg)).collect::<Vec<_>>();
+    assert_eq!(keys, vec![DpadUp, DpadUp, DpadDown, Confirm]);
+}
+
+#[test]
+fn workshop_fix_spend_dialog_never_navigates() {
+    for intent in ["是否签下", "是否要签下此球员", "使用 100 GP", "使用 100 金币",
+        "是否购入", "是否购買", "是否使用", "确认签下"] {
+        let mut f = submenu("游戏主菜单", &[("我的球队", 0.293, 0.80), ("合约", 0.47, 0.80)]);
+        f.probes.has_pixels = true;
+        f.probes.stud_main_focus_x = Some(0.50);
+        f.words.push(Word { text:intent.into(), x:0.4, y:0.36, w:0.2, h:0.04, score:0.99 });
+        f.words.push(Word { text:"100 GP".into(), x:0.4, y:0.48, w:0.2, h:0.04, score:0.99 });
+        assert_eq!(StudScenario::stud_main_menu_action(&f, "合约"), crate::BotAction::Wait(350), "{intent}");
+    }
+}
+
+#[test]
+fn workshop_main_menu_checks_visible_target_and_bounds_unreadable_card_recovery() {
+    use crate::BotAction::*;
+    let mut s = StudScenario::buy();
+    let mut f = submenu("游戏主菜单", &[
+        ("合约", 0.10, 0.80), ("我的球队", 0.25, 0.80), ("比赛", 0.40, 0.80),
+    ]);
+    f.probes.has_pixels = true;
+    f.probes.stud_main_focus_x = Some(0.43);
+    assert_eq!(s.step_main_menu(&f, "合约"), DpadLeft.with_wait(350));
+    f.probes.stud_main_focus_x = Some(0.13);
+    assert_eq!(s.step_main_menu(&f, "合约"), Confirm.with_wait(1800));
+    f.words.extend(submenu("游戏主菜单", &[("合约", 0.7, 0.80)]).words);
+    assert_eq!(s.step_main_menu(&f, "合约"), Wait(350));
+
+    let mut home = submenu("游戏主菜单", &[
+        ("比赛", 0.10, 0.80), ("我的球队", 0.25, 0.80),
+        ("任务", 0.54, 0.80), ("每日小游戏", 0.69, 0.80),
+    ]);
+    home.probes.has_pixels = true;
+    for _ in 0..6 {
+        home.probes.stud_main_focus_x = None;
+        assert_eq!(s.step_main_menu(&home, "合约"), Wait(350));
+        home.probes.stud_main_focus_x = Some(0.86);
+        home.evidence_stale = true;
+        assert_eq!(s.step_main_menu(&home, "合约"), Wait(350));
+        home.evidence_stale = false;
+        assert_eq!(s.step_main_menu(&home, "合约"), DpadLeft.with_wait(350));
+    }
+    assert_eq!(s.step_main_menu(&home, "合约"), Wait(350));
+}
+
+#[test]
+fn compact_main_caption_needs_focus_and_consistent_neighbours() {
+    use crate::BotAction::*;
+    for (label, target, x) in [
+        ("台约", "合约", 0.425), ("合s", "合约", 0.425), ("我的家队", "我的球队", 0.278),
+    ] {
+        let mut o = submenu("游戏主菜单", &[]);
+        o.probes.has_pixels = true;
+        for (text, center, y) in [(label, x, 0.831), ("任务", 0.572, 0.813), ("每日小游戏", 0.719, 0.813)] {
+            o.words.push(Word { text: text.into(), x: center - 0.02, y: y - 0.01, w: 0.04, h: 0.02, score: 0.95 });
+        }
+        let action = |obs: &Observation| StudScenario::stud_main_menu_action(obs, target);
+        assert_eq!(action(&o), Wait(350));
+        o.probes.stud_main_focus_x = Some(x);
+        assert_eq!(action(&o), Confirm.with_wait(1800));
+        let mut conflict = o.clone();
+        conflict.words[1].y -= 0.018;
+        assert_eq!(action(&conflict), Wait(350));
+        conflict = o.clone();
+        conflict.words[2].x += 0.04;
+        assert_eq!(action(&conflict), Wait(350));
+        conflict = o.clone();
+        conflict.words[1].text = "t9".into();
+        assert_eq!(action(&conflict), Wait(350));
+        o.words.pop();
+        assert_eq!(action(&o), Wait(350));
+    }
+}
+
+#[test]
 fn workshop_main_focus_navigation_never_uses_fixed_queue() {
     use crate::BotAction;
     let mut frame = submenu("游戏主菜单", &[("比赛", 0.117, 0.80),

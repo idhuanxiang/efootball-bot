@@ -138,6 +138,11 @@ pub(crate) fn monitor_bounds_of(raw: isize) -> Option<((i32, i32), (i32, i32))> 
     })
 }
 
+pub(crate) fn is_minimized(raw: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    raw != 0 && unsafe { IsIconic(HWND(raw as _)).as_bool() }
+}
+
 pub(crate) fn restore_minimized_game(raw: isize) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindowAsync, SW_SHOWNOACTIVATE};
     let h = HWND(raw as _);
@@ -159,7 +164,15 @@ fn protect_fullscreen(foreground: bool, framed: bool, fullscreen: Option<bool>) 
     foreground && !framed && fullscreen != Some(false)
 }
 
+fn repaint_client(h: HWND) {
+    use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_NOERASE};
+    // Request a fresh client without painting the class's white background
+    // over the swap chain or waiting for the game's message pump.
+    let _ = unsafe { RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_FRAME | RDW_NOERASE | RDW_ALLCHILDREN) };
+}
+
 fn apply(h: HWND, style: i32, target: (i32, i32)) -> Result<(), String> {
+    use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     unsafe {
         if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
@@ -168,14 +181,23 @@ fn apply(h: HWND, style: i32, target: (i32, i32)) -> Result<(), String> {
             | WS_CAPTION.0
             | WS_SYSMENU.0
             | WS_MINIMIZEBOX.0;
+        // Apply the non-client style and target size together. A style-only
+        // FRAMECHANGED first shrinks the old client, leaving copied edges.
+        let mut outer = RECT { right: target.0, bottom: target.1, ..Default::default() };
+        let ex_style = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
+        let dpi = GetDpiForWindow(h);
+        if dpi == 0 { return Err("无法核实游戏窗口 DPI".into()); }
+        AdjustWindowRectExForDpi(&mut outer, WINDOW_STYLE(framed), !GetMenu(h).is_invalid(), ex_style, dpi)
+            .map_err(|e| format!("计算游戏客户区尺寸失败：{e}"))?;
+        let first = (outer.right - outer.left, outer.bottom - outer.top);
         SetWindowLongW(h, GWL_STYLE, framed as i32);
-        let base_flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED;
-        SetWindowPos(h, None, 0, 0, 0, 0, base_flags | SWP_NOMOVE | SWP_NOSIZE)
-            .map_err(|e| e.to_string())?;
-        for _ in 0..5 {
+        let base_flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOCOPYBITS;
+        for attempt in 0..5 {
             let mut r = RECT::default();
             GetWindowRect(h, &mut r).map_err(|e| e.to_string())?;
-            let (width, height) = corrected((r.right - r.left, r.bottom - r.top), size(h)?, target)?;
+            let (width, height) = if attempt == 0 { first } else {
+                corrected((r.right - r.left, r.bottom - r.top), size(h)?, target)?
+            };
             let mut x = r.left;
             let mut y = r.top;
             let mut flags = base_flags | SWP_NOMOVE;
@@ -193,6 +215,7 @@ fn apply(h: HWND, style: i32, target: (i32, i32)) -> Result<(), String> {
                 flags = base_flags;
             }
             SetWindowPos(h, None, x, y, width, height, flags).map_err(|e| e.to_string())?;
+            repaint_client(h);
             thread::sleep(Duration::from_millis(100));
             if size(h)? == target
                 && GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0
@@ -327,7 +350,7 @@ fn recover_with_inventory(
                                     y,
                                     width,
                                     height,
-                                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOCOPYBITS,
                                 )
                                 .map_err(|e| e.to_string())?;
                             } else {
@@ -396,6 +419,7 @@ fn recover_with_inventory(
                         true
                     };
                     if style_ok && size_ok {
+                        repaint_client(h);
                         break;
                     }
                     if attempt < 4 {
@@ -788,11 +812,21 @@ mod tests {
 
     #[test]
     fn real_window_normal_stop_and_crash_recovery() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static INTERMEDIATE_FRAME: AtomicBool = AtomicBool::new(false);
+        static FRESH_SURFACE: AtomicBool = AtomicBool::new(false);
         let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
         // Model a resizable game and a game with a hard size cap. Default
         // tracking limits depend on the virtual desktop of the CI runner.
         unsafe extern "system" fn test_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_WINDOWPOSCHANGING && lp.0 != 0 {
+                let flags = unsafe { (*(lp.0 as *const WINDOWPOS)).flags };
+                if flags.contains(SWP_FRAMECHANGED) {
+                    if flags.contains(SWP_NOSIZE) { INTERMEDIATE_FRAME.store(true, Ordering::Relaxed); }
+                    if flags.contains(SWP_NOCOPYBITS) { FRESH_SURFACE.store(true, Ordering::Relaxed); }
+                }
+            }
             if msg == WM_GETMINMAXINFO {
                 let limits = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
                 let capped = unsafe { GetWindowLongPtrW(h, GWLP_USERDATA) } != 0;
@@ -828,8 +862,12 @@ mod tests {
                 let style = GetWindowLongW(h, GWL_STYLE);
                 for crash in [false, true] {
                     let mut guard = Window720::new(&dir);
+                    INTERMEDIATE_FRAME.store(false, Ordering::Relaxed);
+                    FRESH_SURFACE.store(false, Ordering::Relaxed);
                     guard.bind(h.0 as isize).unwrap();
                     assert_eq!(size(h).unwrap(), TARGET);
+                    assert!(!INTERMEDIATE_FRAME.load(Ordering::Relaxed), "style-only resize exposes an intermediate client");
+                    assert!(FRESH_SURFACE.load(Ordering::Relaxed), "do not copy the old client perimeter");
                     assert!(path(&dir).exists());
                     let mut second = Window720::new(&dir);
                     assert!(second.bind(h.0 as isize).is_err());

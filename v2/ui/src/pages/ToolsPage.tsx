@@ -5,11 +5,8 @@ import { Suspense, lazy, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { motion } from "framer-motion";
 import { useMotion } from "../motion";
-import { botStepOnce, fastgithubApply, fastgithubRestore, fastgithubStatus, fastgithubVerify, friendlyInvokeError, openUrl } from "../api";
-import type { BotStatus } from "../api";
-import { useBotStatus } from "../botStatus";
+import { fastgithubApply, fastgithubRestore, fastgithubStatus, fastgithubVerify, friendlyInvokeError, openUrl } from "../api";
 import {
-  AccentButton,
   Card,
   GhostButton,
   Muted,
@@ -19,6 +16,7 @@ import { ModuleIcon } from "../components/ModuleIcon";
 import { SideList } from "../components/SideList";
 const YoloLab = lazy(() => import("./YoloLab"));
 const FlowCollectionCard = lazy(() => import("./FlowCollectionCard"));
+const DeveloperDebugCard = lazy(() => import("./DeveloperDebugCard"));
 const SettingsPage = lazy(() => import("./SettingsPage"));
 const UpdatePage = lazy(() => import("./UpdatePage"));
 const GithubSpeedPage = lazy(() => import("./GithubSpeedPage"));
@@ -136,58 +134,6 @@ const SETTINGS_CARD_META: Record<
   log: {},
 };
 
-/** 开发者 > 单步排障（试走一步）：挂机暂停时点一下，只对当前画面做一拍「观察 + 决策」。 */
-function StepCard() {
-  const { status, updateStatus } = useBotStatus();
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<string | null>(null);
-
-  const onStep = async () => {
-    setBusy(true);
-    setMsg(null);
-    try {
-      const s: BotStatus = await botStepOnce();
-      updateStatus(s);
-      setMsg(
-        s.last_action
-          ? `已试走一步：${s.last_action}`
-          : "已试走一步（无动作记录）",
-      );
-    } catch (err) {
-      setMsg(friendlyInvokeError(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Card>
-      <SectionTitle>单步排障（试走一步）</SectionTitle>
-      <Muted>
-        挂机暂停时点一下，让 Bot 只对当前画面做一拍「观察 + 决策」，随后继续保持暂停。用于排查卡在陌生界面时它到底看到了什么。
-      </Muted>
-      <div className="mt-3 flex flex-wrap items-center gap-3">
-        <AccentButton
-          onClick={() => void onStep()}
-          disabled={busy || !status?.paused}
-        >
-          {busy ? "执行中…" : "试走一步"}
-        </AccentButton>
-        <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
-          {status?.paused
-            ? "当前已暂停，可以试走"
-            : "需先暂停挂机（Ctrl+T 或挂机页暂停按钮）"}
-        </span>
-      </div>
-      {msg ? (
-        <p className="mt-3 text-sm" style={{ color: "var(--text-secondary)" }}>
-          {msg}
-        </p>
-      ) : null}
-    </Card>
-  );
-}
-
 export default function ToolsPage({
   item,
   onItemChange,
@@ -211,7 +157,7 @@ export default function ToolsPage({
   onGoUpdate: () => void;
 }) {
   const [focusSettingRowId, setFocusSettingRowId] = useState<string | null>(null);
-  const [developerTab, setDeveloperTab] = useState("capture");
+  const [developerTab, setDeveloperTab] = useState("workbench");
   const scroller = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     scroller.current?.scrollTo(0, 0);
@@ -292,10 +238,8 @@ export default function ToolsPage({
           <SubTabs
             label="开发者"
             tabs={[
-              { id: "capture", name: "样本采集" },
+              { id: "workbench", name: "采集与调试" },
               { id: "label", name: "采集建议" },
-              { id: "flow", name: "流程采集" },
-              { id: "debug", name: "调试与复现" },
             ]}
             active={developerTab}
             onChange={setDeveloperTab}
@@ -438,17 +382,14 @@ export default function ToolsPage({
                 <LogViewerPage />
               </>
           ) : null}
-          {item === "developer" && developerTab === "capture" && (
-            <SettingsPage onlySections={["开发者"]} hideSearch />
-          )}
-          {item === "developer" && developerTab === "label" && <YoloLab />}
-          {item === "developer" && developerTab === "flow" && <FlowCollectionCard />}
-          {item === "developer" && developerTab === "debug" && (
+          {item === "developer" && developerTab === "workbench" && (
             <>
-              <StepCard />
-              <SettingsPage onlySections={["影子模式", "轨迹录制"]} hideSearch />
+              <DeveloperDebugCard />
+              <SettingsPage onlySections={["影子模式", "开发者"]} hideSearch />
+              <FlowCollectionCard />
             </>
           )}
+          {item === "developer" && developerTab === "label" && <YoloLab />}
             </div>
           </Suspense>
         </div>

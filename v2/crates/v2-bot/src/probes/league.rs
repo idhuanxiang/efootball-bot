@@ -651,12 +651,23 @@ pub(crate) fn recover_league_exp_focus(
         y0: (top as f32 + height * 0.23) / h,
         y1: (top as f32 + height * 0.53) / h,
     };
+    // Status rows precede the experience multipliers. A missed label at row 3
+    // must not stop the entire experience search. Only exact status titles in
+    // the uniquely highlighted band qualify, and only for direction movement.
+    let navigation_row = |text: &str| {
+        exp_row(text).or_else(|| match item_label(text).as_str() {
+            "状态普通+" | "状态普通" => Some(1),
+            "状态好+" | "状态好" => Some(2),
+            "状态杰出" => Some(3),
+            _ => None,
+        })
+    };
     let mut row = None;
     for w in words.iter().filter(|word| {
         (title.x0..title.x1).contains(&(word.x + word.w * 0.5))
             && (title.y0..title.y1).contains(&(word.y + word.h * 0.5))
     }) {
-        if let Some(value) = exp_row(&w.text) {
+        if let Some(value) = navigation_row(&w.text) {
             if row.is_some_and(|previous| previous != value) { return None; }
             row = Some(value);
         }
@@ -666,12 +677,12 @@ pub(crate) fn recover_league_exp_focus(
         None => {
             let (title, _, _) = title.crop(frame)?;
             let first = read_line(&title, false);
-            let parsed = first.as_ref().and_then(|word| exp_row(&word.text));
+            let parsed = first.as_ref().and_then(|word| navigation_row(&word.text));
             if parsed.is_none() || first.as_ref().is_some_and(|w| w.score > 0.0 && w.score < 0.90) {
                 // A second opinion can guide scrolling, never authorize a purchase
                 // from a label missing in the primary read.
                 if let Some(review) = read_line(&title, true) {
-                    let reviewed = exp_row(&review.text)?;
+                    let reviewed = navigation_row(&review.text)?;
                     if parsed.is_some_and(|r| r != reviewed) { return None; }
                     if parsed.is_none() {
                         return (0.94..=1.0).contains(&review.score).then_some((reviewed, None));
@@ -681,6 +692,7 @@ pub(crate) fn recover_league_exp_focus(
             parsed?
         }
     };
+    if (1..=3).contains(&row) { return Some((row, None)); }
     let status = crate::match_numbers::Region {
         x0: 0.735, x1: 0.84,
         y0: (top as f32 + height * 0.31) / h,

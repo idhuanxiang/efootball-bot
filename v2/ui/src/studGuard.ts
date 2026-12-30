@@ -78,6 +78,15 @@ export function studGuardBlockReason(read: StudGuardRead, configMode: string | n
   return null;
 }
 
+// The ledger is read in the background. Expose only the action needed to
+// resolve a genuine start blocker, never ordinary progress or loading.
+export function studGuardPanelAction(read: StudGuardRead, idleBlockReason: string | null): "hidden" | "retry" | "reconcile" | "discard" {
+  if (!read) return "hidden";
+  if ("error" in read || !validStudGuardReview(read.review)) return "retry";
+  if (!idleBlockReason || !read.review.summary) return "hidden";
+  return read.review.summary.pending !== null ? "reconcile" : "discard";
+}
+
 export function studGuardChoiceAllowed(summary: StudGuardSummary | null, choice: StudGuardChoice): boolean {
   if (!summary || !validStudGuardSummary(summary)) return false;
   return choice === "discard" ? summary.pending === null : summary.pending !== null;

@@ -51,7 +51,7 @@ import {
 import type { RowDef, SettingsTabId } from "./settings/helpers";
 import { generalRows } from "./settings/general";
 import { controllerRows } from "./settings/controller";
-import { hotkeysRows } from "./settings/hotkeys";
+import { hotkeysRows, type CaptureNotice, type HotkeyTarget } from "./settings/hotkeys";
 import { notificationsRows } from "./settings/notifications";
 import { diagnosticsRows } from "./settings/diagnostics";
 import { updatesRows } from "./settings/updates";
@@ -108,12 +108,14 @@ export default function SettingsPage({
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [hotkeyText, setHotkeyText] = useState("T");
   const [hotkeyInvalid, setHotkeyInvalid] = useState(false);
+  const [resumeHotkeyText, setResumeHotkeyText] = useState("");
+  const [resumeHotkeyInvalid, setResumeHotkeyInvalid] = useState(false);
   const [showDirtyOnly, setShowDirtyOnly] = useState(false);
   const [sectionOnly, setSectionOnly] = useState<string | null>(null);
   const [highlightedRowId, setHighlightedRowId] = useState<string | null>(null);
-  // F7 捕获式录制
-  const [capturing, setCapturing] = useState(false);
-  const [captureMsg, setCaptureMsg] = useState<string | null>(null);
+  // F7 捕获式录制（主热键 / 继续挂机热键共用）
+  const [captureTarget, setCaptureTarget] = useState<HotkeyTarget | null>(null);
+  const [captureNotice, setCaptureNotice] = useState<CaptureNotice>(null);
   // F11 手柄后端
   const [padStatus, setPadStatus] = useState<PadBackendStatus | null>(null);
   const [padMsg, setPadMsg] = useState<string | null>(null);
@@ -171,6 +173,10 @@ export default function SettingsPage({
       }
       const vk = next.Hotkey?.VirtualKey;
       if (typeof vk === "number") setHotkeyText(keyName(vk));
+      setHotkeyInvalid(false);
+      const rvk = next.Hotkey?.ResumeVirtualKey;
+      setResumeHotkeyText(typeof rvk === "number" && rvk !== 0 ? keyName(rvk) : "");
+      setResumeHotkeyInvalid(false);
     } catch (err) {
       if (afterImport) setDraft(null);
       setLoadError((afterImport ? "配置已导入，但界面未能刷新。请重试读取。" : "") + friendlyInvokeError(err));
@@ -226,62 +232,28 @@ export default function SettingsPage({
     return () => { ++padRequest.current; };
   }, [hasDraft, showPadSettings, loadPadStatus]);
 
-  // F7：捕获式录制监听（keydown / mousedown，支持鼠标键；Esc 取消）。
+  // Returning from Steam/game may mean the process was restarted. Refresh
+  // only while this settings pane is visible, and bound unresolved retries.
   useEffect(() => {
-    if (!capturing) return;
-    const onKey = (e: KeyboardEvent) => {
-      e.preventDefault();
-      if (e.key === "Escape" && e.code === "Escape") {
-        setCapturing(false);
-        setCaptureMsg("已取消录制");
-        return;
-      }
-      const vk = parseKeyCode(e.code);
-      if (vk === null) {
-        setCaptureMsg(`该按键无法录制（${e.code}），请换一个键或按 Esc 取消`);
-        return;
-      }
-      const mods = modifiersFromEvent(e);
-      setDraft((prev) => {
-        if (!prev) return prev;
-        const next = structuredClone(prev);
-        next.Hotkey = { ...(next.Hotkey ?? {}), VirtualKey: vk, IsMouse: false, Modifiers: mods };
-        return next;
-      });
-      setHotkeyText(keyName(vk));
-      setHotkeyInvalid(false);
-      setCapturing(false);
-      setCaptureMsg(`已录制：${specDisplay(vk, mods, false)}`);
+    if (!hasDraft || !showPadSettings || selectedPadBackend !== "XInputProxy") return;
+    const refresh = () => { void loadPadStatus(); };
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [hasDraft, showPadSettings, selectedPadBackend, loadPadStatus]);
+  const proxyPending = selectedPadBackend === "XInputProxy" && !!padStatus?.proxy_installed
+    && !!padStatus.game_running && (padStatus.proxy_loaded !== true || !!padStatus.proxy_restart_required);
+  useEffect(() => {
+    if (!hasDraft || !showPadSettings || !proxyPending) return;
+    let remaining = 6;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const retry = async () => {
+      await loadPadStatus();
+      if (!cancelled && --remaining > 0) timer = setTimeout(retry, 5000);
     };
-    const onMouse = (e: MouseEvent) => {
-      if ((e.target as HTMLElement | null)?.closest?.("[data-capture-ui]")) return;
-      e.preventDefault();
-      const vk = e.button === 0 ? 1 : e.button === 2 ? 2 : e.button === 1 ? 4 : null;
-      if (vk === null) {
-        setCaptureMsg("该鼠标键无法录制，请换一个键或按 Esc 取消");
-        return;
-      }
-      const mods = modifiersFromEvent(e);
-      setDraft((prev) => {
-        if (!prev) return prev;
-        const next = structuredClone(prev);
-        next.Hotkey = { ...(next.Hotkey ?? {}), VirtualKey: vk, IsMouse: true, Modifiers: mods };
-        return next;
-      });
-      setHotkeyText("");
-      setCapturing(false);
-      setCaptureMsg(`已录制：${specDisplay(vk, mods, true)}`);
-    };
-    const onCtx = (e: MouseEvent) => e.preventDefault();
-    window.addEventListener("keydown", onKey, true);
-    window.addEventListener("mousedown", onMouse, true);
-    window.addEventListener("contextmenu", onCtx, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("mousedown", onMouse, true);
-      window.removeEventListener("contextmenu", onCtx, true);
-    };
-  }, [capturing]);
+    timer = setTimeout(retry, 5000);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [hasDraft, showPadSettings, proxyPending, loadPadStatus]);
 
   // 搜索防抖 150ms（与 C# SettingsSearch 同款）。
   useEffect(() => {
@@ -400,6 +372,72 @@ export default function SettingsPage({
     [scheduleSave],
   );
 
+  // F7：捕获式录制监听（keydown / mousedown，支持鼠标键；Esc 取消；录制结果走 patch 自动保存）。
+  useEffect(() => {
+    if (!captureTarget) return;
+    const applyRecorded = (vk: number, mods: number, isMouse: boolean) => {
+      if (captureTarget === "main") {
+        patch((c) => {
+          c.Hotkey = { ...(c.Hotkey ?? {}), VirtualKey: vk, IsMouse: isMouse, Modifiers: mods };
+        });
+        setHotkeyText(isMouse ? "" : keyName(vk));
+        setHotkeyInvalid(false);
+      } else {
+        patch((c) => {
+          c.Hotkey = {
+            ...(c.Hotkey ?? {}),
+            ResumeVirtualKey: vk,
+            ResumeIsMouse: isMouse,
+            ResumeModifiers: mods,
+          };
+        });
+        setResumeHotkeyText(isMouse ? "" : keyName(vk));
+        setResumeHotkeyInvalid(false);
+      }
+      setCaptureTarget(null);
+      setCaptureNotice({ target: captureTarget, text: `已录制：${specDisplay(vk, mods, isMouse)}` });
+    };
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      if (e.key === "Escape" && e.code === "Escape") {
+        setCaptureTarget(null);
+        setCaptureNotice({ target: captureTarget, text: "已取消录制" });
+        return;
+      }
+      const vk = parseKeyCode(e.code);
+      if (vk === null) {
+        setCaptureNotice({
+          target: captureTarget,
+          text: `该按键无法录制（${e.code}），请换一个键或按 Esc 取消`,
+        });
+        return;
+      }
+      applyRecorded(vk, modifiersFromEvent(e), false);
+    };
+    const onMouse = (e: MouseEvent) => {
+      if ((e.target as HTMLElement | null)?.closest?.("[data-capture-ui]")) return;
+      e.preventDefault();
+      const vk = e.button === 0 ? 1 : e.button === 2 ? 2 : e.button === 1 ? 4 : null;
+      if (vk === null) {
+        setCaptureNotice({
+          target: captureTarget,
+          text: "该鼠标键无法录制，请换一个键或按 Esc 取消",
+        });
+        return;
+      }
+      applyRecorded(vk, modifiersFromEvent(e), true);
+    };
+    const onCtx = (e: MouseEvent) => e.preventDefault();
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("mousedown", onMouse, true);
+    window.addEventListener("contextmenu", onCtx, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("mousedown", onMouse, true);
+      window.removeEventListener("contextmenu", onCtx, true);
+    };
+  }, [captureTarget, patch]);
+
   // 动效模式变更后走同一套自动保存（跳过首屏挂载，避免把 config.json 覆写成默认值；
   // 主题由 ThemeContext / ThemeDialog 自行持久化，不在这里监听，以免预览误落盘）。
   const motionMountedRef = useRef(false);
@@ -506,6 +544,11 @@ export default function SettingsPage({
           setHotkeyText(keyName(defVk));
           setHotkeyInvalid(false);
         }
+      }
+      if (row.paths.includes("Hotkey.ResumeVirtualKey")) {
+        const defRvk = SCHEMA_DEFAULTS.Hotkey?.ResumeVirtualKey;
+        setResumeHotkeyText(typeof defRvk === "number" && defRvk !== 0 ? keyName(defRvk) : "");
+        setResumeHotkeyInvalid(false);
       }
     },
     [patch],
@@ -655,13 +698,16 @@ export default function SettingsPage({
       ...hotkeysRows({
         hotkeyText,
         hotkeyInvalid,
-        capturing,
-        captureMsg,
+        resumeHotkeyText,
+        resumeHotkeyInvalid,
+        captureTarget,
+        captureNotice,
         setHotkeyText,
         setHotkeyInvalid,
-        setCapturing,
-        setCaptureMsg,
-        setSaveMsg,
+        setResumeHotkeyText,
+        setResumeHotkeyInvalid,
+        setCaptureTarget,
+        setCaptureNotice,
       }),
       ...notificationsRows({
         notifyBusy,
@@ -691,7 +737,7 @@ export default function SettingsPage({
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
-      transfer, hotkeyText, hotkeyInvalid, capturing, captureMsg,
+      transfer, hotkeyText, hotkeyInvalid, resumeHotkeyText, resumeHotkeyInvalid, captureTarget, captureNotice,
       padStatus, padMsg, padBusy, gameDir, loadPadStatus,
       notifyMsg, notifyBusy, samplingMsg, samplingBusy, clearSamplesBusy, manualSampleBusy, snapBusy, manualSampleState,
       logFolderMsg, logFolderBusy,
@@ -965,7 +1011,7 @@ export default function SettingsPage({
                       >
                         <SettingRow title={r.title} desc={r.desc} badge={r.badge} warn={r.warn} stack={r.stack}>
                           {r.render(draft, patch)}
-                          {isDirty(r) && r.paths?.every((path) => getByPath(SCHEMA_DEFAULTS, path) !== undefined) ? (
+                          {!r.hideReset && isDirty(r) && r.paths?.every((path) => getByPath(SCHEMA_DEFAULTS, path) !== undefined) ? (
                             <GhostButton
                               onClick={() => resetRow(r)}
                               title="恢复为默认值"

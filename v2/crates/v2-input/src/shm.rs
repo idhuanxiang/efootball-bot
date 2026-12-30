@@ -13,7 +13,7 @@ use std::io;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
+    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS, FILE_MAP_READ,
     MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
@@ -28,6 +28,50 @@ fn wide(s: &str) -> Vec<u16> {
 #[must_use]
 pub fn tick_ms() -> u64 {
     unsafe { GetTickCount64() }
+}
+
+/// Inspect an existing mapping without creating it, taking ownership, or
+/// invoking the writer's cleanup on drop. Intended for status/readiness only.
+fn with_existing_reader<T>(name: &str, read: impl FnOnce(&crate::pad::PadReader<'_>) -> Option<T>) -> Option<T> {
+    let n = wide(name);
+    let handle = unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(n.as_ptr())) }.ok()?;
+    let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, STRUCT_SIZE) };
+    let snapshot = if view.Value.is_null() {
+        None
+    } else {
+        let bytes = unsafe { std::slice::from_raw_parts(view.Value.cast::<u8>(), STRUCT_SIZE) };
+        let reader = crate::pad::PadReader::new(bytes).ok();
+        let result = reader.and_then(|r| read(&r));
+        unsafe { let _ = UnmapViewOfFile(view); }
+        result
+    };
+    unsafe { let _ = CloseHandle(handle); }
+    snapshot
+}
+
+/// Use writer-seqlock only for ABI identity, and the independent
+/// telemetry reader for PID/seen time. Two matching observations prevent
+/// a concurrent change from being treated as a known handshake.
+pub fn existing_proxy_reply(name: &str) -> Option<crate::pad::ProxyReply> {
+    with_existing_reader(name, |reader| {
+        let header = reader.read_snapshot()?;
+        if !header.header_valid() || header.struct_size != STRUCT_SIZE as u32 {
+            return None;
+        }
+        for _ in 0..3 {
+            let first = reader.proxy_reply();
+            let second = reader.proxy_reply();
+            if first.pid == second.pid && first.seen_at_ms == second.seen_at_ms
+                && first.state_calls > 0 && second.state_calls > 0 {
+                let after = reader.read_snapshot()?;
+                if after.header_valid() && after.struct_size == STRUCT_SIZE as u32
+                    && after.writer_pid == header.writer_pid {
+                    return Some(second);
+                }
+            }
+        }
+        None
+    })
 }
 
 /// `PadSharedV1` 的命名共享内存映射（创建/打开 + 视图），RAII 释放。
@@ -116,6 +160,25 @@ impl Drop for PadSharedMapping {
 mod tests {
     use super::*;
     use crate::pad::{buttons, PadReader, PadState, TARGET_GLOBAL};
+
+    #[test]
+    fn readonly_existing_snapshot_never_creates_or_releases_a_mapping() {
+        let name = format!(r"Local\EfootballBot-Test.ReadOnly.{}.{}", std::process::id(), tick_ms());
+        assert!(with_existing_reader(&name, |r| r.read_snapshot()).is_none());
+        let mut mapping = PadSharedMapping::create_or_open(&name).unwrap();
+        let mut w = mapping.writer();
+        w.init(std::process::id());
+        w.set_active(true, false);
+        w.publish(&PadState::neutral().with_button(buttons::A));
+        let before = w.seq();
+        let snap = with_existing_reader(&name, |r| r.read_snapshot()).unwrap();
+        assert!(snap.is_active());
+        assert_eq!(snap.state(), PadState::neutral().with_button(buttons::A));
+        assert!(w.is_owned(std::process::id()));
+        assert_eq!(w.seq(), before);
+        w.panic_release();
+        assert!(!with_existing_reader(&name, |r| r.read_snapshot()).unwrap().is_active());
+    }
 
     #[test]
     fn emergency_mapping_drop_finishes_existing_sequence() {

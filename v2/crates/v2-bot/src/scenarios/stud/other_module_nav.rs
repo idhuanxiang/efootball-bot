@@ -4,7 +4,50 @@ use crate::{Observation, screen_predicates, scenarios::{self, MenuScreen}};
 use crate::scenarios::ai_ladder::{classify_ai_ladder, AlScreen};
 use crate::scenarios::weekly::{classify_weekly, WkScreen};
 
+/// Reuse weekly's real EventsList classification: the focused card's
+/// Continue footer is navigation, not an ordinary confirmation dialog.
+/// Back is independent of which card/tab is selected.
+pub(crate) fn verified_weekly_events_back(obs: &Observation) -> bool {
+    use crate::probes::WeeklyListFocus;
+    let visible_back = crate::perception::find_local_label(&obs.words, "返回", |w| {
+        (0.0..0.27).contains(&scenarios::cx(w)) && (0.84..1.0).contains(&scenarios::cy(w))
+            && w.score.is_finite() && w.score >= 0.70
+    }).is_some();
+    if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
+        || obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button
+        || obs.probes.weekly_footer_unlabelled_button || obs.probes.loading_veto(true)
+        || obs.probes.blue_advance_button || obs.probes.pitch_like || !visible_back
+        || obs.contains_any(&["购买", "付款", "支付", "消耗", "删除", "解约", "确认", "取消",
+            "退出比赛", "离开比赛", "重新开始", "放弃", "执行训练课", "选择要使用的物品", "下一步"])
+        || classify_weekly(obs) != WkScreen::EventsList
+    { return false; }
+    // The real Players list advertises "SIGN 1 RANDOM PLAYER!" inside
+    // its left reward card. That precise, located banner is not a prompt.
+    // Do not exempt any other sign/transaction text or any actual modal.
+    let mut local=obs.clone();
+    if obs.probes.weekly_list_focus != WeeklyListFocus::Unknown
+        && obs.probes.back_only_footer && obs.popup_buttons.is_empty()
+    {
+        local.replace_words(obs.words.iter().filter(|w| {
+            let text=w.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            !((0.08..0.35).contains(&scenarios::cx(w))
+                && (0.48..0.75).contains(&scenarios::cy(w))
+                && text.trim_end_matches('!').trim_end().eq_ignore_ascii_case("SIGN 1 RANDOM PLAYER"))
+        }).cloned().collect());
+    }
+    if crate::engine::popup_safety::sensitive_reason(&local).is_some() { return false; }
+    // Same card-footer geometry as the weekly classifier. Do not exempt a
+    // center dialog, an unlabelled sibling, or a non-card button.
+    obs.popup_buttons.iter().all(|b| {
+        obs.probes.weekly_list_focus != WeeklyListFocus::Unknown
+            && matches!(b.label.as_str(), "继续" | "进入") && b.is_confirm
+            && (0.76..=0.87).contains(&b.center_y)
+            && [0.20_f32,0.50,0.80].into_iter().any(|c| (b.center_x-c).abs()<=0.10)
+    })
+}
+
 pub(crate) fn verified_other_module_back(obs: &Observation) -> Option<&'static str> {
+    if verified_weekly_events_back(obs) { return Some("每周活动列表"); }
     let at = |label: &str, x: std::ops::Range<f32>, y: std::ops::Range<f32>| {
         crate::perception::find_local_label(&obs.words, label, |w| {
             x.contains(&scenarios::cx(w)) && y.contains(&scenarios::cy(w))
@@ -49,7 +92,6 @@ pub(crate) fn verified_other_module_back(obs: &Observation) -> Option<&'static s
         _ => {}
     }
     match classify_weekly(obs) {
-        WkScreen::EventsList if obs.contains_joined("对阵AI") && obs.contains_joined("对阵玩家") => return Some("每周活动列表"),
         WkScreen::EventIntro => return Some("每周活动介绍"),
         WkScreen::EventHome if at("前往比赛",0.02..0.43,0.08..0.44) => return Some("每周活动主页"),
         WkScreen::ChallengeList if at("挑战清单",0.0..0.35,0.0..0.22) => return Some("挑战清单"),
@@ -105,6 +147,62 @@ mod tests {
     }
 
     #[test]
+    fn stud_weekly_card_continue_is_navigation_not_popup() {
+        use crate::{engine::BotEngine, probes::WeeklyListFocus};
+        use crate::popup_brain::PopupButton;
+        use super::super::StudScenario;
+        use v2_core::AppConfig;
+        // Real 22:08:10 OCR: card Continue is not a foreground popup.
+        let mut obs=frame(&[
+            ("对阵AI",0.36,0.065),("对阵玩家",0.60,0.065),
+            ("巡回活动",0.08,0.21),("挑战活动（主题）",0.38,0.22),
+            ("奖励",0.08,0.64),("奖励",0.38,0.64),("奖励",0.68,0.64),
+            ("继续",0.17,0.79),("继续",0.47,0.79),("继续",0.77,0.79),
+            ("返回",0.08,0.92),
+        ]);
+        obs.probes.weekly_list_focus=WeeklyListFocus::AiCard;
+        obs.popup_buttons=vec![PopupButton {
+            label:"继续".into(), is_confirm:true, center_x:0.20, center_y:0.81,
+            w:0.24,h:0.05,luma:240,accent:0.0,
+        }];
+        assert_eq!(classify_weekly(&obs),WkScreen::EventsList);
+        for (id,scenario) in [
+            ("intlstudbuy",StudScenario::buy()),("intlstudtrain",StudScenario::train()),
+            ("intlstud",StudScenario::buy_and_train()),
+        ] {
+            let mut e=BotEngine::new(AppConfig {dry_run:true,..Default::default()});
+            e.register(Box::new(scenario));
+            assert!(e.set_active(id));
+            let action=e.tick(&obs);
+            assert!(action.is_back(),"{id}: expected Back, got {action:?}");
+        }
+        assert_eq!(verified_other_module_back(&obs),Some("每周活动列表"));
+        let mut modal=obs.clone();
+        modal.popup_buttons[0].center_y=0.50;
+        modal.replace_words([modal.words.clone(),frame(&[("确认",0.48,0.50)]).words].concat());
+        assert!(verified_other_module_back(&modal).is_none());
+        let mut loading=obs.clone(); loading.probes.corner_loading_verified=true;
+        assert!(verified_other_module_back(&loading).is_none());
+        let mut stale=obs.clone(); stale.evidence_stale=true;
+        assert!(verified_other_module_back(&stale).is_none());
+        let mut missing_back=obs.clone();
+        missing_back.replace_words(obs.words.iter().filter(|w| w.text!="返回").cloned().collect());
+        assert!(!verified_weekly_events_back(&missing_back));
+        let mut unknown=obs.clone(); unknown.probes.weekly_list_focus=WeeklyListFocus::Unknown;
+        assert!(!verified_weekly_events_back(&unknown));
+        let mut ad=obs.clone();
+        ad.popup_buttons.clear();
+        ad.probes.back_only_footer=true;
+        ad.replace_words([obs.words.clone(),frame(&[("SIGN 1 RANDOM PLAYER!",0.20,0.59)]).words].concat());
+        assert!(verified_weekly_events_back(&ad));
+        let mut real_prompt=ad.clone();
+        real_prompt.replace_words([ad.words.clone(),frame(&[("Sign now",0.48,0.52)]).words].concat());
+        assert!(!verified_weekly_events_back(&real_prompt));
+        let mut dialog=ad.clone(); dialog.probes.dialog_panel_on_black=true;
+        assert!(!verified_weekly_events_back(&dialog));
+    }
+
+    #[test]
     fn release_replay_stud_reverse_navigation_real_frames() {
         use crate::engine::BotEngine;
         use v2_core::{AppConfig,config::OcrModelTier};
@@ -117,7 +215,8 @@ mod tests {
             let mut vision=Vision::from_models_dir(&models,Ep::Cpu,VisionOptions { tier,..Default::default() }).unwrap();
             for (name,allow) in [
                 ("matchhub_user_1.png",true),("user_focus_go.png",true),
-                ("weekly/weekly_events_list.png",true),("weekly/challenge_list.png",true),
+                ("weekly/weekly_events_list.png",true),("weekly/weekly_list_greencheck.png",true),
+                ("weekly/weekly_events_list_vsplayers.png",true),("weekly/challenge_list.png",true),
                 ("weekly/weekly_event_home.png",true),
                 ("fulltime_user_1.png",false),("inmatch_user_1.png",false),("stud/stud_09_payment.png",false),
             ] {
@@ -128,6 +227,19 @@ mod tests {
                 let image=Frame { bgra,w,h,stride:w*4,dbg:name.into() };
                 let obs=engine.observe(&image,&mut vision).unwrap();
                 let result=verified_other_module_back(&obs);
+                if name.contains("weekly_events_list") || name.contains("weekly_list_greencheck") {
+                    use super::super::StudScenario;
+                    for (id,scenario) in [
+                        ("intlstudbuy",StudScenario::buy()),("intlstudtrain",StudScenario::train()),
+                        ("intlstud",StudScenario::buy_and_train()),
+                    ] {
+                        let mut e=BotEngine::new(cfg.clone());
+                        e.register(Box::new(scenario));
+                        assert!(e.set_active(id));
+                        let action=e.tick(&obs);
+                        assert!(action.is_back(),"{tier:?}/{name}/{id}: {action:?}; result={result:?}, weekly={:?}, sensitive={:?}, probes={:?}, buttons={:?}, words={:?}",classify_weekly(&obs),crate::engine::popup_safety::sensitive_reason(&obs),obs.probes,obs.popup_buttons,obs.words);
+                    }
+                }
                 assert_eq!(result.is_some(),allow,"{tier:?}/{name}: {result:?}, menu={:?}, weekly={:?}, ladder={:?}, stale={}, black={}, probes={:?}, buttons={:?}, words={:?}",scenarios::classify_menu(&obs),classify_weekly(&obs),classify_ai_ladder(&obs),obs.evidence_stale,obs.mostly_black,obs.probes,obs.popup_buttons,obs.words);
             }
         }

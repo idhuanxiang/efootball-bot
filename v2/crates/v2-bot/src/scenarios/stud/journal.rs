@@ -163,13 +163,12 @@ pub fn discard_reconciled_guard(dir:&Path, account:u32)->Result<(),String> {
     clear(dir,account)
 }
 
-/// Delete only the completed receipt corresponding to an already-durable
-/// queue checkpoint. Absence is idempotent, and partial/foreign evidence is
-/// never removed. Callers must first commit their exact completed task.
+/// Clear only a matching, verified completion. Manual runs acknowledge at
+/// successful session end. Queues must first commit their durable checkpoint.
 pub fn acknowledge_completed_guard(dir:&Path, account:u32, mode:&str, config:(i32,i32,bool,i32,bool)) -> Result<bool,String> {
     let Some(record) = load(dir,account)? else { return Ok(false); };
     if !record.completed || record.pending.is_some() || record.mode != mode || record.config != config {
-        return Err("工坊完成记录与已提交队列任务不匹配，保留原记录".into());
+        return Err("工坊完成记录与已完成任务不匹配，保留原记录".into());
     }
     clear(dir,account)?;
     Ok(true)

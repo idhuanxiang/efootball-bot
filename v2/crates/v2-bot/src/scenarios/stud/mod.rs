@@ -23,7 +23,7 @@
 //! - 培育子页「未完成培育」选中行读取（`SelectedRightRowText`，白底行
 //!   亮度探针）未移植：本移植归顶后逐行下移，帧里出现「未完成培育」
 //!   即按 A（固定步数假设，需实机验证，见 `TrainTrainingSelect` 注释）；
-//! - 主菜单/合约/我的球队的磁贴槽位用 OCR 定位，读不出回退 C# 默认槽位；
+//! - 主菜单、合约和我的球队用当前帧的卡片焦点与标题定位，移焦后重新核对；
 //! - 流程总时长（1500s）、同屏停滞（90s）、无进展（90s）三档熔断按 C# 轮数
 //!   折墙钟保留（B11：旧 tick 口径排空拍不计、比 C# 松 2~5 倍）。
 
@@ -39,6 +39,7 @@ use crate::{BotAction, Observation, Scenario};
 use crate::scenario::StudDelivery;
 mod journal;
 mod other_module_nav;
+pub(crate) use other_module_nav::verified_weekly_events_back;
 pub use journal::{reconcile_guard, discard_reconciled_guard, acknowledge_completed_guard, guard_summary, StudGuardSummary};
 use journal::Pending;
 
@@ -724,6 +725,7 @@ pub struct StudScenario {
     skill_summary: String,
     sort_flips: i32,
     sort_price_moves: u8,
+    sort_close_frames: u8,
     wrong_candidates: u8,
     category_review_since: Option<Instant>,
     filter_reset: bool,
@@ -770,6 +772,8 @@ pub struct StudScenario {
     main_menu_down_armed: bool,
     /// 下移后先等待一帧复核再决定是否继续单步下移（避开动画过渡帧）。
     main_menu_down_settled: bool,
+    /// 单次主菜单访问内的横向恢复上限，焦点闪断不能补充次数。
+    main_menu_scan_left: u8,
 }
 
 impl StudScenario {
@@ -821,6 +825,7 @@ impl StudScenario {
             skill_summary: String::new(),
             sort_flips: 0,
             sort_price_moves: 0,
+            sort_close_frames: 0,
             wrong_candidates: 0,
             category_review_since: None,
             filter_reset: false,
@@ -860,6 +865,7 @@ impl StudScenario {
             main_menu_down_probes: 0,
             main_menu_down_armed: false,
             main_menu_down_settled: false,
+            main_menu_scan_left: 6,
         }
     }
 
@@ -1015,7 +1021,7 @@ impl StudScenario {
 
     fn finish_guard(&self) -> Result<(), String> {
         // A completion marker outlives a process crash or queue checkpoint
-        // failure. Only explicit new-batch discard may delete it.
+        // failure. The host acknowledges only a verified completion.
         self.persist_terminal_guard(true)
     }
 
@@ -1083,6 +1089,7 @@ impl StudScenario {
             self.main_menu_down_armed = false;
             self.main_menu_down_probes = 0;
             self.main_menu_down_settled = false;
+            self.main_menu_scan_left = 6;
             if let Err(e) = self.persist_guard(None) { return self.abort(&e); }
             return BotAction::Wait(400);
         }
@@ -1117,6 +1124,7 @@ impl StudScenario {
         self.main_menu_down_armed = false;
         self.main_menu_down_probes = 0;
         self.main_menu_down_settled = false;
+        self.main_menu_scan_left = 6;
         self.seq.clear_main_menu_position();
         self.guide = ReturnToHomeGuide::new();
         self.pm = PostMatchActivityController::new();
@@ -1288,6 +1296,7 @@ impl StudScenario {
             && !obs.probes.corner_loading_verified
             && !obs.popup_buttons.iter().any(|b| (0.24..0.83).contains(&b.center_y))
             && crate::engine::popup_safety::sensitive_reason(obs).is_none()
+            && !crate::engine::popup_safety::navigation_spend_prompt(obs)
             && !obs.contains_any(&[
                 "付款确认", "付款", "支付", "购买", "是否购买", "消耗", "花费", "扣除",
                 "签约", "解约", "出售", "删除", "放弃", "取消", "抽取",
@@ -1297,6 +1306,7 @@ impl StudScenario {
 
     fn step_main_menu(&mut self, obs: &Observation, target: &str) -> BotAction {
         if !Self::verified_navigation_frame(obs) {
+            self.review_reason = Some("主菜单画面未就绪或存在遮挡，等待复核");
             return BotAction::Wait(350);
         }
         // A conflicting pair of outlines is not proof of progress.
@@ -1306,11 +1316,25 @@ impl StudScenario {
             self.review_reason = Some("主菜单同时检测到顶部和底部焦点边框，等待重读");
             return BotAction::Wait(350);
         }
-        if obs.probes.stud_main_focus_x.is_some_and(f32::is_finite) {
+        if let Some(focus_x) = obs.probes.stud_main_focus_x.filter(|x| x.is_finite()) {
             self.main_menu_down_armed = false;
             self.main_menu_down_probes = 0;
             self.main_menu_down_settled = false;
-            let action = Self::stud_main_menu_action(obs, target);
+            let mut action = Self::stud_main_menu_action(obs, target);
+            // Recover only from a verified bottom focus on an unreadable
+            // card. Use the same visible left anchor as the match modes.
+            // No queued input survives a change of page or a focus conflict.
+            if matches!(action, BotAction::Wait(_)) && self.main_menu_scan_left > 0
+                && crate::match_brain::has_main_menu_top_bar(obs)
+                && crate::hub_tiles::main_menu_match_offset(obs) == Some(0)
+                && crate::hub_tiles::main_menu_tile_offset(obs, target).is_none()
+                && focus_x > 0.30
+                && !obs.words.iter().any(|w| (cx(w) - focus_x).abs() < 0.075
+                    && crate::probes::stud_main_label_rank(w, &obs.words, |y| obs.probes.client_y(y)).is_some())
+            {
+                self.main_menu_scan_left -= 1;
+                action = BotAction::DpadLeft.with_wait(350);
+            }
             self.review_reason = matches!(action, BotAction::Wait(_))
                 .then_some("主菜单底部焦点标签未命中，等待重读");
             return action;
@@ -1353,23 +1377,37 @@ impl StudScenario {
         let Some(x) = obs.probes.stud_main_focus_x.filter(|x| x.is_finite()) else {
             return BotAction::Wait(350);
         };
-        let labels = ["比赛", "我的球队", "合约", "任务", "每日小游戏"];
+        let labels = crate::probes::STUD_MAIN_LABELS;
         let Some(target_rank) = labels.iter().position(|label| *label == target) else {
             return BotAction::Wait(350);
         };
-        let matching: Vec<usize> = obs.words.iter().filter_map(|word| {
-            if !(0.79..=0.86).contains(&obs.probes.client_y(cy(word))) || (cx(word) - x).abs() > 0.075 {
-                return None;
+        // Prefer the visible target over canonical ordering. A title elsewhere
+        // guides a direction only. A requires one title on the current focus.
+        let mut focused = None;
+        let mut visible = None;
+        for w in &obs.words {
+            let Some(rank) = crate::probes::stud_main_label_rank(w, &obs.words, |y| obs.probes.client_y(y))
+                else { continue; };
+            if rank == target_rank {
+                if visible.is_some_and(|prev: f32| (cx(w) - prev).abs() > 0.025) { return BotAction::Wait(350); }
+                visible = Some(cx(w));
             }
-            let normalized = crate::ocr_norm::normalize_text(&word.text);
-            labels.iter().position(|label| *label == normalized)
-        }).collect();
-        let Some(&rank) = matching.first() else { return BotAction::Wait(350); };
-        if matching.iter().any(|&other| other != rank) { return BotAction::Wait(350); }
+            if (cx(w) - x).abs() <= 0.065 {
+                if focused.is_some_and(|prev| prev != rank) { return BotAction::Wait(350); }
+                focused = Some(rank);
+            }
+        }
+        if let Some(tx) = visible {
+            if tx < x - 0.09 { return BotAction::DpadLeft.with_wait(350); }
+            if tx > x + 0.09 { return BotAction::DpadRight.with_wait(350); }
+            return if focused == Some(target_rank) { BotAction::Confirm.with_wait(1800) }
+                else { BotAction::Wait(350) };
+        }
+        let Some(rank) = focused else { return BotAction::Wait(350); };
         match rank.cmp(&target_rank) {
             std::cmp::Ordering::Less => BotAction::DpadRight.with_wait(350),
             std::cmp::Ordering::Greater => BotAction::DpadLeft.with_wait(350),
-            std::cmp::Ordering::Equal => BotAction::Confirm.with_wait(1800),
+            std::cmp::Ordering::Equal => BotAction::Wait(350),
         }
     }
 
@@ -1518,6 +1556,7 @@ impl StudScenario {
                     }
                     Some(false) => self.abort("价格排序仍为降序，已停止避免选错球员"),
                     Some(true) => {
+                        self.sort_close_frames = 0;
                         self.phase = Phase::BuySortClose;
                         BotAction::Confirm
                     }
@@ -1532,11 +1571,21 @@ impl StudScenario {
         match screen {
             StudScreen::ContractPlayerList => {
                 self.phase = Phase::BuyPick;
-                BotAction::Wait(400)
+                if self.sort_close_frames == 0 {
+                    BotAction::Wait(400)
+                } else {
+                    self.buy_pick(screen)
+                }
+            }
+            // A was issued on the verified price row. An animated close may
+            // leave the same popup visible after B. Never toggle it again or
+            // send a second B which could land on the player list.
+            StudScreen::SortPopup if self.sort_close_frames >= 9 => {
+                self.abort("价格排序弹窗未关闭，已停止，避免重复排序或误选球员")
             }
             StudScreen::SortPopup => {
-                self.phase = Phase::BuyPick;
-                BotAction::Back
+                self.sort_close_frames += 1;
+                if self.sort_close_frames == 1 { BotAction::Back } else { BotAction::Wait(250) }
             }
             _ => self.wait(),
         }
@@ -1544,10 +1593,7 @@ impl StudScenario {
 
     fn buy_pick(&mut self, screen: StudScreen) -> BotAction {
         match screen {
-            StudScreen::SortPopup => {
-                self.phase = Phase::BuySortConfirm;
-                BotAction::Wait(300)
-            }
+            StudScreen::SortPopup => self.abort("选卡期间排序窗口重新打开，已停止，请核对排序"),
             StudScreen::ContractHome => {
                 self.phase = Phase::BuyGoNormal;
                 BotAction::Wait(300)
@@ -1557,9 +1603,9 @@ impl StudScenario {
                     return self.buy_finish();
                 }
                 // 归顶（2 次上足以确保回到首行，避免盲按 9 次触发静态菜单误判）→ 第 1 张（门将）/ 下 1 格第 2 张（非门将）→ A。
-                let skip = usize::from(self.wrong_candidates);
-                self.seq.push_n(BotAction::DpadUp, 2 + skip);
-                self.seq.push_n(BotAction::DpadDown, skip + usize::from(!self.buying_gk));
+                // A mismatched position only authorizes a retry of the same slot.
+                self.seq.push_n(BotAction::DpadUp, 2);
+                if !self.buying_gk { self.seq.push(BotAction::DpadDown); }
                 self.seq.push(BotAction::Confirm);
                 self.category_review_since = None;
                 self.acquired_counted = false;
@@ -2693,7 +2739,8 @@ impl Scenario for StudScenario {
     }
 
     fn wants_fresh_ocr(&self) -> bool {
-        self.resume_review || self.seq.is_empty() && (matches!(self.phase, Phase::BuySortConfirm | Phase::BuyDetail | Phase::BuyPayment | Phase::BuyAcquired
+        self.resume_review || self.seq.is_empty() && (matches!(self.phase, Phase::BuySortConfirm | Phase::BuySortClose | Phase::BuyPick
+            | Phase::BuyDetail | Phase::BuyPayment | Phase::BuyAcquired
             | Phase::TrainSkillConfirm | Phase::TrainSkillResult | Phase::TrainSkillBackPage) || matches!(self.phase, Phase::BuyGoContract | Phase::BuyGoNormal | Phase::TrainGoMyTeam | Phase::TrainGoPlayers) || (self.training
             && matches!(self.phase, Phase::TrainOpenAction | Phase::TrainOpenFilter
                 | Phase::TrainFilterComplete | Phase::TrainApplied | Phase::TrainPickPlayer
@@ -2833,6 +2880,7 @@ impl Scenario for StudScenario {
         if !matches!(screen, StudScreen::MainMenu | StudScreen::Unknown)
             && Self::verified_navigation_frame(obs)
         {
+            self.main_menu_scan_left = 6;
             self.main_menu_down_armed = false;
             self.main_menu_down_probes = 0;
             self.main_menu_down_settled = false;

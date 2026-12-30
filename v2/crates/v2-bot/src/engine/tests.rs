@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn hot_settings_apply_match_targets_and_preserve_workshop_batch() {
+    let mut engine = test_engine();
+    let batch = engine.cfg.stud_training.clone();
+    let mut edit = engine.cfg.clone();
+    edit.my_league.stop_after_matches = 3;
+    edit.weekly.stop_after_matches = 4;
+    edit.ai_ladder.stop_after_matches = 5;
+    edit.stud_training.buy_outfield_count += 2;
+    edit.stud_training.skill_card_all = !batch.skill_card_all;
+    let report = engine.apply_hot_config(&edit);
+    assert_eq!(engine.cfg.my_league, edit.my_league);
+    assert_eq!(engine.cfg.weekly, edit.weekly);
+    assert_eq!(engine.cfg.ai_ladder, edit.ai_ladder);
+    assert_eq!(engine.cfg.stud_training, batch);
+    for name in ["my_league", "weekly", "ai_ladder"] {
+        assert!(report.applied.iter().any(|key| key == name));
+    }
+    assert!(!report.applied.iter().any(|key| key == "stud_training"));
+}
+
+#[test]
 fn stable_menu_pace_only_adds_gap_to_menu_input_and_hot_applies() {
     use v2_core::config::MenuInputPace;
 
@@ -2103,6 +2124,24 @@ fn suspicious_context_is_opt_in_fresh_and_throttled() {
     engine.hard_case.last_at = None;
     engine.note_hard_case(&obs, PageKind::MatchHub, true);
     assert!(engine.take_hard_case().unwrap().contains("navigation-loop"));
+}
+
+#[test]
+fn cross_page_history_does_not_bridge_a_match() {
+    let mut engine = test_engine();
+    use PageKind::{HasConfirm, InMatch, MatchStartPage};
+    // A real transition into play interrupts the sequence of menu pages.
+    for page in [MatchStartPage, HasConfirm, MatchStartPage, HasConfirm,
+        MatchStartPage, InMatch, HasConfirm] {
+        engine.record_page_history(page);
+    }
+    assert!(!engine.poll_side_channels().logs.iter().any(|l| l.contains("跨页循环")));
+    assert!(engine.last_loop_diag_at.is_none());
+    // A new, uninterrupted alternating sequence must still be reported.
+    for page in [MatchStartPage, HasConfirm, MatchStartPage, HasConfirm, MatchStartPage] {
+        engine.record_page_history(page);
+    }
+    assert!(engine.poll_side_channels().logs.iter().any(|l| l.contains("跨页循环")));
 }
 
 #[test]

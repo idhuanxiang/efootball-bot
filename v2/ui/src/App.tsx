@@ -30,6 +30,7 @@ import { SideList } from "./components/SideList";
 import { ThemeDialog } from "./components/ThemeDialog";
 import HomePage from "./pages/HomePage";
 import BotPage from "./pages/BotPage";
+import { moduleAutosave } from "./moduleAutosave";
 import LogsPage from "./pages/LogsPage";
 import OverlayPage from "./pages/OverlayPage";
 import AboutPage from "./pages/AboutPage";
@@ -327,7 +328,7 @@ function TitleBar({
             color: "var(--text-primary)",
           }}
           aria-label="窗口防卡死"
-          title={windowStatus?.running ? "挂机运行中：点击任务栏的游戏图标查看窗口；如需自己操作，请先暂停或停止"
+          title={windowStatus?.running ? "挂机中可关闭后台停靠查看窗口。手动操作前请暂停或停止挂机。"
             : "窗口防卡死：停止挂机后恢复并核验遗留窗口记录"}
           disabled={rescueBusy || !rescueAllowed}
           onClick={() => void onRescue()}
@@ -438,7 +439,11 @@ function TitleBar({
           className="titlebar-btn titlebar-btn-close"
           aria-label="关闭"
           title="关闭"
-          onClick={() => act((w) => w.close())}
+          onClick={() => act(async (w) => {
+            if (await moduleAutosave.flush() || window.confirm("任务设置未能保存，仍要关闭吗？")) {
+              await w.close();
+            }
+          })}
         >
           <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
             <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" stroke="currentColor" strokeWidth="1" />

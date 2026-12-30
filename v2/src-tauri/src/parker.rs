@@ -30,6 +30,32 @@ static ACTIVE_TRANSPARENT_ORIG_EX: AtomicIsize = AtomicIsize::new(0);
 #[cfg(target_os = "windows")]
 static ACTIVE_TRANSPARENT_HAS_ORIG: AtomicBool = AtomicBool::new(false);
 
+// The normal path verifies the journal and restores the complete geometry.
+// A native exception leaves only time to request a move back to the desktop.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct OffscreenOrigin { hwnd: isize, pid: u32, left: i32, top: i32 }
+
+#[cfg(windows)]
+static OFFSCREEN_ORIGIN: std::sync::Mutex<Option<OffscreenOrigin>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+fn disarm_origin(hwnd: isize, pid: u32) {
+    let mut armed = OFFSCREEN_ORIGIN.lock().unwrap_or_else(|e| e.into_inner());
+    if armed.is_some_and(|o| o.hwnd == hwnd && o.pid == pid) { *armed = None; }
+}
+
+#[cfg(windows)]
+fn request_emergency_move(origin: OffscreenOrigin) {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    }};
+    if origin.pid != 0 && crate::window720::window_pid(origin.hwnd) == origin.pid {
+        let _ = unsafe { SetWindowPos(HWND(origin.hwnd as _), None, origin.left, origin.top, 0, 0,
+            SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER) };
+    }
+}
+
 /// 看门狗间隔（C# `WATCHDOG_MS = 2500`）。
 pub const WATCHDOG_INTERVAL: Duration = Duration::from_millis(2500);
 /// 停靠点：虚拟屏幕右边界外 64px（C# `ParkedLeftOffset = 64`）。
@@ -94,6 +120,86 @@ pub struct ParkRecord {
     pub transparent_click_through: bool,
     #[serde(default)]
     pub orig_ex_style: Option<isize>,
+    #[serde(default)]
+    pub restore_taskbar: bool,
+    #[serde(default)]
+    pub restore_minimize: bool,
+}
+
+#[cfg(windows)]
+fn has_minimize_button(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_CHILD, WS_MINIMIZEBOX};
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    style & (WS_CHILD | WS_MINIMIZEBOX).0 == WS_MINIMIZEBOX.0
+}
+
+#[cfg(windows)]
+fn set_minimize_button(hwnd: windows::Win32::Foundation::HWND, pid: u32, enable: bool) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, WS_CHILD, WS_MINIMIZEBOX,
+        SWP_NOACTIVATE, SWP_NOZORDER, SWP_NOMOVE, SWP_NOSIZE, SWP_FRAMECHANGED,
+    };
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    if pid == 0 || crate::window720::window_pid(hwnd.0 as isize) != pid || style == 0 || style & WS_CHILD.0 != 0 {
+        return Err("最小化按钮操作前无法核实原窗口".into());
+    }
+    let next = if enable { style | WS_MINIMIZEBOX.0 } else { style & !WS_MINIMIZEBOX.0 };
+    if next != style {
+        unsafe { SetWindowLongW(hwnd, GWL_STYLE, next as i32) };
+        if crate::window720::window_pid(hwnd.0 as isize) != pid {
+            return Err("最小化按钮操作期间窗口已改变".into());
+        }
+        unsafe { SetWindowPos(hwnd, None, 0, 0, 0, 0,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED) }
+            .map_err(|e| format!("更新最小化按钮失败：{e}"))?;
+    }
+    if has_minimize_button(hwnd) != enable { return Err("最小化按钮状态未生效".into()); }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn restore_controls(hwnd: windows::Win32::Foundation::HWND, pid: u32, minimize: bool, taskbar: bool) -> Result<(), String> {
+    let button = if minimize { set_minimize_button(hwnd, pid, true) } else { Ok(()) };
+    if taskbar { set_taskbar_button(hwnd, pid, true)?; }
+    button
+}
+
+// Avoid hiding the game window, which can interrupt WGC. Only change
+// Shell's button for a visible top-level app window, never the game's input.
+#[cfg(windows)]
+fn has_app_button(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowLongPtrW, IsWindowVisible, GWL_EXSTYLE, GW_OWNER,
+        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE,
+    };
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        IsWindowVisible(hwnd).as_bool() && (style & WS_EX_APPWINDOW.0 != 0 ||
+            (style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0 && GetWindow(hwnd, GW_OWNER).is_err()))
+    }
+}
+
+#[cfg(windows)]
+fn set_taskbar_button(hwnd: windows::Win32::Foundation::HWND, pid: u32, show: bool) -> Result<(), String> {
+    use windows::Win32::{
+        System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
+        UI::Shell::{ITaskbarList, TaskbarList},
+    };
+    let owner = || pid != 0 && crate::window720::window_pid(hwnd.0 as isize) == pid;
+    if !owner() { return Err("任务栏操作前窗口身份已改变".into()); }
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let result = (|| -> Result<(), String> {
+        // A capture worker may already be in the MTA. Use its apartment and
+        // balance only a successful CoInitializeEx on this thread.
+        let list: ITaskbarList = unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("创建任务栏接口失败：{e}"))?;
+        unsafe { list.HrInit() }.map_err(|e| format!("任务栏初始化失败：{e}"))?;
+        if !owner() { return Err("任务栏窗口身份已改变".into()); }
+        unsafe { if show { list.AddTab(hwnd) } else { list.DeleteTab(hwnd) } }
+            .map_err(|e| format!("{}游戏任务栏按钮失败：{e}", if show { "恢复" } else { "收起" }))
+    })();
+    if initialized { unsafe { CoUninitialize() }; }
+    result
 }
 
 pub fn park_record_path(data_dir: &Path) -> PathBuf {
@@ -179,10 +285,10 @@ impl ParkedBlindWatch {
     }
 }
 
-/// Host-side parking intent, independent of native window I/O. The UI may
-/// temporarily expose a parked window without changing the saved setting.
+/// Window placement follows the parking switch. Activation and input pause
+/// are independent of placement and must never consume the recovery journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ParkingTransition { None, ShowForeground, ShowPaused, ShowDisabled, TryPark }
+pub(crate) enum ParkingTransition { None, ShowDisabled, TryPark }
 
 #[derive(Debug)]
 pub(crate) struct ParkingLifecycle {
@@ -197,8 +303,7 @@ impl ParkingLifecycle {
     pub(crate) fn rearm(&mut self) { if !self.blocked { self.rearm = true; } }
     pub(crate) fn complete(&mut self) { self.rearm = false; }
     pub(crate) fn block(&mut self) { self.blocked = true; self.rearm = false; }
-    pub(crate) fn plan(&mut self, enabled: bool, paused: bool, foreground: bool,
-                       parked: bool, activated: bool) -> ParkingTransition {
+    pub(crate) fn plan(&mut self, enabled: bool, parked: bool) -> ParkingTransition {
         if !enabled {
             self.enabled = false;
             self.rearm = false;
@@ -206,15 +311,7 @@ impl ParkingLifecycle {
         }
         if !self.enabled { self.rearm(); }
         self.enabled = true;
-        if paused {
-            if parked { self.rearm(); return ParkingTransition::ShowPaused; }
-            return ParkingTransition::None;
-        }
-        if parked && (foreground || activated) {
-            self.rearm();
-            return ParkingTransition::ShowForeground;
-        }
-        if !parked && self.rearm && !self.blocked && !foreground {
+        if !parked && self.rearm && !self.blocked {
             ParkingTransition::TryPark
         } else { ParkingTransition::None }
     }
@@ -239,12 +336,13 @@ pub struct Parker {
     orig_h: i32,
     transparent_click_through: bool,
     orig_ex_style: Option<isize>,
+    restore_taskbar: bool,
+    restore_minimize: bool,
     data_dir: PathBuf,
     parked: bool,
     restore_failed: bool,
     corrections: u32,
     stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    foreground_yield: std::sync::Arc<std::sync::atomic::AtomicBool>,
     watchdog: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -288,11 +386,6 @@ impl Parker {
         if owner_pid == 0 {
             return Err("停靠失败：无法核实窗口所属进程".into());
         }
-        // No reliable activation edge exists when the game was already
-        // foreground. Do not move it away from the user's current focus.
-        if actual_foreground(hwnd, owner_pid) {
-            return Err("游戏当前已在前台，本次不启用后台停靠".into());
-        }
         if unsafe { IsIconic(h).as_bool() } {
             return Err("停靠失败：游戏窗口已最小化，请先还原".to_string());
         }
@@ -335,6 +428,8 @@ impl Parker {
         } else {
             target.point(vx + vw, orig_top)
         };
+        let restore_taskbar = !transparent_click_through && has_app_button(h);
+        let restore_minimize = !transparent_click_through && has_minimize_button(h);
         let record = ParkRecord {
             process_name,
             hwnd: hwnd as i64,
@@ -346,14 +441,10 @@ impl Parker {
             parked_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             transparent_click_through,
             orig_ex_style,
+            restore_taskbar,
+            restore_minimize,
         };
         save_park_record(data_dir, &record)?;
-        // The user may have selected the game during journal I/O. Nothing
-        // has been modified yet; do not turn that activation into a resize.
-        if actual_foreground(hwnd, owner_pid) {
-            clear_park_record(data_dir);
-            return Err("停靠前游戏已激活，本次不启用后台停靠".into());
-        }
         // The persisted journal is now the sole authority for rollback. If
         // anything fails, retain it unless the original placement/style can
         // actually be verified. Never continue with a half-applied parking.
@@ -388,6 +479,8 @@ impl Parker {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED) }
                     .map_err(|e| format!("透明穿透停靠失败：{e}"))?;
             } else {
+                *OFFSCREEN_ORIGIN.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(OffscreenOrigin { hwnd, pid: owner_pid, left: orig_left, top: orig_top });
                 let ok = unsafe { SetWindowPos(h, Some(HWND_TOP), target_x, target_y,
                     orig_w, orig_h, SWP_NOACTIVATE | SWP_NOZORDER) };
                 if let Err(e) = ok {
@@ -407,12 +500,15 @@ impl Parker {
                 ) {
                     return Err("停靠坐标或尺寸未实际生效".into());
                 }
+                if restore_taskbar { set_taskbar_button(h, owner_pid, false)?; }
+                if restore_minimize { set_minimize_button(h, owner_pid, false)?; }
             }
             Ok(())
         })();
         if let Err(err) = applied {
             let restored = restore_record_window(h, owner_pid, &record);
             if restored {
+                disarm_origin(hwnd, owner_pid);
                 clear_park_record(data_dir);
                 return Err(err);
             }
@@ -422,28 +518,22 @@ impl Parker {
         // HWND（*mut c_void）不是 Send：线程边界只传 isize，到线程里再还原。
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag2 = std::sync::Arc::clone(&stop_flag);
-        let foreground_yield = std::sync::Arc::new(AtomicBool::new(false));
-        let yield2 = std::sync::Arc::clone(&foreground_yield);
         let check_y_drift = false;
         let check_x_drift = !transparent_click_through;
         let watchdog = std::thread::spawn(move || {
             let h = HWND(hwnd as *mut core::ffi::c_void);
             // 首检前 600ms 与每拍都按 100ms 切片睡、每片查停止信号：
             // stop_watchdog_only 的 join() 最多等一片 + 一拍，不再拖满整个间隔（P2-19）。
-            // Foreground activation is checked independently of the configured
-            // correction interval, including before the very first correction.
-            let check = || parking_may_correct(hwnd, owner_pid, &flag2, &yield2);
+            let check = || parking_owner_active(hwnd, owner_pid, &flag2);
             if !sleep_guarded(Duration::from_millis(600), check) {
                 return;
             }
-            let mut first = true;
             loop {
                 if !check() { break; }
                 watchdog_tick(
-                    h, owner_pid, &flag2, &yield2, orig_w, orig_h, target_y, target_x,
-                    !first && check_x_drift, check_y_drift,
+                    h, owner_pid, &flag2, orig_w, orig_h, target_y, target_x,
+                    check_x_drift, check_y_drift,
                 );
-                first = false;
                 if !sleep_guarded(watchdog_interval, check) { break; }
             }
         });
@@ -456,12 +546,13 @@ impl Parker {
             orig_h,
             transparent_click_through,
             orig_ex_style,
+            restore_taskbar,
+            restore_minimize,
             data_dir: data_dir.to_path_buf(),
             parked: true,
             restore_failed: false,
             corrections: 0,
             stop_flag,
-            foreground_yield,
             watchdog: Some(watchdog),
         })
     }
@@ -470,16 +561,6 @@ impl Parker {
     #[must_use]
     pub fn is_parked(&self) -> bool {
         self.parked
-    }
-
-    /// A valid foreground activation after initial background parking means
-    /// the user wants their window back. Latch it even if the watchdog has
-    /// not polled yet; once set no correction may move the window again.
-    pub(crate) fn foreground_yield_requested(&self) -> bool {
-        if self.parked && actual_foreground(self.hwnd.0 as isize, self.owner_pid) {
-            self.foreground_yield.store(true, Ordering::Release);
-        }
-        self.foreground_yield.load(Ordering::Acquire)
     }
 
     /// 看门狗纠正次数（诊断用：频繁纠正说明窗口在被外力移回）。
@@ -506,6 +587,7 @@ impl Parker {
         // inventory does not prove that the game stopped.
         match clear_record_after_owner_exit(&self.data_dir, Some(self.owner_pid), crate::restart::journal_owner_presence) {
             Ok(()) => {
+                disarm_origin(self.hwnd.0 as isize, self.owner_pid);
                 self.parked = false;
                 self.restore_failed = false;
             }
@@ -546,12 +628,15 @@ impl Parker {
                     return Err("透明样式或 alpha 恢复未核实".into());
                 }
             } else {
-                restore_window_rect_checked(self.hwnd, self.owner_pid, geometry,
-                    self.foreground_yield.load(Ordering::Acquire))?;
+                let placement = restore_window_rect_checked(self.hwnd, self.owner_pid, geometry);
+                restore_controls(self.hwnd, self.owner_pid, self.restore_minimize, self.restore_taskbar)?;
+                placement?;
+                disarm_origin(self.hwnd.0 as isize, self.owner_pid);
             }
             clear_verified_record(&self.data_dir)
         }, RESTORE_RETRY_ATTEMPTS, RESTORE_RETRY_DELAY, cancelled);
         if result.is_ok() {
+            disarm_origin(self.hwnd.0 as isize, self.owner_pid);
             self.parked = false;
         }
         self.restore_failed = result.is_err();
@@ -589,34 +674,6 @@ fn sleep_guarded(dur: Duration, mut allowed: impl FnMut() -> bool) -> bool {
         }
         std::thread::sleep((deadline - now).min(Duration::from_millis(100)));
     }
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn game_is_foreground(hwnd: isize) -> bool {
-    actual_foreground(hwnd, crate::window720::window_pid(hwnd))
-}
-
-#[cfg(target_os = "windows")]
-fn actual_foreground(hwnd: isize, owner_pid: u32) -> bool {
-    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetForegroundWindow};
-    owner_pid != 0 && hwnd != 0
-        && unsafe { GetForegroundWindow() } == HWND(hwnd as _)
-        && crate::window720::window_pid(hwnd) == owner_pid
-}
-
-// Startup rejects an already-foreground game, so a later valid foreground
-// observation is a new activation edge. Latch once; never re-arm on blur.
-fn latch_foreground_yield(flag: &std::sync::atomic::AtomicBool, activated: bool) -> bool {
-    if activated {
-        flag.store(true, std::sync::atomic::Ordering::Release);
-    }
-    flag.load(std::sync::atomic::Ordering::Acquire)
-}
-
-#[cfg(target_os = "windows")]
-fn parking_may_correct(hwnd: isize, owner_pid: u32, stop: &AtomicBool, yielded: &AtomicBool) -> bool {
-    parking_owner_active(hwnd, owner_pid, stop)
-        && !latch_foreground_yield(yielded, actual_foreground(hwnd, owner_pid))
 }
 
 #[cfg(target_os = "windows")]
@@ -697,27 +754,6 @@ fn read_window_geometry(hwnd: windows::Win32::Foundation::HWND, owner_pid: u32)
     Ok((rect.left, rect.top, rect.right.saturating_sub(rect.left), rect.bottom.saturating_sub(rect.top)))
 }
 
-#[cfg(target_os = "windows")]
-fn foreground_geometry_usable(hwnd: windows::Win32::Foundation::HWND, owner_pid: u32,
-                              actual: (i32, i32, i32, i32), expected: (i32, i32, i32, i32)) -> bool {
-    use windows::Win32::{Foundation::RECT, Graphics::Gdi::{MonitorFromRect, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO},
-        UI::WindowsAndMessaging::{IsIconic, IsWindowVisible}};
-    if !actual_foreground(hwnd.0 as isize, owner_pid)
-        || unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() }
-        || !geometry_matches(actual, (actual.0, actual.1, expected.2, expected.3), 0, 2) {
-        return false;
-    }
-    let (x,y,w,h) = actual;
-    let rect = RECT { left: x, top: y, right: x.saturating_add(w), bottom: y.saturating_add(h) };
-    let mon = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) };
-    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    !mon.0.is_null() && unsafe { GetMonitorInfoW(mon, &mut info).as_bool() }
-        && x >= info.rcMonitor.left.saturating_sub(PARK_COORD_TOLERANCE_PX)
-        && y >= info.rcMonitor.top.saturating_sub(PARK_COORD_TOLERANCE_PX)
-        && rect.right <= info.rcMonitor.right.saturating_add(PARK_COORD_TOLERANCE_PX)
-        && rect.bottom <= info.rcMonitor.bottom.saturating_add(PARK_COORD_TOLERANCE_PX)
-}
-
 /// If an old monitor was unplugged, place the same-sized original window
 /// inside the nearest surviving working area instead of verifying an offscreen
 /// coordinate that no longer makes the window reachable.
@@ -743,28 +779,25 @@ fn restore_window_rect(
     hwnd: windows::Win32::Foundation::HWND, owner_pid: u32,
     geometry: (i32, i32, i32, i32),
 ) -> bool {
-    restore_window_rect_checked(hwnd, owner_pid, geometry, false).is_ok()
+    restore_window_rect_checked(hwnd, owner_pid, geometry).is_ok()
 }
 
 #[cfg(target_os = "windows")]
 fn restore_window_rect_checked(
     hwnd: windows::Win32::Foundation::HWND, owner_pid: u32,
-    geometry: (i32, i32, i32, i32), foreground_yield: bool,
+    geometry: (i32, i32, i32, i32),
 ) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, IsIconic,
-        ShowWindowAsync, SW_SHOWNOACTIVATE, SetWindowPos, HWND_TOP, SWP_NOACTIVATE,
+        ShowWindowAsync, SW_RESTORE, SetWindowPos, HWND_TOP, SWP_NOACTIVATE,
         SWP_NOZORDER, WS_CAPTION};
     let actual = read_window_geometry(hwnd, owner_pid)?;
     if unsafe { IsIconic(hwnd).as_bool() } {
-        let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) };
+        let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
         return Err("窗口仍在最小化/唤回过渡中".into());
     }
-    // The user may have brought the game to a different valid monitor.
-    // Accept that only when foreground, fully visible, and exactly sized.
     let is_framed = (unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_CAPTION.0) != 0;
     let goal = reachable_restore_geometry(geometry, is_framed)?;
-    let accepted = |actual| geometry_matches(actual, goal, 2, 2)
-        || (foreground_yield && foreground_geometry_usable(hwnd, owner_pid, actual, geometry));
+    let accepted = |actual| geometry_matches(actual, goal, 2, 2);
     if accepted(actual) { return Ok(()); }
     if crate::window720::window_pid(hwnd.0 as isize) != owner_pid { return Err("窗口身份已改变".into()); }
     let (left, top, width, height) = goal;
@@ -780,7 +813,8 @@ fn restore_record_window(hwnd: windows::Win32::Foundation::HWND, owner_pid: u32,
     if rec.transparent_click_through {
         restore_click_through_window(hwnd, rec.orig_ex_style)
     } else {
-        restore_window_rect(hwnd, owner_pid, (rec.left, rec.top, rec.width, rec.height))
+        let placed = restore_window_rect(hwnd, owner_pid, (rec.left, rec.top, rec.width, rec.height));
+        restore_controls(hwnd, owner_pid, rec.restore_minimize, rec.restore_taskbar).is_ok() && placed
     }
 }
 
@@ -793,7 +827,6 @@ fn watchdog_tick(
     h: windows::Win32::Foundation::HWND,
     owner_pid: u32,
     stop: &std::sync::atomic::AtomicBool,
-    yielded: &std::sync::atomic::AtomicBool,
     orig_w: i32,
     orig_h: i32,
     target_y: i32,
@@ -804,7 +837,7 @@ fn watchdog_tick(
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, IsIconic, IsWindow, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER,
     };
-    if !parking_may_correct(h.0 as isize, owner_pid, stop, yielded)
+    if !parking_owner_active(h.0 as isize, owner_pid, stop)
         || !unsafe { IsWindow(Some(h)).as_bool() } || unsafe { IsIconic(h).as_bool() } {
         return; // 窗口已死或已被用户最小化：不与用户最小化动作对抗。
     }
@@ -813,7 +846,7 @@ fn watchdog_tick(
         return;
     }
     let (cur_w, cur_h) = (rect.right - rect.left, rect.bottom - rect.top);
-    if is_shrunk(orig_w, cur_w) && parking_may_correct(h.0 as isize, owner_pid, stop, yielded) {
+    if is_shrunk(orig_w, cur_w) && parking_owner_active(h.0 as isize, owner_pid, stop) {
         // 游戏自行缩窗到 70×39：原地恢复到原尺寸（仍停在停靠点）。
         let _ = unsafe {
             SetWindowPos(
@@ -833,7 +866,7 @@ fn watchdog_tick(
     }
     let x_drifted = (rect.left - target_x).abs() > PARK_COORD_TOLERANCE_PX;
     let y_drifted = check_y_drift && (rect.top - target_y).abs() > PARK_COORD_TOLERANCE_PX;
-    if (x_drifted || y_drifted) && parking_may_correct(h.0 as isize, owner_pid, stop, yielded) {
+    if (x_drifted || y_drifted) && parking_owner_active(h.0 as isize, owner_pid, stop) {
         // 被外力移回来了（用户拖动/游戏自己）：移回去。
         let _ = unsafe {
             SetWindowPos(
@@ -1017,6 +1050,11 @@ pub fn emergency_restore_transparent_window() {}
 
 #[cfg(target_os = "windows")]
 extern "system" fn unhandled_exception_filter(_info: *const core::ffi::c_void) -> i32 {
+    // Never wait for another thread, touch the journal or assume success
+    // during an SEH crash. Startup will still verify the recorded placement.
+    if let Ok(armed) = OFFSCREEN_ORIGIN.try_lock() {
+        if let Some(origin) = *armed { request_emergency_move(origin); }
+    }
     emergency_restore_transparent_window();
     0 // EXCEPTION_CONTINUE_SEARCH
 }
@@ -1103,8 +1141,10 @@ pub fn restore_from_record(data_dir: &Path) -> RestoreOutcome {
     let restored = if rec.transparent_click_through {
         if restore_record_window(hwnd, owner_pid, &rec) { Ok(()) } else { Err("透明样式恢复未核实".into()) }
     } else {
-        restore_window_rect_checked(hwnd, owner_pid, (rec.left, rec.top, rec.width, rec.height), false)
+        let placed = restore_window_rect_checked(hwnd, owner_pid, (rec.left, rec.top, rec.width, rec.height));
+        restore_controls(hwnd, owner_pid, rec.restore_minimize, rec.restore_taskbar).and(placed)
     };
+    if restored.is_ok() { disarm_origin(rec.hwnd as isize, owner_pid); }
     if let Err(e) = restored.and_then(|()| clear_verified_record(data_dir)) {
         RestoreOutcome::Failed(e)
     } else {
@@ -1265,6 +1305,8 @@ mod tests {
             parked_at: "2026-12-04 12:00:00".to_string(),
             transparent_click_through: true,
             orig_ex_style: Some(0x0004_0000),
+            restore_taskbar: false,
+            restore_minimize: false,
         };
         save_park_record(&dir, &rec).unwrap();
         let back = load_park_record(&dir).unwrap();
@@ -1278,6 +1320,63 @@ mod tests {
         clear_park_record(&dir);
         assert!(load_park_record(&dir).is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a Windows desktop with the Shell taskbar"]
+    fn shell_taskbar_round_trip_on_owned_offscreen_window() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, ShowWindow, SW_SHOWNOACTIVATE, WS_OVERLAPPEDWINDOW, WS_EX_APPWINDOW,
+        };
+        let dir = std::env::temp_dir().join(format!("efb-shell-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = unsafe { CreateWindowExW(WS_EX_APPWINDOW, w!("STATIC"), w!("eFB taskbar test"),
+            WS_OVERLAPPEDWINDOW, 30000, 40, 880, 540, None, None, None, None) }.unwrap();
+        let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+        assert!(has_app_button(h));
+        let mut parked = Parker::start(h.0 as isize, &dir).unwrap();
+        let rec = load_park_record(&dir).unwrap();
+        assert!(rec.restore_minimize && rec.restore_taskbar);
+        assert!(!has_minimize_button(h));
+        assert!(parked.stop_checked());
+        assert!(has_minimize_button(h));
+        assert!(!recovery_pending(&dir));
+        unsafe { DestroyWindow(h).unwrap(); }
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parked_minimize_and_taskbar_controls_respect_owner_and_original_style() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowLongW, GWL_STYLE, WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE,
+        };
+        let dir = std::env::temp_dir().join(format!("efb-button-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("parking controls test"),
+            WS_OVERLAPPEDWINDOW, 30, 40, 880, 540, None, None, None, None) }.unwrap();
+        let hwnd = h.0 as isize;
+        let pid = crate::window720::window_pid(hwnd);
+        let style = || unsafe { GetWindowLongW(h, GWL_STYLE) };
+        let before = style();
+        assert!(has_minimize_button(h));
+        assert!(!has_app_button(h), "hidden windows have no button to restore");
+        assert!(set_minimize_button(h, pid.wrapping_add(1), false).is_err());
+        assert!(set_taskbar_button(h, pid.wrapping_add(1), false).is_err());
+        assert_eq!(before, style());
+        for _ in 0..3 {
+            let mut parked = Parker::start(hwnd, &dir).unwrap();
+            let rec = load_park_record(&dir).unwrap();
+            assert!(rec.restore_minimize && !rec.restore_taskbar);
+            assert!(!has_minimize_button(h));
+            assert!(parked.stop_checked());
+            assert_eq!(before, style());
+        }
+        unsafe { DestroyWindow(h).unwrap(); }
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[cfg(windows)]
@@ -1332,6 +1431,8 @@ mod tests {
             owner_pid: Some(pid),
             left: 30, top: 40, width: 880, height: 540,
             parked_at: "test".into(), transparent_click_through: false, orig_ex_style: None,
+            restore_taskbar: false,
+            restore_minimize: false,
         };
         save_park_record(&dir, &rec).unwrap();
         assert!(Parker::start(hwnd, &dir).is_err());
@@ -1339,16 +1440,20 @@ mod tests {
         clear_park_record(&dir);
         // A stale PID or stopped watchdog must never move even a valid HWND.
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let yielded = AtomicBool::new(false);
-        watchdog_tick(h, pid.wrapping_add(1), &stop, &yielded, 880, 540, 600, 900, true, true);
+        watchdog_tick(h, pid.wrapping_add(1), &stop, 880, 540, 600, 900, true, true);
         assert!(window_rect_matches(h, pid, geometry));
         stop.store(true, Ordering::Release);
-        watchdog_tick(h, pid, &stop, &yielded, 880, 540, 600, 900, true, true);
+        watchdog_tick(h, pid, &stop, 880, 540, 600, 900, true, true);
         assert!(window_rect_matches(h, pid, geometry));
         stop.store(false, Ordering::Release);
-        yielded.store(true, Ordering::Release);
-        watchdog_tick(h, pid, &stop, &yielded, 880, 540, 600, 900, true, true);
-        assert!(window_rect_matches(h, pid, geometry), "foreground yield prevents all further correction");
+        // A system move back onto the desktop must not disable correction.
+        watchdog_tick(h, pid, &stop, 880, 540, 600, 900, true, true);
+        assert!(window_rect_matches(h, pid, (900, 600, 880, 540)));
+        let origin = OffscreenOrigin { hwnd, pid, left: geometry.0, top: geometry.1 };
+        request_emergency_move(OffscreenOrigin { pid: pid.wrapping_add(1), ..origin });
+        assert!(window_rect_matches(h, pid, (900, 600, 880, 540)));
+        request_emergency_move(origin);
+        assert!(window_rect_matches(h, pid, geometry));
 
         let mut parked = Parker::start(hwnd, &dir).unwrap();
         assert!(recovery_pending(&dir));
@@ -1360,7 +1465,7 @@ mod tests {
         // Repeated park/show cycles never leave a stale owner or journal.
         for _ in 0..20 {
             let mut cycle = Parker::start(hwnd, &dir).unwrap();
-            cycle.foreground_yield.store(true, Ordering::Release);
+            assert!(!window_rect_matches(h, pid, geometry), "park must actually move the window");
             assert!(cycle.stop_checked());
             assert!(window_rect_matches(h, pid, geometry));
             assert!(!recovery_pending(&dir));
@@ -1388,6 +1493,8 @@ mod tests {
             width: geometry.2,
             height: geometry.3,
             parked_at: "test-retry".into(),
+            restore_taskbar: false,
+            restore_minimize: false,
             transparent_click_through: false,
             orig_ex_style: None,
         };
@@ -1453,35 +1560,26 @@ mod tests {
     }
 
     #[test]
-    fn parking_lifecycle_prioritizes_pause_disable_and_foreground() {
+    fn parking_persists_until_disabled_and_can_hot_toggle_repeatedly() {
         use ParkingTransition::*;
         let mut p = ParkingLifecycle::new(true, false);
-        assert_eq!(p.plan(true, false, true, true, true), ShowForeground);
-        assert_eq!(p.plan(true, false, true, false, false), None);
-        assert_eq!(p.plan(true, true, false, false, false), None);
-        assert_eq!(p.plan(true, false, false, false, false), TryPark);
-        p.complete();
-        assert_eq!(p.plan(true, false, false, false, false), None);
-        assert_eq!(p.plan(true, true, true, true, true), ShowPaused);
-        assert_eq!(p.plan(false, true, false, true, false), ShowDisabled);
-        assert_eq!(p.plan(false, false, false, false, false), None);
-        assert_eq!(p.plan(true, false, true, false, false), None);
-        assert_eq!(p.plan(true, false, false, false, false), TryPark);
+        for _ in 0..20 {
+            // Neither taskbar activation nor pause is a reason to unpark.
+            for _ in 0..5 { assert_eq!(p.plan(true, true), None); }
+            assert_eq!(p.plan(false, true), ShowDisabled);
+            assert_eq!(p.plan(false, false), None);
+            assert_eq!(p.plan(true, false), TryPark);
+            p.complete();
+            assert_eq!(p.plan(true, false), None);
+        }
         p.block();
-        assert_eq!(p.plan(true, false, false, false, false), None);
-        assert_eq!(p.plan(false, false, false, false, false), None);
-        assert_eq!(p.plan(true, false, false, false, false), None, "failed recovery does not blindly re-park");
+        assert_eq!(p.plan(true, false), None);
+        assert_eq!(p.plan(false, false), None);
+        assert_eq!(p.plan(true, false), None, "failed recovery does not blindly re-park");
     }
 
     #[test]
-    fn foreground_yield_is_latched_until_session_ends() {
-        use std::sync::atomic::AtomicBool;
-        let yielded = AtomicBool::new(false);
-        assert!(!latch_foreground_yield(&yielded, false));
-        assert!(latch_foreground_yield(&yielded, true));
-        assert!(latch_foreground_yield(&yielded, false));
-        // The configured watchdog interval may be long; the guard still
-        // interrupts it on the first observed activation.
+    fn watchdog_sleep_still_interruptible_during_a_long_interval() {
         let mut checked = 0;
         let start = Instant::now();
         assert!(!sleep_guarded(Duration::from_secs(60), || {

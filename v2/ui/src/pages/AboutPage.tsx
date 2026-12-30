@@ -125,7 +125,7 @@ export default function AboutPage({ onFeedback }: { onFeedback: () => void }) {
                 运行：高分辨率与 HDR 会拖慢后台捕获、导致 OCR/色块识别偏移。
               </Bullet>
               <Bullet>
-                如使用进程内手柄代理，投放后需重启一次游戏生效；挂机期间随时拿起真实手柄会自动暂停让路。
+                如使用进程内手柄代理，投放后需重启一次游戏生效；需要临时手动操作时，按全局热键或点暂停即可释放 XInput 代理接管（开启后台停靠时需先关闭停靠）。
               </Bullet>
             </div>
           </div>
@@ -167,33 +167,35 @@ export default function AboutPage({ onFeedback }: { onFeedback: () => void }) {
         <SectionTitle>来源与致谢</SectionTitle>
         <div className="mt-3 flex flex-col gap-3">
           <div>
-            <div className="text-sm font-semibold">原始项目</div>
+            <div className="text-sm font-semibold">项目来源</div>
             <p className="mt-1 text-sm leading-6" style={{ color: "var(--text-secondary)" }}>
-              本项目源于 Dabao#1392 的开源作品；本仓库在移除国服相关功能后，独立面向
-              Steam 国际服持续维护与迭代。
+              基于 Dabao#1392 的开源项目衍生，现面向 Steam 国际服独立维护。
             </p>
           </div>
-          <div>
-            <div className="text-sm font-semibold">当前维护</div>
-            <p className="mt-1 text-sm leading-6" style={{ color: "var(--text-secondary)" }}>
-              维护者：Henry
-            </p>
-            <p className="mt-2 text-sm">
-              项目主页：
+          <div
+            className="flex flex-col gap-2 border-t pt-3 text-sm"
+            style={{ borderColor: "var(--border)" }}
+          >
+            <div className="flex justify-between gap-4">
+              <span style={{ color: "var(--text-secondary)" }}>当前维护</span>
+              <span className="text-right font-medium">Henry</span>
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <span style={{ color: "var(--text-secondary)" }}>开源仓库</span>
               <LinkButton
                 url="https://github.com/idhuanxiang/efootball-bot"
-                label="eFootball Bot · GitHub"
+                label="GitHub · eFootball Bot"
               />
-            </p>
-            <p className="mt-2 text-sm">
-              问题反馈与建议：
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <span style={{ color: "var(--text-secondary)" }}>反馈与建议</span>
               <LinkButton
                 url="https://github.com/idhuanxiang/efootball-bot/issues"
                 label="GitHub Issues"
               />
-              <span style={{ color: "var(--text-secondary)" }}>
-                （公开可见，请先检查附件）
-              </span>
+            </div>
+            <p className="pt-0.5 text-xs" style={{ color: "var(--text-muted)" }}>
+              Issues 为公开页面，提交前请先确认截图与日志不含隐私信息。
             </p>
           </div>
         </div>

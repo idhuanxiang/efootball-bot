@@ -68,6 +68,8 @@ export interface PadBackendStatus {
   proxy_outdated_reason?: string | null;
   /** 游戏进程当前是否已实际加载代理 DLL（仅游戏运行时探测）。 */
   proxy_loaded?: boolean | null;
+  /** 当前游戏启动后确实修改过代理投放/配置。 */
+  proxy_restart_required?: boolean;
   /** 游戏当前窗口模式与尺寸。 */
   game_window_mode?: string | null;
 }

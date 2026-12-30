@@ -259,7 +259,8 @@ impl BotEngine {
             state.target_seen = None;
             return wait;
         }
-        let sensitive = obs.contains_any(&["取消", "扣除", "支付", "花费", "签约", "抽取"]);
+        let sensitive = obs.contains_any(&["取消", "扣除", "支付", "花费", "签约", "抽取"])
+            || crate::engine::popup_safety::navigation_spend_prompt(obs);
         let guarded = protected(obs);
         if state.presses < max_presses && !sensitive && !guarded {
             if let Some(action) = self.review_foreground_notice(obs, page, fresh) {

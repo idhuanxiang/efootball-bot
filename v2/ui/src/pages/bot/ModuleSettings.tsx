@@ -8,7 +8,7 @@ import {
   WeeklyRunSettings,
 } from "../../components/ModuleForms";
 import { SegmentedControl } from "../../components/ui";
-import { inferStudTask } from "../../steamQueuePlan";
+import { inferStudTask, setStudMode } from "../../steamQueuePlan";
 import type { LeftId } from "./helpers";
 
 export const ModuleSettings = memo(function ModuleSettings({
@@ -25,11 +25,7 @@ export const ModuleSettings = memo(function ModuleSettings({
   if (selected === "stud") {
     const mode = inferStudTask(draft) ?? "intlstudtrain";
     const setMode = (next: "intlstudbuy" | "intlstudtrain" | "intlstud") => {
-      patch((d) => {
-        d.StudTraining = d.StudTraining ?? {};
-        d.StudTraining.BuyEnabled = next === "intlstudbuy" || next === "intlstud";
-        d.StudTraining.TrainEnabled = next === "intlstudtrain" || next === "intlstud";
-      });
+      patch((d) => setStudMode(d, next));
     };
     return (
       <div className="stud-workshop space-y-3">

@@ -90,6 +90,27 @@ pub(super) enum WorkerPad<'m> {
     Viiper(ViiperPad),
 }
 
+/// Declared after the other cleanup guards so even an unwind releases input
+/// before potentially slow restoration of the window, devices or statistics.
+#[cfg(windows)]
+pub(super) struct SessionInput<'a, 'm>(pub(super) &'a mut WorkerPad<'m>);
+
+#[cfg(windows)]
+impl Drop for SessionInput<'_, '_> {
+    fn drop(&mut self) {
+        match self.0 {
+            WorkerPad::Proxy(w) => {
+                if w.owner_epoch(std::process::id()).is_some() && !w.release_confirmed() {
+                    w.panic_release();
+                }
+            }
+            // disconnect submits neutral and frees the virtual slot before
+            // the physical controller is restored.
+            WorkerPad::Viiper(pad) => pad.disconnect(),
+        }
+    }
+}
+
 /// A paused XInput mapping is a temporary handoff, not permission to
 /// claim some other owner or a later control epoch.
 #[cfg(windows)]
@@ -355,6 +376,34 @@ fn proxy_publish_does_not_imply_a_game_read() {
     assert!(submitted_seq.is_some());
     probe.publish(&PadState::neutral());
     assert_eq!(probe.last_pad_sequence(), submitted_seq);
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn session_input_hands_back_on_stop_pause_and_unwind_without_touching_another_owner() {
+    use v2_input::{PadWriter, PadState};
+    let owner = std::process::id();
+    for (pid, paused, fault) in [(owner, false, false), (owner, true, false),
+        (owner, false, true), (owner.wrapping_add(1), false, true)]
+    {
+        let mut bytes = [0u8; v2_input::pad::STRUCT_SIZE];
+        let mut w = PadWriter::new(&mut bytes).unwrap();
+        w.init(pid);
+        w.set_active(true, false);
+        w.publish(&PadState::neutral().with_button(1));
+        if paused { w.panic_release(); }
+        let seq = w.seq();
+        let mut pad = WorkerPad::Proxy(w);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _session = SessionInput(&mut pad);
+            assert!(!fault, "simulated worker unwind");
+        }));
+        assert_eq!(result.is_err(), fault);
+        let WorkerPad::Proxy(w) = pad else { unreachable!() };
+        if pid == owner { assert!(w.release_confirmed()); }
+        else { assert!(w.is_owned(pid)); }
+        if paused || pid != owner { assert_eq!(w.seq(), seq); }
+    }
 }
 
 #[cfg(all(windows, test))]

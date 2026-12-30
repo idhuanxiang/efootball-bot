@@ -208,9 +208,12 @@ pub(super) fn pad_backend_status_inner(host: &BotHost, app: &AppHandle, requeste
     // 代理恒判“非目标”）。放在这里而不是只在启动门禁里：用户进设置页看
     // 手柄状态时就能修好，少一步“必须先点一次开始”。
     #[cfg(target_os = "windows")]
+    let mut ini_repaired = false;
+    #[cfg(target_os = "windows")]
     if proxy_installed && backend == "XInputProxy" {
         if let Some(bin) = bin.as_ref() {
             if let Some(tip) = ensure_proxy_ini(bin) {
+                ini_repaired = true;
                 message.push('\n');
                 message.push_str(&tip);
             }
@@ -256,20 +259,19 @@ pub(super) fn pad_backend_status_inner(host: &BotHost, app: &AppHandle, requeste
     };
     let game_pids = v2_net::socket_map::game_pids();
     let game_running = !game_pids.is_empty();
-    let proxy_loaded = {
+    let (proxy_loaded, proxy_restart_required) = {
         #[cfg(target_os = "windows")]
         {
             if backend == "XInputProxy" {
-                game_pids
-                    .first()
-                    .and_then(|&pid| crate::bot_host::probe_proxy_module(pid).0)
+                let (loaded, deployed_after_start) = crate::bot_host::settings_proxy_module(&game_pids);
+                (loaded, game_running && (ini_repaired || deployed_after_start))
             } else {
-                None
+                (None, false)
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
-            None
+            (None, false)
         }
     };
     let game_window_mode = if game_running {
@@ -310,6 +312,7 @@ pub(super) fn pad_backend_status_inner(host: &BotHost, app: &AppHandle, requeste
         proxy_outdated,
         proxy_outdated_reason,
         proxy_loaded,
+        proxy_restart_required,
         game_window_mode,
     }
 }

@@ -329,6 +329,7 @@ pub struct ButtonProbe {
 mod bgra;
 mod league;
 mod stud_nav_focus;
+pub(crate) use stud_nav_focus::{main_label_rank as stud_main_label_rank, MAIN_LABELS as STUD_MAIN_LABELS};
 mod weekly;
 mod swap;
 

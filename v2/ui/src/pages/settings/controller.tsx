@@ -4,7 +4,7 @@ import type { PadBackendStatus } from "../../api";
 import { AccentButton, GhostButton, InlineNotice, SegmentedControl, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
 import { TextInput } from "./fields";
-import { viiperPresentation, visiblePadStatus } from "./padPresentation";
+import { viiperPresentation, visiblePadStatus, xinputPresentation } from "./padPresentation";
 
 const DRIVER = "https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.dev/drivers/usbip-win2/0.9.8.1/USBip-0.9.8.1-x64.exe";
 const DRIVER_SOURCE = "https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1";
@@ -124,29 +124,9 @@ function Panel({
   }
 
   const needsInstall = !status || !status.proxy_installed || Boolean(status.proxy_outdated_reason);
-  const badge = !status
-    ? { label: "检测中…", color: "var(--text-muted)" }
-    : status.proxy_outdated_reason
-      ? { label: "需要更新代理", color: "var(--warn)" }
-      : status.proxy_installed && status.proxy_loaded === true
-        ? { label: "已就绪 · 游戏已加载", color: "var(--success)" }
-        : status.proxy_installed && status.game_running
-          ? { label: "已投放 · 需重启游戏", color: "var(--warn)" }
-          : status.proxy_installed
-            ? { label: "已投放", color: "var(--success)" }
-            : { label: "未投放", color: "var(--text-muted)" };
-
-  const hint = !status
-    ? "正在读取代理状态…"
-    : status.proxy_outdated_reason
-      ? "检测到旧版本代理文件，请点击「更新代理」并重启游戏。"
-      : status.proxy_installed && status.proxy_loaded === true
-        ? "当前游戏进程已加载代理，可以直接开始挂机。"
-        : status.proxy_installed && status.game_running
-          ? "投放或替换后，请重启 eFootball 使新代理生效。"
-          : status.proxy_installed
-            ? "仅向 eFootball 发送按键，启动游戏后将自动加载。"
-            : "点击「投放代理」写入游戏目录，无需创建系统虚拟手柄。";
+  const proxyDisplay = xinputPresentation(status);
+  const badge = { label: proxyDisplay.label, color: levelColor(proxyDisplay.level) };
+  const hint = proxyDisplay.hint;
 
   const effectiveDir = c.gameDir.trim() || status?.game_dir || "";
   const showDirEditor = dirEditorOpen || Boolean(c.gameDir.trim()) || Boolean(status && !status.game_dir);

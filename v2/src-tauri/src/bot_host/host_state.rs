@@ -794,6 +794,8 @@ impl HostState {
 
     pub(super) fn stop_pending(&self) -> bool {
         self.stopping || (self.stop.load(Ordering::Acquire) && (self.starting || self.worker_live()))
+            || (!self.running && self.rotation_owner.is_none() && self.worker_live()
+                && self.active_scenario.as_deref().is_some_and(commands::is_stud_mode))
             || self.rotation_owner.as_ref().is_some_and(|cancel| cancel.load(Ordering::Acquire))
     }
 
@@ -866,9 +868,13 @@ impl HostState {
     /// 同一条错误不每 200ms 刷屏。
     /// 停机原因留在运行日志和状态；正常完成是提醒，不进入「最近异常」。
     pub(super) fn note_stop_reason(&mut self, message: String) {
+        self.note_terminal_reason(message, false);
+    }
+
+    pub(super) fn note_terminal_reason(&mut self, message: String, completed: bool) {
         if self.stop_reason.as_deref() != Some(message.as_str()) {
             self.stop_reason = Some(message.clone());
-            let level = if message == v2_bot::scenarios::weekly::WEEKLY_COMPLETED_STOP_REASON {
+            let level = if completed || message == v2_bot::scenarios::weekly::WEEKLY_COMPLETED_STOP_REASON {
                 "info"
             } else {
                 "warn"

@@ -378,6 +378,45 @@ fn list_modules_matches_registry() {
 }
 
 #[test]
+fn parking_settings_patch_moves_only_on_switch_even_while_paused() {
+    use crate::parker::{ParkingLifecycle, ParkingTransition::*};
+    let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("v2-park-settings-{}-{nonce}", std::process::id()));
+    let mut host = BotHost::new();
+    host.data_dir = dir.clone();
+    let mut cfg = AppConfig::default();
+    cfg.background_parking.enabled = true;
+    host.save_config(serde_json::to_value(&cfg).unwrap()).unwrap();
+    let mut engine = BotEngine::new(cfg);
+    let mut parking = ParkingLifecycle::new(true, false);
+    lock(&host.state).running = true;
+    for paused in [true, false] {
+        lock(&host.state).pending_pause = Some(paused);
+        apply_pending_controls(&mut engine, &host.state);
+        assert_eq!(engine.is_paused(), paused);
+        assert_eq!(parking.plan(engine.config().background_parking.enabled, true), None);
+        for enabled in [false, true] {
+            host.write_config(serde_json::json!({"BackgroundParking": {"Enabled": enabled}}), true).unwrap();
+            assert!(lock(&host.state).config_pending);
+            apply_pending_controls(&mut engine, &host.state);
+            assert_eq!(engine.is_paused(), paused);
+            assert_eq!(engine.config().background_parking.enabled, enabled);
+            assert_eq!(host.load_config().background_parking.enabled, enabled);
+            assert_eq!(parking.plan(enabled, !enabled), if enabled { TryPark } else { ShowDisabled });
+            parking.complete();
+            let st = lock(&host.state);
+            let receipt = st.config_applied.as_ref().unwrap();
+            assert!(receipt.applied.iter().any(|k| k == "background_parking.enabled"));
+            assert!(!receipt.needs_restart.iter().any(|k| k.starts_with("background_parking")));
+            assert!(st.running && !st.config_pending);
+        }
+    }
+    lock(&host.state).running = false;
+    drop(host);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn set_config_returns_hot_apply_receipt() {
     // 未在跑时：写盘成功，回执 applied/needs_restart 为空，并说明下次启动生效。
     let host = BotHost::new();
@@ -502,6 +541,18 @@ fn log_entry_json_keeps_old_shape_and_carries_structured_fields() {
     assert_eq!(json["action"], "start");
     assert_eq!(json["session_id"], "intl");
     assert_eq!(json["message"], "启动场景 intl");
+}
+
+#[test]
+fn completed_workshop_is_in_log_but_only_incomplete_stops_are_issues() {
+    let state = Arc::new(Mutex::new(HostState::default()));
+    for message in ["球员购买任务已完成，自动停止挂机", "已完成 1 次球员培训，达到设定数量"] {
+        lock(&state).note_terminal_reason(message.into(), true);
+        assert!(status_snapshot(&state).recent_issue.is_none());
+        assert!(logs_inner(&state, 8).iter().any(|e| e.level == "info" && e.message.contains(message)));
+    }
+    lock(&state).note_terminal_reason("未核验筛选列表末尾，完成 1 次培训后已停止".into(), false);
+    assert_eq!(status_snapshot(&state).recent_issue.unwrap().level, "warn");
 }
 
 #[test]
@@ -926,7 +977,11 @@ fn workshop_switch_and_queue_commit_together_without_reinterpreting_counts() {
     let host = BotHost::with_data_dir(dir.clone());
     let save = |v| host.write_config(v, true).unwrap();
     let tasks = || AppConfig::load_from(&config_path(&dir), false).unwrap().steam_rotation_tasks;
-    save(serde_json::json!({"SteamRotationTasks":["intlweekly","intlstudtrain","intl"]}));
+    // Start with a train-only profile even when a fresh installation enables both stages.
+    save(serde_json::json!({
+        "SteamRotationTasks":["intlweekly","intlstudtrain","intl"],
+        "StudTraining":{"BuyEnabled":false,"TrainEnabled":true}
+    }));
     save(serde_json::json!({"StudTraining":{"BuyOutfieldCount":1,"SkillCardCount":3}}));
     assert_eq!(tasks(), ["intlweekly","intlstudtrain","intl"]);
     save(serde_json::json!({"StudTraining":{"BuyEnabled":true,"TrainEnabled":true}}));

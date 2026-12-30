@@ -113,6 +113,8 @@ pub struct PadBackendStatus {
     pub proxy_outdated_reason: Option<String>,
     /// 游戏进程当前是否已实际加载代理 DLL（仅游戏运行时探测）。
     pub proxy_loaded: Option<bool>,
+    /// Known deployment/config changes newer than the currently running game.
+    pub proxy_restart_required: bool,
     /// 游戏当前窗口模式与尺寸（如「窗口模式 1280×720」「无边框 / 全屏 2560×1440」）。
     pub game_window_mode: Option<String>,
 }

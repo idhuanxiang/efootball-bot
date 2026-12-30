@@ -4,7 +4,7 @@ import {readFile} from "node:fs/promises";
 import {transformWithOxc} from "vite";
 const source=await readFile(new URL("../src/studGuard.ts",import.meta.url),"utf8");
 const {code}=await transformWithOxc(source,"fixture.ts");
-const {studGuardBlockReason,studGuardChoiceAllowed,studGuardChoiceText,sameStudGuardSummary,validStudGuardSummary,validStudGuardReview,sameStudGuardReview,applyStudGuardReview} =
+const {studGuardBlockReason,studGuardPanelAction,studGuardChoiceAllowed,studGuardChoiceText,sameStudGuardSummary,validStudGuardSummary,validStudGuardReview,sameStudGuardReview,applyStudGuardReview} =
   await import("data:text/javascript;base64,"+Buffer.from(code).toString("base64"));
 const config=[2,8,false,15,false];
 const batch={training:true,completed:false,config,mode:"intlstud",pending:null,gk_left:2,outfield_left:8,train_remaining:10,trained:5,review_token:"opaque-account-batch-token"};
@@ -72,4 +72,21 @@ test("second confirmation passes exactly the reviewed token, with no mutation af
   assert.deepEqual(calls,[]);
   assert.equal((await applyStudGuardReview(batch,"discard",{...api,read:async()=>batch},()=>true)).type,"applied");
   assert.deepEqual(calls,[["discard",batch.review_token]]);
+});
+
+
+test("ledger panel is hidden on normal reads and only shows actionable blockers",()=>{
+  const action=(record,mode=batch.mode,cfg=config,queued=false) =>
+    studGuardPanelAction(record,studGuardBlockReason(record,mode,cfg,false,queued));
+  assert.equal(action(null),"hidden");
+  assert.equal(action(read(null)),"hidden");
+  assert.equal(action(read(batch)),"hidden");
+  assert.equal(action(read({...batch,completed:true}),batch.mode,config,true),"hidden");
+  assert.equal(action({error:"账本不可读"}),"retry");
+  assert.equal(action(read(batch,"")),"retry");
+  assert.equal(action(read({...batch,pending:"train"})),"reconcile");
+  assert.equal(action(read({...batch,pending:"buy_gk"}), "intlstudtrain"),"reconcile");
+  assert.equal(action(read(batch),"intlstudtrain"),"discard");
+  assert.equal(action(read(batch),batch.mode,[2,9,false,15,false]),"discard");
+  assert.equal(action(read({...batch,completed:true})),"discard");
 });

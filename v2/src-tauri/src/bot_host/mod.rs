@@ -60,7 +60,7 @@ use host_state::{latest_recent_issue, LogFields, WorkerActivity};
 #[cfg(test)]
 use host_state::runtime_log_text;
 #[cfg(target_os = "windows")]
-pub(crate) use proxy_probe::probe_proxy_module;
+pub(crate) use proxy_probe::{probe_proxy_module, settings_proxy_module};
 #[cfg(target_os = "windows")]
 use proxy_probe::{check_pad_backend_gate, game_pid_from_window};
 pub(crate) use lexicon_io::{

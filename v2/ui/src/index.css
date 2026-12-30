@@ -911,6 +911,7 @@ html.window-dragging .sidelist-item[aria-pressed="true"] {
 }
 .apple-seg-track {
   position: relative;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   padding: 2px;
@@ -921,7 +922,8 @@ html.window-dragging .sidelist-item[aria-pressed="true"] {
 }
 .apple-seg-thumb {
   position: absolute;
-  inset: 0;
+  inset: 2px auto 2px 0;
+  pointer-events: none;
   border-radius: 9999px;
   background: var(--surface-elevated);
   border: 1px solid color-mix(in srgb, var(--text-primary) 16%, var(--border));

@@ -16,6 +16,22 @@ use super::{AppConfig, ConfigError, CorruptConfig};
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl AppConfig {
+    /// A new profile has explicit task preferences. Keep serde defaults
+    /// separate so older partial configs never opt into new spending.
+    pub(super) fn new_profile() -> Self {
+        let mut cfg = Self::default();
+        cfg.hotkey.resume_virtual_key = 84; // Ctrl+Shift+T
+        cfg.my_league.buy_exp_boost = true;
+        cfg.my_league.exp_boost_level = "4x".into();
+        cfg.my_league.difficulty = "传奇".into();
+        cfg.my_league.key_match_difficulty = "超级球星".into();
+        cfg.stud_training.buy_enabled = Some(true);
+        cfg.stud_training.train_enabled = Some(true);
+        cfg.stud_training.skill_card_all = true;
+        cfg.steam_rotation_tasks = vec!["intlweekly".into(), "intl".into()];
+        cfg
+    }
+
     /// 从文件加载，对应 C# `LoadFrom(path, saveOnUpgrade)`。
     ///
     /// - 文件不存在 → 全新默认配置（`Ok`，干净重建，允许写新配置）；
@@ -53,7 +69,7 @@ impl AppConfig {
                     };
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Ok(Self::default());
+                    return Ok(Self::new_profile());
                 }
                 Err(_) => {
                     // 瞬时文件锁：短暂重试，绝不误判为坏文件并改名留档。

@@ -762,11 +762,13 @@ export function StudTrainSettings({
         </span>
       }
       footer={
-        trainGk && trainOn
+        trainOn && isAll
+          ? `将对筛选列表中符合条件的球员逐一训练，每人消耗 1 张技能卡，可能消耗全部可用技能卡。${trainGk ? "包含门将。" : "不含门将。"}`
+          : trainGk && trainOn
           ? "注意：开启后筛选将保留全部位置（含 GK），无法单独限定只训练几名门将。"
           : "每名球员执行 1 次随机技巧训练，默认排除 GK；技能卡不足自动停止。"
       }
-      footerTone={trainGk && trainOn ? "warn" : "muted"}
+      footerTone={trainOn && (trainGk || isAll) ? "warn" : "muted"}
     >
       <div className="apple-row">
         <div className="text-[13.5px] font-medium">训练方式</div>
@@ -819,7 +821,7 @@ export function StudTrainSettings({
               <QtyStepper
                 value={count}
                 ariaLabel="技能卡消耗张数"
-                min={1}
+                min={count > 0 ? 1 : 0}
                 max={999}
                 onChange={setCount}
               />

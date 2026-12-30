@@ -55,7 +55,7 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     id: "background-parking",
     section: "窗口与后台",
     title: "后台停靠",
-    desc: "挂机时将游戏窗口移到屏幕外。游戏切到前台时解除停靠并继续挂机，切到其他窗口后按画面状态恢复停靠。暂停、关闭开关或停止时解除停靠。",
+    desc: "挂机中可随时开关。移出屏幕时暂时收起游戏任务栏按钮并禁用最小化，暂停时保持停靠。关闭停靠或停止挂机后恢复窗口和按钮。",
     badge: "建议保持",
     warn: "全屏模式无法移出，请用无边框窗口",
     keywords: "后台 停靠 移出屏幕 透明穿透 background parking",
@@ -74,7 +74,7 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
                 background: "var(--surface-subtle)",
               }}
             >
-              {mode}
+              已选{mode}
             </span>
           ) : null}
           <Toggle
@@ -114,13 +114,15 @@ export const generalRows = (transfer: ConfigTransfer): RowDef[] => [
     desc: "菜单容易跳过选项时，选「稳定」。每次松开菜单按键后多等 100 毫秒，比赛中按键速度不变。",
     keywords: "丝滑 稳定 低帧率 按键 间隔 菜单",
     paths: ["Timing.MenuInputPace"],
+    hideReset: true,
     render: (d, p) => (
       <SegmentedControl<"Smooth" | "Stable">
         layoutId="gen-menu-pace-seg"
         ariaLabel="按键模式"
+        equalWidth
         value={d.Timing?.MenuInputPace === "Stable" ? "Stable" : "Smooth"}
         options={[
-          { value: "Smooth", label: "丝滑（默认）" },
+          { value: "Smooth", label: "丝滑" },
           { value: "Stable", label: "稳定" },
         ]}
         onChange={(value) => p((c) => { c.Timing = { ...(c.Timing ?? {}), MenuInputPace: value }; })}

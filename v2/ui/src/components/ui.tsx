@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { motion } from "framer-motion";
 import { useMotion } from "../motion";
@@ -176,7 +176,7 @@ export function NumberTicker({ value }: { value: number }) {
   return <>{display}</>;
 }
 
-/** Apple iOS 26 风格分段控件（带共享 layoutId 弹簧滑动胶囊，自动尊重减弱动态）。 */
+/** 高亮始终使用本组内的坐标，避免滚动或切页时从旧的屏幕位置飞入。 */
 export function SegmentedControl<T extends string | number>({
   value,
   options,
@@ -184,6 +184,7 @@ export function SegmentedControl<T extends string | number>({
   ariaLabel,
   layoutId,
   fullWidth = false,
+  equalWidth = false,
   size = "sm",
 }: {
   value: T;
@@ -192,16 +193,50 @@ export function SegmentedControl<T extends string | number>({
   ariaLabel: string;
   layoutId: string;
   fullWidth?: boolean;
+  equalWidth?: boolean;
   size?: "sm" | "md";
 }) {
   const { reduced } = useMotion();
+  const track = useRef<HTMLDivElement>(null);
+  const [thumb, setThumb] = useState<{ x: number; width: number } | null>(null);
+  const selected = options.findIndex((opt) => opt.value === value);
+  useLayoutEffect(() => {
+    const root = track.current;
+    const buttons = root?.querySelectorAll<HTMLButtonElement>("button");
+    const active = buttons?.[selected];
+    if (!root || !buttons || !active) {
+      setThumb(null);
+      return;
+    }
+    const measure = () => {
+      const x = active.offsetLeft;
+      const width = active.offsetWidth;
+      setThumb((prev) => prev?.x === x && prev.width === width ? prev : { x, width });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(root);
+    buttons.forEach((button) => observer.observe(button));
+    return () => observer.disconnect();
+  }, [selected, options.length, size, fullWidth, equalWidth]);
   const hClass = size === "md" ? "h-8 px-3.5 text-[13px]" : "h-7 px-3 text-xs";
   return (
     <div
-      className={`apple-seg-track gap-0.5 ${fullWidth ? "flex w-full" : ""}`}
+      ref={track}
+      data-segment={layoutId}
+      className={`apple-seg-track gap-0.5 ${equalWidth ? "grid auto-cols-fr grid-flow-col" : ""} ${fullWidth ? "flex w-full" : ""}`}
       role="radiogroup"
       aria-label={ariaLabel}
     >
+      {thumb && (
+        <motion.span
+          aria-hidden="true"
+          initial={false}
+          animate={thumb}
+          transition={reduced ? { duration: 0 } : { duration: 0.2, ease: "easeOut" }}
+          className="apple-seg-thumb"
+        />
+      )}
       {options.map((opt) => {
         const active = value === opt.value;
         return (
@@ -218,18 +253,6 @@ export function SegmentedControl<T extends string | number>({
               color: active ? "var(--text-primary)" : "var(--text-secondary)",
             }}
           >
-            {active ? (
-              reduced ? (
-                <span aria-hidden="true" className="apple-seg-thumb" />
-              ) : (
-                <motion.span
-                  layoutId={layoutId}
-                  aria-hidden="true"
-                  transition={{ type: "spring", stiffness: 440, damping: 34 }}
-                  className="apple-seg-thumb"
-                />
-              )
-            ) : null}
             <span className="relative z-10">{opt.label}</span>
             {opt.badge ? (
               <span

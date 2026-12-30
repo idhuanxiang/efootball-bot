@@ -1,6 +1,6 @@
 import { friendlyInvokeError, manualSampleSnap, manualSampleStart, manualSampleStop } from "../../api";
 import type { ManualSampleStatus } from "../../api";
-import { Checkbox, GhostButton, NumberField, Toggle } from "../../components/ui";
+import { AccentButton, GhostButton, NumberField, Toggle } from "../../components/ui";
 import type { RowDef } from "./helpers";
 import { Select } from "./fields";
 
@@ -194,12 +194,7 @@ export function diagnosticsRows({
       id: "dry-run",
       section: "影子模式",
       title: "影子模式（干跑验证）",
-      desc: (
-        <span className="block space-y-1">
-          <span className="block">识别和判断照常运行，只记录「本来会按什么」，不实际发送虚拟手柄按键。</span>
-          <span className="block">保存后，下次开始挂机时生效。适合更新后先检查识别和动作。</span>
-        </span>
-      ),
+      desc: "照常识别与判断，只记录不按键；下次启动挂机生效。",
       keywords: "影子 dry run 干跑 测试 虚拟手柄",
       paths: ["DryRun"],
       render: (d, p) => (
@@ -216,161 +211,210 @@ export function diagnosticsRows({
       section: "开发者",
       title: "游戏画面采集",
       stack: true,
-      desc: (
-        <span className="block space-y-1">
-          <span className="block"><strong>保存内容：</strong>保留原始分辨率的无损 PNG（最高 2560 宽，兼容 720p / 1080p / 2K，可用于 YOLO 标注与 OCR 回归）及同帧 YOLO/OCR 标注，按日期放到 <code>data\captures\&lt;日期&gt;</code>。</span>
-          <span className="block"><strong>自动整理：</strong>过滤黑屏过渡、静止重复帧和误标为返回的「跳过」。未知页面归类后生成识别提示和路径图。</span>
-          <span className="block"><strong>手动采样 / 单帧抓拍：</strong>自行操作游戏，助手只采集画面。自动存帧和手动连续采样共用间隔（最短 800 ms），单帧抓拍不受此设置影响。到「采集建议」查看值得补拍的画面，无需手动标注。</span>
-        </span>
-      ),
+      desc: "按日期保存到 data/captures，自动过滤黑屏过渡与静止重复帧。手动采样共用间隔（最短 800ms），单帧抓拍不受限制。",
       keywords: "采样 素材 帧 收集 frame dump 开发者 YOLO OCR PNG 路径 黑屏",
       paths: ["FrameDump.Enabled", "FrameDump.IntervalMs", "Learning.CollectSuspicious", "Learning.ThrottleSeconds", "Learning.DiagnosticReplay"],
-      render: (d, p) => (
-        <span className="flex w-full min-w-0 flex-col items-start gap-2">
-          <span className="flex w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
-            <label className="flex cursor-pointer items-center gap-1.5 text-sm">
-              <Checkbox
-                checked={d.FrameDump?.Enabled ?? false}
-                onChange={(v) =>
-                  p((c) => {
-                    c.FrameDump = { ...(c.FrameDump ?? {}), Enabled: v };
-                  })
-                }
-                label="自动存帧"
-              />
-              自动存帧
-            </label>
-            <NumberField
-              value={Math.max(800, d.FrameDump?.IntervalMs ?? 10000)}
-              ariaLabel="连续存帧间隔毫秒，最短 800"
-              min={800}
-              max={600000}
-              suffix="ms"
-              onChange={(v) => {
-                // NumberField emits intermediate typing values; only persist valid intervals.
-                if (v < 800 || v > 600000) return;
-                p((c) => {
-                  c.FrameDump = { ...(c.FrameDump ?? {}), IntervalMs: v };
-                });
-              }}
-            />
-            <label className="flex cursor-pointer items-center gap-1.5 text-sm">
-              <Checkbox
+      render: (d, p) => {
+        const autoDump = d.FrameDump?.Enabled ?? false;
+        const samplingActive = Boolean(manualSampleStatus?.active);
+        return (
+          <div className="apple-group w-full min-w-0">
+            <div className="apple-row">
+              <div className="min-w-0">
+                <div className="text-[13.5px] font-medium">自动存帧</div>
+                <div className="text-xs" style={{ color: "var(--text-muted)" }}>
+                  按固定间隔存无损 PNG（手动采样共用此间隔）
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <NumberField
+                  value={Math.max(800, d.FrameDump?.IntervalMs ?? 10000)}
+                  ariaLabel="连续存帧间隔毫秒，最短 800"
+                  min={800}
+                  max={600000}
+                  suffix="ms"
+                  onChange={(v) => {
+                    // NumberField emits intermediate typing values; only persist valid intervals.
+                    if (v < 800 || v > 600000) return;
+                    p((c) => {
+                      c.FrameDump = { ...(c.FrameDump ?? {}), IntervalMs: v };
+                    });
+                  }}
+                />
+                <Toggle
+                  label="自动存帧"
+                  checked={autoDump}
+                  onChange={(v) =>
+                    p((c) => {
+                      c.FrameDump = { ...(c.FrameDump ?? {}), Enabled: v };
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="apple-divider" />
+            <div className="apple-row">
+              <div className="min-w-0">
+                <div className="text-[13.5px] font-medium">收集可疑帧</div>
+                <div className="text-xs" style={{ color: "var(--text-muted)" }}>
+                  未知或卡顿画面自动归档，热生效
+                </div>
+              </div>
+              <Toggle
+                label="收集可疑帧（可随时热生效）"
                 checked={d.Learning?.CollectSuspicious ?? false}
                 onChange={(v) =>
                   p((c) => {
                     c.Learning = { ...(c.Learning ?? {}), CollectSuspicious: v };
                   })
                 }
-                label="收集可疑帧（可随时热生效）"
               />
-              收集可疑帧（可随时热生效）
-            </label>
-            <label className="flex cursor-pointer items-center gap-1.5 text-sm" title="在内存中保留最近几帧，发生异常时保存到诊断转储目录">
-              <Checkbox
-                checked={d.Learning?.DiagnosticReplay ?? false}
-                onChange={(v) => p((c) => { c.Learning = { ...c.Learning, DiagnosticReplay: v }; })}
-                label="多帧故障回放"
-              />
-              多帧故障回放
-            </label>
-            <span className="flex items-center gap-1 text-sm">
-              <span style={{ color: "var(--text-muted)" }}>同类节流</span>
-              <NumberField
-                value={d.Learning?.ThrottleSeconds ?? 60}
-                ariaLabel="转储节流秒数"
-                min={0}
-                max={3600}
-                suffix="秒节流"
-                onChange={(v) =>
-                  p((c) => {
-                    c.Learning = { ...(c.Learning ?? {}), ThrottleSeconds: v };
-                  })
-                }
-              />
-            </span>
-          </span>
-          <span className="flex w-full min-w-0 flex-wrap items-center gap-2">
-            <GhostButton
-              disabled={samplingBusy || clearSamplesBusy}
-              onClick={() => void onOpenSamplingDir()}
-            >
-              {samplingBusy ? "打开中…" : "打开采样目录"}
-            </GhostButton>
-            <GhostButton
-              disabled={manualSampleBusy || snapBusy || clearSamplesBusy}
-              onClick={() => {
-                setSnapBusy(true);
-                void manualSampleSnap()
-                  .then(async (r) => {
-                    setSamplingMsg(r.message || "已抓拍原图");
-                    await onRefreshManualSampleStatus();
-                  })
-                  .catch((err) => setSamplingMsg(friendlyInvokeError(err)))
-                  .finally(() => setSnapBusy(false));
-              }}
-            >
-              {snapBusy ? "抓拍中…" : "抓拍当前 1 帧（原图）"}
-            </GhostButton>
-            <GhostButton
-              disabled={manualSampleBusy || snapBusy || clearSamplesBusy || Boolean(manualSampleStatus?.active)}
-              onClick={() => {
-                setManualSampleBusy(true);
-                void manualSampleStart()
-                  .then(async (r) => {
-                    setSamplingMsg(r.message || "手动采样已开始");
-                    await onRefreshManualSampleStatus();
-                  })
-                  .catch((err) => setSamplingMsg(friendlyInvokeError(err)))
-                  .finally(() => setManualSampleBusy(false));
-              }}
-            >
-              {manualSampleBusy ? "开始中…" : manualSampleStatus?.active ? "手动采样中…" : "开始手动采样"}
-            </GhostButton>
-            <GhostButton
-              disabled={manualSampleBusy || !manualSampleStatus?.active}
-              onClick={() => {
-                setManualSampleBusy(true);
-                void manualSampleStop()
-                  .then(async (r) => {
-                    setSamplingMsg(r.message || "手动采样已停止");
-                    await onRefreshManualSampleStatus();
-                  })
-                  .catch((err) => setSamplingMsg(friendlyInvokeError(err)))
-                  .finally(() => setManualSampleBusy(false));
-              }}
-            >
-              停止手动采样
-            </GhostButton>
-            <GhostButton
-              danger
-              disabled={clearSamplesBusy || samplingBusy || manualSampleBusy || snapBusy || Boolean(manualSampleStatus?.active) || (manualSampleStatus?.pending ?? 0) > 0}
-              onClick={onRequestClearSamples}
-            >
-              {clearSamplesBusy ? "清理中…" : "一键清理训练样本"}
-            </GhostButton>
-            {manualSampleStatus && (manualSampleStatus.active || manualSampleStatus.saved_today > 0 || manualSampleStatus.dropped_today > 0) ? (
-              <span
-                className="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium"
-                style={{
-                  border: "1px solid var(--border)",
-                  color: manualSampleStatus.active ? "var(--success)" : "var(--text-secondary)",
-                  background: manualSampleStatus.active ? "color-mix(in srgb, var(--success) 12%, transparent)" : "transparent",
-                }}
+            </div>
+
+            <div className="apple-divider" />
+            <div className="apple-row">
+              <div className="min-w-0">
+                <div className="text-[13.5px] font-medium">多帧故障回放</div>
+                <div className="text-xs" style={{ color: "var(--text-muted)" }}>
+                  异常时保留最近几帧用于排查
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                {d.Learning?.DiagnosticReplay || d.Learning?.CollectSuspicious ? (
+                  <span className="flex items-center gap-1.5 text-xs" style={{ color: "var(--text-secondary)" }}>
+                    同类节流
+                    <NumberField
+                      value={d.Learning?.ThrottleSeconds ?? 60}
+                      ariaLabel="转储节流秒数"
+                      min={0}
+                      max={3600}
+                      suffix="秒"
+                      onChange={(v) =>
+                        p((c) => {
+                          c.Learning = { ...(c.Learning ?? {}), ThrottleSeconds: v };
+                        })
+                      }
+                    />
+                  </span>
+                ) : null}
+                <Toggle
+                  label="多帧故障回放"
+                  checked={d.Learning?.DiagnosticReplay ?? false}
+                  onChange={(v) => p((c) => { c.Learning = { ...c.Learning, DiagnosticReplay: v }; })}
+                />
+              </div>
+            </div>
+
+            <div className="apple-divider" />
+            <div className="apple-row">
+              <div className="flex flex-wrap items-center gap-2">
+                {samplingActive ? (
+                  <GhostButton
+                    small
+                    danger
+                    disabled={manualSampleBusy}
+                    onClick={() => {
+                      setManualSampleBusy(true);
+                      void manualSampleStop()
+                        .then(async (r) => {
+                          setSamplingMsg(r.message || "手动采样已停止");
+                          await onRefreshManualSampleStatus();
+                        })
+                        .catch((err) => setSamplingMsg(friendlyInvokeError(err)))
+                        .finally(() => setManualSampleBusy(false));
+                    }}
+                  >
+                    {manualSampleBusy ? "停止中…" : "停止采样"}
+                  </GhostButton>
+                ) : (
+                  <AccentButton
+                    size="sm"
+                    disabled={manualSampleBusy || snapBusy || clearSamplesBusy}
+                    onClick={() => {
+                      setManualSampleBusy(true);
+                      void manualSampleStart()
+                        .then(async (r) => {
+                          setSamplingMsg(r.message || "手动采样已开始");
+                          await onRefreshManualSampleStatus();
+                        })
+                        .catch((err) => setSamplingMsg(friendlyInvokeError(err)))
+                        .finally(() => setManualSampleBusy(false));
+                    }}
+                  >
+                    {manualSampleBusy ? "启动中…" : "开始手动采样"}
+                  </AccentButton>
+                )}
+                <GhostButton
+                  small
+                  disabled={manualSampleBusy || snapBusy || clearSamplesBusy}
+                  onClick={() => {
+                    setSnapBusy(true);
+                    void manualSampleSnap()
+                      .then(async (r) => {
+                        setSamplingMsg(r.message || "已抓拍原图");
+                        await onRefreshManualSampleStatus();
+                      })
+                      .catch((err) => setSamplingMsg(friendlyInvokeError(err)))
+                      .finally(() => setSnapBusy(false));
+                  }}
+                >
+                  {snapBusy ? "抓拍中…" : "抓拍 1 帧"}
+                </GhostButton>
+                <GhostButton
+                  small
+                  disabled={samplingBusy || clearSamplesBusy}
+                  onClick={() => void onOpenSamplingDir()}
+                >
+                  {samplingBusy ? "打开中…" : "打开采样目录"}
+                </GhostButton>
+              </div>
+              <GhostButton
+                small
+                danger
+                disabled={clearSamplesBusy || samplingBusy || manualSampleBusy || snapBusy || samplingActive || (manualSampleStatus?.pending ?? 0) > 0}
+                onClick={onRequestClearSamples}
               >
-                {manualSampleStatus.active ? "采样中" : "未采样"} · 今日已存 {manualSampleStatus.saved_today} 帧
-                {manualSampleStatus.pending > 0 ? ` · 待写 ${manualSampleStatus.pending}` : ""}
-                {manualSampleStatus.dropped_today > 0 ? ` · 丢弃 ${manualSampleStatus.dropped_today}` : ""}
-              </span>
+                {clearSamplesBusy ? "清理中…" : "清理样本"}
+              </GhostButton>
+            </div>
+
+            {(manualSampleStatus && (samplingActive || manualSampleStatus.saved_today > 0 || manualSampleStatus.dropped_today > 0)) || samplingMsg ? (
+              <>
+                <div className="apple-divider" />
+                <div className="flex flex-wrap items-center gap-2 px-4 py-2.5 text-xs">
+                  {manualSampleStatus && (samplingActive || manualSampleStatus.saved_today > 0 || manualSampleStatus.dropped_today > 0) ? (
+                    <span
+                      className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-medium"
+                      style={{
+                        border: "1px solid var(--border)",
+                        color: samplingActive ? "var(--success)" : "var(--text-secondary)",
+                        background: samplingActive
+                          ? "color-mix(in srgb, var(--success) 12%, transparent)"
+                          : "var(--side-left)",
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{ background: samplingActive ? "var(--success)" : "var(--text-muted)" }}
+                      />
+                      {samplingActive ? "采样中" : "未采样"} · 今日 {manualSampleStatus.saved_today} 帧
+                      {manualSampleStatus.pending > 0 ? ` · 待写 ${manualSampleStatus.pending}` : ""}
+                      {manualSampleStatus.dropped_today > 0 ? ` · 丢弃 ${manualSampleStatus.dropped_today}` : ""}
+                    </span>
+                  ) : null}
+                  {samplingMsg ? (
+                    <span className="min-w-0 max-w-full break-words" style={{ color: "var(--text-secondary)" }}>
+                      {samplingMsg}
+                    </span>
+                  ) : null}
+                </div>
+              </>
             ) : null}
-            {samplingMsg ? (
-              <span className="min-w-0 max-w-full break-words text-xs" style={{ color: "var(--text-secondary)" }}>
-                {samplingMsg}
-              </span>
-            ) : null}
-          </span>
-        </span>
-      ),
+          </div>
+        );
+      },
     },
   ];
 }

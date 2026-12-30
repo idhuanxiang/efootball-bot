@@ -1054,7 +1054,12 @@ impl BotEngine {
 
     /// 记录非 InMatch/Unknown 界面跳转历史，并在 60s 内出现连续 3 次 A↔B 往返时输出根因告警（30s 节流）。
     pub(super) fn record_page_history(&mut self, page: PageKind) {
-        if matches!(page, PageKind::InMatch | PageKind::Unknown | PageKind::Black) {
+        // Starting play breaks a menu loop. A missing read alone does not.
+        if page == PageKind::InMatch {
+            self.page_history.clear();
+            return;
+        }
+        if matches!(page, PageKind::Unknown | PageKind::Black) {
             return;
         }
         let now = Instant::now();

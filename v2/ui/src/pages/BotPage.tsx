@@ -1,5 +1,6 @@
+import { moduleAutosave } from "../moduleAutosave";
 import { studConfigKey } from "../studGuard";
-import { decisionHint } from "../decisionHint";
+import { decisionHint, type DecisionStage } from "../decisionHint";
 import { isWindowRecoveryIssue } from "../windowRecovery";
 import { useQueueProgress } from "../useQueueProgress";
 import { resumeLabel } from "../steamQueuePlan";
@@ -7,6 +8,7 @@ import "./botWorkspace.css";
 import TaskQueuePanel from "./TaskQueuePanel";
 import { inferStudTask, missingTaskGoals, studFlowLabel, taskOrderLabel, taskSummary } from "../steamQueuePlan";
 import { botRailStats } from "../botRailStats";
+import { finishCurrentControl } from "../finishCurrentMatch";
 import { recoveryText, taskPresentation } from "../eta";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useMotion } from "../motion";
@@ -73,6 +75,44 @@ async function saveModuleConfig(draft: AppConfig, baseline: string | null) {
   if (baseline === null) throw new Error("模块设置尚未读取");
   const changes = changedConfigFields(JSON.parse(baseline), draft);
   if (Object.keys(changes).length > 0) return patchConfig(changes);
+}
+
+function decisionStageTone(stage?: DecisionStage): {
+  dot: string;
+  text: string;
+  bg: string;
+  border: string;
+} {
+  if (stage === "progressed") {
+    return {
+      dot: "var(--success)",
+      text: "var(--success)",
+      bg: "color-mix(in srgb, var(--success) 14%, transparent)",
+      border: "color-mix(in srgb, var(--success) 32%, transparent)",
+    };
+  }
+  if (stage === "insufficient_evidence") {
+    return {
+      dot: "var(--warn)",
+      text: "var(--warn)",
+      bg: "color-mix(in srgb, var(--warn) 14%, transparent)",
+      border: "color-mix(in srgb, var(--warn) 32%, transparent)",
+    };
+  }
+  if (stage === "submitted" || stage === "proxy_read") {
+    return {
+      dot: "var(--accent-glow)",
+      text: "var(--accent-glow)",
+      bg: "color-mix(in srgb, var(--accent-glow) 14%, transparent)",
+      border: "color-mix(in srgb, var(--accent-glow) 32%, transparent)",
+    };
+  }
+  return {
+    dot: "var(--text-secondary)",
+    text: "var(--text-secondary)",
+    bg: "var(--surface-hover)",
+    border: "var(--border)",
+  };
 }
 
 export default function BotPage({
@@ -209,7 +249,9 @@ export default function BotPage({
   const [busy, setBusy] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
 
-  // 模块配置草稿（D2–D5，直写 set_config 对应段；保存才回写后端）。
+  const draftRef = useRef<AppConfig | null>(null);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const [waitingForApply, setWaitingForApply] = useState(false);
   const [config, setConfigDraft] = useState<AppConfig | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const [configMsg, setConfigMsg] = useState<string | null>(null);
@@ -306,30 +348,30 @@ export default function BotPage({
     }
   }, [selected, status]);
 
-  const loadConfig = useCallback(async () => {
-    try {
-      const cfg = await getConfig();
-      setConfigDraft(cfg);
-      savedRef.current = JSON.stringify(cfg);
-      setConfigError(null);
-    } catch (err) {
-      setConfigError(friendlyInvokeError(err));
-    }
-  }, []);
-
   useEffect(() => {
+    let current = true;
     void loadModules();
-    void loadConfig();
-  }, [loadModules, loadConfig]);
-
-  const patch = useCallback((fn: (d: AppConfig) => void) => {
-    setConfigDraft((prev) => {
-      if (!prev) return prev;
-      const next = structuredClone(prev);
-      fn(next);
-      return next;
-    });
-  }, []);
+    void (async () => {
+      try {
+        if (!await moduleAutosave.flush()) throw new Error("上次修改尚未保存，请重试");
+        const cfg = await getConfig();
+        if (!current) return;
+        draftRef.current = cfg;
+        savedRef.current = JSON.stringify(cfg);
+        setConfigDraft(cfg);
+        setConfigError(null);
+      } catch (err) {
+        if (current) setConfigError(friendlyInvokeError(err));
+      }
+    })();
+    const flush = () => { void moduleAutosave.flush(); };
+    window.addEventListener("pagehide", flush);
+    return () => {
+      current = false;
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, [loadModules]);
 
   // Queue writes use their own save gate. Keep them out of the module draft.
   const [plan, setPlan] = useState<{ enabled: boolean; tasks: string[] }>();
@@ -360,50 +402,44 @@ export default function BotPage({
   }, [onPlan]);
 
   const [configSaveTick, setConfigSaveTick] = useState(0);
-  const saveConfig = useCallback(async () => {
-    if (!config) return;
+  const saveDraft = useCallback((next: AppConfig, immediate = false) => {
+    draftRef.current = next;
+    setConfigDraft(next);
     setConfigSaving(true);
+    setSaveFailed(false);
     setConfigMsg(null);
-    try {
-      const receipt = await saveModuleConfig(config, savedRef.current);
-      syncSavedStudQueue(config);
-      savedRef.current = JSON.stringify(config);
-      setConfigSaveTick((t) => t + 1);
-      setConfigMsg(receipt?.pending ? receipt.message : "模块设置已保存");
-    } catch (err) {
-      setConfigMsg(`保存失败：${friendlyInvokeError(err)}`);
-    } finally {
-      setConfigSaving(false);
-    }
-  }, [config, syncSavedStudQueue]);
-
-  /**
-   * N3：拨动即保存的开关（如“挂机时静音游戏”）用的立即落盘——原版
-   * `ChkMuteGame_Toggled` 拨动即写配置，不等“保存模块设置”。
-   * 成功时同步已保存快照（T1 的 dirty 判断口径）；失败时从磁盘重读，
-   * 草稿不与落盘值脱节。
-   */
-  const saveConfigNow = useCallback(
-    async (next: AppConfig): Promise<boolean> => {
-      setConfigSaving(true);
-      setConfigMsg(null);
+    moduleAutosave.schedule(async () => {
       try {
         const receipt = await saveModuleConfig(next, savedRef.current);
         syncSavedStudQueue(next);
         savedRef.current = JSON.stringify(next);
-        setConfigSaveTick((t) => t + 1);
-        setConfigMsg(receipt?.pending ? receipt.message : "模块设置已保存");
-        return true;
+        if (receipt) {
+          setConfigSaveTick((t) => t + 1);
+          setWaitingForApply(receipt.pending === true);
+        }
+        if (draftRef.current === next) {
+          setConfigMsg("已自动保存");
+          setSaveFailed(false);
+        }
       } catch (err) {
-        setConfigMsg(`保存失败：${friendlyInvokeError(err)}`);
-        void loadConfig();
-        return false;
+        if (draftRef.current === next) {
+          setSaveFailed(true);
+          setConfigMsg(`自动保存失败：${friendlyInvokeError(err)}`);
+        }
+        throw err;
       } finally {
-        setConfigSaving(false);
+        if (draftRef.current === next) setConfigSaving(false);
       }
-    },
-    [loadConfig, syncSavedStudQueue],
-  );
+    });
+    if (immediate) void moduleAutosave.flush();
+  }, [syncSavedStudQueue]);
+
+  const patch = useCallback((fn: (d: AppConfig) => void) => {
+    if (!draftRef.current) return;
+    const next = structuredClone(draftRef.current);
+    fn(next);
+    saveDraft(next);
+  }, [saveDraft]);
 
   const [queueIssue, setQueueIssue] = useState<QueueGoalIssue | null>(null);
 
@@ -444,9 +480,7 @@ export default function BotPage({
   const studGoalText = config && inferredStud ? taskSummary(config, "stud", inferredStud) : "";
 
   // D9：首次启动先弹确认（5 秒倒计时），确认后记“首次已读”，之后直接启动。
-  // T1：开始前草稿 dirty（草稿 ≠ 最近一次落盘快照），先自动 set_config
-  // 再 bot_start——否则后台读的是落盘旧配置，刚拨的开关（如“只打关键比赛”）
-  // 会被静默丢掉；保存失败则不启动（saveConfigNow 已显示错误并重读磁盘）。
+  // 启动和切换都要等最后一次写入，包含写入中又改回原值的情况。
   const resumeQueue = useRef(false);
   const autoTasks = plan?.enabled ?? config?.TaskQueueEnabled ?? false;
   const plannedTasks = plan?.tasks ?? config?.SteamRotationTasks ?? [];
@@ -458,8 +492,10 @@ export default function BotPage({
     && !status.stop_pending && !status.steam_rotation_active && !statusError && !transition && !rescueBusy
     && (status.session_phase === "idle" || status.session_phase === "failed");
   const guardConfig = studConfigKey(config);
-  const studGuard = useStudGuard(studGuardEnabled, JSON.stringify([status?.session_generation ?? "", inferredStud, guardConfig, queued]), inferredStud, guardConfig, queued);
+  const studGuardSessionKey = String(status?.session_generation ?? "");
+  const studGuard = useStudGuard(studGuardEnabled, studGuardSessionKey, JSON.stringify([studGuardSessionKey, inferredStud, guardConfig, queued]), inferredStud, guardConfig, queued);
   const studGuardBlocked = selected === "stud" && (!studGuardEnabled || !!studGuard.blockReason);
+  const studGuardVisualBlocked = selected === "stud" && (!studGuardEnabled || !!studGuard.displayBlockReason);
   const openTask = (id: string) => {
     if (id === "intlstudbuy" || id === "intlstudtrain" || id === "intlstud") {
       pickModule("stud");
@@ -475,26 +511,14 @@ export default function BotPage({
   const resumeCount = checkpoint?.resume_count ?? 0;
   const doStart = async (skipProxyCheck = false) => {
     if (!selectedModule || busy !== null || isRescueBusy() || studGuardBlocked || studGuard.isBusy()) return;
+    if (!config || !await moduleAutosave.flush() || draftRef.current !== config) return;
     const studStartToken = selected === "stud" ? await studGuard.verifyBeforeStart() : null;
     if (selected === "stud" && !studStartToken) return;
-    if (isRescueBusy()) return;
+    if (isRescueBusy() || draftRef.current !== config) return;
     markTransition("starting");
     setRescueFeedback(null);
     setBusy("start");
     setError(null);
-    if (
-      config &&
-      savedRef.current !== null &&
-      JSON.stringify(config) !== savedRef.current
-    ) {
-      const ok = await saveConfigNow(config);
-      if (!ok) {
-        clearTransition();
-        setBusy(null);
-        return;
-      }
-      setConfigMsg("设置有未保存的改动，已自动保存，开始挂机");
-    }
     if (!skipProxyCheck && !proxyDismissedRef.current) {
       try {
         const s = await padBackendStatus();
@@ -512,7 +536,7 @@ export default function BotPage({
         /* 探测失败不阻断挂机启动 */
       }
     }
-    if (isRescueBusy()) {
+    if (isRescueBusy() || draftRef.current !== config) {
       clearTransition();
       setBusy(null);
       return;
@@ -539,19 +563,8 @@ export default function BotPage({
     void doStart();
   };
 
-  // 与 T1 同款：切场景前草稿 dirty，先自动 set_config 再切——
-  // 否则后台用的还是旧配置；保存失败则不切换。
   const onSwitch = async () => {
-    if (!selectedModule) return;
-    if (
-      config &&
-      savedRef.current !== null &&
-      JSON.stringify(config) !== savedRef.current
-    ) {
-      const ok = await saveConfigNow(config);
-      if (!ok) return;
-      setConfigMsg("设置有未保存的改动，已自动保存");
-    }
+    if (!selectedModule || !config || !await moduleAutosave.flush() || draftRef.current !== config) return;
     setSwitching(true);
     setError(null);
     try {
@@ -580,6 +593,7 @@ export default function BotPage({
   };
 
   const running = status?.running === true;
+  const finishControl = finishCurrentControl(status);
   const paused = status?.paused === true;
   const pausePending = typeof status?.pause_pending === "boolean";
   // 右栏宽（拖动调宽，落本地记忆 + 写回配置）与折叠态。
@@ -846,7 +860,7 @@ export default function BotPage({
                 <div className="mt-3 flex flex-col divide-y" style={{ borderColor: "var(--border)" }}>
                   <SettingRow
                     title="挂机时自动切换窗口模式"
-                    desc="开始挂机后将游戏窗口调整为下方分辨率；仅支持窗口/无边框窗口模式，独占全屏会保留原画面。"
+                    desc="启动时核实画面稳定后调整到所选分辨率。比赛中接手也会检测，加载或画面不完整时等待。独占全屏保留原画面。"
                   >
                     <Toggle
                       label="挂机时自动切换窗口模式"
@@ -855,8 +869,7 @@ export default function BotPage({
                       onChange={(v) => {
                         if (!config) return;
                         const next = { ...structuredClone(config), AutoWindowMode: v };
-                        setConfigDraft(next);
-                        void saveConfigNow(next);
+                        saveDraft(next, true);
                       }}
                     />
                   </SettingRow>
@@ -871,8 +884,7 @@ export default function BotPage({
                       onChange={(v) => {
                         if (!config) return;
                         const next = { ...structuredClone(config), BotWindowResolution: v };
-                        setConfigDraft(next);
-                        void saveConfigNow(next);
+                        saveDraft(next, true);
                       }}
                       className="rounded-lg px-2 py-1.5 text-sm"
                       options={[
@@ -894,8 +906,7 @@ export default function BotPage({
                       onChange={(v) => {
                         if (!config) return;
                         const next = { ...structuredClone(config), RestoreWindowOnStop: v };
-                        setConfigDraft(next);
-                        void saveConfigNow(next);
+                        saveDraft(next, true);
                       }}
                     />
                   </SettingRow>
@@ -920,15 +931,12 @@ export default function BotPage({
                       <Toggle
                         label="挂机时静音游戏"
                         checked={config?.Audio?.MuteGame ?? true}
-                        disabled={configSaving}
+                        disabled={!config}
                         onChange={(v) => {
                           if (!config) return;
                           const next = structuredClone(config);
                           next.Audio = { ...(next.Audio ?? {}), MuteGame: v };
-                          patch((c) => {
-                            c.Audio = { ...(c.Audio ?? {}), MuteGame: v };
-                          });
-                          void saveConfigNow(next);
+                          saveDraft(next, true);
                         }}
                       />
                       挂机时静音游戏
@@ -936,11 +944,11 @@ export default function BotPage({
                   );
                   const primaryAction = isIdle ? (
                     <AccentButton
-                      disabled={busy !== null || rescueBusy || !selectedModule || status?.stop_pending || resumePending || !config || studBlocked || studGuardBlocked}
-                      title={studGuardBlocked ? studGuard.blockReason || "暂不能读取当前账号的工坊记录" : studBlocked ? (!inferredStud ? "请至少开启「购买胚子」或「技巧培训」" : "请先设置有效的购买或训练数量") : undefined}
+                      disabled={busy !== null || rescueBusy || !selectedModule || status?.stop_pending || resumePending || !config || studBlocked || studGuardVisualBlocked}
+                      title={studGuardVisualBlocked ? studGuard.displayBlockReason || "暂不能读取当前账号的工坊记录" : studBlocked ? (!inferredStud ? "请至少开启「购买胚子」或「技巧培训」" : "请先设置有效的购买或训练数量") : undefined}
                       onClick={() => requestStart()}
                     >
-                      {status?.stop_pending ? "停止中…" : busy === "start" ? "启动中…" : selected === "stud" && studGuard.summary?.pending ? "请先核账" : queued && (resumeCount > 0 || resumeError) ? "重新开始队列" : config?.SteamRotationEnabled ? "开始自动换号" : queued ? "开始任务队列" : selected === "stud" && studGuard.summary ? "继续旧批次" : "开始挂机"}
+                      {status?.stop_pending ? "停止中…" : busy === "start" ? "启动中…" : selected === "stud" && studGuard.displaySummary?.pending ? "请先核账" : queued && (resumeCount > 0 || resumeError) ? "重新开始队列" : config?.SteamRotationEnabled ? "开始自动换号" : queued ? "开始任务队列" : selected === "stud" && studGuard.displaySummary ? "继续旧批次" : "开始挂机"}
                     </AccentButton>
                   ) : (
                     <AccentButton
@@ -972,23 +980,170 @@ export default function BotPage({
                         {isIdle ? <div className="shrink-0 self-center">{primaryAction}</div> : null}
                       </div>
                       <StudGuardPanel guard={studGuard} />
-                      {running && !viewingOtherTask && !statusError && !status?.stop_pending && status?.decision && (
-                        <details className="text-sm min-w-0">
-                          <summary className="cursor-pointer">执行详情{evidence?.stageLabel ? ` · [${evidence.stageLabel}]` : ""} · {evidence?.hint || status.decision.notice || status.current_screen || "正在识别"}</summary>
-                          <div className="mt-2 space-y-1 break-words" style={{ color: "var(--text-secondary)" }}>
-                            <p>第 {status.decision.frame} 帧 · {status.decision.fresh ? "本帧已识别" : "等待新识别结果"}</p>
-                            {status.decision.detail && <p>{status.decision.detail}
-                              {(status.decision.consecutive ?? 0) >= 3 && <span>（连续 {status.decision.consecutive} 帧）</span>}
-                            </p>}
-                            {status.recent_input && evidence?.receipt && <>
-                              <p>最近输入 · 第 {status.recent_input.frame} 帧 · {status.recent_input.action} · {evidence.receipt.submission}</p>
-                              {evidence.receipt.observedPage && <p>后续画面：{evidence.receipt.observedPage}（不代表业务完成）</p>}
-                              {evidence.stage !== "insufficient_evidence" && evidence.stage !== "waiting_game" && evidence.focus && <p>{evidence.focus}</p>}
-                              {evidence.receipt.delayedPage && <p>{evidence.receipt.delayedPage}（不代表业务完成）</p>}
-                            </>}
-                          </div>
-                        </details>
-                      )}
+                      {running && !viewingOtherTask && !statusError && !status?.stop_pending && status?.decision && (() => {
+                        const stageTone = decisionStageTone(evidence?.stage);
+                        const summaryText =
+                          evidence?.hint ||
+                          status.decision.notice ||
+                          status.current_screen ||
+                          "正在识别";
+                        const detailText = status.decision.detail?.trim() ?? "";
+                        const showDetail =
+                          detailText.length > 0 &&
+                          detailText !== summaryText &&
+                          !(status.decision.fresh === false && detailText.includes("等待新识别"));
+                        const showFocus =
+                          Boolean(
+                            evidence?.focus &&
+                              evidence.stage !== "insufficient_evidence" &&
+                              evidence.stage !== "waiting_game",
+                          );
+                        const hasPageObservation = Boolean(
+                          evidence?.receipt?.observedPage || evidence?.receipt?.delayedPage,
+                        );
+                        return (
+                          <details
+                            className="group min-w-0 overflow-hidden rounded-xl border"
+                            style={{
+                              background: "var(--surface-subtle)",
+                              borderColor: "var(--border)",
+                            }}
+                          >
+                            <summary className="flex cursor-pointer list-none items-center justify-between gap-2.5 px-3 py-2 text-xs select-none [&::-webkit-details-marker]:hidden">
+                              <div className="flex min-w-0 flex-1 items-center gap-2">
+                                <span
+                                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium"
+                                  style={{
+                                    color: stageTone.text,
+                                    background: stageTone.bg,
+                                    borderColor: stageTone.border,
+                                  }}
+                                >
+                                  <span
+                                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                    style={{ background: stageTone.dot }}
+                                  />
+                                  {evidence?.stageLabel ?? "运行中"}
+                                </span>
+                                <span
+                                  className="min-w-0 truncate text-[13px]"
+                                  style={{ color: "var(--text-primary)" }}
+                                >
+                                  {summaryText}
+                                </span>
+                              </div>
+                              <span
+                                className="flex shrink-0 items-center gap-1 text-[11px]"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                详情
+                                <svg
+                                  width="12"
+                                  height="12"
+                                  viewBox="0 0 12 12"
+                                  fill="none"
+                                  aria-hidden="true"
+                                  className="transition-transform duration-150 group-open:rotate-180"
+                                >
+                                  <path
+                                    d="M3 4.5L6 7.5L9 4.5"
+                                    stroke="currentColor"
+                                    strokeWidth="1.4"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  />
+                                </svg>
+                              </span>
+                            </summary>
+                            <div
+                              className="space-y-2 border-t px-3 py-2.5 text-xs"
+                              style={{
+                                borderColor: "var(--border)",
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <span style={{ color: "var(--text-muted)" }}>识别状态</span>
+                                  <span
+                                    className="font-medium"
+                                    style={{
+                                      color: status.decision.fresh
+                                        ? "var(--text-primary)"
+                                        : "var(--warn)",
+                                    }}
+                                  >
+                                    {status.decision.fresh ? "本帧已识别" : "等待新识别"}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1.5 tabular-nums">
+                                  <span>第 {status.decision.frame} 帧</span>
+                                  {(status.decision.consecutive ?? 0) >= 3 && (
+                                    <span
+                                      className="rounded-full border px-1.5 py-0.5 text-[10px] font-medium"
+                                      style={{
+                                        borderColor: "var(--border)",
+                                        background: "var(--surface-hover)",
+                                        color: "var(--text-secondary)",
+                                      }}
+                                    >
+                                      连续 {status.decision.consecutive} 帧
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              {showDetail && (
+                                <p className="break-words leading-5">{detailText}</p>
+                              )}
+                              {status.recent_input && evidence?.receipt && (
+                                <div
+                                  className="space-y-1.5 border-t pt-2"
+                                  style={{ borderColor: "var(--border)" }}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span
+                                      className="text-[11px] font-medium"
+                                      style={{ color: "var(--text-muted)" }}
+                                    >
+                                      最近按键
+                                    </span>
+                                    <span
+                                      className="tabular-nums"
+                                      style={{ color: "var(--text-primary)" }}
+                                    >
+                                      {status.recent_input.action} · 第 {status.recent_input.frame} 帧
+                                    </span>
+                                  </div>
+                                  <p className="break-words">
+                                    回执：{evidence.receipt.submission}
+                                  </p>
+                                  {evidence.receipt.observedPage && (
+                                    <p className="break-words">
+                                      后续画面：{evidence.receipt.observedPage}
+                                    </p>
+                                  )}
+                                  {showFocus && (
+                                    <p className="break-words">{evidence.focus}</p>
+                                  )}
+                                  {evidence.receipt.delayedPage && (
+                                    <p className="break-words">
+                                      延迟复核：{evidence.receipt.delayedPage}
+                                    </p>
+                                  )}
+                                  {hasPageObservation && (
+                                    <p
+                                      className="text-[11px]"
+                                      style={{ color: "var(--text-muted)" }}
+                                    >
+                                      仅表示画面观测结果，不代表业务完成。
+                                    </p>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </details>
+                        );
+                      })()}
                       {running && paused && !pausePending && (
                         <Muted>已暂停；是否已归还实体手柄须另行核实。若仍无法手动操作，请停止挂机。</Muted>
                       )}
@@ -1077,12 +1232,13 @@ export default function BotPage({
                               {busy === "pause" || pausePending ? "暂停中…" : <>暂停 {pauseKey ? <Kbd>{pauseKey}</Kbd> : null}</>}
                             </GhostButton>
                           ))}
-                          {running && (status?.match_id || status?.finish_current_pending) && (
+                          {finishControl && (
                             <GhostButton
-                              disabled={busy !== null || paused || pausePending || status?.finish_current_pending}
+                              title={finishControl.title}
+                              disabled={busy !== null || finishControl.disabled}
                               onClick={() => void run("finish-current", botFinishCurrentMatch, "本场结束后停止")}
                             >
-                              {status?.finish_current_pending ? "本场踢完后停止" : "踢完这场停止"}
+                              {finishControl.label}
                             </GhostButton>
                           )}
                           {running && <button
@@ -1159,30 +1315,37 @@ export default function BotPage({
                       </span>
                     ) : null}
                   </div>
-                  {config && savedRef.current !== null && JSON.stringify(config) !== savedRef.current ? (
-                    <AccentButton size="sm" onClick={() => void saveConfig()} disabled={configSaving}>
-                      {configSaving ? "保存中…" : "保存设置"}
-                    </AccentButton>
-                  ) : (
-                    <GhostButton small onClick={() => void saveConfig()} disabled={configSaving || !config}>
-                      {configSaving ? "保存中…" : "保存设置"}
-                    </GhostButton>
-                  )}
+                  {saveFailed && config ? (
+                    <GhostButton small onClick={() => saveDraft(config, true)}>重试保存</GhostButton>
+                  ) : config ? (
+                    <span role="status" className="text-xs text-sec">
+                      {configSaving ? "自动保存中…" : configMsg ?? "修改后自动保存"}
+                    </span>
+                  ) : null}
                 </div>
-                {configMsg && <p role="status" className="mt-2 text-xs text-sec">{configMsg}</p>}
+                {saveFailed && <p role="alert" className="mt-2 text-xs" style={{ color: "var(--danger)" }}>{configMsg}</p>}
+                {running && config && (
+                  <p role="status" className="mt-2 text-xs text-sec">
+                    {status?.steam_rotation_active ? "队列运行中，停止后可修改任务设置"
+                      : selected === "stud" ? "工坊设置在新批次生效，当前批次不变"
+                      : waitingForApply && status?.config_pending ? "已保存，等待挂机线程应用"
+                      : waitingForApply && status?.config_applied?.error ? status.config_applied.error
+                      : "运行中可修改，下一次相关判断时生效"}
+                  </p>
+                )}
                 {configError ? (
                   <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
                     配置读取失败：{configError}
                   </p>
                 ) : config ? (
-                  <div className={selected === "stud" ? "mt-2.5" : "mt-1"}>
+                  <fieldset disabled={status?.steam_rotation_active} className={selected === "stud" ? "mt-2.5" : "mt-1"}>
                     <ModuleSettings
                       selected={selected}
                       draft={config}
                       patch={patch}
                       onSwapTutorial={onSwapTutorial}
                     />
-                  </div>
+                  </fieldset>
                 ) : (
                   <Muted>正在读取配置…</Muted>
                 )}

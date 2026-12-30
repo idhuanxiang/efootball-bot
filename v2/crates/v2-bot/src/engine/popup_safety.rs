@@ -183,6 +183,19 @@ pub(crate) fn has_sensitive_english_in_modal(obs: &Observation) -> Option<&'stat
     )
 }
 
+/// A menu may remain visible beneath a prompt with no labelled buttons.
+/// Keep this separate from the dedicated verified transaction handler.
+pub(crate) fn navigation_spend_prompt(obs: &Observation) -> bool {
+    let (_, text) = modal_tokens(obs);
+    // The ordinary player tile advertises “签下你最喜欢的球员”.
+    // A central confirmation question or currency + intent is a prompt.
+    let currency = text.contains("GP") || text.contains("金币");
+    let question = text.contains("是否") || text.contains("确认");
+    (text.contains("签下") && (currency || question))
+        || (currency && (question || text.contains("使用")))
+        || text.contains("是否购")
+}
+
 /// 判断居中弹窗区域是否命中敏感词。
 /// 返回命中的词条用于诊断记录。
 pub(crate) fn sensitive_reason(obs: &Observation) -> Option<&'static str> {
