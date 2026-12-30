@@ -103,6 +103,10 @@ pub trait Scenario: Send {
     /// Display only. Never feed workshop counters into match or queue accounting.
     fn stud_progress(&self) -> Option<StudProgress> { None }
 
+    /// Native host supplies the local journal directory and account verifier.
+    /// Offline replay and non-workshop scenarios have no side effects.
+    fn configure_stud_guard(&mut self, _dir: std::path::PathBuf,
+        _account_reader: std::sync::Arc<dyn Fn() -> Option<u32> + Send + Sync>) {}
     fn stud_debit_requested(&self) -> bool { false }
     fn finish_stud_debit(&mut self, _delivery: StudDelivery) {}
     /// Whether this scenario just emitted a reward-track Confirm awaiting pad delivery.

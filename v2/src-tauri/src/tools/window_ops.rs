@@ -7,7 +7,7 @@ use super::*;
 /// 游戏进程的可执行名（C# `GameFrameGrabber` / `BackgroundParker` 同款三别名，
 /// 大小写不敏感；`efootballsteam` 是 Steam 版别名）。
 #[cfg(any(test, target_os = "windows"))]
-pub(super) const GAME_PROCESS_NAMES: [&str; 3] = ["eFootball.exe", "eFootball2024.exe", "efootballsteam.exe"];
+pub(crate) const GAME_PROCESS_NAMES: [&str; 3] = ["eFootball.exe", "eFootball2024.exe", "efootballsteam.exe"];
 
 /// 排除已知非游戏窗口（如 C# 挂机助手、浏览器、资源管理器等标题含 `eFootball` 的窗口）。
 #[cfg(any(test, target_os = "windows"))]
@@ -186,11 +186,12 @@ pub(crate) fn rescue_game_window_inner(data_dir: &Path, running: bool) -> Result
         if running {
             return Err("挂机运行中无法拉回窗口（会与后台停靠看门狗冲突），请先停止挂机".to_string());
         }
-        match crate::parker::restore_from_record(data_dir) {
+        match crate::parker::restore_from_record_with_retry(data_dir) {
             crate::parker::RestoreOutcome::Restored(x, y) => {
+                crate::window720::recover_pending_windows(data_dir)?;
                 return Ok(OkMessage {
                     ok: true,
-                    message: format!("已按停靠记录还原游戏窗口到 ({x}, {y})"),
+                    message: format!("已核验停靠恢复 ({x}, {y}) 及原窗口恢复"),
                 });
             }
             crate::parker::RestoreOutcome::Failed(e) => return Err(e),
@@ -198,6 +199,7 @@ pub(crate) fn rescue_game_window_inner(data_dir: &Path, running: bool) -> Result
             | crate::parker::RestoreOutcome::CorruptRecord
             | crate::parker::RestoreOutcome::GameClosed => {}
         }
+        crate::window720::recover_pending_windows(data_dir)?;
         let Some(hwnd) = find_game_window() else {
             return Err("未找到游戏窗口（eFootball 未运行或窗口标题不匹配）".to_string());
         };

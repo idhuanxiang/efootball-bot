@@ -65,7 +65,7 @@ export default function FeedbackResult({ report }: { report: DiagReport | Manual
         </div>
       )}
       <p className="select-text break-all">{report.zip_path}</p>
-      <p>解压后先看 00-start-here.txt。{hasImages && "最近画面见 screenshot.png，截图与识别记录见 evidence.json。"}分享前请检查隐私，程序不会自动上传。</p>
+      <p>解压后先看 00-start-here.txt。{hasImages && "附图及会话归属见 evidence.json；当前会话可能无图，previous-failure.png 仅供前次故障参考。"}分享前请检查隐私，程序不会自动上传。</p>
       <div className="flex flex-wrap gap-2">
         {report.summary && <GhostButton disabled={busy} onClick={() => void run("copy")}>复制诊断摘要</GhostButton>}
         <GhostButton disabled={busy} onClick={() => void run("folder")}>打开所在文件夹</GhostButton>

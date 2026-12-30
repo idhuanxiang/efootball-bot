@@ -17,7 +17,6 @@ import {
   friendlyInvokeError,
   padBackendStatus,
   previewDwmSetVisible,
-  rescueGameWindow,
   startupUpdateCheck,
 } from "./api";
 import { ProxyUpdateDialog, type ProxyUpdatePrompt } from "./components/ProxyUpdateDialog";
@@ -89,7 +88,7 @@ function TitleBar({
 }) {
   const [maximized, setMaximized] = useState(false);
   const { pushToast } = useToast();
-  const [rescueBusy, setRescueBusy] = useState(false);
+  const { rescueBusy, rescueAllowed, rescueWindow, status: windowStatus } = useBotStatus();
   const { reduced } = useMotion();
 
   useEffect(() => {
@@ -187,11 +186,10 @@ function TitleBar({
     // 居中导航右推、logo 挤成“eF…”，且 4 秒后布局不自动复位。
     // 改走右下角 toast 浮层（fixed，不占布局），顶栏宽度恒定。
   const onRescue = async () => {
-    setRescueBusy(true);
     try {
-      const r = await rescueGameWindow();
+      const message = await rescueWindow();
       pushToast({
-        title: r.message || "已找回游戏窗口",
+        title: message,
         level: "info",
       });
     } catch (err) {
@@ -200,8 +198,6 @@ function TitleBar({
         body: friendlyInvokeError(err),
         level: "error",
       });
-    } finally {
-      setRescueBusy(false);
     }
   };
 
@@ -331,8 +327,9 @@ function TitleBar({
             color: "var(--text-primary)",
           }}
           aria-label="窗口防卡死"
-          title="窗口防卡死：游戏窗口不在屏幕上、找不到或被停靠后回不来时，点此一键拉回"
-          disabled={rescueBusy}
+          title={windowStatus?.running ? "挂机运行中：点击任务栏的游戏图标查看窗口；如需自己操作，请先暂停或停止"
+            : "窗口防卡死：停止挂机后恢复并核验遗留窗口记录"}
+          disabled={rescueBusy || !rescueAllowed}
           onClick={() => void onRescue()}
         >
           {rescueBusy ? (

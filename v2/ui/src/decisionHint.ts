@@ -140,11 +140,12 @@ export function decisionHint(status: Pick<BotStatus, "decision" | "recent_input"
   const hint = code ? hints[code] : undefined;
   // Input observations can only describe an exact task/session. A later known
   // page must not be used to turn a blocked or stale request into a success.
-  const inputRelevant = Boolean(decision && input?.submitted && input.accepted
+  const receiptRelevant = Boolean(decision && input
     && input.task === decision.task && input.session_id === decision.input_session_id
     && input.session_id != null && input.frame <= decision.frame
     && (decision.frame - input.frame <= 3
       || input.observed_frame === decision.frame || input.delayed_frame === decision.frame));
+  const inputRelevant = Boolean(receiptRelevant && input?.submitted && input.accepted);
   const freshObservation = Boolean(inputRelevant && decision?.fresh === true);
   const sameInput = freshObservation && nav && input && decision && nav.frame === input.frame
     && nav.scenario === decision.task && nav.from === input.page_before
@@ -184,5 +185,17 @@ export function decisionHint(status: Pick<BotStatus, "decision" | "recent_input"
     stage = "waiting_game";
   }
 
-  return { hint, focus, stage, stageLabel: STAGE_LABELS[stage] };
+  const receipt = receiptRelevant && input ? {
+    submission: !input.submitted ? "已请求，未提交" : !input.accepted ? "已请求，提交回执未确认" :
+      input.game_read === true ? "已提交，代理已读取（不代表游戏已执行）" :
+      input.game_read === false ? "已提交，暂未观察到代理读取" : "已提交，读取状态未知",
+    observedPage: stage !== "insufficient_evidence" && stage !== "waiting_game" && freshObservation
+      && validObservedFrame(input.observed_frame) && trustedPage(input.page_before) && trustedPage(input.page_after)
+      ? (input.page_before === input.page_after ? "已观察到同页" : input.page_before + " → " + input.page_after)
+      : null,
+    delayedPage: stage === "progressed" && validObservedFrame(input.delayed_frame)
+      && trustedPage(input.page_before) && trustedPage(input.delayed_page) && input.delayed_page !== input.page_before
+      ? "第 " + input.delayed_frame + " 帧观察到 " + input.delayed_page : null,
+  } : null;
+  return { hint, focus, stage, stageLabel: STAGE_LABELS[stage], receipt };
 }

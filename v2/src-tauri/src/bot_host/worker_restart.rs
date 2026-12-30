@@ -114,6 +114,8 @@ pub(super) fn do_restart_game(
     tick.proxy_watch.restarted(Instant::now());
     tick.pad_last_rebuild_attempt = None;
     tick.hwnd = new_hwnd;
+    let new_pid = crate::window720::window_pid(new_hwnd);
+    tick.rebind_required = true;
     if stop.load(Ordering::Relaxed) {
         log(state, "info", "重启游戏已取消（用户停止）".to_string());
         note_restart(engine, false);
@@ -129,32 +131,48 @@ pub(super) fn do_restart_game(
         let guard = lock(engine);
         match guard.as_ref() {
             Some(e) => (
-                e.open_capturer_with_data_dir(new_hwnd, &tick.data_dir),
+                if capture_recovery::capture_identity_matches(new_hwnd, new_pid)
+                    && crate::window720::verified_capture_window(new_hwnd).is_some()
+                {
+                    e.open_capturer_with_data_dir(new_hwnd, &tick.data_dir)
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::NotFound,
+                        "重启后捕获前游戏窗口身份核验失败").into())
+                },
                 capture_recovery::first_frame_budget(e.config().timing.compat_mode, false),
             ),
             None => return (false, tick.hwnd),
         }
     };
     let rebuilt = opened.and_then(|session| {
-        capture_recovery::validate_session(session, budget, || stop.load(Ordering::Acquire))
-            .map_err(Into::into)
+        log(state, "info", "重启后捕获连接成功；等待两张新鲜完整画面".to_string());
+        capture_recovery::validate_session(session, budget, new_hwnd, new_pid,
+            || stop.load(Ordering::Acquire)).map_err(Into::into)
     });
-    let capture_rebound = rebuilt.is_ok();
+    let capture_rebound = rebuilt.is_ok()
+        && capture_recovery::capture_identity_matches(new_hwnd, new_pid);
     tick.rebind_required = !capture_rebound;
     tick.capture_retry = Default::default();
     match rebuilt {
-        Ok(c) => {
+        Ok(c) if capture_rebound => {
+            tick.capture_pid = new_pid;
+            if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
             tick.backend_wgc = c.backend_name() == "wgc";
             tick.capturer = frame_ring::TappingCapturer::with_tracker(
                 c,
                 Arc::clone(&tick.ring),
                 Arc::clone(&tick.stale),
             );
+            tick.capturer.bind_input_target(new_hwnd, new_pid);
+            v2_vision::Capturer::discard_frames_before(&mut tick.capturer, Instant::now());
             if let Ok(mut stale) = tick.stale.lock() {
                 stale.note_frame(Instant::now());
             }
             tick.last_hwnd_gone = None;
             tick.hwnd = new_hwnd;
+        }
+        Ok(_) => {
+            log(state, "warn", "重启后验证完成但游戏窗口身份已变化，继续阻止旧流输入".to_string());
         }
         Err(e) => {
             // C# 口径：捕获重绑失败仍返回 true（主循环自动重建）。
@@ -180,7 +198,8 @@ pub(super) fn do_restart_game(
         log(state, if ok { "info" } else { "warn" }, format!("重启后游戏静音：{msg}"));
     }
     note_restart(engine, true);
-    log(state, "info", "重启游戏成功，继续挂机".to_string());
+    log(state, "info", if capture_rebound { "重启游戏成功，画面已核验，继续挂机" }
+        else { "重启游戏成功，捕获尚未核验，暂停操作直至重绑" }.to_string());
     (true, new_hwnd)
 }
 

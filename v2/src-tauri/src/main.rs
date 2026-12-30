@@ -411,9 +411,7 @@ fn main() {
     // 放在单实例检查之后：二次启动不该去动已有实例的窗口。
     #[cfg(target_os = "windows")]
     {
-        let outcome = parker::restore_from_record(host.data_dir());
-        file_log::write("info", &format!("启动停靠恢复：{}", outcome.message()));
-        if let Err(e) = window720::recover(host.data_dir()) {
+        if let Err(e) = window720::recover_pending_windows(host.data_dir()) {
             file_log::write("warn", &format!("启动恢复游戏窗口失败：{e}"));
         }
     }
@@ -517,6 +515,9 @@ fn main() {
             ping,
             bot_host::list_modules,
             bot_host::bot_start,
+            bot_host::stud_guard_summary,
+            bot_host::stud_guard_reconcile,
+            bot_host::stud_guard_discard,
             bot_host::rotation::steam_queue_accounts,
             bot_host::rotation::steam_queue_avatar,
             bot_host::rotation::steam_queue_save,

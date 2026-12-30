@@ -701,6 +701,7 @@ impl BotEngine {
             Some(i) => {
                 self.clear_liveness();
                 self.active = Some(i);
+                self.session.step_once = false;
                 self.last_screen_label = None;
                 self.last_logged_screen = None;
                 self.page_transition.observation = None;
@@ -1266,6 +1267,7 @@ impl BotEngine {
         let captured_at_ms = now_ms();
         let dequeued_at = Instant::now();
         let capture_stamp = capturer.last_capture_stamp();
+        let input_evidence_at = capturer.input_evidence_at().unwrap_or(t_cap);
         let native_capture_at = capture_stamp.map(|stamp| stamp.at);
         let timestamp_source = capture_stamp.map(|stamp| stamp.source);
         let mut captured = RecyclableCapture { source: capturer, frame: Some(frame) };
@@ -1293,7 +1295,7 @@ impl BotEngine {
         let review_start = vision.small_line_reviews();
         let ObservedFrame { observation: mut obs, fresh_ocr, fresh_yolo } =
             self.observe_with_quality(frame, vision, force_ocr, Some(mostly_black))?;
-        self.review_frame_health(&mut obs, mostly_black, dequeued_at.elapsed());
+        self.review_frame_health(&mut obs, mostly_black, input_evidence_at.elapsed());
         self.last_live_observation = fresh_ocr && !obs.evidence_stale && !obs.mostly_black;
         self.observed_live_frame(fresh_ocr, mostly_black);
         let frame_page = self.frame_page(&obs);
@@ -1473,7 +1475,9 @@ impl BotEngine {
         }
         // P1-5：执行前再检查一次——感知（OCR+YOLO）耗时近 1s，期间置位的
         // 停机信号不应再花按键保持时间才退出。
-        if self.step_interrupted() {
+        let frame_expired = frame_health::input_evidence_expired(input_evidence_at, Instant::now());
+        let target_changed = !captured.source.input_target_valid();
+        if self.step_interrupted() || frame_expired || target_changed {
             if let Some(i) = reserved_stud {
                 self.scenarios[i].finish_stud_debit(crate::scenario::StudDelivery::BlockedBeforePress);
             }
@@ -1482,6 +1486,27 @@ impl BotEngine {
             }
             if reserved_notice { self.popup.finish_notice_input(false); }
             if reserved_dialog { self.dialog_review.reject_confirmation(); }
+            if frame_expired || target_changed {
+                self.last_feedback_submitted = false;
+                self.last_feedback_press = None;
+                self.last_live_observation = false;
+                self.last_ocr_at = None;
+                self.last_ocr_frame = None;
+                self.last_detect_frame = None;
+                self.wait_watch.force_read = true;
+                self.pending_ui_refresh = true;
+                let (code, detail) = if target_changed {
+                    ("capture_identity_changed", "捕获目标身份已变化，取消本次操作并等待换绑。")
+                } else {
+                    ("action_frame_expired", "包含局部复核的帧龄超过 5 秒，取消本次操作并重新取帧。")
+                };
+                self.last_suppressed_action = Some((format!("{action:?}"), code));
+                self.diagnostic_reason(code, detail);
+                self.diag_logs.push(format!("[感知] {detail}"));
+                captured.source.discard_frames_before(Instant::now());
+                pad.publish(&PadState::neutral());
+                pad.heartbeat(pad_tick_ms());
+            }
             return Ok(BotAction::Nothing);
         }
         self.phase_probe.mark(EnginePhase::Input);

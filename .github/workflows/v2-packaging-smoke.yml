@@ -49,7 +49,7 @@ jobs:
   packaging-smoke:
     needs: frontend
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -143,6 +143,11 @@ jobs:
         run: |
           $ver = (Get-Content v2/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           ./tools/package-v2.ps1 -Version $ver -AssetsDir release-v2 -ProxyAlreadyVerified
+
+115
+        run: |
+          $ver = (Get-Content v2/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          ./tools/verify-v2-install-upgrade.ps1 -Version $ver -AssetsDir release-v2
 
       - name: Save smoke artifacts (never publish)
         uses: actions/upload-artifact@v7

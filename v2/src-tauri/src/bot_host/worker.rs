@@ -57,11 +57,26 @@ pub(super) fn verify_resize_render(
     target: (i32, i32),
     budget: Duration,
     before_resize: bool,
+    cancelled: impl FnMut() -> bool,
+    geometry_valid: impl FnMut() -> bool,
+) -> Result<(), String> {
+    verify_resize_render_with_loading(capturer, target, budget, budget, before_resize, cancelled, geometry_valid)
+}
+
+/// Foreground yield may coincide with the next-match loading animation.
+/// Grant additional bounded time only after a real loading indicator.
+#[cfg(target_os = "windows")]
+pub(super) fn verify_resize_render_with_loading(
+    capturer: &mut dyn v2_vision::Capturer,
+    target: (i32, i32),
+    budget: Duration,
+    loading_budget: Duration,
+    before_resize: bool,
     mut cancelled: impl FnMut() -> bool,
     mut geometry_valid: impl FnMut() -> bool,
 ) -> Result<(), String> {
     let started = Instant::now();
-    let deadline = started + budget;
+    let mut deadline = started + budget;
     capturer.discard_frames_before(started);
     let mut last_health = None;
     let mut previous_native = None;
@@ -78,7 +93,9 @@ pub(super) fn verify_resize_render(
         };
         let stamp = capturer.last_capture_stamp();
         let fresh = frame_ring::fresh_capture(&frame, stamp, previous_native, Instant::now())
-            && stamp.is_none_or(|s| s.at >= started);
+            && stamp.is_none_or(|s| s.at >= started)
+            && capturer.input_evidence_at().is_none_or(|at| at >= started
+                && Instant::now().checked_duration_since(at).is_some_and(|age| age <= Duration::from_secs(5)));
         if !fresh {
             capturer.recycle(frame.bgra);
             continue;
@@ -94,8 +111,9 @@ pub(super) fn verify_resize_render(
                 (capturer.backend_name() == "wgc").then_some(target),
             )
         };
-        let unsafe_phase = v2_bot::probes::corner_loading_spinner(&frame, false, false)
-            || (before_resize && frame_looks_like_live_pitch(&frame));
+        let loading = v2_bot::probes::corner_loading_spinner(&frame, false, false);
+        if loading { deadline = deadline.max(started + loading_budget); }
+        let unsafe_phase = loading || (before_resize && frame_looks_like_live_pitch(&frame));
         capturer.recycle(frame.bgra);
         last_health = Some(health);
         if health == capture_recovery::RenderHealth::Complete && !unsafe_phase && geometry_valid() {
@@ -223,16 +241,37 @@ fn with_resize_pad_keepalive<T>(
 pub(super) fn stop_parking_checked(
     slot: &mut Option<parker::Parker>, state: &Arc<Mutex<HostState>>, cause: &str,
 ) -> bool {
-    let Some(mut parked) = slot.take() else { return true; };
-    if parked.stop_checked() {
-        lock(state).push_log("info", format!("{cause}：已核验解除后台停靠（或原窗口已关闭）"));
-        true
-    } else {
-        let message = format!("{cause}：停靠恢复未核实，已保留恢复记录，停止挂机");
-        let mut st = lock(state);
-        st.note_error(message.clone());
-        st.note_stop_reason(message);
-        false
+    match stop_parking_checked_with_cancel(slot, state, cause, || false) {
+        Ok(()) => true,
+        Err(detail) => {
+            let message = format!("[窗口恢复] 停靠恢复：{cause}，未核实：{detail}");
+            let mut st = lock(state);
+            st.note_error(message.clone());
+            st.note_stop_reason(message);
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn stop_parking_checked_with_cancel(
+    slot: &mut Option<parker::Parker>, state: &Arc<Mutex<HostState>>, cause: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), String> {
+    let Some(parked) = slot.as_mut() else { return Ok(()); };
+    match parked.stop_checked_with_cancel(&cancelled) {
+        Ok(()) => {
+            // Only drop after verification AND durable record cleanup.
+            *slot = None;
+            lock(state).push_log("info", format!("[窗口恢复] 停靠恢复：{cause}，已核验解除后台停靠（或原窗口已关闭）"));
+            Ok(())
+        }
+        Err(detail) => {
+            if cancelled() { return Err(detail); }
+            let message = format!("[窗口恢复] 停靠恢复：{cause}，停靠恢复未核实，已保留恢复记录：{detail}");
+            lock(state).push_log("warn", message);
+            Err(detail)
+        }
     }
 }
 
@@ -366,6 +405,7 @@ pub(super) struct WindowsTickState {
     archive: Option<match_archive::MatchArchive>,
     pub(super) data_dir: PathBuf,
     pub(super) hwnd: isize,
+    pub(super) capture_pid: u32,
     /// 捕获后端是否为进程内 WGC（停靠后仍能取到屏外窗口画面；DXGI 整屏不行）。
     pub(super) backend_wgc: bool,
     pub(super) proxy_watch: ProxyWatch,
@@ -483,6 +523,13 @@ fn worker_loop_windows(deps: LoopDeps) {
         )
     };
     plan.prepare(&state, collection.is_none());
+    if let Err(message) = crate::window720::recover_pending_windows(&data_dir) {
+        let message = format!("[窗口恢复] 启动拦截：{message}");
+        lock(&state).note_error(message.clone());
+        lock(&state).note_stop_reason(message);
+        finish_worker(&state, &stop, StopReason::WindowUnavailable);
+        return;
+    }
     let hwnd = if let Some(hwnd) = crate::tools::find_game_window() {
         hwnd.0 as isize
     } else {
@@ -516,11 +563,8 @@ fn worker_loop_windows(deps: LoopDeps) {
         return;
     }
     lock(&state).push_log("info", format!("定位到游戏窗口 hwnd={hwnd}"));
-    if parker::recovery_pending(&data_dir) {
-        let message = "存在尚未核实的停靠恢复记录，请先恢复游戏窗口再开始挂机";
-        lock(&state).note_error(message.into());
-        lock(&state).note_stop_reason(message.into());
-        finish_worker(&state, &stop, StopReason::WindowUnavailable);
+    if stop.load(Ordering::Acquire) || crate::window720::window_pid(hwnd) == 0 {
+        finish_worker(&state, &stop, if stop.load(Ordering::Acquire) { StopReason::UserStop } else { StopReason::WindowUnavailable });
         return;
     }
     let mut window720 = crate::window720::Window720::new(&data_dir);
@@ -564,6 +608,12 @@ fn worker_loop_windows(deps: LoopDeps) {
     //（WGC → DXGI → GDI，与 C# 熔断降级链同顺序），再失败才退降级循环——
     // 旧版首选失败就直接降级，WGC 偶发失败（如窗口最小化）会让整轮挂机空转。
     // 注意：引擎锁与状态锁不嵌套（见文件头注释），先放引擎锁再记日志。
+    let capture_pid = crate::window720::window_pid(hwnd);
+    if capture_pid == 0 || (!cfg!(test) && crate::window720::verified_capture_window(hwnd).is_none()) {
+        lock(&state).note_error("初始化捕获前窗口身份未核实".into());
+        finish_worker(&state, &stop, StopReason::WindowUnavailable);
+        return;
+    }
     let mut via_auto = false;
     let mut capturer: Box<dyn Capturer> = {
         let guard = lock(&engine);
@@ -594,6 +644,11 @@ fn worker_loop_windows(deps: LoopDeps) {
             }
         }
     };
+    if crate::window720::window_pid(hwnd) != capture_pid {
+        lock(&state).note_error("捕获连接期间窗口身份已改变".into());
+        finish_worker(&state, &stop, StopReason::WindowUnavailable);
+        return;
+    }
     let backend_wgc = capturer.backend_name() == "wgc";
     let backend_gdi = capturer.backend_name() == "gdi";
     lock(&state).push_log(
@@ -612,7 +667,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     let mut resize_verified = !resize;
     let resize_started_at = Instant::now();
     if resize_pending && !stop.load(Ordering::Acquire) {
-        let target_pid = crate::window720::window_pid(hwnd);
+        let target_pid = capture_pid;
         let mut tracker = capture_recovery::StartupWindowTracker::new(
             hwnd, target_pid, target, resize_started_at,
         );
@@ -916,6 +971,7 @@ fn worker_loop_windows(deps: LoopDeps) {
     };
     // G30：包一层 TappingCapturer（帧环 + 陈旧跟踪），决策路径不受影响。
     let mut tapping = frame_ring::TappingCapturer::new(capturer, Arc::clone(&ring));
+    tapping.bind_input_target(hwnd, capture_pid);
     let stale = tapping.stale();
     // G24：停靠（只在 WGC 捕获下启用——DXGI 整屏拿不到屏外窗口画面，
     // 盲视会误触发还原；配置开了但后端是 DXGI 时记 warn 并跳过停靠）。
@@ -1022,6 +1078,7 @@ fn worker_loop_windows(deps: LoopDeps) {
         archive: archive.clone(),
         data_dir: data_dir.clone(),
         hwnd,
+        capture_pid,
         backend_wgc,
         proxy_watch: ProxyWatch::new(matches!(pad_backend,
             PadBackendKind::XInputProxy | PadBackendKind::Unknown(_)), Instant::now()),
@@ -1094,18 +1151,26 @@ fn worker_loop_windows(deps: LoopDeps) {
             // Stop the parking watchdog before restoring original placement;
             // report the outcome instead of relying on a silent Drop.
             if let Some(mut parking) = tick_state.parker.take() {
-                let restored = parking.stop_checked();
-                lock(&state).push_log(if restored { "info" } else { "warn" },
-                    if restored { "已核验解除后台停靠（或游戏窗口已关闭）" }
-                    else { "后台停靠恢复未核实，停靠记录保留供恢复重试" });
+                match parking.stop_checked_with_cancel(|| false) {
+                    Ok(()) => lock(&state).push_log("info", "[窗口恢复] 停靠恢复：已核验解除后台停靠（或游戏窗口已关闭）"),
+                    Err(detail) => lock(&state).push_log("warn", format!("[窗口恢复] 停靠恢复：未核实，停靠记录保留供恢复重试：{detail}")),
+                }
+            }
+            if parker::recovery_pending(&data_dir) {
+                let outcome = parker::restore_from_record_with_retry(&data_dir);
+                let pending = parker::recovery_pending(&data_dir);
+                lock(&state).push_log(if pending { "warn" } else { "info" },
+                    format!("[窗口恢复] 停靠恢复：停机阶段重试：{}", outcome.message()));
             }
             let faulted = !stop.load(Ordering::Acquire)
                 && !lock(&engine).as_ref().is_some_and(|e|
                     e.task_completed() || e.finish_current_match_stopped());
-            if let Some(restoration) = tick_state.window720.restore_for_session_end(faulted) {
+            if parker::recovery_pending(&data_dir) {
+                lock(&state).push_log("warn", "[窗口恢复] 原窗口恢复：停靠仍未核实，暂不恢复原尺寸；两份恢复记录保留，下次按顺序重试");
+            } else if let Some(restoration) = tick_state.window720.restore_for_session_end(faulted) {
                 match restoration {
-                    Ok(()) => lock(&state).push_log("info", "已核验原游戏窗口恢复"),
-                    Err(e) => lock(&state).push_log("warn", format!("原游戏窗口恢复未核实，保留恢复记录：{e}")),
+                    Ok(()) => lock(&state).push_log("info", "[窗口恢复] 原窗口恢复：已核验原游戏窗口恢复"),
+                    Err(e) => lock(&state).push_log("warn", format!("[窗口恢复] 原窗口恢复：未核实，保留恢复记录：{e}")),
                 }
             }
             // Both guards still have their Drop recovery as a final fallback.

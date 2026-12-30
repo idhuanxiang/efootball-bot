@@ -584,6 +584,10 @@ impl Capturer for GdiWorker {
         self.inner.last_capture_stamp()
     }
 
+    fn input_evidence_at(&self) -> Option<Instant> {
+        self.inner.input_evidence_at()
+    }
+
     fn discard_frames_before(&mut self, cutoff: Instant) {
         self.inner.discard_frames_before(cutoff);
     }

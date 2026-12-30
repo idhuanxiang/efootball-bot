@@ -72,7 +72,7 @@ fn corrected(outer: (i32, i32), client: (i32, i32), target: (i32, i32)) -> Resul
 }
 // Preserve intentional placement unless the title / top of the client is
 // unreachable (e.g. an external display was unplugged while parked).
-fn reachable_origin([x, y, w, h]: [i32; 4], work: RECT) -> (i32, i32) {
+pub(crate) fn reachable_origin([x, y, w, h]: [i32; 4], work: RECT) -> (i32, i32) {
     if x.saturating_add(w) >= work.left + 48 && x <= work.right - 48
         && y >= work.top && y <= work.bottom - 32 {
         return (x, y);
@@ -83,6 +83,13 @@ fn reachable_origin([x, y, w, h]: [i32; 4], work: RECT) -> (i32, i32) {
 
 fn path(dir: &Path) -> PathBuf {
     dir.join("window-720-v1.json")
+}
+
+pub(crate) fn recovery_pending(dir: &Path) -> bool {
+    match std::fs::metadata(path(dir)) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 pub(crate) fn verified_capture_window(raw: isize) -> Option<HWND> {
     let h = HWND(raw as _);
@@ -144,7 +151,8 @@ fn game(h: HWND) -> bool {
     }
     #[cfg(not(test))]
     {
-        crate::parker::process_name_of_hwnd(h).eq_ignore_ascii_case(crate::tools::GAME_EXE)
+        let name = crate::parker::process_name_of_hwnd(h);
+        crate::tools::GAME_PROCESS_NAMES.iter().any(|candidate| candidate.eq_ignore_ascii_case(&name))
     }
 }
 fn protect_fullscreen(foreground: bool, framed: bool, fullscreen: Option<bool>) -> bool {
@@ -200,12 +208,41 @@ fn apply(h: HWND, style: i32, target: (i32, i32)) -> Result<(), String> {
     ))
 }
 
+/// A deleted marker with a surviving journal may be the result of a successful
+/// native restore followed by an IO failure. Verify the original snapshot
+/// instead of treating an absent property as automatic success.
+fn observed_original(h: HWND, s: &Snapshot) -> bool {
+    let mask = (WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_MINIMIZEBOX).0 as i32;
+    unsafe {
+        if (GetWindowLongW(h, GWL_STYLE) & mask) != (s.style & mask) { return false; }
+        if s.show == SW_SHOWMINIMIZED.0 as u32 { return IsIconic(h).as_bool(); }
+        if s.show == SW_HIDE.0 as u32 { return !IsWindowVisible(h).as_bool(); }
+        if s.show == SW_SHOWMAXIMIZED.0 as u32 { return IsZoomed(h).as_bool(); }
+        if let Some([w, ht]) = s.client {
+            if !size(h).is_ok_and(|(aw, ah)| aw.abs_diff(w) <= 2 && ah.abs_diff(ht) <= 2) { return false; }
+        } else {
+            let mut place = placement();
+            if GetWindowPlacement(h, &mut place).is_err() { return false; }
+            let r = place.rcNormalPosition;
+            if [r.left, r.top, r.right, r.bottom].iter().zip(s.normal)
+                .any(|(actual, expected)| actual.abs_diff(expected) > 2) { return false; }
+        }
+        true
+    }
+}
+
 pub fn recover(dir: &Path) -> Result<(), String> {
     let file = path(dir);
     let raw = match std::fs::read(&file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         other => other.map_err(|e| e.to_string())?,
     };
+    // The park snapshot describes the adjusted window, while this snapshot
+    // describes the original window. Never restore the outer snapshot first.
+    // This guard also covers Drop, bind, and crash recovery entry points.
+    if crate::parker::recovery_pending(dir) {
+        return Err("停靠记录尚未恢复，原窗口恢复延后".into());
+    }
     let s: Snapshot = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
     let h = HWND(s.hwnd as _);
     unsafe {
@@ -349,10 +386,27 @@ pub fn recover(dir: &Path) -> Result<(), String> {
                     ));
                 }
                 RemovePropW(h, MARK).map_err(|e| e.to_string())?;
+            } else if !observed_original(h, &s) {
+                return Err("原窗口恢复标记不存在且当前样式或尺寸与原记录不符，保留恢复记录".into());
             }
         }
     }
     std::fs::remove_file(file).map_err(|e| e.to_string())
+}
+
+/// Use the same order at application startup, worker admission and rescue.
+pub(crate) fn recover_pending_windows(dir: &Path) -> Result<(), String> {
+    if crate::parker::recovery_pending(dir) {
+        let outcome = crate::parker::restore_from_record_with_retry(dir);
+        if let crate::parker::RestoreOutcome::Failed(detail) = outcome {
+            return Err(format!("停靠恢复失败：{detail}"));
+        }
+        if crate::parker::recovery_pending(dir) {
+            return Err(format!("停靠记录仍未清理：{}", outcome.message()));
+        }
+        crate::file_log::write("info", &outcome.message());
+    }
+    recover(dir).map_err(|e| format!("原游戏窗口恢复失败：{e}"))
 }
 
 // Never let a second worker restore an active session through the crash journal.
@@ -481,7 +535,7 @@ impl Window720 {
         if !self.owned {
             // An old recovery failure may have prevented a new bind before
             // this guard became owner. Do not call that a successful rollback.
-            if self.lease.is_some() && path(&self.dir).exists() {
+            if self.lease.is_some() && recovery_pending(&self.dir) {
                 return Err("仍有未恢复的窗口记录".into());
             }
             return Ok(());
@@ -537,6 +591,13 @@ impl Window720 {
 }
 impl Drop for Window720 {
     fn drop(&mut self) {
+        if self.owned && crate::parker::recovery_pending(&self.dir) {
+            // The newer park journal remains authoritative. Preserve the
+            // original snapshot even for keep-size mode after an uncertain
+            // restore; otherwise a later retry could resurrect the small window.
+            crate::file_log::write("warn", "停靠恢复仍待核验，保留原窗口记录等待顺序恢复");
+            return;
+        }
         if self.restore_on_stop || self.bound_hwnd.is_none() || thread::panicking() {
             self.restore_now();
         } else {
@@ -570,6 +631,31 @@ mod tests {
         drop(guard);
         assert_eq!(std::fs::read(&journal).unwrap(), b"incomplete");
         std::fs::remove_file(journal).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn later_parking_journal_blocks_older_window_recovery_and_drop() {
+        let dir = std::env::temp_dir().join(format!("efb-ordered-restore-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let original = path(&dir);
+        let park = crate::parker::park_record_path(&dir);
+        // A readable but unverified outer snapshot must never be removed if
+        // the more recent parking snapshot is still pending.
+        std::fs::write(&original, br#"{"hwnd":1,"pid":2,"style":1,"show":1,"flags":0,"normal":[0,0,800,600],"min":[0,0],"max":[0,0]}"#).unwrap();
+        std::fs::write(&park, b"pending").unwrap();
+        let outer_before = std::fs::read(&original).unwrap();
+        assert!(recover(&dir).unwrap_err().contains("停靠记录"));
+        let mut guard = Window720::new(&dir);
+        guard.configure(true, TARGET, false);
+        guard.owned = true;
+        guard.bound_hwnd = Some(1);
+        drop(guard);
+        assert_eq!(std::fs::read(&original).unwrap(), outer_before);
+        assert_eq!(std::fs::read(&park).unwrap(), b"pending");
+        std::fs::remove_file(park).unwrap();
+        recover(&dir).unwrap();
+        assert!(!recovery_pending(&dir));
         std::fs::remove_dir(dir).unwrap();
     }
 
@@ -657,6 +743,21 @@ mod tests {
                     assert_eq!(GetWindowLongW(h, GWL_STYLE), style);
                     assert!(!path(&dir).exists());
                 }
+                // The native restore succeeds but Windows refuses to delete
+                // a file opened without delete sharing. The subsequent retry
+                // must verify the old snapshot, even after the marker is gone.
+                use std::os::windows::fs::OpenOptionsExt;
+                let mut retry = Window720::new(&dir);
+                retry.bind(h.0 as isize).unwrap();
+                let held = std::fs::OpenOptions::new().read(true).share_mode(3)
+                    .open(path(&dir)).unwrap();
+                assert!(retry.rollback_and_release().is_err());
+                assert!(path(&dir).exists());
+                assert_eq!(size(h).unwrap(), old);
+                drop(held);
+                retry.rollback_and_release().unwrap();
+                assert!(!path(&dir).exists());
+                drop(retry);
                 SetWindowLongPtrW(h, GWLP_USERDATA, 1);
                 let mut capped = Window720::new(&dir);
                 assert!(capped.bind(h.0 as isize).is_err());

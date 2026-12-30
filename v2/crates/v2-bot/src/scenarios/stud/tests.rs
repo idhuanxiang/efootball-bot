@@ -20,6 +20,14 @@ fn obs(texts: &[&str]) -> Observation {
     }
 }
 
+fn contract_detail(gk: bool) -> Observation {
+    let mut o = obs(&["商品详情", "签下"]);
+    o.probes.has_pixels = true;
+    o.words.push(Word { text: if gk { "GK" } else { "SS" }.into(),
+        x: 0.312, y: 0.207, w: 0.033, h: 0.034, score: 0.98 });
+    o
+}
+
 fn detail_frame(purchase: bool) -> Observation {
     let mut o = obs(&["球员动作", "切换显示", "能力点", "卡牌类型"]);
     o.words[0].x = 0.28; o.words[0].y = 0.92; o.words[0].w = 0.07;
@@ -361,8 +369,7 @@ fn release_replay_stud_expected_result_without_description_or_header() {
 fn release_replay_stud_late_payment() {
     use super::{Phase, StudScreen};
     let mut s = StudScenario::buy();
-    let mut o = obs(&["商品详情", "签下"]);
-    o.probes.has_pixels = true;
+    let o = contract_detail(false);
     assert!(s.buy_detail(StudScreen::ContractDetail, &o).is_confirm());
     assert!(s.expects_free_payment());
     assert!(!s.buy_payment(StudScreen::ContractDetail, &o).is_confirm());
@@ -510,7 +517,7 @@ fn release_replay_stud_public_transactions_require_intent_and_current_focus() {
                 }
                 for _ in 0..4 { chain.step(&list, &cfg); }
                 assert!(matches!(chain.phase, super::Phase::BuyDetail));
-                chain.step(&first, &cfg);
+                assert!(chain.step(&contract_detail(false), &cfg).is_confirm());
                 let mut current = first.clone();
                 if remaining == 0 {
                     let mut damaged = words.clone();
@@ -539,6 +546,9 @@ fn release_replay_stud_public_transactions_require_intent_and_current_focus() {
             }
             assert_eq!(crate::probes::recover_free_gp_focus(&paid_pixels, &incomplete,
                 |_| panic!("extra digit must not be cropped away")), None);
+            // The full pass says "0" with high confidence, but the physical
+            // row has extra ink consistent with a nonzero or cropped amount.
+            assert_eq!(compute_screen_probes(&paid_pixels, &words).stud_transaction_focus, None);
             for bad in ["O","Go","1","00","10","1,000","-0"] {
                 assert_eq!(recover(bad), None);
             }
@@ -572,7 +582,7 @@ fn release_replay_stud_public_transactions_require_intent_and_current_focus() {
                 }
             }
         }
-        assert_eq!(compute_screen_probes(&frame, &words).stud_transaction_focus, Some(true), "{name}");
+        assert_eq!(compute_screen_probes(&frame, &words).stud_transaction_focus, if training { Some(true) } else { None }, "{name}");
         assert_eq!(compute_screen_probes(&frame, &wrong).stud_transaction_focus, None);
     }
 }
@@ -1477,6 +1487,8 @@ fn workshop_sequence(total: i32) {
     let list = obs(&["普通球员", "排序", "筛选"]);
     let mut sort = obs(&["排序", "价格", "取消"]);
     sort.probes.swap.sort_arrow_up = Some(true);
+    sort.probes.has_pixels = true;
+    sort.probes.stud_sort_price_focused = true;
     s.step(&list, &cfg);
     assert_eq!(s.step(&list, &cfg), BotAction::PressX);
     for _ in 0..12 { s.step(&sort, &cfg); }
@@ -1505,7 +1517,7 @@ fn workshop_sequence(total: i32) {
         assert_eq!(s.phase, Phase::BuyPick);
         for _ in 0..3 { s.step(&list, &cfg); }
         assert!(s.step(&list, &cfg).is_confirm());
-        assert!(s.step(&obs(&["商品详情", "签下"]), &cfg).is_confirm());
+        assert!(s.step(&contract_detail(false), &cfg).is_confirm());
         assert_eq!(s.stud_review().unwrap().0, "0 GP 付款");
         submit(&mut s, false);
         assert_eq!(s.stud_progress().unwrap().player, n);
@@ -1782,4 +1794,168 @@ fn release_replay_stud_low_resolution_footer_is_navigation_only() {
     buy.transaction_sent_at=Some(std::time::Instant::now());
     assert!(!buy.step(&o,&cfg).is_confirm());
     assert!(buy.transaction_sent_at.is_some());
+}
+
+#[test]
+fn release_replay_stud_wrong_position_and_sort_focus_never_authorize_payment() {
+    use super::{Phase, StudScreen};
+    use crate::BotAction;
+    use crate::probes::compute_screen_probes;
+    use v2_vision::{load_image_bgra, Frame};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/EfootballBot.Tests/TestData/stud");
+    let (bgra,w,h) = load_image_bgra(&root.join("stud_07_sort.png")).unwrap();
+    let frame = Frame { bgra, w, h, stride:w*4,dbg:String::new() };
+    let mut sort = obs(&["排序","价格","取消"]);
+    sort.words[0] = Word { text:"排序".into(), x:0.545,y:0.085,w:0.064,h:0.055,score:0.98 };
+    sort.words[1] = Word { text:"价格".into(), x:0.55,y:0.405,w:0.03,h:0.025,score:0.98 };
+    sort.probes = compute_screen_probes(&frame,&sort.words);
+    assert!(sort.probes.stud_sort_price_focused);
+    let mut s=StudScenario::buy();
+    s.phase=Phase::BuySortConfirm;
+    sort.probes.swap.sort_arrow_up=None;
+    assert!(!s.buy_sort_confirm(StudScreen::SortPopup,&sort).is_confirm());
+    sort.probes.swap.sort_arrow_up=Some(false);
+    assert_eq!(s.buy_sort_confirm(StudScreen::SortPopup,&sort),BotAction::PressY);
+    assert_eq!(s.buy_sort_confirm(StudScreen::SortPopup,&sort),BotAction::PressY);
+    assert!(!s.buy_sort_confirm(StudScreen::SortPopup,&sort).is_confirm());
+    let mut s=StudScenario::buy();
+    sort.probes.swap.sort_arrow_up=Some(true);
+    sort.probes.stud_sort_price_focused=false;
+    assert_eq!(s.buy_sort_confirm(StudScreen::SortPopup,&sort),BotAction::DpadDown.with_wait(350));
+    sort.probes.stud_sort_price_focused=true;
+    assert!(s.buy_sort_confirm(StudScreen::SortPopup,&sort).is_confirm());
+    s.phase=Phase::BuyDetail;
+    s.buying_gk=false;
+    assert_eq!(s.buy_detail(StudScreen::ContractDetail,&contract_detail(true)),BotAction::Back.with_wait(600));
+    assert_eq!(s.wrong_candidates,1);
+    s.phase=Phase::BuyDetail;
+    let mut unclear=contract_detail(false); unclear.words.pop();
+    assert!(!s.buy_detail(StudScreen::ContractDetail,&unclear).is_confirm());
+    let mut ambiguous=contract_detail(false); ambiguous.words.push(contract_detail(true).words.pop().unwrap());
+    assert!(!s.buy_detail(StudScreen::ContractDetail,&ambiguous).is_confirm());
+    assert!(s.buy_detail(StudScreen::ContractDetail,&contract_detail(false)).is_confirm());
+
+    // Real OCR for both formal tiers, on checked-in public screenshots.
+    // A precise digit/crop/position guard must work with actual OCR boxes
+    // rather than only hand-authored ideal labels.
+    use v2_core::config::OcrModelTier;
+    use v2_vision::{Ep, Vision, VisionOptions};
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let models = repo.join("src/EfootballBot/models");
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let cfg=v2_core::AppConfig { ocr_tier:tier, ..Default::default() };
+        let mut vision=Vision::from_models_dir(&models,Ep::Cpu,VisionOptions { tier, ..Default::default() }).unwrap();
+        for sample in ["stud_07_sort.png","stud_08_contract_detail.png","stud_09_payment.png"] {
+            let mut engine=crate::engine::BotEngine::new(cfg.clone());
+            engine.register(Box::new(StudScenario::buy()));
+            let (bgra,w,h)=load_image_bgra(&root.join(sample)).unwrap();
+            let frame=Frame { bgra,w,h,stride:w*4,dbg:String::new() };
+            let observed=engine.observe(&frame,&mut vision).unwrap();
+            if sample.contains("sort") {
+                assert!(observed.probes.stud_sort_price_focused,"{tier:?} {sample}: {:?}",observed.words);
+                assert_eq!(observed.probes.swap.sort_arrow_up,Some(true),"{tier:?} {sample}");
+            } else if sample.contains("detail") {
+                assert_eq!(super::contract_player_is_gk(&observed),Some(true),"{tier:?} {sample}: {:?}",observed.words);
+            } else {
+                assert_eq!(observed.probes.stud_transaction_focus,Some(false),"{tier:?} {sample}");
+                assert_eq!(observed.probes.stud_amount_review,Some("0"),"{tier:?} {sample}");
+            }
+        }
+    }
+}
+
+#[test]
+fn release_replay_stud_journal_blocks_prior_pending_and_restores_confirmed_quota() {
+    use super::{journal, Phase, StudScreen};
+    use crate::{BotAction, scenario::StudDelivery};
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("efb-stud-durable-{}-{}",std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let mut cfg = v2_core::AppConfig { dry_run: false, ..Default::default() };
+    cfg.stud_training.buy_goalkeeper_count=0;
+    cfg.stud_training.buy_outfield_count=2;
+    let mut s=StudScenario::buy();
+    s.configure_stud_guard(dir.clone(),Arc::new(||Some(1)));
+    s.ensure_cfg(&cfg);
+    s.initialize_guard(&cfg).unwrap();
+    s.phase=Phase::BuyPayment;
+    let mut payment=Observation { words:transaction_words(false), ..Default::default() };
+    payment.probes.has_pixels=true;
+    payment.probes.stud_transaction_focus=Some(true);
+    assert_eq!(s.buy_payment(StudScreen::PaymentConfirm,&payment),BotAction::Wait(350));
+    assert!(journal::guard_summary(&dir,1).unwrap().is_none());
+    payment.probes.stud_amount_review=Some("nonzero");
+    assert_eq!(s.buy_payment(StudScreen::PaymentConfirm,&payment),BotAction::Wait(350));
+    payment.probes.stud_amount_review=Some("0");
+    assert_eq!(s.buy_payment(StudScreen::PaymentConfirm,&payment),BotAction::Confirm);
+    assert_eq!(journal::guard_summary(&dir,1).unwrap().unwrap().pending,Some("buy_outfield"));
+    // A known pre-press rejection is safe to retry and never burns the quota.
+    s.finish_stud_debit(StudDelivery::BlockedBeforePress);
+    assert_eq!(journal::guard_summary(&dir,1).unwrap().unwrap().pending,None);
+    assert_eq!(s.outfield_left,2);
+    assert_eq!(s.buy_payment(StudScreen::PaymentConfirm,&payment),BotAction::Confirm);
+    s.finish_stud_debit(StudDelivery::ProxyRead);
+    // Simulate process death; a fresh instance must not approve old payment.
+    let mut reopened=StudScenario::buy();
+    reopened.configure_stud_guard(dir.clone(),Arc::new(||Some(1)));
+    assert_eq!(reopened.step(&payment,&cfg),BotAction::Nothing);
+    assert!(reopened.should_stop());
+    assert_eq!(journal::guard_summary(&dir,1).unwrap().unwrap().outfield_left,2);
+    journal::reconcile_guard(&dir,1,true).unwrap();
+    assert!(journal::reconcile_guard(&dir,1,true).is_err());
+    reopened.reset();
+    reopened.ensure_cfg(&cfg);
+    reopened.initialize_guard(&cfg).unwrap();
+    assert_eq!(reopened.outfield_left,1);
+    // Replaying a verified old receipt while navigating does not count again.
+    let mut receipt=obs(&["获得","OK","在我的球队球员查看新球员"]);
+    receipt.probes.has_pixels=true;
+    assert!(reopened.step(&receipt,&cfg).is_confirm());
+    assert_eq!(reopened.outfield_left,1);
+    reopened.phase=Phase::BuyPayment;
+    assert_eq!(reopened.buy_payment(StudScreen::PaymentConfirm,&payment),BotAction::Confirm);
+    reopened.finish_stud_debit(StudDelivery::ProxyRead);
+    assert_eq!(reopened.buy_acquired(StudScreen::AcquiredPopup,&receipt),BotAction::Confirm);
+    assert_eq!(journal::guard_summary(&dir,1).unwrap().unwrap().outfield_left,0);
+    assert_eq!(reopened.buy_finish(),BotAction::Nothing);
+    assert!(journal::guard_summary(&dir,1).unwrap().is_none());
+    reopened.reset();
+    reopened.ensure_cfg(&cfg);
+    reopened.initialize_guard(&cfg).unwrap();
+    assert_eq!(reopened.outfield_left,2); // explicitly completed batch: new batch allowed.
+    std::fs::remove_dir(dir.join("stud-journal")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn release_replay_stud_journal_unwritable_or_unknown_account_blocks_confirmation() {
+    use super::Phase;
+    use crate::BotAction;
+    use std::sync::Arc;
+    let dir=std::env::temp_dir().join(format!("efb-stud-bad-{}-{}",std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::write(&dir,b"not-directory").unwrap();
+    let mut cfg = v2_core::AppConfig { dry_run: false, ..Default::default() };
+    cfg.stud_training.buy_goalkeeper_count=0;
+    cfg.stud_training.buy_outfield_count=1;
+    let mut s=StudScenario::buy();
+    s.configure_stud_guard(dir.clone(),Arc::new(||Some(1)));
+    s.ensure_cfg(&cfg);
+    let mut payment=Observation{words:transaction_words(false),..Default::default()};
+    payment.probes.has_pixels=true;
+    payment.probes.stud_transaction_focus=Some(true);
+    payment.probes.stud_amount_review=Some("0");
+    // Existing record path cannot be read; no side-effecting action even on
+    // a fully recognized payment dialog.
+    s.phase=Phase::BuyPayment;
+    assert_eq!(s.step(&payment,&cfg),BotAction::Nothing);
+    assert!(s.should_stop());
+    let mut s=StudScenario::buy();
+    s.configure_stud_guard(dir.clone(),Arc::new(||None));
+    s.ensure_cfg(&cfg);
+    s.phase=Phase::BuyPayment;
+    assert_eq!(s.step(&payment,&cfg),BotAction::Nothing);
+    assert!(s.should_stop());
+    std::fs::remove_file(dir).unwrap();
 }

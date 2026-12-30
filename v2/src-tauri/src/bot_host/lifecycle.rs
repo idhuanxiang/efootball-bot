@@ -11,6 +11,22 @@ pub(super) fn should_refuse_missing_game(
 }
 
 impl BotHost {
+    /// Serialize manual recovery with session admission and terminal cleanup.
+    pub(crate) fn rescue_window_checked(&self) -> Result<crate::tools::OkMessage, String> {
+        let mut st = lock(&self.state);
+        if st.running || st.starting || st.stopping || st.updating || st.rotation_owner.is_some()
+            || st.worker.as_ref().is_some_and(|w| !w.is_finished())
+        {
+            return Err("任务正在运行、启动、停止或换号，请结束后恢复窗口".into());
+        }
+        let result = crate::tools::rescue_game_window_inner(self.data_dir(), false);
+        match &result {
+            Ok(msg) => st.push_log("info", msg.message.clone()),
+            Err(e) => st.note_error(format!("手动恢复窗口失败：{e}")),
+        }
+        result
+    }
+
     /// 启动：读 `data/config.json`（损坏时 `load_from` 已改名 `.bad` 留档，
     /// 本次用默认配置继续跑，不把启动挡死）→ 注册全部场景 →
     /// `set_active(scenario_id)` → `reset_session` → 起后台线程。
@@ -158,6 +174,13 @@ impl BotHost {
         // R1 启动门禁（Windows）：最小化拒绝 + 手柄后端可用性校验。
         #[cfg(target_os = "windows")]
         {
+            // Resolve an earlier recovery before publishing a running session,
+            // muting audio, taking input ownership, or rejecting minimized
+            // windows. A verified recovery may bring the original window back.
+            if let Err(message) = crate::window720::recover_pending_windows(self.data_dir()) {
+                return Err(self.refuse_start(&format!("[窗口恢复] 启动拦截：{message}")));
+            }
+            check_cancel(&lock(&self.state))?;
             // ① 游戏窗口已最小化：WGC 抓不到最小化窗口，带 hwnd=0 启动
             // 只会 20s 一次重建失败、运行条却显示“运行中”空转（复验报告 §二附注）。
             // 游戏根本没启动时不拦（hwnd=0 + auto 探测链是既有容忍行为，
@@ -206,7 +229,8 @@ impl BotHost {
         if let Some(run) = run.as_ref() {
             engine.enable_collection_guard(run.is_first_step());
         }
-        for scenario in all_scenarios() {
+        for mut scenario in all_scenarios() {
+            scenario.configure_stud_guard(self.data_dir().to_path_buf(), std::sync::Arc::new(checkpoint::account));
             engine.register(scenario);
         }
         if !engine.set_active(scenario_id) {

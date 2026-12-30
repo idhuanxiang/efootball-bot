@@ -1,0 +1,91 @@
+import type { OkMessage, StudGuardSummary } from "./api";
+
+export type StudGuardChoice = "confirmed" | "not_completed" | "discard";
+export const STUD_MODES = ["intlstudbuy", "intlstudtrain", "intlstud"] as const;
+export const STUD_PENDING = ["buy_gk", "buy_outfield", "train"] as const;
+export type StudGuardRead = { summary: StudGuardSummary | null } | { error: string } | null;
+
+export function studGuardModeLabel(mode: string) {
+  switch (mode) {
+    case "intlstudbuy": return "仅购买";
+    case "intlstudtrain": return "仅培训";
+    case "intlstud": return "先买后训";
+    default: return "未知模式";
+  }
+}
+
+export function studGuardPendingLabel(pending: string | null) {
+  switch (pending) {
+    case "buy_gk": return "购买门将胚子（1 人）";
+    case "buy_outfield": return "购买非门将胚子（1 人）";
+    case "train": return "随机技巧培训（1 次）";
+    default: return "未知交易";
+  }
+}
+
+// Reject malformed data and all unknown pending types/modes. Older or future
+// command payloads must not silently permit purchase or training attempts.
+export function validStudGuardSummary(summary: StudGuardSummary | null): boolean {
+  return summary === null || (typeof summary === "object" && summary !== undefined
+    && typeof summary.review_token === "string" && summary.review_token.length > 0
+    && (STUD_MODES as readonly string[]).includes(summary.mode)
+    && (summary.pending === null || (STUD_PENDING as readonly string[]).includes(summary.pending))
+    && [summary.gk_left, summary.outfield_left, summary.train_remaining, summary.trained]
+      .every(n => Number.isSafeInteger(n) && n >= 0));
+}
+
+export function sameStudGuardSummary(a: StudGuardSummary | null, b: StudGuardSummary | null): boolean {
+  return a === b || !!a && !!b && a.review_token === b.review_token && a.mode === b.mode && a.pending === b.pending
+    && a.gk_left === b.gk_left && a.outfield_left === b.outfield_left
+    && a.train_remaining === b.train_remaining && a.trained === b.trained;
+}
+
+export function studGuardBlockReason(read: StudGuardRead, configMode: string | null, busy: boolean): string | null {
+  if (busy) return "正在核对工坊记录";
+  if (read === null) return "正在读取当前账号的工坊记录";
+  if ("error" in read) return read.error;
+  const batch = read.summary;
+  if (!validStudGuardSummary(batch)) return "工坊记录内容无法核实，请重新核对";
+  if (batch?.pending !== null && batch?.pending !== undefined) return "存在未决交易，请人工核账后再开始";
+  if (batch && batch.mode !== configMode) return "当前工坊模式与旧批次不同，请恢复原模式或明确结束旧批次";
+  return null;
+}
+
+export function studGuardChoiceAllowed(summary: StudGuardSummary | null, choice: StudGuardChoice): boolean {
+  if (!summary || !validStudGuardSummary(summary)) return false;
+  return choice === "discard" ? summary.pending === null : summary.pending !== null;
+}
+
+/** Recheck the state before applying the second confirmation. Never substitute
+ * a fresh token for a different batch/account the user did not review. */
+export async function applyStudGuardReview(
+  snapshot: StudGuardSummary, choice: StudGuardChoice,
+  api: { read:() => Promise<StudGuardSummary | null>; reconcile:(confirmed:boolean, reviewToken:string) => Promise<OkMessage>;
+    discard:(reviewToken:string) => Promise<OkMessage> },
+  stillCurrent: () => boolean,
+): Promise<{ type:"cancelled" } | {type:"changed"; summary:StudGuardSummary | null} | {type:"applied"; receipt:OkMessage}> {
+  if (!studGuardChoiceAllowed(snapshot,choice) || !stillCurrent()) return {type:"cancelled"};
+  const fresh = await api.read();
+  if (!validStudGuardSummary(fresh)) throw new Error("无法核实最新工坊记录");
+  if (!stillCurrent()) return {type:"cancelled"};
+  if (!sameStudGuardSummary(snapshot,fresh) || !studGuardChoiceAllowed(fresh,choice))
+    return {type:"changed",summary:fresh};
+  const receipt = choice === "discard" ? await api.discard(snapshot.review_token)
+    : await api.reconcile(choice === "confirmed", snapshot.review_token);
+  return {type:"applied",receipt};
+}
+
+export function studGuardChoiceText(summary: StudGuardSummary, choice: StudGuardChoice) {
+  if (choice === "discard") return {
+    title:"明确结束旧批次", button:"确认结束旧批次",
+    detail:"这会丢弃已核对的未完批次记录。之后启动将按当前配置主动开始新批次，而不是按旧剩余量执行；不会撤销游戏中已实际签约或培训的内容，也不会自动开始新批次。请确认是当前 Steam 账号的旧批次，且确实希望重开。",
+  };
+  const pending = studGuardPendingLabel(summary.pending);
+  return choice === "confirmed" ? {
+    title:"确认实际交易已完成", button:"确认已完成并记账",
+    detail:pending + "。仅当亲自核对当前 Steam 账号中这一笔实际已完成时确认；程序只将这一笔计入本地记录，绝不会再次向游戏提交。",
+  } : {
+    title:"确认实际交易未完成", button:"确认未完成并保留剩余",
+    detail:pending + "。仅当亲自核对当前 Steam 账号中这一笔实际未完成时确认；程序只解除本地未决标记、不扣减剩余，下一次手动启动时可继续，绝不会立即发送按键。",
+  };
+}

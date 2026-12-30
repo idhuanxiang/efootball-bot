@@ -253,7 +253,7 @@ use proxy::{
 use readiness::readiness_cached;
 
 #[cfg(target_os = "windows")]
-pub(crate) use window_ops::{find_game_window, game_window_minimized};
+pub(crate) use window_ops::{find_game_window, game_window_minimized, GAME_PROCESS_NAMES};
 pub(crate) use window_ops::rescue_game_window_inner;
 use window_ops::{fix_fullscreen_inner, inspect_game_window_mode};
 #[cfg(test)]
@@ -399,7 +399,7 @@ pub fn open_url(url: String) -> Result<OkMessage, String> {
 /// 任何事；找不到窗口返回 Err。
 #[tauri::command(rename_all = "snake_case")]
 pub fn rescue_game_window(host: State<'_, BotHost>) -> Result<OkMessage, String> {
-    rescue_game_window_inner(host.data_dir(), host.status().running)
+    host.rescue_window_checked()
 }
 
 

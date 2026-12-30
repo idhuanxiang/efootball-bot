@@ -30,6 +30,9 @@ pub(super) fn maybe_rebuild_capture(
         allow_screen_capture,
         now,
     } = req;
+    if !capture_recovery::capture_identity_matches(tick.hwnd, tick.capture_pid) {
+        tick.rebind_required = true;
+    }
     let ready = tick.capture_retry.ready(now);
     let menu_stall = ready
         && tick.collection.is_none()
@@ -81,6 +84,7 @@ pub(super) fn maybe_rebuild_capture(
     let rebuilt = match window {
         Some(h) => {
             let hwnd = h.0 as isize;
+            let pid = crate::window720::window_pid(hwnd);
             tick.last_hwnd_gone = None;
             let backend = tick.capture_retry.backend(
                 tick.capturer.backend_name(),
@@ -90,7 +94,7 @@ pub(super) fn maybe_rebuild_capture(
             );
             lock(state).push_log(
                 "warn",
-                format!("捕获{cause}：尝试 {backend}，等待首张可用画面"),
+                format!("捕获{cause}：尝试连接 {backend}，等待两张新鲜完整画面"),
             );
             // A screen-based backend should not probe an off-screen game.
             if !probe_only && backend != "wgc" && tick.parker.is_some() {
@@ -99,18 +103,27 @@ pub(super) fn maybe_rebuild_capture(
                     return Some(StopReason::WindowUnavailable);
                 }
             }
-            if hwnd != tick.hwnd {
+            if hwnd != tick.hwnd || pid != tick.capture_pid {
                 let parked = tick.parker.is_some();
                 if !super::stop_parking_checked(&mut tick.parker, state, "游戏窗口换绑") {
                     return Some(StopReason::WindowUnavailable);
                 }
                 tick.park_after_resize |= parked && tick.resize_target.is_some() && !tick.blind_unparked;
             }
-            let result = v2_vision::open_capturer_with_data_dir(backend, hwnd, tick.data_dir.clone())
+            let opened = if capture_recovery::capture_identity_matches(hwnd, pid)
+                && crate::window720::verified_capture_window(hwnd).is_some()
+            {
+                v2_vision::open_capturer_with_data_dir(backend, hwnd, tick.data_dir.clone())
+            } else {
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "打开捕获前游戏窗口身份核验失败"))
+            };
+            let result = opened
                 .and_then(|session| {
+                    lock(state).push_log("info", format!("捕获后端已连接 {backend}，尚未允许继续操作"));
                     capture_recovery::validate_session(
                         session,
                         capture_recovery::first_frame_budget(compat_mode, probe_only),
+                        hwnd, pid,
                         || {
                             stop.load(Ordering::Acquire)
                                 || tick.collection.as_ref().is_some_and(|run| run.is_cancelled())
@@ -118,11 +131,12 @@ pub(super) fn maybe_rebuild_capture(
                     )
                 })
                 .and_then(|session| {
-                    if tick.rebind_required && crate::window720::verified_capture_window(hwnd).is_none() {
+                    if !capture_recovery::capture_identity_matches(hwnd, pid) {
+                        tick.rebind_required = true;
                         return Err(std::io::Error::new(std::io::ErrorKind::NotFound,
                             "首帧验证期间游戏窗口已失效，等待重新绑定"));
                     }
-                    Ok((session, hwnd))
+                    Ok((session, hwnd, pid))
                 });
             Some(result)
         }
@@ -160,8 +174,14 @@ pub(super) fn maybe_rebuild_capture(
         }
     };
     let outcome = match rebuilt {
-        Some(Ok((c, hwnd))) => {
-            if tick.hwnd != hwnd {
+        Some(Ok((c, hwnd, pid))) => {
+            if !capture_recovery::capture_identity_matches(hwnd, pid) {
+                tick.rebind_required = true;
+                tick.resize_sample = None;
+                pad.publish(&v2_input::PadState::neutral());
+                return None;
+            }
+            if tick.hwnd != hwnd || tick.capture_pid != pid {
                 tick.resize_pending = tick.resize_target.is_some();
                 tick.resize_wait = capture_recovery::ResizeWaitBudget::new(Instant::now());
                 tick.resize_sample = None;
@@ -169,6 +189,7 @@ pub(super) fn maybe_rebuild_capture(
                 tick.pad_last_rebuild_attempt = None;
             }
             tick.hwnd = hwnd;
+            tick.capture_pid = pid;
             tick.rebind_required = false;
             if let Some(e) = lock(engine).as_mut() {
                 e.capture_rebound();
@@ -182,7 +203,7 @@ pub(super) fn maybe_rebuild_capture(
                 st.capture_active = Some(c.backend_name());
                 st.push_log(
                     "info",
-                    format!("捕获已恢复：{} 已收到可用画面", c.backend_name()),
+                    format!("捕获已恢复：{} 已核实两张新鲜完整画面，可以继续操作", c.backend_name()),
                 );
             }
             *verifying_unpark = false;
@@ -196,6 +217,10 @@ pub(super) fn maybe_rebuild_capture(
                 Arc::clone(&tick.ring),
                 Arc::clone(&tick.stale),
             );
+            tick.capturer.bind_input_target(hwnd, pid);
+            // Validate frames were consumed; only post-validation frames
+            // may become live decision evidence.
+            v2_vision::Capturer::discard_frames_before(&mut tick.capturer, Instant::now());
             tick.stale
                 .lock()
                 .map(|mut s| s.note_rebuild(true, Instant::now()))
@@ -207,12 +232,16 @@ pub(super) fn maybe_rebuild_capture(
         {
             return Some(StopReason::UserStop);
         }
-        Some(Err(e)) if probe_only => {
+        Some(Err(e)) if probe_only && !tick.rebind_required
+            && capture_recovery::capture_identity_matches(tick.hwnd, tick.capture_pid) => {
             lock(state).task_status.finish_capture();
             lock(state).push_log("warn", format!("菜单停滞复核失败，保留原捕获会话：{e}"));
             frame_ring::RebuildOutcome::Ok
         }
         Some(Err(e)) => {
+            if !capture_recovery::capture_identity_matches(tick.hwnd, tick.capture_pid) {
+                tick.rebind_required = true;
+            }
             tick.capture_retry.failed();
             {
                 let mut st = lock(state);

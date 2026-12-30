@@ -9,6 +9,15 @@ Set-Location $Repo
 if ($Version -cnotmatch '^([2-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.[0-9]+|-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
     throw 'Expected a valid v2+ version'
 }
+$tauri = (Get-Content -LiteralPath 'v2/src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
+$cargo = [regex]::Match((Get-Content -LiteralPath 'v2/src-tauri/Cargo.toml' -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+$lock = [regex]::Match((Get-Content -LiteralPath 'v2/Cargo.lock' -Raw), '(?m)^name = "efootball-bot"\r?\nversion = "([^"]+)"').Groups[1].Value
+if ($tauri -cne $Version -or $cargo -cne $Version -or $lock -cne $Version) {
+    throw "Version mismatch (requested=$Version, Tauri=$tauri, Cargo=$cargo, Cargo.lock=$lock)"
+}
+$code = [regex]::Escape("## v$Version")
+$note = [regex]::Match((Get-Content -LiteralPath 'CHANGELOG.md' -Raw), "(?ms)^$code[ \t]*\r?\n(.*?)(?=^## |\z)")
+if (!$note.Success -or !$note.Groups[1].Value.Trim()) { throw "Missing release notes for v$Version" }
 $env:EFOOTBALL_APP_VERSION = $Version
 $env:TAURI_CONFIG = @{version=$Version} | ConvertTo-Json -Compress
 if (-not $env:EFOOTBALL_BUNDLE_DML -or -not $env:EFOOTBALL_BUNDLE_VIIPER) {
@@ -50,7 +59,7 @@ Write-Host "Portable packaging: $($timer.Elapsed.TotalSeconds) seconds"
 # Runtime check on the actual packaged EXE (no WebView, game or pad session).
 # Verify the installer base has no embedded payload before NSIS bundling.
 function Test-ResourceMode([string]$Exe, [int]$Expected) {
-    $p = Start-Process -FilePath $Exe -ArgumentList '--verify-embedded-resources' -PassThru
+    $p = Start-Process -FilePath $Exe -ArgumentList '--verify-embedded-resources' -WindowStyle Hidden -PassThru
     try {
         if (-not $p.WaitForExit(90000)) {
             $p.Kill()

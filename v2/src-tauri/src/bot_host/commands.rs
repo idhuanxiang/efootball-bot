@@ -40,6 +40,96 @@ pub async fn bot_start(app: AppHandle, scenario_id: String, resume_checkpoint: O
     .await?
 }
 
+/// Summary bound to the current account, pending ledger and session. An
+/// opaque process-local token prevents stale confirmation after account or task
+/// switching, while keeping the account ID out of the frontend.
+#[derive(serde::Serialize)]
+pub struct StudGuardReviewSummary {
+    #[serde(flatten)]
+    summary: v2_bot::scenarios::stud::StudGuardSummary,
+    review_token: String,
+}
+
+fn stud_review_token(account: u32, generation: u64, summary: &v2_bot::scenarios::stud::StudGuardSummary) -> String {
+    use std::hash::BuildHasher;
+    static KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(std::collections::hash_map::RandomState::new);
+    format!("{:016x}", key.hash_one((account, generation, &summary.mode, summary.pending,
+        summary.gk_left, summary.outfield_left, summary.train_remaining, summary.trained)))
+}
+
+/// The state mutex serializes read/check/write with session admission and
+/// queue changes. Neither review action sends input or touches game state.
+fn stud_review_stopped(st: &HostState) -> Result<(), String> {
+    if st.running || st.starting || st.stopping || st.updating || st.rotation_owner.is_some()
+        || st.worker.as_ref().is_some_and(|w| !w.is_finished())
+        || st.collection.as_ref().is_some_and(|c| c.is_running())
+    {
+        return Err("请先停止挂机、换号或采集，再人工核对工坊交易".into());
+    }
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn stud_guard_summary(app: AppHandle) -> Result<Option<StudGuardReviewSummary>, String> {
+    run_blocking(app, |host| {
+        let st = lock(&host.state);
+        stud_review_stopped(&st)?;
+        let account = checkpoint::account().ok_or("无法确认当前 Steam 账号")?;
+        Ok(v2_bot::scenarios::stud::guard_summary(host.data_dir(), account)?.map(|summary| {
+            let review_token = stud_review_token(account, st.session_generation, &summary);
+            StudGuardReviewSummary { summary, review_token }
+        }))
+    }).await?
+}
+
+fn stud_guard_review(host: &BotHost, review_token: &str, confirmed: Option<bool>) -> Result<crate::tools::OkMessage, String> {
+    let mut st = lock(&host.state);
+    stud_review_stopped(&st)?;
+    let account = checkpoint::account().ok_or("无法确认当前 Steam 账号")?;
+    let summary = v2_bot::scenarios::stud::guard_summary(host.data_dir(), account)?.ok_or("工坊交易记录已变化，请重新核对")?;
+    if stud_review_token(account, st.session_generation, &summary) != review_token
+        || checkpoint::account() != Some(account)
+    {
+        return Err("账号、会话或交易记录已变化，请重新读取并核对".into());
+    }
+    let message = match confirmed {
+        Some(value) => {
+            v2_bot::scenarios::stud::reconcile_guard(host.data_dir(), account, value)?;
+            if value { "已人工核对交易完成，仅更新本地剩余计数" } else { "已人工核对交易未完成，仅清除未决标记" }
+        }
+        None => {
+            v2_bot::scenarios::stud::discard_reconciled_guard(host.data_dir(), account)?;
+            "已丢弃已核对的旧批次，下次按当前配置开启新批次"
+        }
+    };
+    st.push_log("info", message);
+    Ok(crate::tools::OkMessage { ok: true, message: message.into() })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn stud_guard_reconcile(app: AppHandle, confirmed: bool, review_token: String) -> Result<crate::tools::OkMessage, String> {
+    run_blocking(app, move |host| stud_guard_review(host, &review_token, Some(confirmed))).await?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn stud_guard_discard(app: AppHandle, review_token: String) -> Result<crate::tools::OkMessage, String> {
+    run_blocking(app, move |host| stud_guard_review(host, &review_token, None)).await?
+}
+
+#[test]
+fn stud_review_token_rejects_stale_account_session_and_pending_state() {
+    let mut summary = v2_bot::scenarios::stud::StudGuardSummary {
+        mode:"intlstudbuy".into(), pending:Some("buy_gk"), gk_left:1, outfield_left:0, train_remaining:0, trained:0
+    };
+    let token = stud_review_token(1, 9, &summary);
+    assert_eq!(token, stud_review_token(1, 9, &summary));
+    assert_ne!(token, stud_review_token(2, 9, &summary));
+    assert_ne!(token, stud_review_token(1, 10, &summary));
+    summary.pending = None;
+    assert_ne!(token, stud_review_token(1, 9, &summary));
+}
+
 /// The running engine belongs to the worker; queue one request for the match
 /// shown in the latest published status. Never lock the idle engine from IPC.
 pub(super) fn request_finish_current_inner(state: &Arc<Mutex<HostState>>) -> Result<BotStatus, String> {

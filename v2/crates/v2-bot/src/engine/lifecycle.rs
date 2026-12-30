@@ -259,6 +259,12 @@ impl BotEngine {
         }
     }
 
+    /// A queued one-shot belongs to the active scenario only. Scenario
+    /// handoff revokes it even if the host already delivered the request.
+    pub fn cancel_step(&mut self) {
+        self.session.step_once = false;
+    }
+
     /// 复位运行状态（停止后重新开始用）：清停止/暂停/单步/黑帧 streak 与
     /// 各大脑内部状态（B10：同时复位 MatchBrain 与 PopupBrain）及比赛会话
     /// 与 IdleTap 节流状态；场次计数不清零（会话统计由调用方在新建引擎时起算）。

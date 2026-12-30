@@ -37,6 +37,9 @@ use crate::post_match::PostMatchActivityController;
 use crate::scenarios::{cx, cy, norm, word_contains, Seq};
 use crate::{BotAction, Observation, Scenario};
 use crate::scenario::StudDelivery;
+mod journal;
+pub use journal::{reconcile_guard, discard_reconciled_guard, guard_summary, StudGuardSummary};
+use journal::Pending;
 
 /// 种马流程涉及的界面（C# `StudScreen`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +244,26 @@ pub(crate) fn owns_training_menu(obs: &Observation) -> bool {
         | StudScreen::SkillTraining => obs.probes.has_pixels,
         _ => false,
     }
+}
+
+/// Only the large, primary position badge of this exact player detail is
+/// authority for the category. Small card ratings, statistics and names
+/// can contain other position-like strings.
+pub(crate) fn contract_player_is_gk(obs: &Observation) -> Option<bool> {
+    if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels
+        || classify_stud(obs) != StudScreen::ContractDetail { return None; }
+    let mut positions = obs.words.iter().filter_map(|w| {
+        if !(0.30..0.37).contains(&cx(w)) || !(0.19..0.26).contains(&cy(w))
+            || !w.score.is_finite() || w.score < 0.80 { return None; }
+        match w.text.trim().to_ascii_uppercase().as_str() {
+            "GK" => Some(true),
+            "CF" | "SS" | "LWF" | "RWF" | "AMF" | "LMF" | "RMF" | "CMF"
+            | "DMF" | "LB" | "RB" | "CB" => Some(false),
+            _ => None,
+        }
+    });
+    let first = positions.next()?;
+    positions.next().is_none().then_some(first)
 }
 
 /// Verified non-payment buy navigation menus (`ContractPlayerList`, `ContractHome`, `SortPopup`).
@@ -691,6 +714,9 @@ pub struct StudScenario {
     review_reason: Option<&'static str>,
     skill_summary: String,
     sort_flips: i32,
+    sort_price_moves: u8,
+    wrong_candidates: u8,
+    category_review_since: Option<Instant>,
     filter_reset: bool,
     training_entry_retries: u8,
     position_started: bool,
@@ -725,6 +751,7 @@ pub struct StudScenario {
     stop_requested: bool,
     aborted: Option<String>,
     cfg_snapshot: Option<(i32, i32, bool, i32, bool)>,
+    journal: Option<journal::Binding>,
     /// 待发动作队列创建时的界面（B8 守卫：排空期间分类变了就清队列交回决策）。
     seq_screen: Option<StudScreen>,
     /// 左归位结束后必须在同一子菜单重新读卡片。
@@ -779,6 +806,9 @@ impl StudScenario {
             review_reason: None,
             skill_summary: String::new(),
             sort_flips: 0,
+            sort_price_moves: 0,
+            wrong_candidates: 0,
+            category_review_since: None,
             filter_reset: false,
             training_entry_retries: 0,
             position_started: false,
@@ -810,6 +840,7 @@ impl StudScenario {
             stop_requested: false,
             aborted: None,
             cfg_snapshot: None,
+            journal: None,
             seq_screen: None,
             submenu_homing: None,
         }
@@ -894,6 +925,65 @@ impl StudScenario {
         };
     }
 
+    fn initialize_guard(&mut self, cfg: &AppConfig) -> Result<(), String> {
+        let Some(binding) = self.journal.as_mut() else { return Ok(()); };
+        if cfg.dry_run {
+            if binding.account.is_some() {
+                return Err("真实工坊批次中途切换影子模式，请停止后重新启动".into());
+            }
+            binding.dry_seen = true;
+            return Ok(());
+        }
+        if binding.dry_seen {
+            return Err("影子工坊批次不能直接切换实际交易，请停止后重新启动".into());
+        }
+        if binding.account.is_some() { return Ok(()); }
+        let account = binding.verified_account()?;
+        let previous = journal::load(&binding.dir, account)?;
+        binding.account = Some(account);
+        let Some(previous) = previous else { return Ok(()); };
+        if previous.pending.is_some() {
+            // A previous process' generic receipt has no reliable identity.
+            // Human reconciliation is explicit and changes local counters only.
+            return Err("上次工坊交易尚未核对，请在停止状态下核对该笔结果后使用工坊恢复入口；不会重复提交".into());
+        }
+        if previous.mode != self.id() || Some(previous.config) != self.cfg_snapshot {
+            return Err("已有不同配置或模式的工坊批次，请明确结束旧批次后再启动".into());
+        }
+        self.gk_left = previous.gk_left;
+        self.outfield_left = previous.outfield_left;
+        self.train_remaining = previous.train_remaining;
+        self.trained_runs = previous.trained;
+        self.training = previous.training;
+        self.phase = if self.training { Phase::TrainGoMyTeam } else { Phase::BuyGoContract };
+        Ok(())
+    }
+
+    fn persist_guard(&self, pending: Option<Pending>) -> Result<(), String> {
+        let Some(binding) = &self.journal else { return Ok(()); };
+        // Offline replay and dry-run do not write real transaction records.
+        if binding.dry_seen { return Ok(()); }
+        let account = binding.verified_account()?;
+        if binding.account != Some(account) { return Err("工坊交易账号未绑定".into()); }
+        let config = self.cfg_snapshot.ok_or("工坊批次配置未绑定")?;
+        let credited = i32::from(self.skill_completed);
+        journal::save(&binding.dir, &journal::Record {
+            version: 1, account, mode: self.id().into(), config, training: self.training,
+            gk_left: self.gk_left, outfield_left: self.outfield_left,
+            train_remaining: (self.train_remaining - credited).max(0),
+            trained: self.trained_runs + credited, pending,
+        })
+    }
+
+    fn finish_guard(&self) -> Result<(), String> {
+        let Some(binding) = &self.journal else { return Ok(()); };
+        if binding.dry_seen { return Ok(()); }
+        let account = binding.verified_account()?;
+        if binding.account != Some(account) { return Err("工坊交易账号未绑定".into()); }
+        // A current terminal receipt must have been persisted before deletion.
+        journal::discard_reconciled_guard(&binding.dir, account)
+    }
+
     /// 测试/诊断钩子：把熔断计时（流程起点/同屏起点/上次进展）往前拨
     /// `duration`（模拟墙钟流逝；真实运行不调）。
     pub fn fast_forward_clock(&mut self, duration: Duration) {
@@ -947,6 +1037,7 @@ impl StudScenario {
             self.seq_screen = None;
             return BotAction::Wait(400);
         }
+        if let Err(e) = self.finish_guard() { return self.abort(&e); }
         self.phase = Phase::BuyDone;
         self.stop_requested = true;
         BotAction::Nothing
@@ -981,6 +1072,10 @@ impl StudScenario {
 
     /// 培训结束（C# `FinishTrainingAsync`）。
     fn finish_training(&mut self, outcome: TrainingEnd) -> BotAction {
+        if self.transaction_sent_at.is_none()
+            && matches!(outcome, TrainingEnd::QuotaMet | TrainingEnd::ListExhausted) {
+            if let Err(e) = self.finish_guard() { return self.abort(&e); }
+        }
         self.training_end = Some(outcome);
         self.phase = Phase::TrainStopped;
         self.stop_requested = true;
@@ -1044,8 +1139,17 @@ impl StudScenario {
         if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels {
             return BotAction::Wait(350);
         }
+        // Native execution must carry the independently read amount from
+        // this same frame, not just the full-frame OCR candidate. Direct
+        // scenario replay without a host journal may inject verified probes.
+        if self.journal.is_some() && !self.training && obs.probes.stud_amount_review != Some("0") {
+            return BotAction::Wait(350);
+        }
         match obs.probes.stud_transaction_focus {
             Some(true) => {
+                let pending = if self.training { Pending::Train }
+                    else if self.buying_gk { Pending::BuyGk } else { Pending::BuyOutfield };
+                if let Err(e) = self.persist_guard(Some(pending)) { return self.abort(&e); }
                 self.phase = next;
                 self.transaction_review_since = None;
                 self.review_reason = None;
@@ -1199,6 +1303,7 @@ impl StudScenario {
             }
             StudScreen::SortPopup => {
                 self.sort_flips = 0;
+                self.sort_price_moves = 0;
                 self.seq.push_n(BotAction::DpadUp, 9);
                 self.seq.push_n(BotAction::DpadDown, 3);
                 self.phase = Phase::BuySortConfirm;
@@ -1211,19 +1316,32 @@ impl StudScenario {
     fn buy_sort_confirm(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::ContractPlayerList => {
-                self.phase = Phase::BuyPick;
+                // The sort dialog cannot be considered verified merely
+                // because it disappeared (e.g. a dropped A or user B).
+                self.phase = Phase::BuySortOpen;
                 BotAction::Wait(300)
             }
-            StudScreen::SortPopup => match sort_arrow_up(obs) {
-                Some(false) if self.sort_flips < 2 => {
-                    self.sort_flips += 1;
-                    BotAction::PressY
+            StudScreen::SortPopup if !obs.evidence_stale && !obs.mostly_black && obs.probes.has_pixels => {
+                if !obs.probes.stud_sort_price_focused {
+                    if self.sort_price_moves >= 4 {
+                        return self.abort("无法核实价格排序行焦点，已停止避免选错球员");
+                    }
+                    self.sort_price_moves += 1;
+                    return BotAction::DpadDown.with_wait(350);
                 }
-                _ => {
-                    self.phase = Phase::BuySortClose;
-                    BotAction::Confirm
+                match sort_arrow_up(obs) {
+                    Some(false) if self.sort_flips < 2 => {
+                        self.sort_flips += 1;
+                        BotAction::PressY
+                    }
+                    Some(false) => self.abort("价格排序仍为降序，已停止避免选错球员"),
+                    Some(true) => {
+                        self.phase = Phase::BuySortClose;
+                        BotAction::Confirm
+                    }
+                    None => BotAction::Wait(350),
                 }
-            },
+            }
             _ => self.wait(),
         }
     }
@@ -1257,11 +1375,11 @@ impl StudScenario {
                     return self.buy_finish();
                 }
                 // 归顶（2 次上足以确保回到首行，避免盲按 9 次触发静态菜单误判）→ 第 1 张（门将）/ 下 1 格第 2 张（非门将）→ A。
-                self.seq.push_n(BotAction::DpadUp, 2);
-                if !self.buying_gk {
-                    self.seq.push(BotAction::DpadDown);
-                }
+                let skip = usize::from(self.wrong_candidates);
+                self.seq.push_n(BotAction::DpadUp, 2 + skip);
+                self.seq.push_n(BotAction::DpadDown, skip + usize::from(!self.buying_gk));
                 self.seq.push(BotAction::Confirm);
+                self.category_review_since = None;
                 self.acquired_counted = false;
                 self.begin_card();
                 self.phase = Phase::BuyDetail;
@@ -1277,13 +1395,39 @@ impl StudScenario {
                 if obs.probes.dialog_panel_on_black || obs.contains_joined("取消") {
                     return BotAction::Wait(180);
                 }
-                self.phase = Phase::BuyPayment;
-                self.transaction_review_since.get_or_insert_with(Instant::now);
-                BotAction::Confirm
+                match contract_player_is_gk(obs) {
+                    Some(actual_gk) if actual_gk == self.buying_gk => {
+                        self.category_review_since = None;
+                        self.phase = Phase::BuyPayment;
+                        self.transaction_review_since.get_or_insert_with(Instant::now);
+                        BotAction::Confirm
+                    }
+                    Some(_) => {
+                        // Equal-priced cards can reorder or a move can be missed.
+                        // Back out before opening a payment dialog.
+                        if self.wrong_candidates >= 4 {
+                            return self.abort("连续候选球员实际位置与目标不符，请核对价格排序");
+                        }
+                        self.wrong_candidates += 1;
+                        self.phase = Phase::BuyPick;
+                        self.category_review_since = None;
+                        BotAction::Back.with_wait(600)
+                    }
+                    None => {
+                        if self.category_review_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(12) {
+                            return self.abort("未能核实球员实际位置，已停止避免签错球员");
+                        }
+                        BotAction::Wait(350)
+                    }
+                }
             }
             StudScreen::PaymentConfirm => {
-                self.phase = Phase::BuyPayment;
-                BotAction::Wait(300)
+                // An unexpected payment dialog did not originate from a
+                // verified category in this attempt. Never submit it.
+                if !obs.evidence_stale && !obs.mostly_black && obs.probes.stud_transaction_focus.is_some() {
+                    self.phase = Phase::BuyGoContract;
+                    BotAction::Back.with_wait(600)
+                } else { BotAction::Wait(350) }
             }
             StudScreen::AcquiredPopup => {
                 self.phase = Phase::BuyAcquired;
@@ -1341,6 +1485,7 @@ impl StudScenario {
                     }
                     self.transaction_sent_at = None;
                     self.count_acquired_once();
+                    if let Err(e) = self.persist_guard(None) { return self.abort(&e); }
                 }
                 self.phase = Phase::BuyPostAcquire;
                 BotAction::Wait(300)
@@ -1355,6 +1500,7 @@ impl StudScenario {
                 }
                 if self.transaction_sent_at.take().is_some() {
                     self.count_acquired_once();
+                    if let Err(e) = self.persist_guard(None) { return self.abort(&e); }
                 }
                 self.transaction_review_since = None;
                 self.phase = Phase::BuyPostAcquire;
@@ -1368,6 +1514,7 @@ impl StudScenario {
     fn count_acquired_once(&mut self) {
         if !self.acquired_counted {
             self.acquired_counted = true;
+            self.wrong_candidates = 0;
             if self.buying_gk { self.gk_left -= 1; } else { self.outfield_left -= 1; }
         }
     }
@@ -1793,7 +1940,7 @@ impl StudScenario {
                 }
                 if self.train_all {
                     let visible = read_visible_player_count(obs);
-                    self.train_remaining = visible.unwrap_or(50).clamp(0, 50);
+                    self.train_remaining = visible.unwrap_or(50).clamp(0, 50).min((50-self.trained_runs).max(0));
                     self.list_player_count = self.train_remaining;
                     self.list_count_exact = visible.is_some();
                     if self.train_remaining == 0 {
@@ -2011,6 +2158,7 @@ impl StudScenario {
                     self.result_identity = identity;
                     self.skill_result_recorded = true;
                     self.skill_completed = true;
+                    if let Err(e) = self.persist_guard(None) { return self.abort(&e); }
                     let name =
                         self.result_identity.0.clone().unwrap_or_else(|| "未知技巧".to_string());
                     *self.skill_results.entry(name).or_insert(0) += 1;
@@ -2155,7 +2303,10 @@ impl Scenario for StudScenario {
     fn reset(&mut self) {
         let chain = self.chain_to_train;
         let training = if chain { false } else { self.training };
+        let mut journal = self.journal.take();
+        if let Some(binding) = &mut journal { binding.account = None; binding.dry_seen = false; }
         *self = Self::new_with_mode(training, chain);
+        self.journal = journal;
     }
 
     // M2 遗留边信道：委托给固有方法（`Self::…` 调固有方法，避免递归）。
@@ -2221,7 +2372,7 @@ impl Scenario for StudScenario {
             self.paused_at.get_or_insert(at);
         } else if let Some(start) = self.paused_at.take() {
             for timer in [&mut self.transaction_review_since, &mut self.transaction_sent_at,
-                &mut self.started_at, &mut self.screen_since, &mut self.last_progress_at]
+                &mut self.category_review_since, &mut self.started_at, &mut self.screen_since, &mut self.last_progress_at]
                 .into_iter().flatten()
             {
                 // A single step while paused may have armed a newer timer.
@@ -2231,12 +2382,20 @@ impl Scenario for StudScenario {
         }
     }
 
+    fn configure_stud_guard(&mut self, dir: std::path::PathBuf, account_reader: journal::AccountReader) {
+        self.journal = Some(journal::Binding { dir, account_reader, account: None, dry_seen: false });
+    }
+
     fn stud_debit_requested(&self) -> bool { self.debit_requested }
 
     fn finish_stud_debit(&mut self, delivery: StudDelivery) {
         if !std::mem::take(&mut self.debit_requested) { return; }
         self.debit_delivery = Some(delivery);
         if delivery == StudDelivery::BlockedBeforePress {
+            if let Err(e) = self.persist_guard(None) {
+                self.abort(&e);
+                return;
+            }
             self.transaction_sent_at = None;
             self.phase = if self.training { Phase::TrainSkillConfirm } else { Phase::BuyPayment };
             self.blocked_presses += 1;
@@ -2323,12 +2482,12 @@ impl Scenario for StudScenario {
                 && expected_skill_ok(obs))
             || matches!(screen, StudScreen::AcquiredPopup | StudScreen::PaymentConfirm
                 | StudScreen::SkillResult | StudScreen::SkillConfirm)
-            || (!self.training && screen == StudScreen::PostAcquireDetail)
+            || (!self.training && matches!(screen, StudScreen::PostAcquireDetail | StudScreen::ContractDetail))
             || (self.training && owns_training_menu(obs))
     }
 
     fn wants_fresh_ocr(&self) -> bool {
-        self.resume_review || self.seq.is_empty() && (matches!(self.phase, Phase::BuyPayment | Phase::BuyAcquired
+        self.resume_review || self.seq.is_empty() && (matches!(self.phase, Phase::BuySortConfirm | Phase::BuyDetail | Phase::BuyPayment | Phase::BuyAcquired
             | Phase::TrainSkillConfirm | Phase::TrainSkillResult | Phase::TrainSkillBackPage) || self.submenu_homing.is_some() || (self.training
             && matches!(self.phase, Phase::TrainOpenAction | Phase::TrainOpenFilter
                 | Phase::TrainFilterComplete | Phase::TrainApplied | Phase::TrainPickPlayer
@@ -2339,6 +2498,7 @@ impl Scenario for StudScenario {
         self.ensure_cfg(cfg);
         self.debit_requested = false;
         if self.stop_requested { return BotAction::Nothing; }
+        if let Err(e) = self.initialize_guard(cfg) { return self.abort(&e); }
         if self.resume_review {
             if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels {
                 return BotAction::Wait(180);
@@ -2398,6 +2558,11 @@ impl Scenario for StudScenario {
         if self.transaction_sent_at.is_some() {
             return if self.training { self.train_skill_result(screen, obs) }
                 else { self.buy_acquired(screen, obs) };
+        }
+        if self.journal.is_some() && !self.train_all && self.training
+            && self.train_remaining == 0 && self.trained_runs > 0
+            && self.phase == Phase::TrainGoMyTeam {
+            return self.finish_training(TrainingEnd::QuotaMet);
         }
         if screen == StudScreen::Unknown {
             use crate::match_brain::{MatchBrain, PageKind};

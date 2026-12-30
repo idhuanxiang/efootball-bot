@@ -942,7 +942,6 @@ pub(crate) fn recover_free_gp_focus(
     mut read: impl FnMut(&v2_vision::Bgra<'_>) -> Option<Word>,
 ) -> Option<bool> {
     use crate::match_numbers::Region;
-    let v = BgraView::from_frame(frame)?;
     let in_row = |w: &Word| {
         (0.35..=0.65).contains(&(w.x + w.w * 0.5)) && (0.51..0.60).contains(&(w.y + w.h * 0.5))
     };
@@ -968,6 +967,57 @@ pub(crate) fn recover_free_gp_focus(
             _ => return None,
         }
     }
+    let region = free_gp_digit_region(frame)?;
+    let digit = read(&region.crop_digit(frame)?)?;
+    if digit.text.trim() != "0" || !(0.85..=1.0).contains(&digit.score) {
+        return None;
+    }
+    // Recheck the intent and Cancel on this same frame. Never convert
+    // an ambiguous or non-zero price to zero with a text substitution.
+    // Only the title, intent and Cancel bands participate in the final check.
+    // Never copy the player profile or balance into the local review.
+    let mut augmented: Vec<_> = words.iter().filter(|w| {
+        (0.25..=0.75).contains(&(w.x + w.w * 0.5))
+            && (0.29..=0.72).contains(&(w.y + w.h * 0.5)) && !in_row(w)
+    }).cloned().collect();
+    for (region, is_body) in [
+        (Region { x0: 0.426, x1: 0.574, y0: 0.426, y1: 0.464 }, true),
+        (Region { x0: 0.475, x1: 0.525, y0: 0.625, y1: 0.672 }, false),
+    ] {
+        let matches_field = |raw: &str| {
+            let text = crate::ocr_norm::normalize_text(raw);
+            if is_body { gp_signing_intent(&text) } else { text == "取消" }
+        };
+        if words.iter().any(|w| (region.x0..=region.x1).contains(&(w.x + w.w * 0.5))
+            && (region.y0..=region.y1).contains(&(w.y + w.h * 0.5))
+            && matches_field(&w.text)) {
+            continue;
+        }
+        let line = read(&region.crop_line(frame)?)?;
+        if !(0.90..=1.0).contains(&line.score) || !matches_field(&line.text) {
+            return None;
+        }
+        augmented.push(Word { x: region.x0, y: region.y0, w: region.x1 - region.x0,
+            h: region.y1 - region.y0, ..line });
+    }
+    augmented.push(Word {
+        x: region.x0,
+        y: region.y0,
+        w: region.x1 - region.x0,
+        h: region.y1 - region.y0,
+        ..digit
+    });
+    // A clipped heading is only recoverable after the GP icon, one-digit
+    // geometry and the isolated 0 have all been validated on this frame.
+    transaction_focus(frame, &augmented, true)
+}
+
+/// Require the GP icon and exactly one centered glyph before allowing a
+/// full-frame amount read to authorize a zero. Paid amounts can be truncated
+/// by OCR even when the final zero is recognized confidently.
+fn free_gp_digit_region(frame: &Frame) -> Option<crate::match_numbers::Region> {
+    use crate::match_numbers::Region;
+    let v = BgraView::from_frame(frame)?;
     // The GP icon precedes one centred character. With a wider price the
     // icon shifts left. Reject extra ink on either side, even if OCR missed it.
     let (x0, x1, y0, y1) = v.rect(0.36, 0.64, 0.53, 0.565);
@@ -1014,48 +1064,7 @@ pub(crate) fn recover_free_gp_focus(
     } else {
         Region { x0, x1: x0 + 0.021, y0: 0.531, y1: 0.565 }
     };
-    let digit = read(&region.crop_digit(frame)?)?;
-    if digit.text.trim() != "0" || !(0.85..=1.0).contains(&digit.score) {
-        return None;
-    }
-    // Recheck the intent and Cancel on this same frame. Never convert
-    // an ambiguous or non-zero price to zero with a text substitution.
-    // Only the title, intent and Cancel bands participate in the final check.
-    // Never copy the player profile or balance into the local review.
-    let mut augmented: Vec<_> = words.iter().filter(|w| {
-        (0.25..=0.75).contains(&(w.x + w.w * 0.5))
-            && (0.29..=0.72).contains(&(w.y + w.h * 0.5)) && !in_row(w)
-    }).cloned().collect();
-    for (region, is_body) in [
-        (Region { x0: 0.426, x1: 0.574, y0: 0.426, y1: 0.464 }, true),
-        (Region { x0: 0.475, x1: 0.525, y0: 0.625, y1: 0.672 }, false),
-    ] {
-        let matches_field = |raw: &str| {
-            let text = crate::ocr_norm::normalize_text(raw);
-            if is_body { gp_signing_intent(&text) } else { text == "取消" }
-        };
-        if words.iter().any(|w| (region.x0..=region.x1).contains(&(w.x + w.w * 0.5))
-            && (region.y0..=region.y1).contains(&(w.y + w.h * 0.5))
-            && matches_field(&w.text)) {
-            continue;
-        }
-        let line = read(&region.crop_line(frame)?)?;
-        if !(0.90..=1.0).contains(&line.score) || !matches_field(&line.text) {
-            return None;
-        }
-        augmented.push(Word { x: region.x0, y: region.y0, w: region.x1 - region.x0,
-            h: region.y1 - region.y0, ..line });
-    }
-    augmented.push(Word {
-        x: region.x0,
-        y: region.y0,
-        w: region.x1 - region.x0,
-        h: region.y1 - region.y0,
-        ..digit
-    });
-    // A clipped heading is only recoverable after the GP icon, one-digit
-    // geometry and the isolated 0 have all been validated on this frame.
-    transaction_focus(frame, &augmented, true)
+    Some(region)
 }
 
 /// Numeric stud transaction controls are not ordinary text buttons. Require
@@ -1084,6 +1093,7 @@ fn transaction_focus(frame: &Frame, words: &[Word], isolated_zero: bool) -> Opti
     let payment = (heading.contains("付款确认") || (isolated_zero && heading.contains("付款")))
         && gp_signing_intent(&body);
     if isolated_zero && !payment { return None; }
+    if payment && free_gp_digit_region(frame).is_none() { return None; }
     let training = heading.contains("执行训练课") && body.contains("随机技巧代币")
         && !body.contains("选择技巧代币");
     if payment == training || heading.contains("无法执行动作") || body.contains("物品不足") {
@@ -1182,6 +1192,20 @@ fn skill_ok_shape(v: &BgraView<'_>) -> bool {
 /// 判定阈值（内容角 0.10、草地绿 0.30、暗场兜底 0.60、亮色页 0.60、
 /// 蓝推进键 0.12）照搬 C# `ScreenProbe.cs`，**未在真机帧上标定**。
 #[must_use]
+fn stud_sort_price_focused(frame: &Frame, words: &[Word]) -> bool {
+    let norm = |w: &Word| crate::ocr_norm::normalize_text(&w.text);
+    if !words.iter().any(|w| (0.51..0.90).contains(&(w.x+w.w*0.5))
+        && (0.04..0.18).contains(&(w.y+w.h*0.5)) && norm(w) == "排序") {
+        return false;
+    }
+    let mut prices = words.iter().filter(|w| (0.52..0.72).contains(&(w.x+w.w*0.5))
+        && (0.30..0.55).contains(&(w.y+w.h*0.5)) && norm(w) == "价格");
+    let Some(price) = prices.next() else { return false; };
+    if prices.next().is_some() { return false; }
+    let y = price.y + price.h*0.5;
+    crate::probes::bright_percent(frame, 0.64, 0.89, f64::from((y-0.015).max(0.0)), f64::from((y+0.015).min(1.0))) >= 85
+}
+
 pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
     let Some(v) = BgraView::from_frame(frame) else {
         return ScreenProbes::default();
@@ -1264,6 +1288,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         stud_empty_skill_slot: stud_has_empty_skill_slot_pixels(frame),
         stud_transaction_focus: stud_transaction_focus(frame, words),
         stud_amount_review: None,
+        stud_sort_price_focused: stud_sort_price_focused(frame, words),
         stud_player_actions_panel,
         stud_player_actions_first_focused,
         stud_filter_focus_y: stud_filter_focus_y(&v, words),

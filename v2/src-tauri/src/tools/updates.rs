@@ -1764,6 +1764,10 @@ mod tests {
         let stage = dir.join("staging");
         fs::create_dir_all(&stage).unwrap();
         fs::write(&current, b"old").unwrap();
+        let config = dir.join("config.json");
+        let stats = dir.join("daily-stats-v2.json");
+        fs::write(&config, b"config fixture").unwrap();
+        fs::write(&stats, b"stats fixture").unwrap();
         let (base, server) = serve(vec![
             (
                 "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.ebdp2",
@@ -1790,6 +1794,8 @@ mod tests {
         assert!(failure.contains("SHA256 校验失败"));
         assert_eq!(fs::read(&current).unwrap(), b"old");
         assert!(!current.with_extension("old").exists());
+        assert_eq!(fs::read(config).unwrap(), b"config fixture");
+        assert_eq!(fs::read(stats).unwrap(), b"stats fixture");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1850,6 +1856,10 @@ mod tests {
             let new_exe = dir.join("new.exe");
             fs::write(&current, b"old file").unwrap();
             fs::write(&new_exe, b"new file").unwrap();
+            let config = dir.join("config.json");
+            let stats = dir.join("daily-stats-v2.json");
+            fs::write(&config, b"config fixture").unwrap();
+            fs::write(&stats, b"stats fixture").unwrap();
             let handoff = update_handoff::Handoff::create(&current, "123-456", "2.0.3").unwrap();
             let result = install_and_launch_update(&new_exe, &current, &dir, |installed| {
                 assert_eq!(fs::read(installed).unwrap(), b"new file");
@@ -1864,6 +1874,8 @@ mod tests {
             assert!(result.unwrap_err().contains("已恢复旧版"));
             assert_eq!(fs::read(&current).unwrap(), b"old file");
             assert!(!current.with_extension("old").exists());
+            assert_eq!(fs::read(config).unwrap(), b"config fixture");
+            assert_eq!(fs::read(stats).unwrap(), b"stats fixture");
             drop(handoff);
             fs::remove_dir_all(dir).unwrap();
         }

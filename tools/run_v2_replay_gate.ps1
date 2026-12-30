@@ -1,30 +1,84 @@
+param([switch]$SelfTest)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $manifest = Join-Path $root 'v2/Cargo.toml'
+function Assert-ReplayResults {
+    param(
+        [string[]]$OutputLines,
+        [string[]]$ExpectedTests,
+        [string[]]$ExpectedIgnored = @()
+    )
+    $expected = @($ExpectedTests) + @($ExpectedIgnored)
+    foreach ($name in $expected) {
+        if (@($expected | Where-Object { $_ -ceq $name }).Count -ne 1) {
+            throw "Duplicate replay manifest entry: $name"
+        }
+    }
+    $actual = @(
+        foreach ($line in $OutputLines) {
+            if ($line -cmatch '^test (?<name>[\w:]+) \.\.\. (?<status>ok|FAILED|ignored(?:,.*)?)\s*$') {
+                [PSCustomObject]@{ Name = $Matches.name; Status = $Matches.status }
+            }
+        }
+    )
+    $disagreement = @(
+        foreach ($name in $expected) {
+            $rows = @($actual | Where-Object { $_.Name -ceq $name })
+            $required = $ExpectedTests -ccontains $name
+            if ($rows.Count -ne 1 -or ($required -and $rows[0].Status -cne 'ok') -or
+                (-not $required -and $rows[0].Status -cnotmatch '^ignored(?:,.*)?$')) {
+                $name
+            }
+        }
+        foreach ($row in $actual) {
+            if ($expected -cnotcontains $row.Name) { "unexpected: $($row.Name)" }
+        }
+    )
+    if ($disagreement.Count -ne 0) {
+        throw "Offline replay manifest disagreement (missing, skipped, duplicate, unexpected): $($disagreement -join ', ')"
+    }
+}
+
 function Invoke-ReplaySuite {
     param(
         [string[]]$CargoArgs,
-        [string[]]$ExpectedTests
+        [string[]]$ExpectedTests,
+        [string[]]$ExpectedIgnored = @()
     )
-
-    # libtest can succeed with zero matches or ignored tests. Require one actual
-    # pass per mandatory test; a passing extra test cannot compensate for a skip.
+    # A libtest exit of 0 does not prove that each exact test ran. Check the
+    # complete per-binary manifest, including the explicit private exclusions.
     $output = @()
     & cargo @CargoArgs |
         Tee-Object -Variable output |
         ForEach-Object { Write-Host $_ }
     $testExit = $LASTEXITCODE
     if ($testExit -ne 0) { exit $testExit }
+    Assert-ReplayResults -OutputLines $output -ExpectedTests $ExpectedTests -ExpectedIgnored $ExpectedIgnored
+}
 
-    $notPassed = @(
-        foreach ($name in $ExpectedTests) {
-            $pattern = '^test ' + [regex]::Escape($name) + ' \.\.\. ok\s*$'
-            if (@($output -cmatch $pattern).Count -ne 1) { $name }
-        }
+if ($SelfTest) {
+    $pass = @('test module::case ... ok', 'test private ... ignored')
+    Assert-ReplayResults -OutputLines $pass -ExpectedTests @('module::case') -ExpectedIgnored @('private')
+    $badCases = @(
+        ,@('test private ... ignored')
+        ,@('test renamed ... ok', 'test private ... ignored')
+        ,@('test module::case ... ignored', 'test private ... ignored')
+        ,@('test module::case ... ok', 'test module::case ... ignored', 'test private ... ignored')
+        ,@('test module::case ... ok', 'test private ... ignored', 'test extra ... ok')
+        ,@('test module::case ... ok', 'test private ... ok')
     )
-    if ($notPassed.Count -ne 0) {
-        throw "Required offline replays did not pass exactly once (missing, skipped, or duplicate): $($notPassed -join ', ')"
+    foreach ($case in $badCases) {
+        $failed = $false
+        try { Assert-ReplayResults -OutputLines $case -ExpectedTests @('module::case') -ExpectedIgnored @('private') }
+        catch { $failed = $true }
+        if (-not $failed) { throw "Replay manifest checker accepted invalid results: $($case -join '; ')" }
     }
+    $duplicateFailed = $false
+    try { Assert-ReplayResults -OutputLines @('test module::case ... ok') -ExpectedTests @('module::case','module::case') }
+    catch { $duplicateFailed = $true }
+    if (-not $duplicateFailed) { throw 'Replay manifest checker accepted duplicate required entries' }
+    Write-Host 'Replay manifest self-test: valid result + 7 failure modes passed'
+    return
 }
 
 $expectedLibReplays = @(
@@ -101,6 +155,9 @@ $expectedLibReplays = @(
     'scenarios::stud::is_at_menu_tests::release_replay_stud_delivery_and_pause_never_repeat_possible_debit',
     'scenarios::stud::is_at_menu_tests::release_replay_stud_closing_an_overlay_is_bounded_and_idempotent',
     'scenarios::stud::is_at_menu_tests::release_replay_stud_missing_ok_review_only_for_weak_green_panel',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_wrong_position_and_sort_focus_never_authorize_payment',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_journal_blocks_prior_pending_and_restores_confirmed_quota',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_journal_unwritable_or_unknown_account_blocks_confirmation',
     'scenarios::ai_ladder::tests::release_replay_ladder_promotion_failure_is_not_a_goal_or_repeated_approval',
     'scenarios::ai_ladder::tests::release_replay_ladder_opponent_preview_does_not_reenter_the_residual_guide',
     'engine::tests::release_replay_stud_unmodified_public_transaction_frames_use_real_ocr',
@@ -139,7 +196,31 @@ $expectedLibReplays = @(
     'scenarios::weekly::tests::release_replay_weekly_next_opponent_then_loan_players_each_own_their_ok',
     'scenarios::weekly::tests::release_replay_weekly_difficulty_retries_only_once_on_verified_unchanged_target',
     'scenarios::weekly::tests::release_replay_difficulty_confirm_then_next_opponent_notice',
-    'scenarios::weekly::tests::release_replay_weekly_retries_are_bounded'
+    'scenarios::weekly::tests::release_replay_weekly_retries_are_bounded',
+    'engine::dialog_review::tests::release_replay_493_campaign_rejects_flicker_and_allows_last_transition',
+    'engine::dialog_review::tests::release_replay_494_fulltime_stats_to_ratings_clears_unknown_and_confirms',
+    'engine::dialog_review::tests::release_replay_495_footer_and_exchange_and_cancel_guards',
+    'engine::dialog_review::tests::release_replay_queue_return_backs_out_of_weekly_events_list_with_continue_button',
+    'engine::dialog_review::tests::release_replay_reward_browse_respects_actions_and_stud',
+    'engine::recovery::tests::release_replay_fault_budgets_across_registered_scenarios',
+    'popup_brain::tests::release_replay_493_known_notice_late_body_needs_two_fresh_changed_reads',
+    'popup_brain::tests::release_replay_center_lines_ignore_animation_and_require_matching_structure',
+    'scenarios::ai_ladder::tests::release_replay_ladder_skip_requires_current_division_and_button',
+    'scenarios::my_league::exp_panel_tests::release_replay_exp_panel_interrupt_does_not_clear_the_purchase_check',
+    'scenarios::my_league::exp_panel_tests::release_replay_exp_panel_missing_label_never_immediately_launches',
+    'scenarios::my_league::exp_panel_tests::release_replay_late_ok_during_panel_switch_requires_new_home_evidence',
+    'scenarios::my_league::points_entry_tests::release_replay_exp_debit_all_multipliers_and_identical_price_non_exp',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_expected_result_without_description_or_header',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_late_payment',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_restart_on_free_payment_reselects_without_signing',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_result_overlay_after_early_confirm_counts_once',
+    'scenarios::stud::is_at_menu_tests::release_replay_stud_two_cards_late_ok_does_not_spend_twice',
+    'scenarios::weekly::tests::release_replay_activity_inbox_ignores_hud_but_keeps_safety_guards',
+    'scenarios::weekly::tests::release_replay_weekly_01_02_resume_and_finish_complete_chain',
+    'scenarios::weekly::tests::release_replay_weekly_completed_challenge_returns_instead_of_confirming',
+    'scenarios::weekly::tests::release_replay_weekly_delayed_setup_over_contract_reward',
+    'scenarios::weekly::tests::release_replay_weekly_readable_02_uses_direct_right_from_completed_01',
+    'scenarios::weekly::tests::release_replay_weekly_two_checks_still_requires_real_tail'
 )
 
 Invoke-ReplaySuite -CargoArgs @(
@@ -151,7 +232,8 @@ $expectedClassificationReplays = @(
     'baseline_real_testdata_manifest_tiny_and_small',
     'synthetic_4x_scroll_separates_page_focus_and_navigation',
     'synthetic_4x_edge_cases_never_confirm_from_price_popup_insufficient_or_stale',
-    'synthetic_insufficient_points_and_transition_residual_frames'
+    'synthetic_insufficient_points_and_transition_residual_frames',
+    'synthetic_difficulty_and_weekly_history_boundaries'
 )
 
 Invoke-ReplaySuite -CargoArgs @(
@@ -218,6 +300,16 @@ Invoke-ReplaySuite -CargoArgs @(
     'weekly_intro_and_next_screen_replay_without_back_or_second_confirm',
     'weekly_team_confirmation_rechecks_real_dialog_focus_in_both_tiers',
     'real_fulltime_with_missing_score_advances_only_on_current_evidence'
+) -ExpectedIgnored @(
+    'local_inbox_fullscreen',
+    'local_league_challenge',
+    'local_login_reward_grid_tiny_and_small',
+    'local_next_footer',
+    'local_plan_notice',
+    'local_weekly_reward_chain',
+    'local_weekly_routes',
+    'local_weekly_settings',
+    'r1_real_weekly_event_main_reward_done_tiny_and_small'
 )
 
 # v5 stability contracts are required on both main CI and tagged releases.
@@ -255,4 +347,36 @@ Invoke-ReplaySuite -CargoArgs @(
     'match_brain_clears_settlement_chain_on_division_home_and_new_match_start',
     'opponent_preview_does_not_fire_back_in_weekly_or_my_league',
     'progress_and_reward_track_gates_handle_noise_and_unsubmitted_rollback'
+)
+
+Invoke-ReplaySuite -CargoArgs @(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'v4_9_regressions',
+    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) -ExpectedTests @(
+    'post_purchase_item_receipt_classifies_as_has_confirm_and_not_match_hub',
+    'actual_league_debit_prompt_stays_purchase_dialog_and_never_confirms_without_approval',
+    'hub_tiles_rejects_league_items_and_points_headers',
+    'english_sensitive_phrases_never_confirm_across_all_scenarios',
+    'ai_ladder_promotion_skip_modal_classifies_as_has_confirm_not_match_hub'
+)
+
+Invoke-ReplaySuite -CargoArgs @(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'v4_9_1_audit_regressions',
+    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) -ExpectedTests @(
+    'foreground_modals_override_background_menus_in_both_classifiers',
+    'hub_tiles_reject_substrings_and_accept_traditional_chinese',
+    'stud_and_weekly_classifiers_avoid_substring_traps',
+    'my_league_invalid_key_match_difficulty_stops_instead_of_blind_confirming',
+    'post_match_activity_popup_exit_resets_after_bounded_retries'
+)
+
+# Isolate the corrupt model test while keeping its exact mandatory name. The
+# other popup_engine regressions already run in the shared release gate.
+Invoke-ReplaySuite -CargoArgs @(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'popup_engine',
+    '--', '--exact', 'load_vision_with_corrupt_model_reports_vision_missing',
+    '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) -ExpectedTests @(
+    'load_vision_with_corrupt_model_reports_vision_missing'
 )

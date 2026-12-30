@@ -32,7 +32,7 @@ impl BotEngine {
             if (page == PageKind::PaymentConfirmDialog
                 || (expecting_payment && obs.contains_joined("付款")))
                 && matches!(self.active_scenario_id(), Some("intlstud" | "intlstudbuy"))
-                && obs.probes.stud_transaction_focus.is_none()
+                && obs.contains_joined("付款")
             {
                 let start = Instant::now();
                 let mut amount = None;
@@ -49,6 +49,21 @@ impl BotEngine {
                     });
                 if amount.is_some() {
                     obs.probes.stud_amount_review = amount;
+                    self.add_roi_ocr_cost(start.elapsed());
+                }
+            }
+            if matches!(self.active_scenario_id(), Some("intlstud" | "intlstudbuy"))
+                && crate::scenarios::stud::classify_stud(&obs) == crate::scenarios::stud::StudScreen::ContractDetail
+                && crate::scenarios::stud::contract_player_is_gk(&obs).is_none()
+            {
+                use crate::match_numbers::Region;
+                let region = Region { x0: 0.303, y0: 0.193, x1: 0.365, y1: 0.254 };
+                if let Some(crop) = region.crop_line(frame) {
+                    let start = Instant::now();
+                    if let Some(word) = Self::stud_line(vision, &crop) {
+                        obs = obs.with_additional_words([crate::Word { x: region.x0, y: region.y0,
+                            w: region.x1-region.x0, h: region.y1-region.y0, ..word }]);
+                    }
                     self.add_roi_ocr_cost(start.elapsed());
                 }
             }

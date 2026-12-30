@@ -8,7 +8,9 @@ import {
   useState,
 } from "react";
 import type { ReactNode } from "react";
-import { botStatus, friendlyInvokeError } from "./api";
+import { botStatus, friendlyInvokeError, rescueGameWindow } from "./api";
+import { canRecoverWindow, createWindowRecoveryLease } from "./windowRecovery";
+import { refreshReadiness } from "./readiness";
 import type { BotStatus } from "./api";
 import { createStatusPoll } from "./statusPolling";
 import { sameBotStatus } from "./botStatusEquality";
@@ -39,6 +41,10 @@ interface BotStatusContextValue {
   markTransition: (t: Exclude<BotTransition, null>) => void;
   /** 立即清除过渡态（命令失败时调用）。 */
   clearTransition: () => void;
+  rescueBusy: boolean;
+  rescueAllowed: boolean;
+  rescueWindow: () => Promise<string>;
+  isRescueBusy: () => boolean;
 }
 
 const BotStatusContext = createContext<BotStatusContextValue>({
@@ -48,6 +54,10 @@ const BotStatusContext = createContext<BotStatusContextValue>({
   transition: null,
   markTransition: () => {},
   clearTransition: () => {},
+  rescueBusy: false,
+  rescueAllowed: false,
+  rescueWindow: async () => { throw new Error("暂不可恢复游戏窗口"); },
+  isRescueBusy: () => false,
 });
 
 export function BotStatusProvider({ children }: { children: ReactNode }) {
@@ -56,6 +66,10 @@ export function BotStatusProvider({ children }: { children: ReactNode }) {
   const [transition, setTransition] = useState<BotTransition>(null);
   const transitionTimer = useRef<number | undefined>(undefined);
   const statusRevision = useRef(0);
+  const recoveryLease = useRef(createWindowRecoveryLease());
+  const [rescueBusy, setRescueBusy] = useState(false);
+  const rescueAllowed = canRecoverWindow(status, transition, error);
+  const isRescueBusy = useCallback(() => recoveryLease.current.busy(), []);
 
   const markTransition = useCallback((t: Exclude<BotTransition, null>) => {
     setTransition(t);
@@ -118,6 +132,25 @@ export function BotStatusProvider({ children }: { children: ReactNode }) {
     };
   }, [applyStatus]);
 
+  const rescueWindow = useCallback(async () => {
+    if (!rescueAllowed || !recoveryLease.current.acquire()) {
+      throw new Error("当前状态不允许恢复游戏窗口；请先停止挂机并等待状态核实");
+    }
+    setRescueBusy(true);
+    try {
+      const result = await rescueGameWindow();
+      if (!result.ok) throw new Error(result.message || "窗口恢复未核实");
+      // Never clear a historical fault just because a recovery button returned.
+      // Refresh both shared snapshots; the host is the source of truth.
+      try { updateStatus(await botStatus()); } catch (err) { setError(friendlyInvokeError(err)); }
+      void refreshReadiness();
+      return result.message || "窗口恢复已核实，请重新开始挂机";
+    } finally {
+      recoveryLease.current.release();
+      setRescueBusy(false);
+    }
+  }, [rescueAllowed, updateStatus]);
+
   const value = useMemo(
     () => ({
       status,
@@ -126,8 +159,12 @@ export function BotStatusProvider({ children }: { children: ReactNode }) {
       transition,
       markTransition,
       clearTransition,
+      rescueBusy,
+      rescueAllowed,
+      rescueWindow,
+      isRescueBusy,
     }),
-    [status, error, updateStatus, transition, markTransition, clearTransition],
+    [status, error, updateStatus, transition, markTransition, clearTransition, rescueBusy, rescueAllowed, rescueWindow, isRescueBusy],
   );
   return (
     <BotStatusContext.Provider value={value}>

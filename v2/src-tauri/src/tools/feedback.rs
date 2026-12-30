@@ -151,6 +151,7 @@ pub(super) struct Snapshot {
     history: Vec<Arc<LatestFrame>>,
     decisions: Vec<String>,
     images: Vec<serde_json::Value>,
+    image_coverage: serde_json::Value,
     session_generation: u64,
     generation_consistent: bool,
     previous_failure: Option<PreviousFailure>,
@@ -227,20 +228,25 @@ fn input_counts(telemetry: &serde_json::Value) -> String {
     let Some(entries) = telemetry["recent_inputs"].as_array() else {
         return "无按键采样".into();
     };
-    let submitted = entries.iter().filter(|e| e["submitted"] == true).count();
-    let read = entries.iter().filter(|e| e["submitted"] == true && e["game_read"] == true).count();
-    let delayed = entries.iter().filter(|e| e["submitted"] == true
-        && e["delayed_frame"].is_u64() && e["delayed_page"].as_str().is_some_and(|s| !s.is_empty())).count();
-    let changed = entries.iter().filter(|e| {
-        matches!((e["page_before"].as_str(), e["page_after"].as_str()),
-            (Some(a), Some(b)) if e["submitted"] == true && !a.is_empty() && !b.is_empty()
-                && !matches!(b, "未知" | "未知页" | "识别中") && a != b)
-    }).count();
-    let pending = entries.iter().filter(|e| e["submitted"] == true && e["game_read"].is_null()).count();
+    let accepted = |e: &serde_json::Value| e["submitted"] == true && e["accepted"] == true;
+    let known = |v: &serde_json::Value| v.as_str().is_some_and(|s| {
+        !matches!(s.trim(), "" | "未知" | "未知页" | "识别中" | "黑屏" | "水印加载页" | "加载中")
+            && !matches!(s.trim().to_ascii_lowercase().as_str(), "unknown" | "black" | "loading" | "watermark")
+    });
+    let observed = |e: &serde_json::Value, field: &str, page: &str| {
+        accepted(e) && known(&e["page_before"]) && known(&e[page])
+            && matches!((e["frame"].as_u64(), e[field].as_u64()), (Some(a),Some(b)) if b > a && b - a <= 3)
+    };
+    let submitted = entries.iter().filter(|e| accepted(e)).count();
+    let unconfirmed = entries.iter().filter(|e| e["submitted"] == true && e["accepted"] != true).count();
+    let read = entries.iter().filter(|e| accepted(e) && e["game_read"] == true).count();
+    let delayed = entries.iter().filter(|e| observed(e, "delayed_frame", "delayed_page") && e["page_before"] != e["delayed_page"]).count();
+    let changed = entries.iter().filter(|e| observed(e, "observed_frame", "page_after") && e["page_before"] != e["page_after"]).count();
+    let pending = entries.iter().filter(|e| accepted(e) && e["game_read"].is_null()).count();
     let failed = entries.iter().filter(|e| e["submitted"] == false).count();
-    let same = entries.iter().filter(|e| e["submitted"] == true && e["game_read"] == true
-        && e["page_before"].as_str().is_some_and(|s| !s.is_empty()) && e["page_before"] == e["page_after"]).count();
-    format!("最近 {} 次输入，提交成功 {submitted} 次，确认代理读取 {read} 次，后续页面变化 {changed} 次。另有 {delayed} 次首帧同页后切页。未提交 {failed} 次，读取状态未知 {pending} 次，已读且首帧同页 {same} 次。焦点移动可能保持同页，缺少回报不能判定按键失败。", entries.len())
+    let same = entries.iter().filter(|e| observed(e, "observed_frame", "page_after") && e["game_read"] == true
+        && e["page_before"] == e["page_after"]).count();
+    format!("最近 {} 次输入请求，提交成功 {submitted} 次，确认代理读取 {read} 次，后续页面变化 {changed} 次。另有 {delayed} 次后续有效帧观察到切页。未提交 {failed} 次，提交回执未确认 {unconfirmed} 次，读取状态未知 {pending} 次，已读且首帧同页 {same} 次。页面或焦点变化不代表业务操作成功，缺少回报不能判定按键失败。", entries.len())
 }
 
 #[test]
@@ -253,11 +259,111 @@ fn diagnostic_decision_uses_only_known_labels() {
 #[test]
 fn pending_input_is_not_a_failed_read_or_transition() {
     let summary = input_summary(&json!({"recent_inputs": [
-        {"submitted":true,"game_read":null,"page_before":"A","page_after":""},
-        {"submitted":true,"game_read":true,"page_before":"A","page_after":"B"}
+        {"submitted":true,"accepted":true,"frame":8,"game_read":null,"page_before":"A","page_after":""},
+        {"submitted":true,"accepted":true,"frame":9,"game_read":true,"page_before":"A","page_after":"B","observed_frame":10}
     ]}));
     assert!(summary.contains("读取状态未知 1 次，已读且首帧同页 0 次"));
     assert!(summary.contains("提交成功 2 次，确认代理读取 1 次，后续页面变化 1 次"));
+}
+
+#[test]
+fn diagnostic_input_summary_rejects_unconfirmed_unknown_and_stale_page_changes() {
+    let report = input_counts(&json!({"recent_inputs":[
+        {"submitted":true,"accepted":false,"game_read":true,"frame":10,"observed_frame":11,"page_before":"A","page_after":"B"},
+        {"submitted":true,"accepted":true,"game_read":true,"frame":10,"observed_frame":11,"page_before":"A","page_after":"加载中"},
+        {"submitted":true,"accepted":true,"game_read":true,"frame":10,"observed_frame":10,"page_before":"A","page_after":"B"},
+        {"submitted":true,"accepted":true,"game_read":true,"frame":10,"observed_frame":20,"page_before":"A","page_after":"B"},
+        {"submitted":true,"accepted":true,"game_read":true,"frame":10,"observed_frame":11,"page_before":"A","page_after":"B"},
+        {"submitted":false,"accepted":false,"game_read":true,"frame":10,"observed_frame":11,"page_before":"A","page_after":"B"}
+    ]}));
+    assert!(report.contains("提交成功 4 次，确认代理读取 4 次，后续页面变化 1 次"));
+    assert!(report.contains("提交回执未确认 1 次"));
+    assert!(report.contains("不代表业务操作成功"));
+}
+
+// Read-only classification of retained logs. Use timestamps rather than
+// scenario names as session boundaries; do not confuse matching frame numbers
+// or a later zero-second startup failure with the original window fault.
+fn window_recovery_history(logs: &[LogEntry]) -> serde_json::Value {
+    let mut ordered: Vec<_> = logs.iter().filter_map(|log| {
+        let at = DateTime::parse_from_rfc3339(&log.ts).ok()?;
+        Some((at, log))
+    }).collect();
+    ordered.sort_by_key(|(at, _)| *at);
+    let mut session_start: Option<i64> = None;
+    let mut first_fault = None;
+    let mut blocked_count = 0;
+    let mut blocked_after_fault = 0;
+    let mut events = Vec::new();
+    for (at, log) in ordered {
+        let ms = at.timestamp_millis();
+        let m = log.message.as_str();
+        if m.starts_with("=== 会话开始") {
+            session_start = Some(ms);
+            continue;
+        }
+        if m.starts_with("=== 会话结束") {
+            session_start = None;
+            continue;
+        }
+        let kind = if m.starts_with("[窗口恢复] 启动拦截")
+            || (log.level == "error" && m.starts_with("存在尚未核实的停靠恢复记录")) {
+            blocked_count += 1;
+            if first_fault.is_some() { blocked_after_fault += 1; }
+            "startup_blocked"
+        } else if m.starts_with("[窗口恢复] 停靠恢复") {
+            if matches!(log.level.as_str(), "error" | "warn") { "parking_restore_failed" } else { "parking_restore_result" }
+        } else if m.starts_with("[窗口恢复] 原窗口恢复") || m == "已核验原游戏窗口恢复" {
+            if matches!(log.level.as_str(), "error" | "warn") { "original_window_restore_failed" } else { "original_window_restore_result" }
+        } else if m.starts_with("游戏窗口已停靠到屏幕外") || m.contains("已启用透明穿透停靠") {
+            "parking_applied"
+        } else if log.level == "error" && m.contains("停靠恢复未核实")
+            && !m.contains("后无法核实恢复画面") {
+            "parking_restore_failed"
+        } else if log.level == "error" && m.contains("无法核实恢复画面") {
+            "window_or_render_unverified"
+        } else {
+            continue;
+        };
+        let event = json!({"at_ms":ms, "at":log.ts, "kind":kind, "session_start_at_ms":session_start,
+            "scenario":log.session_id, "level":log.level, "detail":log.message});
+        if first_fault.is_none() && matches!(kind, "parking_restore_failed" | "original_window_restore_failed" | "window_or_render_unverified") {
+            first_fault = Some(event.clone());
+        }
+        events.push(event);
+    }
+    json!({"source":"bounded_runtime_log", "first_observed_failure":first_fault,
+        "blocked_start_count":blocked_count, "blocked_after_first_failure_count":blocked_after_fault,
+        "events":events})
+}
+
+#[test]
+fn historical_window_fault_and_four_blocked_restarts_are_separated() {
+    let logs = [
+        ("00","info","=== 会话开始：场景 intl ==="),
+        ("01","info","游戏窗口已停靠到屏幕外"),
+        ("02","error","用户激活游戏窗口：停靠恢复未核实，已保留恢复记录，停止挂机"),
+        ("03","warn","停止挂机：用户激活游戏窗口：停靠恢复未核实"),
+        ("04","info","已核验原游戏窗口恢复"),
+        ("05","warn","=== 会话结束：原因=游戏窗口不可用 ==="),
+        ("06","info","=== 会话开始：场景 intl ==="),
+        ("07","error","存在尚未核实的停靠恢复记录，请先恢复游戏窗口再开始挂机"),
+        ("07","warn","停止挂机：存在尚未核实的停靠恢复记录，请先恢复游戏窗口再开始挂机"),
+        ("08","warn","=== 会话结束：原因=游戏窗口不可用 ==="),
+        ("09","error","[窗口恢复] 启动拦截：记录清理未核实"),
+        ("10","error","[窗口恢复] 启动拦截：记录清理未核实"),
+        ("11","error","[窗口恢复] 启动拦截：记录清理未核实"),
+    ].into_iter().rev().map(|(sec,level,message)| LogEntry{ts:format!("2026-12-30T07:52:{sec}+08:00"),
+        level:level.into(),module:None, kind:None, action:None, session_id:None, match_id:None, message:message.into()})
+      .collect::<Vec<_>>();
+    let history = window_recovery_history(&logs);
+    assert_eq!(history["blocked_start_count"],4);
+    assert_eq!(history["blocked_after_first_failure_count"],4);
+    assert_eq!(history["first_observed_failure"]["kind"],"parking_restore_failed");
+    let events = history["events"].as_array().unwrap();
+    assert_eq!(events[2]["kind"],"original_window_restore_result");
+    assert_ne!(events[1]["session_start_at_ms"],events[3]["session_start_at_ms"]);
+    assert!(events[4]["session_start_at_ms"].is_null(),"early admission gate may precede a session marker");
 }
 
 fn triage(unchanged: usize, pending: usize, ignored: u64, diverged: bool) -> (&'static str, &'static str) {
@@ -332,7 +438,7 @@ impl Snapshot {
         Self {
             at: Utc::now(),
             status,
-            preview, history, decisions, images: Vec::new(),
+            preview, history, decisions, images: Vec::new(), image_coverage: serde_json::Value::Null,
             session_generation, generation_consistent, previous_failure, previous_failure_report: None,
             navigation, resource_samples, memory_samples, logs, logs_read_at, performance,
             #[cfg(windows)]
@@ -364,6 +470,10 @@ impl Snapshot {
     ) -> Result<usize, String> {
         let mut image_bytes = 0;
         let mut omitted_by_size = 0;
+        let mut current_image_budget_rejected = 0;
+        let mut current_image_encode_unavailable = 0;
+        let mut current_image_limit_reached = false;
+        let mut previous_image_budget_rejected = false;
         let mut previous_image = None;
         if let Some(failure) = &self.previous_failure {
             // Reserve the failed session's single opt-in image first; current
@@ -405,6 +515,7 @@ impl Snapshot {
                             files.push(path);
                         } else {
                             omitted_by_size += 1;
+                            previous_image_budget_rejected = true;
                         }
                     }
                 }
@@ -446,12 +557,17 @@ impl Snapshot {
                     continue;
                 }
                 if self.images.len() + usize::from(previous_image_is_present(&self.previous_failure_report)) >= members.len() {
+                    current_image_limit_reached = true;
                     break;
                 }
                 let member = members[self.images.len()];
-                let Some(bytes) = frame.png().filter(|b| !b.is_empty()) else { continue; };
+                let Some(bytes) = frame.png().filter(|b| !b.is_empty()) else {
+                    current_image_encode_unavailable += 1;
+                    continue;
+                };
                 if !spend_image_budget(&mut image_bytes, bytes.len() as u64, max_image_bytes) {
                     omitted_by_size += 1;
+                    current_image_budget_rejected += 1;
                     continue;
                 }
                 let path = dir.join(member);
@@ -487,6 +603,33 @@ impl Snapshot {
         let previous_image = self.previous_failure_report.as_ref()
             .and_then(|report| report.get("screenshot")).filter(|img| img.is_object());
         let (paired, total, pairing_status) = screenshot_pairing(self.images.iter().chain(previous_image));
+        let (current_paired, current_total, current_pairing) = screenshot_pairing(self.images.iter());
+        let (previous_paired, previous_total, previous_pairing) = screenshot_pairing(previous_image);
+        let current_missing = if current_total > 0 { None } else if !requested {
+            Some("not_requested")
+        } else if !self.generation_consistent {
+            Some("session_changed")
+        } else if current_image_budget_rejected > 0 || current_image_limit_reached {
+            Some("image_budget_or_limit")
+        } else if current_image_encode_unavailable > 0 {
+            Some("capture_image_unavailable")
+        } else { Some("no_available_frame") };
+        let previous_missing = if previous_total > 0 { None } else if self.previous_failure.is_none() {
+            Some("no_previous_failure")
+        } else if !requested {
+            Some("not_requested")
+        } else if previous_image_budget_rejected {
+            Some("image_budget")
+        } else { Some("no_available_frame") };
+        self.image_coverage = json!({
+            "current":{"count":current_total, "paired_count":current_paired, "pairing_status":current_pairing,
+                "terminal_count":self.images.iter().filter(|i| i["roles"].as_array().is_some_and(|r| r.iter().any(|v| v == "terminal_fault"))).count(),
+                "missing_reason":current_missing, "image_budget_rejected":current_image_budget_rejected,
+                "image_encode_unavailable":current_image_encode_unavailable, "limit_reached":current_image_limit_reached},
+            "previous_failure":{"count":previous_total, "paired_count":previous_paired, "pairing_status":previous_pairing,
+                "terminal_count":usize::from(previous_total > 0 && self.previous_failure_report.as_ref().is_some_and(|r| r["frame_is_terminal"] == true)),
+                "missing_reason":previous_missing}
+        });
         let evidence = json!({
             "session_generation":self.session_generation,
             "generation_consistent":self.generation_consistent,
@@ -495,8 +638,10 @@ impl Snapshot {
             "screenshot_requested":requested, "screenshots_omitted_by_size":omitted_by_size,
             "logs_read_at":self.logs_read_at.to_rfc3339(),
             "exported_at":Utc::now().to_rfc3339(),
-            "screenshot_log_pairing_verified":pairing_status == "complete",
+            "screenshot_log_pairing_verified":current_total > 0 && pairing_status == "complete",
             "screenshot_pairing_status":pairing_status,
+            "pairing_scope":"all_exported_images; use image_coverage for current and previous sessions",
+            "image_coverage":self.image_coverage,
             "screenshot_paired_count":paired, "screenshot_total_count":total
         });
         let path = dir.join("evidence.json");
@@ -582,6 +727,14 @@ impl Snapshot {
             }
         }
         if self.images.is_empty() {
+            let missing = match self.image_coverage["current"]["missing_reason"].as_str() {
+                Some("not_requested") => "用户未选择附图",
+                Some("session_changed") => "导出期间会话切换",
+                Some("image_budget_or_limit") => "图片预算或数量上限",
+                Some("capture_image_unavailable") => "没有可导出的游戏窗口像素",
+                _ => "没有可用的当前会话帧",
+            };
+            lines.push(format!("本次无图原因：{missing}。"));
             if previous_image_is_present(&self.previous_failure_report) {
                 lines.push("本次会话无截图，仅有前次异常会话截图。".into());
             } else {
@@ -589,7 +742,10 @@ impl Snapshot {
             }
             return lines.join("\n");
         }
-        lines.push("画面顺序（旧到新），screenshot.png 为最近保留的图。".into());
+        if self.image_coverage["current"]["terminal_count"] == 0 {
+            lines.push("本次保留的画面都不是已核实终止帧。".into());
+        }
+        lines.push("本次画面顺序（旧到新），screenshot.png 为最近保留的当前会话图。".into());
         let role_name = |role| match role {
             "last_progress" => "最近一次可见推进",
             "unchanged_before" => "焦点未变化 · 按键前",
@@ -639,6 +795,9 @@ impl Snapshot {
         note: Option<&str>,
     ) -> Result<String, String> {
         let status = &self.status;
+        let window_history = window_recovery_history(&self.logs);
+        let current_image_count = self.images.len();
+        let previous_image_count = usize::from(previous_image_is_present(&self.previous_failure_report));
         let frame = match self.preview.as_ref() {
             Some(frame) => {
                 let how = if frame.black { "黑帧" } else { "非黑帧" };
@@ -864,7 +1023,7 @@ impl Snapshot {
         let digest = Sha256::digest(signature.as_bytes());
         let group: String = digest[..6].iter().map(|byte| format!("{byte:02x}")).collect();
         // A deliberately narrow clipboard view. Free-form errors, actions and notes stay local.
-        let public = format!("eFootball Bot {} · {source} · {}\n模块 {} · 状态 {} · 页面 {}\n捕获 {} · OCR {} · 预览 {frame}\n排查建议：{hint}\n线索分组：{group}",
+        let public = format!("eFootball Bot {} · {source} · {}\n模块 {} · 状态 {} · 页面 {}\n捕获 {} · OCR {} · 预览 {frame}\n导出图片：本次 {current_image_count} 张，前次异常 {previous_image_count} 张\n排查建议：{hint}\n线索分组：{group}",
             current_version(), self.at.to_rfc3339(), status.active_scenario.as_deref().unwrap_or("未知"),
             status.session_phase, status.current_screen.as_deref().unwrap_or("未知"),
             status.capture_active.unwrap_or("未知"), status.ocr_tier_active.unwrap_or("未知"));
@@ -909,13 +1068,14 @@ impl Snapshot {
         let visit_count = visit.len();
         let guide = format!("{public}\n本段导航共 {visit_count} 次，待观测 {pending} 次，忽略 {ignored} 帧，末尾连续焦点未变 {unchanged} 次。\n最近页面或焦点变化：{last_change}\n首个异常分歧帧：{first_divergence_line}\n用户说明：{}\n停止原因：{}\n已完成 {} 场 · 截图 {} · 性能记录 {}\n运行配置：停靠 {} · 桌面流畅优先 {} · 推理 {inference_label} · 内存 {mem_label}\n\n{summary}\n最近导航（新到旧，物品列表焦点为绝对行号，帧间隔不等于按键响应时间）\n{}\n\n最近警告和错误（新到旧，可能跨会话）\n{}\n\n按时间查 timeline.json，按帧号查 navigation.json。只按相同帧号关联画面与决策；独立预览不能用来推断按键。分享前请检查隐私。",
             note.unwrap_or("无"), status.stop_reason.as_deref().unwrap_or("无"), status.matches_done,
-            if has_screenshot {"有"} else {"无"}, if self.performance.is_some() {"有"} else {"无"},
+            if current_image_count > 0 {"本次有图"} else if previous_image_count > 0 {"仅前次异常图"} else {"无"},
+            if self.performance.is_some() {"有"} else {"无"},
             self.parking_mode, if self.desktop_smooth_mode {"开"} else {"关"},
             if recent.is_empty() {"无".into()} else {recent.join("\n")},
             if alerts.is_empty() {"无".into()} else {alerts.join("\n")});
         recovery.sort_by_key(|entry| entry.0);
         let input = input_summary(&self.diagnostic_telemetry);
-        let guide = format!("{guide}\n{input}\n本次运行有 {} 条恢复记录，详见 timeline.json 的 recovery_events（相对毫秒、事件类型）。\n\n{}", recovery.len(), self.replay_guide());
+        let guide = format!("{guide}\n{input}\n本次运行有 {} 条恢复记录，详见 timeline.json 的 recovery_events（相对毫秒、事件类型）。\n保留日志中发现 {} 次窗口恢复相关启动拦截，详见 window_recovery_history（首次观察到的故障及后续尝试，非当前状态）。\n\n{}", recovery.len(), window_history["blocked_start_count"], self.replay_guide());
         let (category, advice) = triage(unchanged, pending, ignored, first_divergence.is_some());
         let latest_page = status
             .current_screen
@@ -974,7 +1134,7 @@ impl Snapshot {
                 "focus_after": n.focus_after,
             })),
             "source":source, "snapshot_at":self.at.to_rfc3339(),
-            "logs_read_at":self.logs_read_at.to_rfc3339(), "has_screenshot":has_screenshot,
+            "logs_read_at":self.logs_read_at.to_rfc3339(), "has_screenshot":current_image_count > 0,
             "preview":self.preview.as_ref().map(|p| json!({"at":DateTime::<Utc>::from(p.at).to_rfc3339(),
                 "width":p.width,"height":p.height,"black":p.black})),
             "scenario":status.active_scenario,"phase":status.session_phase,"started_at_ms":status.started_at_ms,
@@ -997,6 +1157,10 @@ impl Snapshot {
         report["session_generation"] = json!(self.session_generation);
         report["generation_consistent"] = json!(self.generation_consistent);
         report["previous_failure"] = json!(self.previous_failure_report);
+        report["window_recovery_history"] = window_history;
+        report["image_coverage"] = self.image_coverage.clone();
+        report["has_any_screenshot"] = json!(has_screenshot);
+        report["parking_mode_source"] = json!("configuration_at_export_not_proof_of_mode_at_fault");
         report["schedule_pressure"] = status.task_status.and_then(|s| s.pressure_sources)
             .map(|[cpu, yolo, ocr]| json!({"cpu":cpu, "dml_yolo":yolo, "dml_ocr":ocr}))
             .unwrap_or(serde_json::Value::Null);
@@ -1194,6 +1358,9 @@ mod tests {
         assert_eq!(pair["previous_failure"]["screenshot"]["session_generation"], 7);
         assert_eq!(pair["screenshots"][0]["frame"], 42);
         assert_eq!(pair["screenshots"][0]["session_generation"], 8);
+        assert_eq!(pair["image_coverage"]["current"]["count"],1);
+        assert_eq!(pair["image_coverage"]["current"]["terminal_count"],0);
+        assert_eq!(pair["image_coverage"]["previous_failure"]["terminal_count"],1);
         assert_eq!(fs::read(base.join("previous-failure.png")).unwrap(), old.png().unwrap());
         assert_eq!(fs::read(base.join("screenshot.png")).unwrap(), now.png().unwrap());
         assert!(snap.replay_guide().contains("前次异常会话（独立于本次）"));
@@ -1213,6 +1380,33 @@ mod tests {
         let partial = read_evidence();
         assert_eq!(partial["screenshot_pairing_status"], "partial");
         assert_eq!(partial["screenshot_log_pairing_verified"], false);
+
+        // The original incident had a previous screenshot and no current
+        // screenshot. An all-images pairing label must not imply a current
+        // terminal frame exists; and each advertised ZIP member must exist.
+        let prior_only_dir = base.join("prior-only");
+        fs::create_dir(&prior_only_dir).unwrap();
+        let mut prior_only = Snapshot::capture(&host);
+        prior_only.preview = None;
+        prior_only.history.clear();
+        prior_only.session_generation = 8;
+        prior_only.previous_failure = snap.previous_failure.clone();
+        prior_only.previous_failure.as_mut().unwrap().frame_is_terminal = false;
+        let mut prior_files = Vec::new();
+        assert_eq!(prior_only.attach_images(&prior_only_dir,&mask,&mut prior_files,true).unwrap(),1);
+        let prior_evidence: serde_json::Value = serde_json::from_slice(&fs::read(prior_only_dir.join("evidence.json")).unwrap()).unwrap();
+        assert!(prior_evidence["screenshot"].is_null());
+        assert_eq!(prior_evidence["image_coverage"]["current"]["missing_reason"],"no_available_frame");
+        assert_eq!(prior_evidence["image_coverage"]["previous_failure"]["terminal_count"],0);
+        assert_eq!(prior_evidence["screenshot_log_pairing_verified"],false);
+        assert_eq!(prior_evidence["screenshot_pairing_status"],"complete");
+        assert!(prior_only_dir.join("previous-failure.png").is_file());
+        assert!(!prior_only_dir.join("screenshot.png").exists());
+        prior_only.write(&prior_only_dir,&mask,&mut prior_files,"普通反馈",true,None).unwrap();
+        let prior_timeline: serde_json::Value = serde_json::from_slice(&fs::read(prior_only_dir.join("timeline.json")).unwrap()).unwrap();
+        assert_eq!(prior_timeline["has_screenshot"],false);
+        assert_eq!(prior_timeline["has_any_screenshot"],true);
+        assert!(prior_only.replay_guide().contains("仅有前次异常会话截图"));
 
         drop(host);
         fs::remove_dir_all(base).unwrap();

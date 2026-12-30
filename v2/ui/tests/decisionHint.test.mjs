@@ -7,6 +7,24 @@ const source = await readFile(new URL("../src/decisionHint.ts", import.meta.url)
 const { code } = await transformWithOxc(source, "fixture.ts");
 const { decisionHint } = await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
 
+test("receipt detail never turns stale, cross-task, invalid or unsubmitted observation into verified movement", () => {
+  const decision = { code:"post_input_wait", fresh:true, frame:10, task:"intl", input_session_id:5 };
+  const recent_input = {frame:8, session_id:5, task:"intl", submitted:true, accepted:true,
+    game_read:true, page_before:"主菜单", page_after:"比赛页", observed_frame:9};
+  const good = decisionHint({decision,recent_input});
+  assert.match(good.receipt.submission,/不代表游戏已执行/);
+  assert.equal(good.receipt.observedPage, "主菜单 → 比赛页");
+  for (const modified of [
+    {decision:{...decision, fresh:false}}, {decision:{...decision, code:"black_frame"}},
+    {recent_input:{...recent_input, page_after:"加载中"}}, {recent_input:{...recent_input, observed_frame:8}},
+    {recent_input:{...recent_input, observed_frame:12}}, {recent_input:{...recent_input, submitted:false}},
+    {recent_input:{...recent_input, accepted:false}},
+  ]) assert.equal(decisionHint({decision,recent_input,...modified}).receipt.observedPage,null);
+  assert.equal(decisionHint({decision,recent_input:{...recent_input,task:"intlweekly"}}).receipt,null);
+  assert.equal(decisionHint({decision,recent_input:{...recent_input,session_id:9}}).receipt,null);
+  assert.match(decisionHint({decision,recent_input:{...recent_input,accepted:false}}).receipt.submission,/未确认/);
+});
+
 test("same-task focus changes require the exact submitted input and fresh observation", () => {
   const nav = { frame: 8, scenario: "intl", from: "比赛页", observed: "比赛页", observed_frame: 9,
     fresh_ocr: true, focus_before: 0, focus_after: 1 };

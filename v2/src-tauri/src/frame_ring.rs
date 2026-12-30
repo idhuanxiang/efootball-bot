@@ -276,6 +276,22 @@ impl FrameBuffer {
         let terminal = self.feedback.terminal_frame.clone();
         let frame_is_terminal = terminal.is_some();
         let frame = terminal.or_else(|| self.feedback.latest.clone());
+        // Reopening can be refused before any capture or input. A follow-up
+        // rejection of the same pending parking recovery must not overwrite
+        // the original window fault with a zero-frame session. Keep the old
+        // timestamp (the TTL is not extended) and never reuse its pixels in
+        // current navigation; other new failures still replace it.
+        let blocked_recovery = [stop_reason, last_error].into_iter().flatten().any(|s|
+            s.contains("[窗口恢复] 启动拦截") || s.contains("存在尚未核实的停靠恢复记录"));
+        if frame.is_none() && self.feedback.decisions.is_empty() && blocked_recovery
+            && self.previous_failure().is_some_and(|old| {
+                (old.frame.is_some() || !old.recent_decisions.is_empty())
+                    && [old.stop_reason.as_deref(),old.last_error.as_deref()].into_iter().flatten().any(|s|
+                        s.contains("停靠") || s.contains("窗口恢复") || s.contains("恢复画面"))
+            })
+        {
+            return;
+        }
         self.previous_failure = Some(PreviousFailure {
             generation,
             scenario: scenario.map(str::to_owned),
@@ -674,6 +690,7 @@ pub struct TappingCapturer {
     diagnostic_source: bool,
     last_gdi_poll: Option<Instant>,
     synchronous_readbacks: Option<Arc<std::sync::atomic::AtomicU64>>,
+    input_target: Option<(isize, u32)>,
 }
 
 #[cfg(target_os = "windows")]
@@ -727,7 +744,22 @@ impl TappingCapturer {
             diagnostic_source,
             last_gdi_poll: None,
             synchronous_readbacks,
+            input_target: None,
         }
+    }
+
+    /// Bind identity at open, not at the first frame (which could arrive
+    /// after a reused HWND is already associated with a different process).
+    pub(crate) fn bind_input_target(&mut self, hwnd: isize, pid: u32) {
+        self.input_target = Some((hwnd, pid));
+    }
+
+    fn target_matches(&self) -> bool {
+        self.input_target.is_none_or(|(hwnd, pid)| {
+            hwnd != 0 && pid != 0 && crate::window720::window_pid(hwnd) == pid
+                && self.ring.lock().unwrap_or_else(|e| e.into_inner()).session_generation
+                    == self.session_generation
+        })
     }
 
     /// 陈旧跟踪器（worker 循环每拍读它判陈旧/记重建）。
@@ -758,6 +790,9 @@ impl v2_vision::Capturer for TappingCapturer {
         self.pending_preview = Default::default();
         self.polled = true;
         self.fresh_frame_black = None;
+        if !self.target_matches() {
+            return Ok(None);
+        }
         if self.diagnostic_source {
             let preview = self.ring.lock().unwrap_or_else(|e| e.into_inner()).preview_requested;
             let interval = session_capture_interval(preview);
@@ -778,6 +813,10 @@ impl v2_vision::Capturer for TappingCapturer {
             }
         }
         let Some(f) = self.inner.next_frame(timeout_ms)? else { return Ok(None); };
+        if !self.target_matches() {
+            self.inner.recycle(f.bgra);
+            return Ok(None);
+        }
         let now = Instant::now();
         {
             if let Some(count) = &self.synchronous_readbacks {
@@ -888,6 +927,12 @@ impl v2_vision::Capturer for TappingCapturer {
         self.fresh_frame_black.and_then(|_| self.inner.last_capture_stamp())
     }
 
+    fn input_evidence_at(&self) -> Option<Instant> {
+        self.fresh_frame_black.and_then(|_| self.inner.input_evidence_at())
+    }
+
+    fn input_target_valid(&self) -> bool { self.target_matches() }
+
     fn backend_name(&self) -> &'static str {
         self.inner.backend_name()
     }
@@ -979,6 +1024,24 @@ mod tests {
         buffer.begin_session(18, true);
         assert!(buffer.feedback_frames().1.is_empty());
         assert!(buffer.feedback_frames().2.is_empty());
+    }
+
+    #[test]
+    fn zero_frame_recovery_rejections_do_not_evict_original_window_evidence() {
+        let mut buffer=FrameBuffer::default();
+        buffer.begin_session(1,false);
+        buffer.record_feedback_decision("first-window-fault");
+        buffer.archive_previous_failure(1,Some("intl"),Some("停靠恢复未核实"),None);
+        for generation in 2..=5 {
+            buffer.begin_session(generation,false);
+            buffer.archive_previous_failure(generation,Some("intl"),Some("[窗口恢复] 启动拦截：记录清理失败"),None);
+            assert_eq!(buffer.previous_failure().unwrap().generation,1);
+            assert_eq!(buffer.previous_failure().unwrap().recent_decisions,vec!["first-window-fault"]);
+        }
+        buffer.begin_session(6,false);
+        buffer.archive_previous_failure(6,Some("intl"),Some("other genuine failure"),None);
+        buffer.begin_session(7,false);
+        assert_eq!(buffer.previous_failure().unwrap().generation,6);
     }
 
     #[test]
@@ -1102,6 +1165,41 @@ mod tests {
         for _ in 0..4 { assert!(tap.next_frame(0).unwrap().is_some()); }
         let mut rebound = TappingCapturer::with_tracker(fixture(vec![native(a)]), ring, tracker);
         assert!(rebound.next_frame(0).unwrap().is_some());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn capture_lost_during_native_poll_never_returns_old_pixels() {
+        use v2_vision::{Capturer, Frame};
+        use windows::{core::w, Win32::{Foundation::HWND, UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        }}};
+        struct Fixture { window: HWND }
+        impl Capturer for Fixture {
+            fn next_frame(&mut self, _: u32) -> std::io::Result<Option<Frame>> {
+                unsafe { DestroyWindow(self.window).unwrap(); }
+                Ok(Some(Frame { bgra: vec![127; 64], w: 4, h: 4, stride: 16, dbg: String::new() }))
+            }
+            fn backend_name(&self) -> &'static str { "fixture" }
+            fn recycle(&mut self, _: Vec<u8>) {}
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("capture fixture"), WS_POPUP,
+                20, 30, 200, 120, None, None, None, None).unwrap()
+        };
+        let raw = hwnd.0 as isize;
+        let pid = crate::window720::window_pid(raw);
+        assert_ne!(pid, 0);
+        let ring = new_frame_ring();
+        let mut tap = TappingCapturer::new(Box::new(Fixture { window: hwnd }), Arc::clone(&ring));
+        tap.bind_input_target(raw, pid.wrapping_add(1));
+        assert!(!tap.input_target_valid());
+        assert!(tap.next_frame(0).unwrap().is_none(), "wrong PID must not invoke the fixture");
+        tap.bind_input_target(raw, pid);
+        assert!(tap.input_target_valid());
+        assert!(tap.next_frame(0).unwrap().is_none(), "destroyed window must not return its stale frame");
+        assert!(!tap.input_target_valid());
+        assert!(ring.lock().unwrap().latest.is_none());
     }
 
     #[test]

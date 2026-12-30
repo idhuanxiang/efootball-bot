@@ -219,6 +219,46 @@ fn pause_and_hot_config_acknowledge_without_waiting_for_blocked_engine() {
 }
 
 #[test]
+fn paused_manual_step_cannot_cross_pending_or_active_scenario_handoff() {
+    let host = BotHost::new();
+    let mut engine = BotEngine::new(AppConfig::default());
+    for scenario in all_scenarios() { engine.register(scenario); }
+    assert!(engine.set_active("intl"));
+    engine.set_paused(true);
+    let from = host.state.clone();
+    {
+        let mut st = lock(&from);
+        st.running = true;
+        st.paused = true;
+        st.active_scenario = Some("intl".into());
+    }
+    // Stage A: a manual step has already been delivered to the paused engine.
+    step_inner(&from);
+    apply_pending_controls(&mut engine, &from);
+    assert!(engine.step_pending());
+    // Queue B, then request a step while the switch is not yet committed.
+    host.switch_scenario("intlladder").unwrap();
+    assert!(lock(&from).pause_signal.load(Ordering::Acquire));
+    step_inner(&from);
+    assert!(!lock(&from).pending_step);
+    apply_pending_controls(&mut engine, &from);
+    assert!(engine.is_paused());
+    assert_eq!(engine.active_scenario_id(), Some("intlladder"));
+    assert!(!engine.step_pending());
+    assert!(!lock(&from).pending_step);
+    assert!(lock(&from).pending_scenario.is_none());
+    // B may receive a new deliberate step, but a subsequent direct switch
+    // (scenario queue handoff) must also revoke it.
+    step_inner(&from);
+    apply_pending_controls(&mut engine, &from);
+    assert!(engine.step_pending());
+    assert!(engine.set_active("intl"));
+    assert!(!engine.step_pending());
+    assert!(engine.is_paused());
+    lock(&from).running = false;
+}
+
+#[test]
 fn finish_current_request_works_with_worker_owned_engine_and_is_idempotent() {
     use v2_bot::{Observation, Word};
     let host = BotHost::new();

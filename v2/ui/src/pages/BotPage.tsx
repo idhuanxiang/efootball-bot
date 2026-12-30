@@ -1,4 +1,5 @@
 import { decisionHint } from "../decisionHint";
+import { isWindowRecoveryIssue } from "../windowRecovery";
 import { useQueueProgress } from "../useQueueProgress";
 import { resumeLabel } from "../steamQueuePlan";
 import "./botWorkspace.css";
@@ -65,6 +66,7 @@ import {
 } from "./bot/botPageConstants";
 import { BotModals } from "./bot/BotModals";
 import { BotRightRail } from "./bot/BotRightRail";
+import { StudGuardPanel, useStudGuard } from "./bot/StudGuardPanel";
 
 async function saveModuleConfig(draft: AppConfig, baseline: string | null) {
   if (baseline === null) throw new Error("模块设置尚未读取");
@@ -112,6 +114,10 @@ export default function BotPage({
     updateStatus,
     markTransition,
     clearTransition,
+    rescueBusy,
+    rescueAllowed,
+    rescueWindow,
+    isRescueBusy,
   } = useBotStatus();
 
   // 独立预览：开关拨动即调后端 preview_start / preview_stop（不只是
@@ -188,6 +194,17 @@ export default function BotPage({
     }
   }, [status?.running, previewOn]);
   const [error, setError] = useState<string | null>(null);
+  const [rescueFeedback, setRescueFeedback] = useState<{ message: string; failed: boolean } | null>(null);
+  const onRescue = async () => {
+    setRescueFeedback(null);
+    try {
+      setRescueFeedback({ message: await rescueWindow(), failed: false });
+      setError(null);
+    } catch (err) {
+      setRescueFeedback({ message: friendlyInvokeError(err), failed: true });
+    }
+  };
+  useEffect(() => { setRescueFeedback(null); }, [status?.session_generation]);
   const [busy, setBusy] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
 
@@ -436,6 +453,11 @@ export default function BotPage({
   const missingGoals = autoTasks && config ? missingTaskGoals(config, plannedTasks) : [];
   const queued = Boolean(autoTasks || config?.SteamRotationEnabled);
   const studBlocked = selected === "stud" && !autoTasks && (!inferredStud || !studGoalText);
+  const studGuardEnabled = selected === "stud" && !!status && !status.running && !status.paused
+    && !status.stop_pending && !status.steam_rotation_active && !statusError && !transition && !rescueBusy
+    && (status.session_phase === "idle" || status.session_phase === "failed");
+  const studGuard = useStudGuard(studGuardEnabled, JSON.stringify([status?.session_generation ?? "", inferredStud]), inferredStud);
+  const studGuardBlocked = selected === "stud" && (!studGuardEnabled || !!studGuard.blockReason);
   const openTask = (id: string) => {
     if (id === "intlstudbuy" || id === "intlstudtrain" || id === "intlstud") {
       pickModule("stud");
@@ -450,7 +472,11 @@ export default function BotPage({
   );
   const resumeCount = checkpoint?.resume_count ?? 0;
   const doStart = async (skipProxyCheck = false) => {
-    if (!selectedModule || busy !== null) return;
+    if (!selectedModule || busy !== null || isRescueBusy() || studGuardBlocked || studGuard.isBusy()) return;
+    if (selected === "stud" && !(await studGuard.verifyBeforeStart())) return;
+    if (isRescueBusy()) return;
+    markTransition("starting");
+    setRescueFeedback(null);
     setBusy("start");
     setError(null);
     if (
@@ -460,6 +486,7 @@ export default function BotPage({
     ) {
       const ok = await saveConfigNow(config);
       if (!ok) {
+        clearTransition();
         setBusy(null);
         return;
       }
@@ -469,6 +496,7 @@ export default function BotPage({
       try {
         const s = await padBackendStatus();
         if (s.backend === "XInputProxy" && s.proxy_outdated) {
+          clearTransition();
           setBusy(null);
           setProxyPrompt({
             reason: s.proxy_outdated_reason ?? "游戏目录中的代理 DLL 版本较旧，建议更新。",
@@ -481,13 +509,18 @@ export default function BotPage({
         /* 探测失败不阻断挂机启动 */
       }
     }
+    if (isRescueBusy()) {
+      clearTransition();
+      setBusy(null);
+      return;
+    }
     markTransition("starting");
     void run("start", () => botStart(selectedModule.id, false, resumeQueue.current), "启动");
   };
 
   const requestStart = (resume = false) => {
+    if (!selectedModule || isRescueBusy() || studGuardBlocked || studGuard.isBusy()) return;
     resumeQueue.current = resume;
-    if (!selectedModule) return;
     if (firstTime) setShowConfirm(true);
     else void doStart();
   };
@@ -740,6 +773,18 @@ export default function BotPage({
             停止原因：{status.stop_reason}
           </p>
         ) : null}
+        {!status.running && isWindowRecoveryIssue(status.last_error, status.stop_reason) && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+            <GhostButton small disabled={!rescueAllowed || rescueBusy || busy !== null} onClick={() => void onRescue()}>
+              {rescueBusy ? "恢复核验中…" : "恢复并核验"}
+            </GhostButton>
+            <span style={{ color: "var(--text-secondary)" }}>恢复成功后可重新开始；原停止原因留供排查。</span>
+          </div>
+        )}
+        {rescueFeedback && <p className="mt-1.5 text-xs break-words" role="status"
+          style={{ color: rescueFeedback.failed ? "var(--danger)" : "var(--text-secondary)" }}>
+          {rescueFeedback.message}
+        </p>}
         {status.warnings && status.warnings.length > 0 ? (
           <p className="mt-1.5 text-xs" style={{ color: "var(--warn)" }}>
             {status.warnings.join("；")}
@@ -888,11 +933,11 @@ export default function BotPage({
                   );
                   const primaryAction = isIdle ? (
                     <AccentButton
-                      disabled={busy !== null || !selectedModule || status?.stop_pending || resumePending || !config || studBlocked}
-                      title={studBlocked ? (!inferredStud ? "请至少开启「购买胚子」或「技巧培训」" : "请先设置有效的购买或训练数量") : undefined}
+                      disabled={busy !== null || rescueBusy || !selectedModule || status?.stop_pending || resumePending || !config || studBlocked || studGuardBlocked}
+                      title={studGuardBlocked ? studGuard.blockReason || "暂不能读取当前账号的工坊记录" : studBlocked ? (!inferredStud ? "请至少开启「购买胚子」或「技巧培训」" : "请先设置有效的购买或训练数量") : undefined}
                       onClick={() => requestStart()}
                     >
-                      {status?.stop_pending ? "停止中…" : busy === "start" ? "启动中…" : queued && (resumeCount > 0 || resumeError) ? "重新开始队列" : config?.SteamRotationEnabled ? "开始自动换号" : queued ? "开始任务队列" : "开始挂机"}
+                      {status?.stop_pending ? "停止中…" : busy === "start" ? "启动中…" : selected === "stud" && studGuard.summary?.pending ? "请先核账" : queued && (resumeCount > 0 || resumeError) ? "重新开始队列" : config?.SteamRotationEnabled ? "开始自动换号" : queued ? "开始任务队列" : selected === "stud" && studGuard.summary ? "继续旧批次" : "开始挂机"}
                     </AccentButton>
                   ) : (
                     <AccentButton
@@ -923,6 +968,7 @@ export default function BotPage({
                         </div>
                         {isIdle ? <div className="shrink-0 self-center">{primaryAction}</div> : null}
                       </div>
+                      <StudGuardPanel guard={studGuard} />
                       {running && !viewingOtherTask && !statusError && !status?.stop_pending && status?.decision && (
                         <details className="text-sm min-w-0">
                           <summary className="cursor-pointer">执行详情{evidence?.stageLabel ? ` · [${evidence.stageLabel}]` : ""} · {evidence?.hint || status.decision.notice || status.current_screen || "正在识别"}</summary>
@@ -931,16 +977,17 @@ export default function BotPage({
                             {status.decision.detail && <p>{status.decision.detail}
                               {(status.decision.consecutive ?? 0) >= 3 && <span>（连续 {status.decision.consecutive} 帧）</span>}
                             </p>}
-                            {status.recent_input && <>
-                              <p>最近输入 · 第 {status.recent_input.frame} 帧 · {status.recent_input.action} · {
-                                !status.recent_input.submitted || !status.recent_input.accepted ? "已请求，未提交" : status.recent_input.game_read ? "代理已读取" :
-                                status.recent_input.game_read === false ? "已提交，暂未观察到代理读取" : "已提交，读取状态未知"}</p>
-                              <p>{status.recent_input.page_before} → {status.recent_input.page_after || (status.recent_input.submitted ? "等待新画面" : "未提交")}</p>
-                              {evidence?.focus && <p>{evidence.focus}</p>}
-                              {status.recent_input.delayed_page && <p>首帧同页，第 {status.recent_input.delayed_frame} 帧切换至{status.recent_input.delayed_page}</p>}
+                            {status.recent_input && evidence?.receipt && <>
+                              <p>最近输入 · 第 {status.recent_input.frame} 帧 · {status.recent_input.action} · {evidence.receipt.submission}</p>
+                              {evidence.receipt.observedPage && <p>后续画面：{evidence.receipt.observedPage}（不代表业务完成）</p>}
+                              {evidence.stage !== "insufficient_evidence" && evidence.stage !== "waiting_game" && evidence.focus && <p>{evidence.focus}</p>}
+                              {evidence.receipt.delayedPage && <p>{evidence.receipt.delayedPage}（不代表业务完成）</p>}
                             </>}
                           </div>
                         </details>
+                      )}
+                      {running && paused && !pausePending && (
+                        <Muted>已暂停；是否已归还实体手柄须另行核实。若仍无法手动操作，请停止挂机。</Muted>
                       )}
                       {running && !statusError && !status?.stop_pending && status?.next_task_label && (
                         <p className="text-sm">当前账号下一项 · {status.next_task_label}</p>
@@ -1006,7 +1053,7 @@ export default function BotPage({
                       {isIdle && queued && resumeCount > 0 && (
                         <div className="run-resume text-sm">
                           <span>{resumeLabel(checkpoint)}。重新开始会清除断点。</span>
-                          {checkpoint?.resume_preview && <GhostButton disabled={busy !== null || !!status?.steam_rotation_active} onClick={() => requestStart(true)}>继续队列</GhostButton>}
+                          {checkpoint?.resume_preview && <GhostButton disabled={busy !== null || rescueBusy || !!status?.steam_rotation_active || studGuardBlocked} onClick={() => requestStart(true)}>继续队列</GhostButton>}
                         </div>
                       )}
                       {!isIdle ? (
@@ -1070,9 +1117,14 @@ export default function BotPage({
                     </div>
                   )}
                 {error && (
-                  <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
-                    {error}
-                  </p>
+                  <div className="mt-3 text-sm space-y-2" style={{ color: "var(--danger)" }}>
+                    <p>{error}</p>
+                    {!running && isWindowRecoveryIssue(error) && (
+                      <GhostButton small disabled={!rescueAllowed || rescueBusy || busy !== null} onClick={() => void onRescue()}>
+                        {rescueBusy ? "恢复核验中…" : "恢复并核验"}
+                      </GhostButton>
+                    )}
+                  </div>
                 )}
                 {stopReport && busy !== "manual-stop" && <FeedbackResult key={stopReport.zip_path} report={stopReport} />}
                 {manualStopMsg ? (

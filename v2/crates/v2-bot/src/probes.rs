@@ -226,8 +226,10 @@ pub struct ScreenProbes {
     /// Unique current focus of a verified 0GP purchase or random x1 skill confirmation.
     /// true = intended transaction, false = cancel, None = insufficient evidence.
     pub stud_transaction_focus: Option<bool>,
-    /// First local amount read for feedback only. Never used as authorization.
+    /// Independent same-frame local amount read; native purchase requires exact zero plus verified focus.
     pub stud_amount_review: Option<&'static str>,
+    /// Current bright price row in the ordinary-player sort dialog.
+    pub stud_sort_price_focused: bool,
     /// Verified OCR header and geometry of the right-hand player-action menu.
     pub stud_player_actions_panel: bool,
     /// Right-hand player-action menu with a unique bright selected row.

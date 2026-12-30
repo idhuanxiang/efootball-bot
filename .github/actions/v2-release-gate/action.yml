@@ -7,6 +7,14 @@ runs:
       shell: pwsh
       run: ./tools/arch-guard/rust-arch-guard.ps1
 
+    - name: Strict Rust workspace Clippy (all targets)
+      shell: pwsh
+      run: cargo clippy --locked --manifest-path v2/Cargo.toml --workspace --all-targets -- -D warnings
+
+    - name: Verify replay result accounting detects missing tests
+      shell: pwsh
+      run: ./tools/run_v2_replay_gate.ps1 -SelfTest
+
     - name: Test shared in-process vision core
       shell: pwsh
       env:

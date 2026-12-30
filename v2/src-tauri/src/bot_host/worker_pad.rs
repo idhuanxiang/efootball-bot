@@ -271,6 +271,9 @@ impl WorkerPad<'_> {
 pub(super) struct InputProbe<'a, 'm> {
     pad: &'a mut WorkerPad<'m>,
     hwnd: isize,
+    expected_pid: u32,
+    window_pid: fn(isize) -> u32,
+    target_blocked: bool,
     pressed: Option<(u32, u32)>,
     last_seq: Option<u64>,
     pub(super) at: Option<i64>,
@@ -280,20 +283,40 @@ pub(super) struct InputProbe<'a, 'm> {
 
 #[cfg(windows)]
 impl<'a, 'm> InputProbe<'a, 'm> {
-    pub(super) fn new(pad: &'a mut WorkerPad<'m>, hwnd: isize) -> Self {
-        Self { pad, hwnd, pressed: None, last_seq: None, at: None, failed: false, read: None }
+    pub(super) fn new(pad: &'a mut WorkerPad<'m>, hwnd: isize, expected_pid: u32) -> Self {
+        Self::with_pid_probe(pad, hwnd, expected_pid, crate::window720::window_pid)
+    }
+
+    fn with_pid_probe(pad: &'a mut WorkerPad<'m>, hwnd: isize, expected_pid: u32,
+        window_pid: fn(isize) -> u32) -> Self {
+        Self { pad, hwnd, expected_pid, window_pid, target_blocked: false,
+            pressed: None, last_seq: None, at: None, failed: false, read: None }
+    }
+
+    fn target_valid(&self) -> bool {
+        !self.target_blocked && self.expected_pid != 0 && (self.window_pid)(self.hwnd) == self.expected_pid
+    }
+
+    fn block_target(&mut self) {
+        self.target_blocked = true;
+        self.failed = true;
+        self.read = None;
+        self.pressed = None;
+        self.last_seq = None;
+        self.pad.publish(&v2_input::PadState::neutral());
     }
 
     pub(super) fn sample(&mut self) {
         if let Some((seq, before)) = self.pressed {
+            if !self.target_valid() {
+                self.block_target();
+                return;
+            }
             let Some((reply, now)) = self.pad.timed_proxy_reply() else { return };
-            // Query only the bound HWND, and only after the inexpensive checks.
-            // A stale/missing receipt is unknown and must never trigger a retry.
+            // A stale/missing receipt is unknown; a replacement PID can
+            // never acknowledge input that belonged to the old window.
             if read_receipt(reply, now, seq, before, || {
-                use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetWindowThreadProcessId};
-                let mut pid = 0;
-                unsafe { GetWindowThreadProcessId(HWND(self.hwnd as *mut _), Some(&mut pid)) };
-                (pid != 0).then_some(pid)
+                self.target_valid().then_some(self.expected_pid)
             }) {
                 self.read = Some(true);
             }
@@ -312,7 +335,7 @@ fn proxy_publish_does_not_imply_a_game_read() {
     writer.init(std::process::id());
     writer.set_active(true, false);
     let mut pad = WorkerPad::Proxy(writer);
-    let mut probe = InputProbe::new(&mut pad, 0);
+    let mut probe = InputProbe::with_pid_probe(&mut pad, 0, 123, |_| 123);
     probe.publish(&PadState::neutral());
     assert!(probe.at.is_none());
     assert_eq!(probe.submission_evidence(), Some((false, None)));
@@ -345,12 +368,36 @@ fn paused_proxy_ignores_heartbeat_and_blocks_non_neutral_submission() {
     w.panic_release();
     let seq = w.seq();
     let mut pad = WorkerPad::Proxy(w);
-    let mut probe = InputProbe::new(&mut pad, 0);
+    let mut probe = InputProbe::with_pid_probe(&mut pad, 0, 123, |_| 123);
     probe.heartbeat(500);
     probe.publish(&PadState::neutral());
     probe.publish(&PadState::neutral().with_button(1));
     assert_eq!(probe.submission_evidence(), Some((false, None)));
     assert!(matches!(&pad, WorkerPad::Proxy(w) if w.seq() == seq && w.release_confirmed()));
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn changed_capture_target_rejects_non_neutral_and_erases_receipt() {
+    use v2_input::{PadWriter, PadState};
+    let mut bytes = [0u8; v2_input::pad::STRUCT_SIZE];
+    let mut writer = PadWriter::new(&mut bytes).unwrap();
+    writer.init(std::process::id());
+    writer.set_active(true, false);
+    let mut pad = WorkerPad::Proxy(writer);
+    let mut probe = InputProbe::with_pid_probe(&mut pad, 0, 123, |_| 123);
+    probe.publish(&PadState::neutral().with_button(1));
+    assert!(probe.submission_evidence().unwrap().0);
+    assert!(probe.last_pad_sequence().is_some());
+    probe.window_pid = |_| 321; // Same HWND returned by the shell, but now a new process.
+    probe.publish(&PadState::neutral().with_button(2));
+    assert_eq!(probe.submission_evidence(), Some((false, None)));
+    assert_eq!(probe.last_pad_sequence(), None);
+    assert!(probe.failed && probe.target_blocked);
+    probe.window_pid = |_| 123;
+    probe.publish(&PadState::neutral().with_button(2));
+    assert_eq!(probe.submission_evidence(), Some((false, None)));
+    assert!(probe.target_blocked, "once invalid, the step cannot revive");
 }
 
 #[cfg(windows)]
@@ -366,6 +413,13 @@ impl PadSink for InputProbe<'_, '_> {
         let active = *state != v2_input::PadState::neutral();
         if active && self.at.is_none() {
             self.at = Some(chrono::Utc::now().timestamp_millis());
+        }
+        // Check the capture-bound PID again immediately before non-neutral
+        // input, not just before OCR/decision. On mismatch latch rejection
+        // for the whole step and send only neutral to our own mapping.
+        if active && !self.target_valid() {
+            self.block_target();
+            return;
         }
         match &mut *self.pad {
             WorkerPad::Proxy(w) => {
@@ -496,22 +550,17 @@ mod steam_input_gate_tests {
     }
 }
 
-/// 恢复真实手柄禁用记录并记日志（G10-③；`BotHost::restore_pending_pads`
-/// 与工作循环共用同一份实现）。触发条件与原版一致（`MainWindow.Navigation.cs`
-/// `EnsurePadEnvironmentAsync` / `MainWindow.xaml.cs:566`
-/// `RestoreDisabledPadsIfNeeded`）：禁用记录 **或** 实机扫描到已禁用手柄
-/// 任一成立即恢复——记录丢失时扫描兜底（`has_disabled_gamepad`）。
-/// 恢复前先推原版检测行（触发点文案与原版一致：启动时 / 停止后 /
-/// Worker 断开时）。无记录且无已禁用节点时直接返回；恢复失败时记录保留、
-/// 缺失节点正常留待重试，只记日志；实际恢复错误继续告警。
+/// 恢复本助手持有的禁用记录并记日志；无记录不扫描已禁用设备，
+/// 以免恢复用户手动禁用的手柄。读取异常视作待核验，不能假装没有记录。
+/// 失联节点与无法确认的记录继续保留，供下次恢复重试。
 #[cfg(target_os = "windows")]
 pub(super) fn restore_pads_logged(state: &Arc<Mutex<HostState>>, data_dir: &Path, trigger: &str) {
-    if !has_pending_restore(data_dir) && !has_disabled_gamepad().unwrap_or(false) {
+    if !has_pending_restore(data_dir) {
         return;
     }
     lock(state).push_log(
         "info",
-        format!("检测到仍被禁用的真实手柄，正在恢复（{trigger}）…"),
+        format!("检测到本助手待恢复的手柄记录，正在核验（{trigger}）…"),
     );
     match restore_physical_pads(data_dir) {
         Ok(r) => {

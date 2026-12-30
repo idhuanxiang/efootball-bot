@@ -1059,11 +1059,15 @@ fn st_contract_list() -> Observation {
 }
 
 fn st_sort_popup() -> Observation {
-    obs(vec![
+    let mut o = obs(vec![
         w("排序", 0.50, 0.10),
         w("价格", 0.50, 0.30),
         w("取消", 0.50, 0.90),
-    ])
+    ]);
+    o.probes.has_pixels = true;
+    o.probes.stud_sort_price_focused = true;
+    o.probes.swap.sort_arrow_up = Some(true);
+    o
 }
 
 fn st_sort_popup_down_arrow() -> Observation {
@@ -1073,11 +1077,16 @@ fn st_sort_popup_down_arrow() -> Observation {
         w("取消", 0.50, 0.90),
     ]);
     o.probes.swap.sort_arrow_up = Some(false);
+    o.probes.stud_sort_price_focused = true;
+    o.probes.has_pixels = true;
     o
 }
 
 fn st_contract_detail() -> Observation {
-    obs(vec![w("商品详情", 0.50, 0.10), w("签下", 0.50, 0.70)])
+    let mut o = obs(vec![w("商品详情", 0.50, 0.10), w("签下", 0.50, 0.70),
+        w2("SS", 0.312, 0.205, 0.035, 0.033)]);
+    o.probes.has_pixels = true;
+    o
 }
 
 fn st_payment() -> Observation {
@@ -1345,7 +1354,9 @@ fn stud_buy_goalkeeper_first_then_outfield() {
         pump(&mut s, &st_contract_list(), &c, 3),
         BotAction::Confirm
     );
-    assert_eq!(s.step(&st_contract_detail(), &c), BotAction::Confirm);
+    let mut gk_detail = st_contract_detail();
+    gk_detail.words[2].text = "GK".into();
+    assert_eq!(s.step(&gk_detail, &c), BotAction::Confirm);
     assert_stud_transaction(&mut s, st_payment(), &c);
     assert_eq!(s.step(&st_acquired(), &c), BotAction::Confirm);
     assert_eq!(s.step(&st_post_acquire(), &c), BotAction::Confirm);
@@ -1375,9 +1386,9 @@ fn stud_conflicting_sort_detections_use_directional_pixels() {
     }
 }
 
-/// 价格升序：排序箭头朝下时按 Y 翻向（最多 2 次），第 3 次直接确认。
+/// 价格升序：排序箭头朝下时按 Y 翻向（最多 2 次），仍未生效则禁止确认。
 #[test]
-fn stud_buy_sort_arrow_down_flips_twice_then_confirms() {
+fn stud_buy_sort_arrow_down_flips_twice_then_stops() {
     let mut s = StudScenario::buy();
     let c = cfg();
     assert_eq!(pump(&mut s, &st_main_menu(), &c, 13), BotAction::Confirm.with_wait(1800));
@@ -1389,7 +1400,8 @@ fn stud_buy_sort_arrow_down_flips_twice_then_confirms() {
     assert_eq!(sort_arrow_up(&st_sort_popup_down_arrow()), Some(false));
     assert_eq!(s.step(&st_sort_popup_down_arrow(), &c), BotAction::PressY);
     assert_eq!(s.step(&st_sort_popup_down_arrow(), &c), BotAction::PressY);
-    assert_eq!(s.step(&st_sort_popup_down_arrow(), &c), BotAction::Confirm);
+    assert!(!s.step(&st_sort_popup_down_arrow(), &c).is_confirm());
+    assert!(s.should_stop());
 }
 
 /// 培训全链（技能卡 1 张、不训门将）：主菜单 → 我的球队 → 球员列表 →

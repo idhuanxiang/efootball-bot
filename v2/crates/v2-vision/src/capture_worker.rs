@@ -16,6 +16,7 @@ pub(crate) struct CaptureWorker {
     discard_pending: bool,
     recycle_buf: Vec<u8>,
     last_capture_stamp: Option<FrameCaptureStamp>,
+    request_started_at: Option<Instant>,
 }
 
 impl CaptureWorker {
@@ -64,6 +65,7 @@ impl CaptureWorker {
             discard_pending: false,
             recycle_buf: Vec::new(),
             last_capture_stamp: None,
+            request_started_at: None,
         })
     }
 
@@ -75,18 +77,20 @@ impl CaptureWorker {
 
     pub(crate) fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<Frame>> {
         self.last_capture_stamp = None;
+        self.request_started_at = None;
         if self.pending.is_none() {
+            let started = Instant::now();
             self.requests
                 .try_send((timeout_ms, std::mem::take(&mut self.recycle_buf)))
                 .map_err(|_| io::Error::other("GDI 抓帧线程无法接收请求"))?;
-            self.pending = Some(Instant::now());
+            self.pending = Some(started);
         }
         match self
             .frames
             .recv_timeout(Duration::from_millis(u64::from(timeout_ms)))
         {
             Ok(frame) => {
-                self.pending = None;
+                let request_start = self.pending.take();
                 if std::mem::take(&mut self.discard_pending) {
                     if let Some((old, _)) = frame? {
                         self.recycle_buf = old.bgra;
@@ -96,6 +100,7 @@ impl CaptureWorker {
                 frame.map(|frame| {
                     frame.map(|(frame, stamp)| {
                         self.last_capture_stamp = stamp;
+                        self.request_started_at = request_start;
                         frame
                     })
                 })
@@ -107,6 +112,11 @@ impl CaptureWorker {
 
     pub(crate) fn last_capture_stamp(&self) -> Option<FrameCaptureStamp> {
         self.last_capture_stamp
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn input_evidence_at(&self) -> Option<Instant> {
+        self.request_started_at
     }
 
     #[cfg(windows)]
@@ -135,6 +145,7 @@ mod tests {
             discard_pending: false,
             recycle_buf: Vec::new(),
             last_capture_stamp: None,
+            request_started_at: None,
         };
         assert!(worker.next_frame(1).unwrap().is_none());
         assert!(work.try_recv().is_ok());
@@ -158,9 +169,11 @@ mod tests {
             discard_pending: false,
             recycle_buf: Vec::new(),
             last_capture_stamp: None,
+            request_started_at: None,
         };
         assert!(worker.next_frame(0).unwrap().is_none());
         let _ = work.try_recv().unwrap();
+        let request_started = worker.pending.unwrap();
         let stamp = FrameCaptureStamp {
             at: Instant::now(),
             source: crate::FrameCaptureSource::GdiCopyComplete,
@@ -175,8 +188,10 @@ mod tests {
         output.send(Ok(Some((frame, Some(stamp))))).unwrap();
         assert!(worker.next_frame(0).unwrap().is_some());
         assert_eq!(worker.last_capture_stamp(), Some(stamp));
+        assert_eq!(worker.input_evidence_at(), Some(request_started));
         assert!(worker.next_frame(0).unwrap().is_none());
         assert_eq!(worker.last_capture_stamp(), None);
+        assert_eq!(worker.input_evidence_at(), None);
     }
 
     #[test]
@@ -186,6 +201,7 @@ mod tests {
         let mut worker = CaptureWorker {
             requests, frames, pending: None, discard_pending: false,
             recycle_buf: Vec::new(), last_capture_stamp: None,
+            request_started_at: None,
         };
         let late = |id| Frame { w: 1, h: 1, stride: 4, bgra: vec![id; 4], dbg: String::new() };
         assert!(worker.next_frame(0).unwrap().is_none());

@@ -34,45 +34,42 @@ pub const GAME_EXE: &str = "eFootball.exe";
 #[cfg(target_os = "windows")]
 #[must_use]
 pub fn is_game_running() -> bool {
+    game_presence().unwrap_or(false)
+}
+
+/// Recovery may erase a journal only when the process inventory was
+/// successfully checked, never when enumeration failed.
+#[cfg(target_os = "windows")]
+pub(crate) fn game_presence() -> Result<bool, String> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32, TH32CS_SNAPPROCESS,
     };
-    let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
+    use windows::Win32::Foundation::ERROR_NO_MORE_FILES;
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+        .map_err(|e| format!("进程快照失败：{e}"))?;
     struct SnapGuard(windows::Win32::Foundation::HANDLE);
     impl Drop for SnapGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = windows::Win32::Foundation::CloseHandle(self.0);
-            }
-        }
+        fn drop(&mut self) { unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.0); } }
     }
     let _guard = SnapGuard(snap);
     let mut entry = PROCESSENTRY32 {
         dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
         ..Default::default()
     };
-    if unsafe { Process32First(snap, &mut entry) }.is_err() {
-        return false;
+    let end_of_list = |e: &windows::core::Error| e.code() == windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0);
+    if let Err(e) = unsafe { Process32First(snap, &mut entry) } {
+        return if end_of_list(&e) { Ok(false) } else { Err(format!("枚举进程失败：{e}")) };
     }
     loop {
-        let end = entry
-            .szExeFile
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(entry.szExeFile.len());
-        // PROCESSENTRY32 是 ANSI 版：szExeFile 为 [i8; 260]，按字节转 UTF-8。
+        let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
         let name_bytes: Vec<u8> = entry.szExeFile[..end].iter().map(|&c| c as u8).collect();
-        if String::from_utf8_lossy(&name_bytes).eq_ignore_ascii_case(GAME_EXE) {
-            return true;
+        if crate::tools::GAME_PROCESS_NAMES.iter().any(|name| name.eq_ignore_ascii_case(&String::from_utf8_lossy(&name_bytes))) {
+            return Ok(true);
         }
-        if unsafe { Process32Next(snap, &mut entry) }.is_err() {
-            break;
+        if let Err(e) = unsafe { Process32Next(snap, &mut entry) } {
+            return if end_of_list(&e) { Ok(false) } else { Err(format!("枚举进程中断：{e}")) };
         }
     }
-    false
 }
 
 #[cfg(not(target_os = "windows"))]

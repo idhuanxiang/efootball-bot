@@ -128,6 +128,12 @@ pub(super) fn worker_loop_windows_tick(
                 }
             }
         }
+        if !capture_recovery::capture_identity_matches(tick.hwnd, tick.capture_pid) && !tick.rebind_required {
+            tick.rebind_required = true;
+            tick.resize_sample = None;
+            pad.publish(&v2_input::PadState::neutral());
+            if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
+        }
         let foreground = parker::game_is_foreground(tick.hwnd);
         let yielded = tick.parker.as_ref().is_some_and(parker::Parker::foreground_yield_requested);
         if tick.blind_unparked { tick.parking_lifecycle.block(); }
@@ -149,15 +155,14 @@ pub(super) fn worker_loop_windows_tick(
             let pid = crate::window720::window_pid(hwnd);
             let pause = Arc::clone(&lock(state).pause_signal);
             let restored = super::with_resize_pad_keepalive(pad, hwnd, stop, &pause, || {
-                if !super::stop_parking_checked(&mut tick.parker, state, cause) {
-                    return Err("停靠恢复未核实".to_string());
-                }
+                super::stop_parking_checked_with_cancel(&mut tick.parker, state, cause, || stop.load(Ordering::Acquire))
+                    .map_err(|e| format!("停靠恢复未核实：{e}"))?;
                 // While paused the checked geometry/style suffices; the
                 // next resume (and any future parking) must take fresh frames.
                 if paused { return Ok(()); }
                 let target = client_size_of(hwnd).ok_or("恢复后无法核实游戏客户区")?;
-                super::verify_resize_render(
-                    &mut tick.capturer, target, Duration::from_millis(2500), false,
+                super::verify_resize_render_with_loading(
+                    &mut tick.capturer, target, Duration::from_millis(2500), Duration::from_secs(8), false,
                     || stop.load(Ordering::Acquire) || pid == 0 || crate::window720::window_pid(hwnd) != pid,
                     || client_size_of(hwnd) == Some(target),
                 )
@@ -432,7 +437,7 @@ pub(super) fn worker_loop_windows_tick(
                 let collect = (manual_ticket.is_some() || flow_due).then_some(|paired| sample = Some(paired));
                 let seq = e.observed_page_seq();
                 let previous_receipt = e.last_input_receipt().map(|r| r.sequence);
-                let mut probe = super::super::worker_pad::InputProbe::new(pad, tick.hwnd);
+                let mut probe = super::super::worker_pad::InputProbe::new(pad, tick.hwnd, tick.capture_pid);
                 let step = if let Some(session) = tick.steam_input.as_ref() {
                     let check = || session.verified();
                     let mut guarded = SteamGuardedPad { inner: &mut probe, verified: &check, stop, blocked: false };

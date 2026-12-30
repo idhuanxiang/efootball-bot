@@ -28,6 +28,7 @@ on:
       - 'tools/*publish_v2_release.py'
       - 'tools/*package_v2_portable.py'
       - 'tools/package-v2.ps1'
+      - 'tools/verify-v2-install-upgrade.ps1'
       - '.github/workflows/v2-packaging-smoke.yml'
       - '.github/actions/v2-release-gate/**'
       - 'tools/*reuse_v2_ci.py'
@@ -53,6 +54,7 @@ on:
       - 'tools/*publish_v2_release.py'
       - 'tools/*package_v2_portable.py'
       - 'tools/package-v2.ps1'
+      - 'tools/verify-v2-install-upgrade.ps1'
       - '.github/workflows/v2-packaging-smoke.yml'
       - '.github/actions/v2-release-gate/**'
       - 'tools/*reuse_v2_ci.py'
@@ -185,9 +187,6 @@ jobs:
 
       - name: Check Rust workspace
         run: cargo check --locked --manifest-path v2/Cargo.toml --workspace
-
-      - name: Run Rust clippy (informational)
-        run: cargo clippy --locked --manifest-path v2/Cargo.toml --workspace --lib
 
       - name: Run shared release regression gate
         uses: ./.github/actions/v2-release-gate

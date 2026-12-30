@@ -714,15 +714,22 @@ fn st_contract_list() -> Observation {
 }
 
 fn st_sort_popup() -> Observation {
-    obs(vec![
+    let mut o = obs(vec![
         w("排序", 0.50, 0.10),
         w("价格", 0.50, 0.30),
         w("取消", 0.50, 0.90),
-    ])
+    ]);
+    o.probes.has_pixels = true;
+    o.probes.stud_sort_price_focused = true;
+    o.probes.swap.sort_arrow_up = Some(true);
+    o
 }
 
 fn st_contract_detail() -> Observation {
-    obs(vec![w("商品详情", 0.50, 0.10), w("签下", 0.50, 0.70)])
+    let mut o = obs(vec![w("商品详情", 0.50, 0.10), w("签下", 0.50, 0.70),
+        w2("SS", 0.312, 0.205, 0.035, 0.033)]);
+    o.probes.has_pixels = true;
+    o
 }
 
 fn st_payment() -> Observation {

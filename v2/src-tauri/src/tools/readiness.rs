@@ -11,7 +11,7 @@ pub(super) const READINESS_TTL: Duration = Duration::from_secs(15);
 
 /// 同进程只允许一次实际设备探测。15 秒缓存按配置和游戏窗口失效；
 /// 手动检测绕过已有缓存，但可共享尚未完成的同条件探测。
-pub(super) type ReadinessKey = (PathBuf, Option<isize>, bool, String);
+pub(super) type ReadinessKey = (PathBuf, Option<isize>, bool, (bool, bool), String);
 pub(super) static READINESS_CACHE: readiness_probe::ProbeCache<ReadinessKey, Readiness> =
     readiness_probe::ProbeCache::new();
 
@@ -31,14 +31,50 @@ pub(super) fn readiness_cached(
         let minimized = hwnd.is_none() && game_window_minimized();
         #[cfg(not(target_os = "windows"))]
         let minimized = false;
+        let pending = window_recovery_pending(host);
         let key = (
-            host.data_dir().to_path_buf(), hwnd, minimized,
+            host.data_dir().to_path_buf(), hwnd, minimized, pending,
             serde_json::to_string(&cfg).unwrap_or_default(),
         );
-        (key, (cfg, (hwnd, minimized)))
-    }, |(cfg, window)| readiness_inner(host, app, &cfg, window))
+        (key, (cfg, (hwnd, minimized), pending))
+    }, |(cfg, window, pending)| readiness_inner(host, app, &cfg, window, pending))
 }
 
+
+// A live worker legitimately owns recovery journals; only advertise them as
+// outstanding recovery work when no session/rotation/update is in progress.
+fn window_recovery_pending(host: &BotHost) -> (bool, bool) {
+    #[cfg(target_os = "windows")]
+    {
+        let s = host.status();
+        if !s.running && !s.stop_pending && !s.steam_rotation_active
+            && matches!(s.session_phase, "idle" | "failed")
+        {
+            return (crate::parker::recovery_pending(host.data_dir()),
+                    crate::window720::recovery_pending(host.data_dir()));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = host;
+    (false, false)
+}
+
+fn pending_window_note(pending: (bool, bool)) -> Option<&'static str> {
+    match pending {
+        (true, true) => Some("停靠与原窗口恢复记录待核验，请使用「窗口防卡死」按顺序恢复；找到游戏窗口不代表已恢复"),
+        (true, false) => Some("停靠恢复记录待核验，请使用「窗口防卡死」恢复并核验"),
+        (false, true) => Some("原游戏窗口恢复记录待核验，请使用「窗口防卡死」恢复并核验"),
+        _ => None,
+    }
+}
+
+#[test]
+fn pending_window_note_distinguishes_recovery_stages() {
+    assert!(pending_window_note((false,false)).is_none());
+    assert!(pending_window_note((true,false)).unwrap().contains("停靠"));
+    assert!(pending_window_note((false,true)).unwrap().contains("原游戏窗口"));
+    assert!(pending_window_note((true,true)).unwrap().contains("按顺序"));
+}
 
 /// `get_readiness` 的核心逻辑（无 State，可单测）。
 ///
@@ -52,6 +88,7 @@ pub(super) fn readiness_inner(
     app: Option<&AppHandle>,
     cfg: &AppConfig,
     window: (Option<isize>, bool),
+    pending_window: (bool, bool),
 ) -> Readiness {
     let game_exe = locate_game_exe_with_cfg(cfg);
     #[cfg(target_os = "windows")]
@@ -63,6 +100,9 @@ pub(super) fn readiness_inner(
     #[cfg(not(target_os = "windows"))]
     let game_found = game_exe.is_some();
     let mut notes: Vec<String> = Vec::new();
+    if let Some(note) = pending_window_note(pending_window) {
+        notes.push(note.into());
+    }
 
     // 手柄：Viiper 看驱动是否安装；XInputProxy 看游戏目录里是否已有代理 DLL
     //（或程序目录有可投放的源）。Linux 无法检测。

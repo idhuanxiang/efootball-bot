@@ -171,6 +171,37 @@ fn progress_and_reward_track_gates_handle_noise_and_unsubmitted_rollback() {
         eng.register(s);
     }
     assert!(eng.set_active("intl"));
-    // Smoke-check Scenario::reject_reward_track_confirm stays callable across all scenarios.
     assert_eq!(eng.active_scenario_id(), Some("intl"));
+
+    // Exercise the concrete Scenario contract that the engine completes after
+    // inspecting its pad receipt. Reject more than the 3-press budget: every
+    // pre-press cancellation must restore both attempt count and cooldown.
+    let cfg = AppConfig::default();
+    let mut weekly = v2_bot::scenarios::WeeklyScenario::new();
+    let mut reward = Observation {
+        words: vec![
+            word("奖励", 0.76, 0.06, 0.08, 0.04),
+            word("下一步", 0.85, 0.91, 0.08, 0.04),
+        ],
+        ..Default::default()
+    };
+    reward.probes.has_pixels = true;
+    for _ in 0..6 {
+        assert_eq!(weekly.step(&reward, &cfg), BotAction::Confirm);
+        assert!(weekly.reward_track_confirm_pending());
+        weekly.finish_reward_track_confirm(false);
+        assert!(!weekly.reward_track_confirm_pending());
+        assert!(!weekly.should_stop());
+    }
+    // Recovery permits one new confirmation immediately, but a submitted
+    // press with no observed page transition must not reopen its reservation.
+    assert_eq!(weekly.step(&reward, &cfg), BotAction::Confirm);
+    assert!(weekly.reward_track_confirm_pending());
+    weekly.finish_reward_track_confirm(true);
+    assert!(!weekly.reward_track_confirm_pending());
+    for _ in 0..8 {
+        assert_eq!(weekly.step(&reward, &cfg), BotAction::Wait(220));
+        assert!(!weekly.reward_track_confirm_pending());
+        assert!(!weekly.should_stop());
+    }
 }

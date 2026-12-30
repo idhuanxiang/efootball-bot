@@ -141,7 +141,7 @@ use crate::restart;
 use v2_input::pad_probe::{describe_slot, witness_with_pad};
 #[cfg(target_os = "windows")]
 use v2_input::physical_pad::{
-    has_disabled_gamepad, has_pending_restore, hide_physical_pads,
+    has_pending_restore, hide_physical_pads,
     restore_physical_pads,
 };
 #[cfg(target_os = "windows")]
@@ -374,7 +374,7 @@ fn step_inner(state: &Arc<Mutex<HostState>>) -> BotStatus {
     {
         let mut st = lock(state);
         if st.running && !st.stopping && st.paused && st.pending_pause.is_none()
-            && !st.stop.load(Ordering::Acquire)
+            && st.pending_scenario.is_none() && !st.stop.load(Ordering::Acquire)
         {
             st.pending_step = true;
         }
@@ -411,16 +411,29 @@ fn apply_pending_controls(engine: &mut BotEngine, state: &Arc<Mutex<HostState>>)
                 if paused { "已暂停" } else { "已恢复" },
             );
         }
-        if std::mem::take(&mut st.pending_step) && engine.is_paused() {
+        // Keep the scenario request visible until the engine switch commits.
+        // An IPC single-step during that interval must be rejected, and a
+        // step already delivered to the old engine must be revoked.
+        let pending_step = std::mem::take(&mut st.pending_step);
+        if st.pending_scenario.is_some() {
+            engine.cancel_step();
+        } else if pending_step && engine.is_paused() {
             engine.request_step();
             st.push_log("info", "单步执行");
         }
-        (st.pending_hot_config.take(), st.pending_scenario.take())
+        (st.pending_hot_config.take(), st.pending_scenario.clone())
     };
     if let Some(next) = scenario {
+        engine.cancel_step();
         let from = engine.active_scenario_id().map(str::to_string);
         let changed = engine.set_active(&next);
         let mut st = lock(state);
+        // Leave any newer scenario request intact; the worker still sees the
+        // pending pause signal and won't reclaim the joystick in between.
+        if st.pending_scenario.as_deref() == Some(next.as_str()) {
+            st.pending_scenario = None;
+        }
+        st.pending_step = false;
         if changed && !st.stop.load(Ordering::Acquire) {
             st.confirm_scenario_switch(&next, from.as_deref());
         }

@@ -183,6 +183,8 @@ export default function HomePage({
     transition,
     markTransition,
     clearTransition,
+    rescueBusy,
+    isRescueBusy,
   } = useBotStatus();
   const { ready: snapshot, error: readyError, refreshing: readyBusy } = useReadiness();
   // The polling store retains the previous snapshot on a failed probe.
@@ -324,7 +326,7 @@ export default function HomePage({
   const checking = planState !== "ready" || pending;
   const resume = bot?.resume_offer;
   const onContinue = async (restore = false, resumeQueue = false) => {
-    if (actionBusy || checking) return;
+    if (actionBusy || checking || isRescueBusy()) return;
     setActionBusy(true);
     setActionMsg(null);
     const target = restore && resume ? resume.scenario : stats?.last_mode || "intl";
@@ -655,7 +657,7 @@ export default function HomePage({
                 ) : null}
                 {hasQueueProgress && !botVisible && (
                   <div className="my-2 flex flex-wrap items-center gap-2">
-                    {checkpoint?.resume_preview && <GhostButton disabled={actionBusy} onClick={() => void onContinue(false, true)}>继续队列</GhostButton>}
+                    {checkpoint?.resume_preview && <GhostButton disabled={actionBusy || rescueBusy} onClick={() => void onContinue(false, true)}>继续队列</GhostButton>}
                     <Muted>{resumeLabel(checkpoint)}{failed ? "" : "。重新开始会清除断点。"}</Muted>
                   </div>
                 )}
@@ -666,7 +668,7 @@ export default function HomePage({
                       {" "}已完成 {resume.completed}{resume.limits[0] > 0 ? "/" + resume.limits[0] : ""} 场
                       {resume.limits[1] > 0 && ("，关键场 " + resume.key + "/" + resume.limits[1])}
                     </Muted>
-                    <GhostButton disabled={actionBusy} onClick={() => void onContinue(true)}>
+                    <GhostButton disabled={actionBusy || rescueBusy} onClick={() => void onContinue(true)}>
                       继续剩余场次
                     </GhostButton>
                     <Muted>仅恢复场次计数；直接开始新任务将清除断点。</Muted>
@@ -679,7 +681,7 @@ export default function HomePage({
                 </Muted>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <AccentButton
-                    disabled={actionBusy || checking}
+                    disabled={actionBusy || rescueBusy || checking}
                     onClick={() => void onContinue()}
                   >
                     <span className="inline-flex items-center gap-1.5">

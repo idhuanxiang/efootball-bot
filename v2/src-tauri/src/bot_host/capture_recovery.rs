@@ -35,6 +35,24 @@ pub(super) fn requires_rebind(pending: bool, current: isize, found: Option<isize
     pending || found.is_some_and(|hwnd| hwnd != current)
 }
 
+fn same_capture_identity(expected: (isize, u32), actual: (isize, u32)) -> bool {
+    expected.0 != 0 && expected.1 != 0 && expected == actual
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn capture_identity_matches(hwnd: isize, pid: u32) -> bool {
+    same_capture_identity((hwnd, pid), (hwnd, crate::window720::window_pid(hwnd)))
+}
+
+#[test]
+fn reused_window_handle_with_new_pid_is_not_a_valid_target() {
+    assert!(same_capture_identity((7, 11), (7, 11)));
+    assert!(!same_capture_identity((7, 11), (7, 12)));
+    assert!(!same_capture_identity((7, 11), (7, 0)));
+    assert!(!same_capture_identity((7, 11), (8, 11)));
+    assert!(!same_capture_identity((7, 0), (7, 0)));
+}
+
 pub(super) fn resize_page_eligible(page: v2_bot::match_brain::PageKind) -> bool {
     use v2_bot::match_brain::PageKind::*;
     matches!(page, TitleScreen | MainMenu | MatchHub | LeaguePage | PointsPage | DifficultyPage | ItemList | FullTime)
@@ -176,23 +194,96 @@ pub(super) fn first_frame_budget(compat: bool, probe: bool) -> Duration {
     Duration::from_millis(if compat && !probe { 3000 } else { 1500 })
 }
 
+/// Opening a backend only establishes the connection. Before handing it
+/// to the controller, check two independent, complete live frames of
+/// the exact known game window, not one black-free image.
 #[cfg(target_os = "windows")]
 pub(super) fn validate_session(
     mut session: Box<dyn v2_vision::Capturer>,
     budget: Duration,
-    cancelled: impl FnMut() -> bool,
+    hwnd: isize,
+    pid: u32,
+    mut cancelled: impl FnMut() -> bool,
 ) -> io::Result<Box<dyn v2_vision::Capturer>> {
-    require_usable_frame(budget, cancelled, |timeout| {
+    if !capture_identity_matches(hwnd, pid) || crate::window720::verified_capture_window(hwnd).is_none() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "捕获前游戏窗口身份核验失败"));
+    }
+    let started = Instant::now();
+    session.discard_frames_before(started);
+    let mut previous_stamp = None;
+    let mut previous_client = None;
+    require_two_usable_frames(budget, &mut cancelled, |timeout| {
+        if !capture_identity_matches(hwnd, pid) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "取帧前游戏窗口身份已变化"));
+        }
         let Some((frame, black)) = session.next_frame_with_quality(timeout)? else {
             return Ok(None);
         };
-        let usable = !black && crate::frame_ring::fresh_capture(
-            &frame, session.last_capture_stamp(), None, Instant::now(),
-        );
+        let now = Instant::now();
+        let stamp = session.last_capture_stamp();
+        let fresh = crate::frame_ring::fresh_capture(&frame, stamp, previous_stamp, now)
+            && stamp.is_none_or(|s| s.at >= started && previous_stamp.is_none_or(|p| s.at > p))
+            && session.input_evidence_at().is_none_or(|at| now.checked_duration_since(at)
+                .is_some_and(|age| at >= started && age <= Duration::from_secs(5)));
+        if let Some(s) = stamp.filter(|_| fresh) { previous_stamp = Some(s.at); }
+        let size = super::worker_restart::client_size_of(hwnd).filter(|&(w,h)| w > 100 && h > 100);
+        let stable_geometry = previous_client.is_none_or(|before| Some(before) == size);
+        previous_client = size;
+        let complete = !black && size.is_some() && stable_geometry && fresh
+            && analyze_frame_render_completeness(
+                &frame.bgra, frame.w, frame.h, frame.stride,
+                if session.backend_name() == "wgc" { size } else { None },
+            ) == RenderHealth::Complete
+            && !v2_bot::probes::corner_loading_spinner(&frame, false, false);
         session.recycle(frame.bgra);
-        Ok(Some(usable))
+        if !capture_identity_matches(hwnd, pid) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "首帧返回后游戏窗口身份已变化"));
+        }
+        Ok(Some(complete))
     })?;
+    if !capture_identity_matches(hwnd, pid) || crate::window720::verified_capture_window(hwnd).is_none() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "恢复操作前游戏窗口身份核验失败"));
+    }
     Ok(session)
+}
+
+fn require_two_usable_frames(
+    budget: Duration,
+    cancelled: impl FnMut() -> bool,
+    mut poll: impl FnMut(u32) -> io::Result<Option<bool>>,
+) -> io::Result<()> {
+    let mut consecutive = 0u8;
+    require_usable_frame(budget, cancelled, |timeout| {
+        Ok(match poll(timeout)? {
+            Some(true) => {
+                consecutive += 1;
+                Some(consecutive >= 2)
+            }
+            Some(false) => { consecutive = 0; Some(false) }
+            None => None,
+        })
+    })
+}
+
+#[test]
+fn recovery_requires_two_good_frames_and_invalid_frame_resets_evidence() {
+    let mut polls = 0;
+    let mut frames = [true, false, true, true].into_iter();
+    require_two_usable_frames(Duration::from_secs(1), || false, |_| {
+        polls += 1;
+        Ok(frames.next())
+    }).unwrap();
+    assert_eq!(polls, 4);
+}
+
+#[test]
+fn identity_lost_between_validation_frames_is_not_recovery() {
+    let mut polls = 0;
+    let failure = require_two_usable_frames(Duration::from_secs(1), || false, |_| {
+        polls += 1;
+        if polls == 1 { Ok(Some(true)) } else { Err(io::ErrorKind::NotFound.into()) }
+    });
+    assert_eq!(failure.unwrap_err().kind(), io::ErrorKind::NotFound);
 }
 
 pub(super) fn require_usable_frame(

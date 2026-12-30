@@ -87,6 +87,23 @@ const MAX_CONSECUTIVE_SLOW_DISCARDS: u32 = 2;
 const SLOW_FRAME_FLOOR: Duration = Duration::from_secs(3);
 const SLOW_FRAME_CEILING: Duration = Duration::from_secs(5);
 
+/// The initial OCR health check is not the final input admission gate:
+/// fragment OCR and decision enrichment also consume the same frame budget.
+pub(super) fn input_evidence_expired(origin: Instant, now: Instant) -> bool {
+    now.checked_duration_since(origin).is_none_or(|age| age > SLOW_FRAME_CEILING)
+}
+
+#[test]
+fn final_input_age_includes_fragment_review_and_capture_queue() {
+    let start = Instant::now();
+    let first = start + Duration::from_millis(2800);
+    assert!(!input_evidence_expired(start, first));
+    assert!(input_evidence_expired(start, first + Duration::from_millis(2500)));
+    assert!(!input_evidence_expired(start, start + Duration::from_secs(5)));
+    assert!(input_evidence_expired(start, start + Duration::from_millis(5001)));
+    assert!(input_evidence_expired(first, start));
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlowFrameVerdict {
     Normal,

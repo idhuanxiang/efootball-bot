@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { singleFlight } from "../statusPolling";
 import { hasBlockingQueueSaveFailure } from "../steamQueueSaveGate";
-import { call } from "./core";
+import { call, type OkMessage } from "./core";
 import { getConfig } from "./config";
 import { steamQueueSaveGate } from "./steamQueue";
 
@@ -156,6 +156,30 @@ export interface BotEvent extends LogEntry {
   session?: string;
   session_id?: string;
   match_id?: string;
+}
+
+/** The current real Steam account's guarded local workshop batch; null means no batch. */
+export interface StudGuardSummary {
+  mode: string;
+  pending: string | null;
+  review_token: string;
+  gk_left: number;
+  outfield_left: number;
+  train_remaining: number;
+  trained: number;
+}
+
+export function studGuardSummary(): Promise<StudGuardSummary | null> {
+  return call<StudGuardSummary | null>("stud_guard_summary");
+}
+
+/** Reconcile the local transaction journal only; neither action operates the game. */
+export function studGuardReconcile(confirmed: boolean, review_token: string): Promise<OkMessage> {
+  return call<OkMessage>("stud_guard_reconcile", { confirmed, review_token });
+}
+
+export function studGuardDiscard(review_token: string): Promise<OkMessage> {
+  return call<OkMessage>("stud_guard_discard", { review_token });
 }
 
 export async function listModules(): Promise<BotModule[]> {

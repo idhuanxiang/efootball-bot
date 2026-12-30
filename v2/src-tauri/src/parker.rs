@@ -42,6 +42,9 @@ pub const PARK_COORD_TOLERANCE_PX: i32 = 16;
 pub const BLIND_FRAMES: u32 = 3;
 /// 盲视观察的最短间隔（C# `MinObserveIntervalSeconds = 1.0`）。
 pub const BLIND_MIN_INTERVAL: Duration = Duration::from_secs(1);
+/// 窗口恢复后允许短暂等待 Win32/DWM 完成位置提交，再进行核验。
+const RESTORE_RETRY_ATTEMPTS: usize = 12;
+const RESTORE_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 /// 停靠点 X = 虚拟屏幕右边界 + 64（纯函数，可单测）。
 #[must_use]
@@ -399,7 +402,9 @@ impl Parker {
                     }
                     return Err(format!("停靠失败：SetWindowPos 错误码 {code}（0x{code:X}）"));
                 }
-                if !window_rect_matches(h, owner_pid, (target_x, target_y, orig_w, orig_h)) {
+                if !window_rect_matches_with_tolerance(
+                    h, owner_pid, (target_x, target_y, orig_w, orig_h), PARK_COORD_TOLERANCE_PX, 2,
+                ) {
                     return Err("停靠坐标或尺寸未实际生效".into());
                 }
             }
@@ -507,26 +512,42 @@ impl Parker {
     }
 
     pub fn stop_checked(&mut self) -> bool {
+        self.stop_checked_with_cancel(|| false).is_ok()
+    }
+
+    /// Keep a failed Parker alive until the terminal cleanup has had a chance
+    /// to finish. Cancellation never clears a pending journal.
+    pub(crate) fn stop_checked_with_cancel(&mut self, cancelled: impl Fn() -> bool) -> Result<(), String> {
         self.stop_watchdog_only();
         if !self.parked {
-            // A repeated call or Drop must not convert an earlier
-            // restoration failure into a success.
-            return !self.restore_failed;
+            return if self.restore_failed { Err("先前停靠恢复未核实".into()) } else { Ok(()) };
         }
-        self.parked = false;
         use windows::Win32::UI::WindowsAndMessaging::IsWindow;
-        let restored = !unsafe { IsWindow(Some(self.hwnd)).as_bool() }
-            || (crate::window720::window_pid(self.hwnd.0 as isize) == self.owner_pid
-                && if self.transparent_click_through {
-                    restore_click_through_window(self.hwnd, self.orig_ex_style)
-                } else {
-                    restore_window_rect(self.hwnd, self.owner_pid,
-                        (self.orig_left, self.orig_top, self.orig_w, self.orig_h))
-                });
-        if restored { clear_park_record(&self.data_dir); }
-        self.restore_failed = !restored || recovery_pending(&self.data_dir);
-        !self.restore_failed
+        let geometry = (self.orig_left, self.orig_top, self.orig_w, self.orig_h);
+        let result = retry_restore(|| {
+            if !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+                return clear_verified_record(&self.data_dir);
+            }
+            if crate::window720::window_pid(self.hwnd.0 as isize) != self.owner_pid {
+                return Err("原窗口 PID 已改变，拒绝修改新窗口".into());
+            }
+            if self.transparent_click_through {
+                if !restore_click_through_window(self.hwnd, self.orig_ex_style) {
+                    return Err("透明样式或 alpha 恢复未核实".into());
+                }
+            } else {
+                restore_window_rect_checked(self.hwnd, self.owner_pid, geometry,
+                    self.foreground_yield.load(Ordering::Acquire))?;
+            }
+            clear_verified_record(&self.data_dir)
+        }, RESTORE_RETRY_ATTEMPTS, RESTORE_RETRY_DELAY, cancelled);
+        if result.is_ok() {
+            self.parked = false;
+        }
+        self.restore_failed = result.is_err();
+        result
     }
+
 }
 
 #[cfg(target_os = "windows")]
@@ -594,18 +615,116 @@ fn parking_owner_active(hwnd: isize, owner_pid: u32, stop: &std::sync::atomic::A
         && crate::window720::window_pid(hwnd) == owner_pid
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(test, target_os = "windows"))]
 fn window_rect_matches(
     hwnd: windows::Win32::Foundation::HWND, owner_pid: u32,
     (left, top, width, height): (i32, i32, i32, i32),
+) -> bool {
+    window_rect_matches_with_tolerance(hwnd, owner_pid, (left, top, width, height), 2, 2)
+}
+
+#[cfg(target_os = "windows")]
+fn window_rect_matches_with_tolerance(
+    hwnd: windows::Win32::Foundation::HWND, owner_pid: u32,
+    (left, top, width, height): (i32, i32, i32, i32), position_tolerance: i32, size_tolerance: i32,
 ) -> bool {
     use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
     let mut rect = RECT::default();
     owner_pid != 0 && crate::window720::window_pid(hwnd.0 as isize) == owner_pid
         && unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
-        && (rect.left - left).abs() <= 2 && (rect.top - top).abs() <= 2
-        && (rect.right - rect.left - width).abs() <= 2
-        && (rect.bottom - rect.top - height).abs() <= 2
+        && geometry_matches(
+            (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
+            (left, top, width, height), position_tolerance, size_tolerance,
+        )
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn geometry_matches(actual: (i32, i32, i32, i32), expected: (i32, i32, i32, i32),
+                    pos_tolerance: i32, size_tolerance: i32) -> bool {
+    actual.0.abs_diff(expected.0) <= pos_tolerance as u32
+        && actual.1.abs_diff(expected.1) <= pos_tolerance as u32
+        && actual.2.abs_diff(expected.2) <= size_tolerance as u32
+        && actual.3.abs_diff(expected.3) <= size_tolerance as u32
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn retry_restore(mut restore: impl FnMut() -> Result<(), String>, attempts: usize, delay: Duration,
+                 cancelled: impl Fn() -> bool) -> Result<(), String> {
+    let mut last = "未尝试恢复".to_string();
+    for attempt in 0..attempts {
+        if cancelled() { return Err("用户停止，恢复交由停机清理".into()); }
+        if attempt != 0 { std::thread::sleep(delay); }
+        if cancelled() { return Err("用户停止，恢复交由停机清理".into()); }
+        match restore() {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e,
+        }
+    }
+    Err(format!("{attempts} 次恢复未核实：{last}"))
+}
+
+#[cfg(target_os = "windows")]
+fn clear_verified_record(data_dir: &Path) -> Result<(), String> {
+    match std::fs::remove_file(park_record_path(data_dir)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("窗口已恢复，但清理停靠记录失败：{e}")),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_window_geometry(hwnd: windows::Win32::Foundation::HWND, owner_pid: u32)
+    -> Result<(i32, i32, i32, i32), String> {
+    use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+    if owner_pid == 0 || crate::window720::window_pid(hwnd.0 as isize) != owner_pid {
+        return Err("窗口身份已改变".into());
+    }
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|e| format!("读取窗口矩形失败：{e}"))?;
+    if crate::window720::window_pid(hwnd.0 as isize) != owner_pid {
+        return Err("读取窗口后身份已改变".into());
+    }
+    Ok((rect.left, rect.top, rect.right.saturating_sub(rect.left), rect.bottom.saturating_sub(rect.top)))
+}
+
+#[cfg(target_os = "windows")]
+fn foreground_geometry_usable(hwnd: windows::Win32::Foundation::HWND, owner_pid: u32,
+                              actual: (i32, i32, i32, i32), expected: (i32, i32, i32, i32)) -> bool {
+    use windows::Win32::{Foundation::RECT, Graphics::Gdi::{MonitorFromRect, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO},
+        UI::WindowsAndMessaging::{IsIconic, IsWindowVisible}};
+    if !actual_foreground(hwnd.0 as isize, owner_pid)
+        || unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() }
+        || !geometry_matches(actual, (actual.0, actual.1, expected.2, expected.3), 0, 2) {
+        return false;
+    }
+    let (x,y,w,h) = actual;
+    let rect = RECT { left: x, top: y, right: x.saturating_add(w), bottom: y.saturating_add(h) };
+    let mon = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) };
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    !mon.0.is_null() && unsafe { GetMonitorInfoW(mon, &mut info).as_bool() }
+        && x >= info.rcMonitor.left.saturating_sub(PARK_COORD_TOLERANCE_PX)
+        && y >= info.rcMonitor.top.saturating_sub(PARK_COORD_TOLERANCE_PX)
+        && rect.right <= info.rcMonitor.right.saturating_add(PARK_COORD_TOLERANCE_PX)
+        && rect.bottom <= info.rcMonitor.bottom.saturating_add(PARK_COORD_TOLERANCE_PX)
+}
+
+/// If an old monitor was unplugged, place the same-sized original window
+/// inside the nearest surviving working area instead of verifying an offscreen
+/// coordinate that no longer makes the window reachable.
+#[cfg(target_os = "windows")]
+fn reachable_restore_geometry(geometry: (i32, i32, i32, i32)) -> Result<(i32, i32, i32, i32), String> {
+    use windows::Win32::{Foundation::RECT, Graphics::Gdi::{MonitorFromRect, GetMonitorInfoW,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO}};
+    let (x,y,w,h) = geometry;
+    if w <= 0 || h <= 0 { return Err("停靠恢复记录的窗口尺寸无效".into()); }
+    let rect = RECT { left: x, top: y, right: x.saturating_add(w), bottom: y.saturating_add(h) };
+    let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if monitor.0.is_null() || !unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
+        return Err("无法核实可用显示器，保留停靠记录".into());
+    }
+    let (rx, ry) = crate::window720::reachable_origin([x, y, w, h], info.rcMonitor);
+    Ok((rx, ry, w, h))
 }
 
 #[cfg(target_os = "windows")]
@@ -613,12 +732,33 @@ fn restore_window_rect(
     hwnd: windows::Win32::Foundation::HWND, owner_pid: u32,
     geometry: (i32, i32, i32, i32),
 ) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER};
-    if window_rect_matches(hwnd, owner_pid, geometry) { return true; }
-    if owner_pid == 0 || crate::window720::window_pid(hwnd.0 as isize) != owner_pid { return false; }
-    let (left, top, width, height) = geometry;
-    unsafe { SetWindowPos(hwnd, Some(HWND_TOP), left, top, width, height, SWP_NOACTIVATE | SWP_NOZORDER) }.is_ok()
-        && window_rect_matches(hwnd, owner_pid, geometry)
+    restore_window_rect_checked(hwnd, owner_pid, geometry, false).is_ok()
+}
+
+#[cfg(target_os = "windows")]
+fn restore_window_rect_checked(
+    hwnd: windows::Win32::Foundation::HWND, owner_pid: u32,
+    geometry: (i32, i32, i32, i32), foreground_yield: bool,
+) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindowAsync, SW_SHOWNOACTIVATE,
+        SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER};
+    let actual = read_window_geometry(hwnd, owner_pid)?;
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) };
+        return Err("窗口仍在最小化/唤回过渡中".into());
+    }
+    // The user may have brought the game to a different valid monitor.
+    // Accept that only when foreground, fully visible, and exactly sized.
+    let goal = reachable_restore_geometry(geometry)?;
+    let accepted = |actual| geometry_matches(actual, goal, 2, 2)
+        || (foreground_yield && foreground_geometry_usable(hwnd, owner_pid, actual, geometry));
+    if accepted(actual) { return Ok(()); }
+    if crate::window720::window_pid(hwnd.0 as isize) != owner_pid { return Err("窗口身份已改变".into()); }
+    let (left, top, width, height) = goal;
+    unsafe { SetWindowPos(hwnd, Some(HWND_TOP), left, top, width, height, SWP_NOACTIVATE | SWP_NOZORDER) }
+        .map_err(|e| format!("SetWindowPos 恢复失败：{e}；期望 {geometry:?}，之前 {actual:?}"))?;
+    let actual = read_window_geometry(hwnd, owner_pid)?;
+    if accepted(actual) { Ok(()) } else { Err(format!("恢复矩形不一致：期望 {geometry:?}，实际 {actual:?}")) }
 }
 
 #[cfg(target_os = "windows")]
@@ -904,9 +1044,15 @@ pub fn restore_from_record(data_dir: &Path) -> RestoreOutcome {
     };
     let rec: ParkRecord = match serde_json::from_str(&text) {
         Ok(r) => r,
-        Err(_) => {
-            clear_park_record(data_dir);
-            return RestoreOutcome::CorruptRecord;
+        Err(e) => {
+            return match crate::restart::game_presence() {
+                Ok(false) => match clear_verified_record(data_dir) {
+                    Ok(()) => RestoreOutcome::CorruptRecord,
+                    Err(e) => RestoreOutcome::Failed(e),
+                },
+                Ok(true) => RestoreOutcome::Failed(format!("停靠记录损坏，游戏仍运行，拒绝猜测窗口：{e}")),
+                Err(err) => RestoreOutcome::Failed(format!("停靠记录损坏且进程状态未知：{err}")),
+            };
         }
     };
 
@@ -918,25 +1064,46 @@ pub fn restore_from_record(data_dir: &Path) -> RestoreOutcome {
         && owner_pid != 0 && rec.owner_pid.is_none_or(|pid| pid == owner_pid)
         && !rec.process_name.is_empty() && same_process_name(&process_name_of_hwnd(hwnd), &rec.process_name);
     if !valid {
-        if !crate::restart::is_game_running() {
-            clear_park_record(data_dir);
-            return if recovery_pending(data_dir) {
-                RestoreOutcome::Failed("游戏已关闭但无法清理停靠记录".into())
-            } else { RestoreOutcome::GameClosed };
-        }
-        return RestoreOutcome::Failed("无法核实原窗口及进程，拒绝修改当前游戏窗口；请关闭游戏后再恢复".into());
+        return match crate::restart::game_presence() {
+            Ok(false) => match clear_verified_record(data_dir) {
+                Ok(()) => RestoreOutcome::GameClosed,
+                Err(e) => RestoreOutcome::Failed(e),
+            },
+            Ok(true) => RestoreOutcome::Failed("无法核实原窗口及进程，拒绝修改当前游戏窗口；请关闭游戏后再恢复".into()),
+            Err(e) => RestoreOutcome::Failed(format!("无法确认原游戏已关闭：{e}")),
+        };
     }
     if unsafe { IsIconic(hwnd) }.as_bool() {
         let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
     }
-    if !restore_record_window(hwnd, owner_pid, &rec) {
-        return RestoreOutcome::Failed("未能核实原窗口坐标、尺寸或透明样式已恢复".into());
+    let restored = if rec.transparent_click_through {
+        if restore_record_window(hwnd, owner_pid, &rec) { Ok(()) } else { Err("透明样式恢复未核实".into()) }
+    } else {
+        restore_window_rect_checked(hwnd, owner_pid, (rec.left, rec.top, rec.width, rec.height), false)
+    };
+    if let Err(e) = restored.and_then(|()| clear_verified_record(data_dir)) {
+        RestoreOutcome::Failed(e)
+    } else {
+        let (left, top) = read_window_geometry(hwnd, owner_pid)
+            .map(|(left, top, _, _)| (left, top)).unwrap_or((rec.left, rec.top));
+        RestoreOutcome::Restored(left, top)
     }
-    clear_park_record(data_dir);
-    if recovery_pending(data_dir) {
-        RestoreOutcome::Failed("窗口已核实但停靠记录清理失败".into())
-    } else { RestoreOutcome::Restored(rec.left, rec.top) }
 
+}
+
+/// 在窗口刚被用户激活或刚结束停靠时，允许 Win32/DWM 完成一次异步位置提交。
+/// 每次尝试仍会重新核对 HWND、PID 和进程名，失败记录不会被盲目清除。
+#[cfg(target_os = "windows")]
+pub fn restore_from_record_with_retry(data_dir: &Path) -> RestoreOutcome {
+    let mut outcome = restore_from_record(data_dir);
+    for _ in 1..RESTORE_RETRY_ATTEMPTS {
+        if !matches!(outcome, RestoreOutcome::Failed(_)) || !recovery_pending(data_dir) {
+            break;
+        }
+        std::thread::sleep(RESTORE_RETRY_DELAY);
+        outcome = restore_from_record(data_dir);
+    }
+    outcome
 }
 
 /// Linux 桩：停靠仅 Windows，返回明确错误（不假装成功）。
@@ -1134,17 +1301,92 @@ mod tests {
         assert!(window_rect_matches(h, pid, geometry));
         assert!(!recovery_pending(&dir));
 
+        // Repeated park/show cycles never leave a stale owner or journal.
+        for _ in 0..20 {
+            let mut cycle = Parker::start(hwnd, &dir).unwrap();
+            cycle.foreground_yield.store(true, Ordering::Release);
+            assert!(cycle.stop_checked());
+            assert!(window_rect_matches(h, pid, geometry));
+            assert!(!recovery_pending(&dir));
+        }
+        // Deny deletion after the geometry succeeds. The same Parker must
+        // still be retryable, rather than reporting success or becoming stuck.
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut cycle = Parker::start(hwnd, &dir).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0)
+            .open(park_record_path(&dir)).unwrap();
+        assert!(!cycle.stop_checked());
+        assert!(recovery_pending(&dir));
+        assert!(window_rect_matches(h, pid, geometry));
+        drop(held);
+        assert!(cycle.stop_checked());
+        assert!(!recovery_pending(&dir));
+        drop(cycle);
+
+        let recovery_record = ParkRecord {
+            process_name: process_name_of_hwnd(h),
+            hwnd: hwnd as i64,
+            owner_pid: Some(pid),
+            left: geometry.0,
+            top: geometry.1,
+            width: geometry.2,
+            height: geometry.3,
+            parked_at: "test-retry".into(),
+            transparent_click_through: false,
+            orig_ex_style: None,
+        };
+        save_park_record(&dir, &recovery_record).unwrap();
+        assert_eq!(restore_from_record_with_retry(&dir), RestoreOutcome::Restored(30, 40));
+        assert!(!recovery_pending(&dir));
+
         let mut parked = Parker::start(hwnd, &dir).unwrap();
         parked.owner_pid = pid.wrapping_add(1);
         assert!(!parked.stop_checked());
         assert!(!parked.stop_checked(), "repeated failed restoration stays failed");
         assert!(recovery_pending(&dir));
-        let saved = load_park_record(&dir).unwrap();
-        assert!(restore_record_window(h, pid, &saved));
-        clear_park_record(&dir);
+        // A transient identity check failure must leave the Parker retryable.
+        // Once the same window is verified again, the journal is cleared.
+        parked.owner_pid = pid;
+        assert!(parked.stop_checked());
+        assert!(!recovery_pending(&dir));
         drop(parked);
         unsafe { DestroyWindow(h) }.unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn bounded_restore_accepts_late_success_and_stop_has_priority() {
+        use std::cell::Cell;
+        for failed in [1, 2, 4, 10] {
+            let calls = Cell::new(0);
+            assert!(retry_restore(|| {
+                calls.set(calls.get() + 1);
+                if calls.get() <= failed { Err("DWM late".into()) } else { Ok(()) }
+            }, RESTORE_RETRY_ATTEMPTS, Duration::ZERO, || false).is_ok());
+            assert_eq!(calls.get(), failed + 1);
+        }
+        let calls = Cell::new(0);
+        let res = retry_restore(|| {
+            calls.set(calls.get()+1);
+            Err("geometry".into())
+        }, RESTORE_RETRY_ATTEMPTS, Duration::ZERO, || calls.get() >= 3);
+        assert!(res.unwrap_err().contains("用户停止"));
+        assert_eq!(calls.get(), 3);
+        let calls = Cell::new(0);
+        assert!(retry_restore(|| {
+            calls.set(calls.get()+1); Err("geometry".into())
+        }, RESTORE_RETRY_ATTEMPTS, Duration::ZERO, || false).is_err());
+        assert_eq!(calls.get(), RESTORE_RETRY_ATTEMPTS);
+    }
+
+    #[test]
+    fn parking_position_tolerance_does_not_hide_bad_dimensions() {
+        let target = (1920, -50, 1298, 767);
+        assert!(geometry_matches((1936, -34, 1300, 765), target, 16, 2));
+        for diff in [3, 16] {
+            assert!(!geometry_matches((1936, -34, 1298 + diff, 767), target, 16, 2));
+        }
+        assert!(!geometry_matches((1937, -50, 1298, 767), target, 16, 2));
     }
 
     #[test]

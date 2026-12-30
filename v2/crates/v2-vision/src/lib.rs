@@ -292,6 +292,14 @@ pub trait Capturer {
     fn last_capture_stamp(&self) -> Option<FrameCaptureStamp> {
         None
     }
+    /// Conservative age origin for input evidence. GDI starts its request
+    /// before copying; a long in-flight request must count against the budget.
+    fn input_evidence_at(&self) -> Option<std::time::Instant> {
+        self.last_frame_captured_at()
+    }
+    /// Live host implementations bind this capture stream to a window/PID.
+    /// Offline/fake capturers do not have a native window to verify.
+    fn input_target_valid(&self) -> bool { true }
     /// Convenience accessor for age diagnostics, not a proof of input consumption.
     fn last_frame_captured_at(&self) -> Option<std::time::Instant> {
         self.last_capture_stamp().map(|stamp| stamp.at)

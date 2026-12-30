@@ -128,6 +128,8 @@ jobs:
       - name: Setup Rust
         if: steps.reuse.outputs.reuse != 'true'
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache cargo
         if: steps.reuse.outputs.reuse != 'true'
@@ -276,6 +278,11 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "EFOOTBALL_APP_VERSION=$ver"
           ./tools/package-v2.ps1 -Version $ver -AssetsDir release-v2 -ProxyAlreadyVerified
 
+115
+        run: |
+          $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+          ./tools/verify-v2-install-upgrade.ps1 -Version $ver -AssetsDir release-v2
+
       - name: Build delta patches from up to 3 previous v2 releases
         id: delta
         timeout-minutes: 10
@@ -368,11 +375,12 @@ jobs:
             (Get-Content CHANGELOG.md -Raw),
             "(?ms)^$heading[ \t]*\r?\n.*?(?=^## |\z)"
           )
-          if ($section.Success) {
-            $notes = Join-Path $env:RUNNER_TEMP 'v2-release-notes.md'
-            Set-Content -LiteralPath $notes -Value $section.Value.TrimEnd() -Encoding utf8
-            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "path=$notes"
+          if (-not $section.Success -or ($section.Value -split '\r?\n', 2)[1].Trim().Length -eq 0) {
+            throw "Missing release notes for $env:GITHUB_REF_NAME"
           }
+          $notes = Join-Path $env:RUNNER_TEMP 'v2-release-notes.md'
+          Set-Content -LiteralPath $notes -Value $section.Value.TrimEnd() -Encoding utf8
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "path=$notes"
 
       - name: Seal exact release bytes
         shell: pwsh

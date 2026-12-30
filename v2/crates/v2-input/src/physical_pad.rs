@@ -63,7 +63,7 @@ pub struct HideResult {
 pub struct RestoreResult {
     /// 是否全部恢复成功（失败项已保留在记录里待重试）。
     pub success: bool,
-    /// 恢复的节点数（记录 + 兜底扫描）。
+    /// 恢复的节点数（本助手记录的节点）。
     pub restored: usize,
     /// 未能恢复的记录项（仍保留在记录文件里，下次再试）。
     pub failed: Vec<String>,
@@ -149,53 +149,69 @@ pub fn disabled_pads_path(data_dir: &Path) -> PathBuf {
     data_dir.join(DISABLED_PADS_FILE)
 }
 
-/// 读禁用记录（文件缺失/损坏返回空；每行一个实例路径）。
+/// 读禁用记录（兼容只读展示；修改设备的路径必须使用严格读取）。
 #[must_use]
 pub fn read_disabled_record(data_dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(disabled_pads_path(data_dir))
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
+    read_disabled_record_checked(data_dir).unwrap_or_default()
 }
 
-/// 写禁用记录（原子写：tmp + rename；失败静默返回 false）。
-/// 只在 Windows 的恢复路径上用（`restore_physical_pads` 保留失败项时），
-/// Linux 上无调用方（`#[allow(dead_code)]` 压住跨平台死代码警告）。
-#[allow(dead_code)]
-fn write_disabled_record(data_dir: &Path, paths: &[String]) -> bool {
-    if std::fs::create_dir_all(data_dir).is_err() {
-        return false;
-    }
+fn read_disabled_record_checked(data_dir: &Path) -> std::io::Result<Vec<String>> {
+    let text = match std::fs::read_to_string(disabled_pads_path(data_dir)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
+
+/// 持久化后才能修改设备。读取、写入、同步、原子替换任一步失败均必须阻止接管。
+#[cfg(any(windows, test))]
+fn write_disabled_record(data_dir: &Path, paths: &[String]) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(data_dir)?;
     let path = disabled_pads_path(data_dir);
-    let text = paths.join("\n");
     let tmp = path.with_extension("txt.tmp");
-    if std::fs::write(&tmp, text.as_bytes()).is_err() {
-        return false;
-    }
-    std::fs::rename(&tmp, &path).is_ok()
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(paths.join("\n").as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, &path)
 }
 
-/// 把一批实例路径并入禁用记录（大小写不敏感去重；失败静默）。
-/// 只在 Windows 的禁用路径上用（`hide_physical_pads` 先记录后禁用），
-/// Linux 上无调用方（`#[allow(dead_code)]` 压住跨平台死代码警告）。
-#[allow(dead_code)]
-fn append_to_record(data_dir: &Path, paths: &[String]) {
-    let mut merged = read_disabled_record(data_dir);
+#[cfg(any(windows, test))]
+fn append_to_record(data_dir: &Path, paths: &[String]) -> std::io::Result<()> {
+    let mut merged = read_disabled_record_checked(data_dir)?;
     for p in paths {
         if !merged.iter().any(|e| e.eq_ignore_ascii_case(p)) {
             merged.push(p.clone());
         }
     }
-    write_disabled_record(data_dir, &merged);
+    write_disabled_record(data_dir, &merged)
 }
 
-/// 是否存在未恢复的禁用记录（GUI 启动/退出时判断是否触发恢复；与 C# `HasPendingRestore` 一致）。
+/// 未知状态或原本禁用的设备从不记录，也从不改动。每次只为即将修改的节点写记录。
+#[cfg(any(windows, test))]
+fn disable_owned_node(
+    data_dir: &Path,
+    instance: &str,
+    confirmed_enabled: impl FnOnce() -> bool,
+    disable: impl FnOnce() -> Result<(), InputError>,
+) -> Result<bool, InputError> {
+    if !confirmed_enabled() {
+        return Ok(false);
+    }
+    append_to_record(data_dir, &[instance.to_string()]).map_err(|e| {
+        InputError::Io(std::io::Error::new(e.kind(), format!("禁用记录未持久化，拒绝接管：{e}")))
+    })?;
+    // 记录已经同步落盘。如果禁用调用失败或进程崩溃，保留该节点待核验。
+    disable()?;
+    Ok(true)
+}
+
+/// 存在未恢复的禁用记录；无法读取也必须视为待核验，而不是空记录。
 #[must_use]
 pub fn has_pending_restore(data_dir: &Path) -> bool {
-    !read_disabled_record(data_dir).is_empty()
+    read_disabled_record_checked(data_dir).map_or(true, |record| !record.is_empty())
 }
 
 // ---------------- 提权计划任务（首次授权一次，之后静默触发） ----------------
@@ -538,7 +554,7 @@ pub fn pad_control_log_path(data_dir: &Path) -> PathBuf {
 }
 
 /// 写一次性 pad-hide 请求凭证（与 C# `WriteHideRequest` 同款；写盘失败
-/// 返回 false，调用方仍可继续触发任务，任务侧无凭证会跳过）。
+/// 返回 false，调用方必须拒绝触发任务）。
 /// 内容是不透明时间戳，凭证的有效性只看文件存在与否。
 pub fn write_hide_request(data_dir: &Path) -> bool {
     let path = hide_request_path(data_dir);
@@ -624,11 +640,17 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// 挂机启动前请求禁用真实手柄：写一次性请求凭证 + 静默触发提权任务
 ///（无 UAC；与 C# `RequestPadHide` 同款）。
 pub fn request_pad_hide(data_dir: &Path) -> bool {
-    let _ = write_hide_request(data_dir);
-    run_schtasks(
+    if !write_hide_request(data_dir) {
+        return false;
+    }
+    let launched = run_schtasks(
         &build_run_task_args(PAD_HIDE_TASK_NAME),
         Duration::from_secs(10),
-    )
+    );
+    if !launched {
+        let _ = std::fs::remove_file(hide_request_path(data_dir));
+    }
+    launched
 }
 
 /// 停止挂机时请求恢复真实手柄：静默触发提权任务（与 C# `RestoreAsyncFireAndForget`
@@ -835,12 +857,18 @@ mod win {
         Some(parent)
     }
 
-    pub fn is_disabled(dev_inst: u32) -> bool {
+    pub fn disabled_status(dev_inst: u32) -> Result<bool, u32> {
         let mut status = 0u32;
         let mut problem = 0u32;
-        (unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, dev_inst, 0) }) == CR_SUCCESS
-            && (status & DN_HAS_PROBLEM) != 0
-            && problem == CM_PROB_DISABLED
+        let rc = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, dev_inst, 0) };
+        if rc != CR_SUCCESS {
+            return Err(rc);
+        }
+        Ok((status & DN_HAS_PROBLEM) != 0 && problem == CM_PROB_DISABLED)
+    }
+
+    pub fn is_disabled(dev_inst: u32) -> bool {
+        disabled_status(dev_inst) == Ok(true)
     }
 
     /// 读单个节点的 `DEVPKEY_Device_IsConnected`。`None` = 节点无此属性。
@@ -1048,7 +1076,7 @@ pub fn find_physical_gamepad_dev_nodes() -> Result<Vec<HidInstance>, InputError>
         }
         #[cfg(target_os = "windows")]
         {
-            if win::is_disabled(inst.dev_inst) {
+            if win::disabled_status(inst.dev_inst) != Ok(false) {
                 continue;
             }
         }
@@ -1057,8 +1085,8 @@ pub fn find_physical_gamepad_dev_nodes() -> Result<Vec<HidInstance>, InputError>
     Ok(result)
 }
 
-/// 当前是否存在处于“已禁用”状态的 XInput 手柄节点（记录丢失时的检测兜底；
-/// 与 C# `HasDisabledGamepad` 一致）。Linux 上返回 `false`。
+/// 当前是否存在处于“已禁用”状态的物理手柄节点（仅只读探测，
+/// 不能作为设备归属或自动恢复依据）。Linux 上返回 false。
 pub fn has_disabled_gamepad() -> Result<bool, InputError> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -1110,15 +1138,28 @@ fn disable_nodes_in_process(
     data_dir: &Path,
     leaves: &[HidInstance],
 ) -> Result<HideResult, InputError> {
-    // 先记录后禁用：进程中途崩溃时恢复逻辑仍能按清单启用。
-    let leaf_paths: Vec<String> = leaves.iter().map(|l| l.instance_path.clone()).collect();
-    append_to_record(data_dir, &leaf_paths);
-    let mut disabled = leaf_paths.clone();
+    // 确认设备身份与启用状态，逐节点先落盘再禁用。已禁用/未知节点不属于助手。
+    let disable = |node: &HidInstance| {
+        disable_owned_node(data_dir, &node.instance_path, || {
+            win::device_id(node.dev_inst).is_some_and(|id| id.eq_ignore_ascii_case(&node.instance_path))
+                && win::disabled_status(node.dev_inst) == Ok(false)
+        }, || {
+            let rc = unsafe { win::CM_Disable_DevNode(node.dev_inst, 0) };
+            if rc == win::CR_SUCCESS {
+                Ok(())
+            } else {
+                Err(InputError::Io(std::io::Error::other(format!("禁用手柄节点失败（Windows 配置管理器 0x{rc:02X}），已保留恢复记录"))))
+            }
+        })
+    };
+    let mut disabled = Vec::new();
     for leaf in leaves {
-        unsafe { win::CM_Disable_DevNode(leaf.dev_inst, 0) };
+        if disable(leaf)? {
+            disabled.push(leaf.instance_path.clone());
+        }
     }
     if pad_probe::wait_slot0_free(8000).is_ok() {
-        let message = format!("已禁用 {} 个手柄节点：{}", leaves.len(), disabled.join(";"));
+        let message = format!("已禁用 {} 个手柄节点：{}", disabled.len(), disabled.join(";"));
         return Ok(HideResult {
             success: true,
             disabled,
@@ -1129,6 +1170,9 @@ fn disable_nodes_in_process(
     // 升级：禁用父设备（真实 360 手柄的 XInput 接口可能挂在父节点而非 HID 集合上）。
     let mut parents: Vec<HidInstance> = Vec::new();
     for leaf in leaves {
+        if !disabled.iter().any(|id| id.eq_ignore_ascii_case(&leaf.instance_path)) {
+            continue;
+        }
         let Some(parent) = get_parent(leaf.dev_inst) else {
             continue;
         };
@@ -1145,16 +1189,17 @@ fn disable_nodes_in_process(
         parents.push(parent);
     }
     if !parents.is_empty() {
-        let parent_paths: Vec<String> = parents.iter().map(|p| p.instance_path.clone()).collect();
-        append_to_record(data_dir, &parent_paths);
-        disabled.extend(parent_paths);
+        let mut disabled_parents = 0usize;
         for p in &parents {
-            unsafe { win::CM_Disable_DevNode(p.dev_inst, 0) };
+            if !is_virtual_bus_child(p.dev_inst) && disable(p)? {
+                disabled.push(p.instance_path.clone());
+                disabled_parents += 1;
+            }
         }
         if pad_probe::wait_slot0_free(8000).is_ok() {
             let message = format!(
                 "已禁用手柄节点及父设备（{} 个父节点）：{}",
-                parents.len(),
+                disabled_parents,
                 disabled.join(";")
             );
             return Ok(HideResult {
@@ -1286,21 +1331,53 @@ pub fn hide_physical_pads(data_dir: &Path) -> Result<HideResult, InputError> {
     }
 }
 
+/// Only the recorded device identities are eligible for recovery. Preserve
+/// original disable order for retries (parent before leaf during restore).
 #[cfg(any(windows, test))]
-fn retain_retry_records(
-    failures_in_restore_order: &mut Vec<(String, &'static str, u32)>,
-    sweep_successes: &[String],
-) {
-    failures_in_restore_order.reverse();
-    failures_in_restore_order.retain(|(instance, _, _)| {
-        !sweep_successes.iter().any(|restored| instance.eq_ignore_ascii_case(restored))
-    });
+fn restore_owned_nodes(
+    record: &[String],
+    mut enable: impl FnMut(&str) -> Result<(), (&'static str, u32)>,
+) -> (usize, Vec<(String, &'static str, u32)>) {
+    let mut restored = 0;
+    let mut failures = Vec::new();
+    for instance in record.iter().rev() {
+        match enable(instance) {
+            Ok(()) => restored += 1,
+            Err((op, code)) => failures.push((instance.clone(), op, code)),
+        }
+    }
+    failures.reverse();
+    (restored, failures)
+}
+
+#[cfg(windows)]
+fn delegated_restore_result(data_dir: &Path) -> RestoreResult {
+    match read_disabled_record_checked(data_dir) {
+        Ok(record) => {
+            let success = record.is_empty();
+            RestoreResult {
+                success,
+                restored: 0,
+                failed: record,
+                deferred_missing_devices: false,
+                message: if success {
+                    "提权任务已清理本助手禁用记录".into()
+                } else {
+                    "已请求提权任务恢复真实手柄，尚未核实设备恢复（后台执行）".into()
+                },
+            }
+        }
+        Err(e) => RestoreResult {
+            success: false, restored: 0, failed: vec![], deferred_missing_devices: false,
+            message: format!("已请求提权任务恢复真实手柄，禁用记录读取失败，尚未核实：{e}"),
+        },
+    }
 }
 
 /// 恢复全部被禁用的手柄设备节点（与 C# `RestoreAll` 同流程）：
 /// 按记录逆序启用（父设备先于叶子）并只清除真正恢复成功的记录；
-/// 再兜底扫描所有处于“已禁用”状态的 XInput 手柄节点
-///（记录被陈旧配置覆盖时仍能恢复）。幂等——启用已启用的设备是无害空操作。
+/// 无记录不扫描/启用用户自行禁用的设备；损坏或不可读记录直接报错。
+/// 幂等：记录中的已启用节点无需重复操作。
 /// 未提权时：提权任务已注册（首次授权过）则触发任务静默恢复；
 /// 任务未注册则走提权助手重起一次（`runas` 弹 UAC）注册后触发，
 /// 拒绝/失败才返回 [`InputError::NeedsElevation`]，不假装已恢复
@@ -1320,32 +1397,26 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
     #[cfg(target_os = "windows")]
     {
         use win::*;
+        let record = read_disabled_record_checked(data_dir)?;
+        if record.is_empty() {
+            return Ok(RestoreResult {
+                success: true, restored: 0, failed: vec![], deferred_missing_devices: false,
+                message: "无需恢复（无本助手禁用记录；不修改用户自行禁用的设备）".into(),
+            });
+        }
         if !is_elevated() {
             // 未提权但提权任务已注册（首次授权过）：走任务静默恢复，不再提示。
             // 任务异步执行，调用方只确认“已触发”；失败项仍留在记录里，
             // 下次启动/停止时重试（记录不清 = 恢复未完成，绝不谎报成功）。
             if task_registered(PAD_RESTORE_TASK_NAME) && request_pad_restore() {
-                return Ok(RestoreResult {
-                    success: true,
-                    restored: 0,
-                    failed: vec![],
-                    deferred_missing_devices: false,
-                    message: "已触发提权计划任务恢复真实手柄（后台执行）".to_string(),
-                });
+                return Ok(delegated_restore_result(data_dir));
             }
             // 任务未注册（或触发失败）：提权助手重起一次（runas 弹 UAC）
             // 注册，成功后走任务恢复；拒绝/失败则明说，不假装已恢复。
             return match launch_elevated_task_registration(data_dir) {
                 ElevatedRegistration::Registered => {
                     if request_pad_restore() {
-                        Ok(RestoreResult {
-                            success: true,
-                            restored: 0,
-                            failed: vec![],
-                            deferred_missing_devices: false,
-                            message: "已通过新注册的提权计划任务恢复真实手柄（后台执行）"
-                                .to_string(),
-                        })
+                        Ok(delegated_restore_result(data_dir))
                     } else {
                         Err(InputError::NeedsElevation(
                             "提权计划任务已注册，但触发恢复任务失败（schtasks /Run 未成功）：请以管理员身份运行一次 eFootball Bot 后重试"
@@ -1359,48 +1430,38 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
                 ))),
             };
         }
-        let record = read_disabled_record(data_dir);
-        let mut restored = 0usize;
-        let mut failures = Vec::new();
-        for instance in record.iter().rev() {
+        let (restored, failures) = restore_owned_nodes(&record, |instance| {
             let path: Vec<u16> = instance.encode_utf16().chain(std::iter::once(0)).collect();
             let mut dev_inst = 0u32;
             let locate = unsafe { CM_Locate_DevNodeW(&mut dev_inst, path.as_ptr(), 0) };
             if locate != CR_SUCCESS {
-                failures.push((instance.clone(), "定位", locate));
-                continue;
+                return Err(("定位", locate));
+            }
+            // If the record was written immediately before an interrupted disable,
+            // the device may still be enabled. In that case don't write device state.
+            match disabled_status(dev_inst) {
+                Ok(false) => return Ok(()),
+                Err(code) => return Err(("状态", code)),
+                Ok(true) => {}
             }
             let enable = unsafe { CM_Enable_DevNode(dev_inst, 0) };
-            if enable == CR_SUCCESS {
-                restored += 1;
-            } else {
-                failures.push((instance.clone(), "启用", enable));
+            if enable != CR_SUCCESS {
+                return Err(("启用", enable));
             }
-        }
-        // 保存仍用原禁用顺序；不能把失败项倒着写回，否则重试会颠倒父子顺序。
-        // 扫描成功后再写记录：同一个设备可能在记录恢复后才重新出现在枚举中。
-        let mut sweep_successes = Vec::new();
-        let enumeration = enumerate_all_instances();
-        if let Ok(nodes) = &enumeration {
-            for node in nodes {
-                if !is_physical_gamepad_instance(&node.instance_path)
-                    || is_virtual_bus_child(node.dev_inst)
-                    || !is_disabled(node.dev_inst)
-                {
-                    continue;
-                }
-                if unsafe { CM_Enable_DevNode(node.dev_inst, 0) } == CR_SUCCESS {
-                    sweep_successes.push(node.instance_path.clone());
+            // CM_SUCCESS means accepted, not necessarily that the node state has
+            // settled. Only clear verified recovery; failures remain for retry.
+            for _ in 0..3 {
+                match disabled_status(dev_inst) {
+                    Ok(false) => return Ok(()),
+                    Ok(true) => std::thread::sleep(Duration::from_millis(30)),
+                    Err(code) => return Err(("状态", code)),
                 }
             }
-        }
-        let swept = sweep_successes.len();
-        retain_retry_records(&mut failures, &sweep_successes);
+            Err(("仍禁用", CM_PROB_DISABLED))
+        });
         let failed: Vec<String> = failures.iter().map(|(instance, _, _)| instance.clone()).collect();
-        let record_written = record.is_empty() || failed == record || write_disabled_record(data_dir, &failed);
-        // A scan error must not discard confirmed record updates or mask the enumeration error.
-        enumeration?;
-        let total = restored + swept;
+        let record_written = failed == record || write_disabled_record(data_dir, &failed).is_ok();
+        let total = restored;
         let success = failed.is_empty() && record_written;
         let mut message = if total == 0 {
             if record.is_empty() {
@@ -1412,7 +1473,7 @@ pub fn restore_physical_pads(data_dir: &Path) -> Result<RestoreResult, InputErro
                 )
             }
         } else {
-            let mut m = format!("已恢复 {total} 个手柄节点（记录 {restored} + 扫描 {swept}）");
+            let mut m = format!("已核实本助手记录的 {total} 个手柄节点恢复");
             if !failed.is_empty() {
                 m.push_str(&format!("；{} 项失败已保留待重试", failed.len()));
             }
@@ -1459,17 +1520,74 @@ mod tests {
     }
 
     #[test]
-    fn restore_retries_preserve_disable_order_and_clear_only_confirmed_sweep_matches() {
-        let mut failures = vec![
-            ("parent".to_string(), "定位", 13),
-            ("mid".to_string(), "启用", 17),
-            ("child".to_string(), "定位", 13),
-        ];
-        retain_retry_records(&mut failures, &["MID".to_string(), "unrelated".to_string()]);
-        assert_eq!(failures, vec![
-            ("child".to_string(), "定位", 13),
-            ("parent".to_string(), "定位", 13),
-        ]);
+    fn recovery_only_touches_owned_devices_and_keeps_original_order() {
+        // B is manually disabled but was never part of the assistant journal.
+        let record = vec!["child".to_string(), "mid".into(), "parent".into()];
+        let mut attempted = Vec::new();
+        let (restored, failures) = restore_owned_nodes(&record, |id| {
+            attempted.push(id.to_string());
+            if id == "mid" { Ok(()) } else { Err(("定位", 13)) }
+        });
+        assert_eq!(attempted, ["parent", "mid", "child"]);
+        assert!(!attempted.iter().any(|id| id == "B"));
+        assert_eq!(restored, 1);
+        assert_eq!(failures, vec![("child".into(), "定位", 13), ("parent".into(), "定位", 13)]);
+        let (_, empty_failures) = restore_owned_nodes(&[], |_| panic!("empty journal must not enable any device"));
+        assert!(empty_failures.is_empty());
+    }
+
+    #[test]
+    fn disable_requires_owned_enabled_device_and_durable_record() {
+        let dir = temp_test_dir("owner-before-disable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let disable_a = || {
+            assert_eq!(read_disabled_record(&dir), ["A"]);
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        assert!(disable_owned_node(&dir, "A", || true, disable_a).unwrap());
+        assert!(!disable_owned_node(&dir, "B", || false, || panic!("user disabled device changed")).unwrap());
+        assert_eq!(read_disabled_record(&dir), ["A"]);
+        assert_eq!(calls.get(), 1);
+        let tmp = disabled_pads_path(&dir).with_extension("txt.tmp");
+        std::fs::create_dir(&tmp).unwrap(); // force atomic journal preparation to fail
+        assert!(disable_owned_node(&dir, "C", || true, || panic!("unrecorded device disabled")).is_err());
+        assert_eq!(read_disabled_record(&dir), ["A"]);
+        std::fs::remove_dir(tmp).unwrap();
+        std::fs::remove_file(disabled_pads_path(&dir)).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_journal_never_means_no_restore() {
+        let dir = temp_test_dir("corrupt-disabled-record");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(disabled_pads_path(&dir), [0xff]).unwrap();
+        assert!(has_pending_restore(&dir));
+        assert!(disable_owned_node(&dir, "A", || true, || panic!("corrupt journal overwritten")).is_err());
+        assert_eq!(std::fs::read(disabled_pads_path(&dir)).unwrap(), [0xff]);
+        std::fs::remove_file(disabled_pads_path(&dir)).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delegated_restore_receipt_never_reports_pending_or_unknown_as_confirmed() {
+        let dir = temp_test_dir("delegated-restore-receipt");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_disabled_record(&dir, &["A".into(), "parent".into()]).unwrap();
+        let pending = delegated_restore_result(&dir);
+        assert!(!pending.success);
+        assert_eq!(pending.failed, ["A", "parent"]);
+        assert!(pending.message.contains("尚未核实"));
+        std::fs::write(disabled_pads_path(&dir), [0xff]).unwrap();
+        let unknown = delegated_restore_result(&dir);
+        assert!(!unknown.success);
+        assert!(unknown.message.contains("读取失败"));
+        std::fs::remove_file(disabled_pads_path(&dir)).unwrap();
+        assert!(delegated_restore_result(&dir).success);
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -1523,12 +1641,12 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!has_pending_restore(&dir));
-        append_to_record(&dir, &["HID\\VID_045E&PID_028E&IG_00\\1".to_string()]);
-        append_to_record(&dir, &["hid\\vid_045e&pid_028e&ig_00\\1".to_string()]);
+        append_to_record(&dir, &["HID\\VID_045E&PID_028E&IG_00\\1".to_string()]).unwrap();
+        append_to_record(&dir, &["hid\\vid_045e&pid_028e&ig_00\\1".to_string()]).unwrap();
         let rec = read_disabled_record(&dir);
         assert_eq!(rec.len(), 1, "大小写不同同一路径应去重");
         assert!(has_pending_restore(&dir));
-        write_disabled_record(&dir, &[]);
+        write_disabled_record(&dir, &[]).unwrap();
         assert!(!has_pending_restore(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
