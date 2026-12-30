@@ -601,10 +601,25 @@ pub(super) fn stud_filter_focus_y(v: &BgraView<'_>, words: &[Word]) -> Option<f3
         (0.16..0.39).contains(&w.x) && w.y < 0.18
             && crate::ocr_norm::normalize_text(&w.text) == "筛选"
     }) { return None; }
-    let white = |y| [0.38, 0.42, 0.58, 0.62].into_iter().all(|x| {
+    let is_white = |x: f64, y: usize| {
         let (b, g, r) = v.px((x * v.w as f64) as usize, y);
         b.min(g).min(r) >= 225
-    });
+    };
+    let white = |y| {
+        let left = [0.36, 0.375, 0.39, 0.405, 0.42]
+            .into_iter()
+            .filter(|&x| is_white(x, y))
+            .count();
+        let mid = [0.45, 0.48, 0.50, 0.52, 0.54]
+            .into_iter()
+            .filter(|&x| is_white(x, y))
+            .count();
+        let right = [0.56, 0.57, 0.58, 0.59, 0.60, 0.61, 0.62, 0.63, 0.64]
+            .into_iter()
+            .filter(|&x| is_white(x, y))
+            .count();
+        left >= 4 && right >= 3 && (left + mid + right) >= 11
+    };
     let mut focus = None;
     let mut start = None;
     let lo = (v.h as f64 * 0.14) as usize;

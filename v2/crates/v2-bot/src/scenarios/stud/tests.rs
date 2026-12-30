@@ -3080,6 +3080,236 @@ fn train_filter_and_free_list_work_with_windowed_titlebar_offset() {
 }
 
 #[test]
+fn train_filter_jumps_to_offscreen_or_missed_bottom_rows_using_canonical_anchors() {
+    use super::{Phase, StudScenario, StudScreen};
+    use crate::{BotAction, Word};
+    let w = |text: &str, y: f32| Word {
+        text: text.into(),
+        x: 0.24,
+        y: y - 0.015,
+        w: 0.10,
+        h: 0.03,
+        score: 0.95,
+    };
+
+    // Case 1: Only rows 0..=8 visible (培育 and 球员评价 off-screen/missed).
+    let mut filter = obs(&[]);
+    filter.probes.has_pixels = true;
+    filter.words = vec![
+        w("俱乐部球队", 0.214),
+        w("类别", 0.281),
+        w("国家/地区", 0.348),
+        w("最佳位置", 0.415),
+        w("卡牌类型", 0.482),
+        w("加成类型", 0.548),
+        w("实时更新评价", 0.615),
+        w("球员技巧", 0.682),
+        w("比赛风格", 0.748),
+        Word { text: "完成".into(), x: 0.47, y: 0.90, w: 0.06, h: 0.03, score: 0.95 },
+    ];
+    filter.probes.stud_filter_focus_y = Some(0.415);
+    assert_eq!(super::filter_focus_plan(&filter, "培育"), Some((BotAction::DpadDown, 6)));
+    assert_eq!(super::filter_focus_plan(&filter, "球员评价"), Some((BotAction::DpadDown, 7)));
+
+    let mut s = StudScenario::train();
+    s.phase = Phase::TrainFilterTraining;
+    assert_eq!(s.train_filter_training(StudScreen::Filter, &filter), BotAction::DpadDown);
+    for _ in 0..5 {
+        assert_eq!(s.seq.next(), Some(BotAction::DpadDown));
+    }
+    assert_eq!(s.seq.next(), None);
+
+    s.phase = Phase::TrainFilterRating;
+    assert_eq!(s.train_filter_rating(StudScreen::Filter, &filter), BotAction::DpadDown);
+    for _ in 0..6 {
+        assert_eq!(s.seq.next(), Some(BotAction::DpadDown));
+    }
+    assert_eq!(s.seq.next(), None);
+
+    // Case 2: Top row 俱乐部球队 (0) -> bottom rows (9, 10).
+    filter.probes.stud_filter_focus_y = Some(0.214);
+    assert_eq!(super::filter_focus_plan(&filter, "培育"), Some((BotAction::DpadDown, 9)));
+    assert_eq!(super::filter_focus_plan(&filter, "球员评价"), Some((BotAction::DpadDown, 10)));
+
+    // Case 3: Highlighted row OCR missed, inferred from >= 2 canonical neighbors.
+    filter.words.retain(|word| word.text != "最佳位置");
+    filter.probes.stud_filter_focus_y = Some(0.415);
+    assert_eq!(super::filter_focus_plan(&filter, "培育"), Some((BotAction::DpadDown, 6)));
+    assert_eq!(super::filter_focus_plan(&filter, "球员评价"), Some((BotAction::DpadDown, 7)));
+
+    // Case 4: Safety — single neighbor only -> None; cur_idx == target_idx without target OCR -> None.
+    let mut single = obs(&[]);
+    single.probes.has_pixels = true;
+    single.probes.stud_filter_focus_y = Some(0.415);
+    single.words = vec![w("俱乐部球队", 0.214)];
+    assert_eq!(super::filter_focus_plan(&single, "培育"), None);
+
+    let mut target_missing = obs(&[]);
+    target_missing.probes.has_pixels = true;
+    target_missing.probes.stud_filter_focus_y = Some(0.815);
+    target_missing.words = vec![w("球员技巧", 0.682), w("比赛风格", 0.748)];
+    assert_eq!(super::filter_focus_plan(&target_missing, "培育"), None);
+}
+
+#[test]
+fn stud_filter_focus_probe_survives_long_position_value_text_and_rejects_unselected_row() {
+    use crate::Word;
+    use v2_vision::Frame;
+
+    let (w, h) = (1280usize, 720usize);
+    let mut bgra = vec![0u8; w * h * 4];
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px[0] = 45;
+        px[1] = 40;
+        px[2] = 40;
+        px[3] = 255;
+    }
+
+    // Highlighted white row around y = 0.415 (0.3875..0.4425).
+    let y0 = (0.3875 * h as f32) as usize;
+    let y1 = (0.4425 * h as f32) as usize;
+    for y in y0..y1 {
+        for x in (0.20 * w as f32) as usize..(0.80 * w as f32) as usize {
+            let i = (y * w + x) * 4;
+            bgra[i] = 250;
+            bgra[i + 1] = 250;
+            bgra[i + 2] = 250;
+        }
+    }
+    // Simulated dense dark text strokes ("CB/LB/RB/DMF/CMF/LMF/RMF/AMF/L.")
+    // covering x = 0.46..0.76 including x = 0.58 and x = 0.62.
+    let ty0 = (0.402 * h as f32) as usize;
+    let ty1 = (0.428 * h as f32) as usize;
+    for y in ty0..ty1 {
+        for x in (0.46 * w as f32) as usize..(0.76 * w as f32) as usize {
+            if (x - (0.46 * w as f32) as usize) % 6 < 3 {
+                let i = (y * w + x) * 4;
+                bgra[i] = 30;
+                bgra[i + 1] = 30;
+                bgra[i + 2] = 30;
+            }
+        }
+    }
+    // Explicitly black out x = 0.58 and x = 0.62 across the row height so the old
+    // 4-point `.all()` probe would have failed completely.
+    for y in y0..y1 {
+        for xf in [0.58_f32, 0.62_f32] {
+            let cx = (xf * w as f32) as usize;
+            for dx in 0..4usize {
+                let i = (y * w + (cx + dx)) * 4;
+                bgra[i] = 30;
+                bgra[i + 1] = 30;
+                bgra[i + 2] = 30;
+            }
+        }
+    }
+
+    // Unselected dark row at y = 0.281 with light-gray value text across x = 0.46..0.76.
+    let uy0 = (0.268 * h as f32) as usize;
+    let uy1 = (0.294 * h as f32) as usize;
+    for y in uy0..uy1 {
+        for x in (0.46 * w as f32) as usize..(0.76 * w as f32) as usize {
+            if (x - (0.46 * w as f32) as usize) % 5 < 3 {
+                let i = (y * w + x) * 4;
+                bgra[i] = 200;
+                bgra[i + 1] = 200;
+                bgra[i + 2] = 200;
+            }
+        }
+    }
+
+    let frame = Frame { bgra, w: w as u32, h: h as u32, stride: (w * 4) as u32, dbg: String::new() };
+    let words = vec![Word {
+        text: "筛选".into(),
+        x: 0.22,
+        y: 0.08,
+        w: 0.08,
+        h: 0.05,
+        score: 0.99,
+    }];
+    let probes = crate::probes::compute_screen_probes(&frame, &words);
+    let fy = probes.stud_filter_focus_y.expect("should detect white row despite long value text");
+    assert!((fy - 0.415).abs() < 0.015, "unexpected focus y: {fy}");
+}
+
+#[test]
+fn train_filter_waits_for_post_back_fade_in_before_blind_fallback_and_classifies_position_over_scrolled_bg() {
+    use super::{Phase, StudScenario, StudScreen};
+    use crate::{BotAction, Word};
+    let w = |text: &str, y: f32| Word {
+        text: text.into(),
+        x: 0.24,
+        y: y - 0.015,
+        w: 0.10,
+        h: 0.03,
+        score: 0.95,
+    };
+
+    let mut filter = obs(&[]);
+    filter.probes.has_pixels = true;
+    filter.words = vec![
+        w("俱乐部球队", 0.214),
+        w("类别", 0.281),
+        w("国家/地区", 0.348),
+        w("最佳位置", 0.415),
+        w("卡牌类型", 0.482),
+        w("加成类型", 0.548),
+        w("实时更新评价", 0.615),
+        w("球员技巧", 0.682),
+        w("比赛风格", 0.748),
+        w("培育", 0.815),
+        Word { text: "完成".into(), x: 0.47, y: 0.90, w: 0.06, h: 0.03, score: 0.95 },
+    ];
+    filter.probes.stud_filter_focus_y = None;
+
+    // 2 fade-in frames return Wait(180); frame 3 arrives with focus on 最佳位置 -> jumps Down x6 (never Up x9).
+    let mut s = StudScenario::train();
+    s.phase = Phase::TrainFilterTraining;
+    assert_eq!(s.train_filter_training(StudScreen::Filter, &filter), BotAction::Wait(180));
+    assert_eq!(s.train_filter_training(StudScreen::Filter, &filter), BotAction::Wait(180));
+    filter.probes.stud_filter_focus_y = Some(0.415);
+    assert_eq!(s.train_filter_training(StudScreen::Filter, &filter), BotAction::DpadDown);
+    for _ in 0..5 {
+        assert_eq!(s.seq.next(), Some(BotAction::DpadDown));
+    }
+    assert_eq!(s.seq.next(), None);
+    assert_eq!(s.filter_plan_misses, 0);
+
+    // 4 consecutive missing frames wait; frame 5 falls back safely to Up x9 -> Down x9 -> Confirm.
+    filter.probes.stud_filter_focus_y = None;
+    for _ in 0..4 {
+        assert_eq!(s.train_filter_training(StudScreen::Filter, &filter), BotAction::Wait(180));
+    }
+    assert_eq!(s.train_filter_training(StudScreen::Filter, &filter), BotAction::DpadUp);
+    for _ in 0..8 {
+        assert_eq!(s.seq.next(), Some(BotAction::DpadUp));
+    }
+    for _ in 0..9 {
+        assert_eq!(s.seq.next(), Some(BotAction::DpadDown));
+    }
+    assert_eq!(s.seq.next(), Some(BotAction::Confirm));
+    assert_eq!(s.seq.next(), None);
+
+    // PositionFilter opened over scrolled-down Filter background containing 球员评价 (no 完成).
+    let mut pos_over_bg = obs(&[]);
+    pos_over_bg.words = vec![
+        Word { text: "最佳位置".into(), x: 0.36, y: 0.12, w: 0.10, h: 0.04, score: 0.98 },
+        Word { text: "搜索将基于任一选定的筛选条件".into(), x: 0.36, y: 0.20, w: 0.22, h: 0.03, score: 0.95 },
+        Word { text: "球员评价".into(), x: 0.21, y: 0.80, w: 0.08, h: 0.03, score: 0.90 },
+    ];
+    assert_eq!(super::classify_stud(&pos_over_bg), StudScreen::PositionFilter);
+
+    // RatingFilter opened over dimmed Filter background containing 最佳位置 (no 完成).
+    let mut rating_over_bg = obs(&[]);
+    rating_over_bg.words = vec![
+        Word { text: "球员评价".into(), x: 0.36, y: 0.12, w: 0.10, h: 0.04, score: 0.98 },
+        Word { text: "搜索将基于任一选定的筛选条件".into(), x: 0.36, y: 0.20, w: 0.22, h: 0.03, score: 0.95 },
+        Word { text: "最佳位置".into(), x: 0.21, y: 0.36, w: 0.08, h: 0.03, score: 0.90 },
+    ];
+    assert_eq!(super::classify_stud(&rating_over_bg), StudScreen::RatingFilter);
+}
+
+#[test]
 #[ignore = "requires local OCR models and optional EFB_STUD_FREE_LIST / EFB_STUD_FILTER_* images"]
 fn actual_free_list_and_filter_multi_resolution_both_tiers() {
     use v2_core::config::OcrModelTier;
@@ -3215,6 +3445,13 @@ fn actual_free_list_and_filter_multi_resolution_both_tiers() {
                         println!(
                             "FILTER_{tag} tier={tier:?} res={dw}x{dh} screen={screen:?} focus={focus:?} pos={p_pos:?} train={p_train:?} rating={p_rating:?} done={p_done:?}"
                         );
+                        if *tag == "POS" {
+                            assert_eq!(
+                                p_rating,
+                                Some((crate::BotAction::DpadDown, 7)),
+                                "FILTER_POS {tier:?} {dw}x{dh} should jump 7 rows to 球员评价, got {p_rating:?}"
+                            );
+                        }
                     }
                 }
 
@@ -3293,6 +3530,13 @@ fn actual_free_list_and_filter_multi_resolution_both_tiers() {
                         screen == super::StudScreen::Filter && focus.is_some(),
                         "FILTER_{tag} 1280x751_titlebar failed for {tier:?}: screen={screen:?} focus={focus:?}"
                     );
+                    if *tag == "POS" {
+                        assert_eq!(
+                            p_rating,
+                            Some((crate::BotAction::DpadDown, 7)),
+                            "FILTER_POS {tier:?} 1280x751_titlebar should jump 7 rows to 球员评价, got {p_rating:?}"
+                        );
+                    }
                 }
             }
         }

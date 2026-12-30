@@ -439,6 +439,83 @@ fn filter_row_step(obs: &Observation) -> f32 {
     }
 }
 
+const FILTER_ROWS: [&str; 11] = [
+    "俱乐部球队",
+    "类别",
+    "国家/地区",
+    "最佳位置",
+    "卡牌类型",
+    "加成类型",
+    "实时更新评价",
+    "球员技巧",
+    "比赛风格",
+    "培育",
+    "球员评价",
+];
+
+fn filter_canonical_index(text: &str) -> Option<usize> {
+    let n = norm(text);
+    FILTER_ROWS.iter().position(|&row| row == n)
+}
+
+fn filter_focused_canonical_index(obs: &Observation, focus: f32) -> Option<usize> {
+    let visible: Vec<(usize, f32)> = obs
+        .words
+        .iter()
+        .filter_map(|w| {
+            let y = cy(w);
+            if !(0.19..0.49).contains(&w.x) || !(0.15..0.88).contains(&y) {
+                return None;
+            }
+            Some((filter_canonical_index(&w.text)?, y))
+        })
+        .collect();
+
+    // Priority 1: direct OCR match on the currently highlighted row.
+    let mut direct: Option<usize> = None;
+    for &(idx, y) in &visible {
+        if (y - focus).abs() <= 0.023 {
+            match direct {
+                None => direct = Some(idx),
+                Some(prev) if prev == idx => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    if direct.is_some() {
+        return direct;
+    }
+
+    // Priority 2: consensus of >= 2 distinct visible canonical rows.
+    let step = filter_row_step(obs);
+    let mut sources: Vec<usize> = Vec::new();
+    let mut consensus: Option<isize> = None;
+    for &(idx, y) in &visible {
+        let delta_f = (focus - y) / step;
+        let delta = delta_f.round();
+        if (delta_f - delta).abs() > 0.30 {
+            continue;
+        }
+        let est = idx as isize + delta as isize;
+        if !(0..FILTER_ROWS.len() as isize).contains(&est) {
+            continue;
+        }
+        match consensus {
+            None => consensus = Some(est),
+            Some(prev) if prev == est => {}
+            Some(_) => return None,
+        }
+        if !sources.contains(&idx) {
+            sources.push(idx);
+        }
+    }
+    if sources.len() >= 2 {
+        consensus.map(|est| est as usize)
+    } else {
+        None
+    }
+}
+
 /// Plan a verified move (direction + step count) or A only when highlighted.
 /// Multi-step moves never enqueue Confirm; the next fresh OCR frame must verify
 /// that the highlight landed on the target row before pressing A.
@@ -450,18 +527,35 @@ fn filter_focus_plan(obs: &Observation, label: &str) -> Option<(BotAction, usize
         let done_button = (0.34..0.66).contains(&(w.x + w.w * 0.5)) && cy(w) > 0.88;
         norm(&w.text) == label && if label == "完成" { done_button } else { wide_filter }
     });
-    let y = cy(matches.next()?);
-    if matches.next().is_some() { return None; }
-    if (y - focus).abs() <= 0.023 {
-        return Some((BotAction::Confirm, 1));
+    if let Some(target_word) = matches.next() {
+        if matches.next().is_some() { return None; }
+        let y = cy(target_word);
+        if (y - focus).abs() <= 0.023 {
+            return Some((BotAction::Confirm, 1));
+        }
+        let dir = if y < focus { BotAction::DpadUp } else { BotAction::DpadDown };
+        let steps = if label == "完成" || focus > 0.88 {
+            1
+        } else {
+            let step = filter_row_step(obs);
+            (((y - focus).abs() / step).round() as usize).clamp(1, 10)
+        };
+        return Some((dir, steps));
     }
-    let dir = if y < focus { BotAction::DpadUp } else { BotAction::DpadDown };
-    let steps = if label == "完成" || focus > 0.88 {
-        1
-    } else {
-        let step = filter_row_step(obs);
-        (((y - focus).abs() / step).round() as usize).clamp(1, 8)
-    };
+
+    // Target row is scrolled off-screen or missed by OCR: infer the focused
+    // row's canonical index from visible anchors and move in one batch.
+    // Never press Confirm without direct OCR evidence of `label`.
+    if label == "完成" || focus > 0.88 {
+        return None;
+    }
+    let target_idx = filter_canonical_index(label)?;
+    let cur_idx = filter_focused_canonical_index(obs, focus)?;
+    if cur_idx == target_idx {
+        return None;
+    }
+    let dir = if target_idx < cur_idx { BotAction::DpadUp } else { BotAction::DpadDown };
+    let steps = target_idx.abs_diff(cur_idx).clamp(1, 10);
     Some((dir, steps))
 }
 
@@ -528,6 +622,16 @@ pub fn classify_stud(obs: &Observation) -> StudScreen {
     // 子页标题优先于背景行：球员评价子页背景也印着「最佳位置」。
     if is_training_filter(obs) {
         return StudScreen::TrainingFilter;
+    }
+    if !has_filter_done_button(obs) {
+        if has_filter_subpage_header(obs, "球员评价") && !obs.contains_joined("价格") {
+            return StudScreen::RatingFilter;
+        }
+        if has_filter_subpage_header(obs, "最佳位置")
+            && obs.contains_joined("搜索将基于任一选定的筛选条件")
+        {
+            return StudScreen::PositionFilter;
+        }
     }
     if is_rating_filter(obs) {
         return StudScreen::RatingFilter;
@@ -600,6 +704,12 @@ pub fn is_training_filter(obs: &Observation) -> bool {
 #[must_use]
 pub fn is_rating_filter(obs: &Observation) -> bool {
     obs.contains_joined("球员评价") && !has_filter_done_button(obs) && !obs.contains_joined("价格")
+}
+
+fn has_filter_subpage_header(obs: &Observation, title: &str) -> bool {
+    obs.words.iter().any(|w| {
+        cx(w) >= 0.34 && obs.probes.client_y(cy(w)) <= 0.28 && norm(&w.text) == title
+    })
 }
 
 /// 训练结果弹窗（C# `IsSkillResult`）。
@@ -861,6 +971,7 @@ pub struct StudScenario {
     wrong_candidates: u8,
     category_review_since: Option<Instant>,
     filter_reset: bool,
+    filter_plan_misses: u8,
     training_entry_retries: u8,
     position_started: bool,
     position_index: i32,
@@ -963,6 +1074,7 @@ impl StudScenario {
             wrong_candidates: 0,
             category_review_since: None,
             filter_reset: false,
+            filter_plan_misses: 0,
             training_entry_retries: 0,
             position_started: false,
             position_index: 0,
@@ -1271,6 +1383,7 @@ impl StudScenario {
         self.sort_skipped = false;
         self.force_sort = false;
         self.filter_reset = false;
+        self.filter_plan_misses = 0;
         self.training_entry_retries = 0;
         self.position_started = false;
         self.position_index = 0;
@@ -2098,27 +2211,39 @@ impl StudScenario {
         }
     }
 
+    fn step_filter_target(
+        &mut self,
+        obs: &Observation,
+        label: &str,
+        fallback_down: usize,
+    ) -> BotAction {
+        if let Some((action, steps)) = filter_focus_plan(obs, label) {
+            self.filter_plan_misses = 0;
+            if steps > 1 && matches!(action, BotAction::DpadUp | BotAction::DpadDown) {
+                self.seq.push_n(action.clone(), steps);
+                return self.seq.next().unwrap_or(action);
+            }
+            return action;
+        }
+        if obs.probes.has_pixels && self.filter_plan_misses < 4 {
+            self.filter_plan_misses += 1;
+            return BotAction::Wait(180);
+        }
+        self.filter_plan_misses = 0;
+        self.seq.push_n(BotAction::DpadUp, 9);
+        self.seq.push_n(BotAction::DpadDown, fallback_down);
+        self.seq.push(BotAction::Confirm);
+        self.seq.next().unwrap_or(BotAction::Nothing)
+    }
+
     fn train_filter_position(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::PositionFilter => {
+                self.filter_plan_misses = 0;
                 self.phase = Phase::TrainPositionSelect;
                 BotAction::Wait(300)
             }
-            StudScreen::Filter => {
-                if let Some((action, steps)) = filter_focus_plan(obs, "最佳位置") {
-                    if steps > 1 && matches!(action, BotAction::DpadUp | BotAction::DpadDown) {
-                        self.seq.push_n(action.clone(), steps);
-                        return self.seq.next().unwrap_or(action);
-                    }
-                    return action;
-                }
-                // 筛选：上×9 归位 → 下×3（最佳位置）→ A。
-                // 保持在 TrainFilterPosition 直到真正进入 PositionFilter，避免误分类/未进子页时被跳步。
-                self.seq.push_n(BotAction::DpadUp, 9);
-                self.seq.push_n(BotAction::DpadDown, 3);
-                self.seq.push(BotAction::Confirm);
-                self.seq.next().unwrap_or(BotAction::Nothing)
-            }
+            StudScreen::Filter => self.step_filter_target(obs, "最佳位置", 3),
             _ => self.wait(),
         }
     }
@@ -2156,24 +2281,11 @@ impl StudScenario {
     fn train_filter_training(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::TrainingFilter => {
+                self.filter_plan_misses = 0;
                 self.phase = Phase::TrainTrainingSelect;
                 BotAction::Wait(300)
             }
-            StudScreen::Filter => {
-                if let Some((action, steps)) = filter_focus_plan(obs, "培育") {
-                    if steps > 1 && matches!(action, BotAction::DpadUp | BotAction::DpadDown) {
-                        self.seq.push_n(action.clone(), steps);
-                        return self.seq.next().unwrap_or(action);
-                    }
-                    return action;
-                }
-                // 筛选：上×9 归位 → 下×9（培育）→ A。
-                // 保持在 TrainFilterTraining 直到真正进入 TrainingFilter。
-                self.seq.push_n(BotAction::DpadUp, 9);
-                self.seq.push_n(BotAction::DpadDown, 9);
-                self.seq.push(BotAction::Confirm);
-                self.seq.next().unwrap_or(BotAction::Nothing)
-            }
+            StudScreen::Filter => self.step_filter_target(obs, "培育", 9),
             _ => self.wait(),
         }
     }
@@ -2236,24 +2348,11 @@ impl StudScenario {
     fn train_filter_rating(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::RatingFilter => {
+                self.filter_plan_misses = 0;
                 self.phase = Phase::TrainRatingSelect;
                 BotAction::Wait(300)
             }
-            StudScreen::Filter => {
-                if let Some((action, steps)) = filter_focus_plan(obs, "球员评价") {
-                    if steps > 1 && matches!(action, BotAction::DpadUp | BotAction::DpadDown) {
-                        self.seq.push_n(action.clone(), steps);
-                        return self.seq.next().unwrap_or(action);
-                    }
-                    return action;
-                }
-                // 筛选：上×9 归位 → 下×10（球员评价）→ A。
-                // 保持在 TrainFilterRating 直到真正进入 RatingFilter。
-                self.seq.push_n(BotAction::DpadUp, 9);
-                self.seq.push_n(BotAction::DpadDown, 10);
-                self.seq.push(BotAction::Confirm);
-                self.seq.next().unwrap_or(BotAction::Nothing)
-            }
+            StudScreen::Filter => self.step_filter_target(obs, "球员评价", 10),
             _ => self.wait(),
         }
     }
@@ -2911,6 +3010,8 @@ impl Scenario for StudScenario {
             | Phase::BuyDetail | Phase::BuyPayment | Phase::BuyAcquired
             | Phase::TrainSkillConfirm | Phase::TrainSkillResult | Phase::TrainSkillBackPage) || matches!(self.phase, Phase::BuyGoContract | Phase::BuyGoNormal | Phase::TrainGoMyTeam | Phase::TrainGoPlayers) || (self.training
             && matches!(self.phase, Phase::TrainOpenAction | Phase::TrainOpenFilter
+                | Phase::TrainFilterReset | Phase::TrainFilterPosition
+                | Phase::TrainFilterTraining | Phase::TrainFilterRating
                 | Phase::TrainFilterComplete | Phase::TrainApplied | Phase::TrainPickPlayer
                 | Phase::TrainPlayerDetail | Phase::TrainPlayerActions)))
     }

@@ -18,6 +18,8 @@ const EMBEDDED_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_r
 const EMBEDDED_SHA256: &str = include_str!(concat!(env!("OUT_DIR"), "/embedded_resources.sha256"));
 
 const MARKER_FILE: &str = ".embedded_bundle.sha256";
+const KEEP_PREVIOUS_BUNDLES: usize = 2;
+const STALE_STAGE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 const SENTINELS: &[&str] = &[
     "models/yolo/yolo26n.onnx",
     "models/v6/PP-OCRv6_det_small.onnx",
@@ -132,9 +134,75 @@ fn bundle_cache_root() -> PathBuf {
 
 #[cfg_attr(not(feature = "embed-resources"), allow(dead_code))]
 fn ensure_extracted_from_bytes(zip_bytes: &[u8], expected_sha: &str) -> Result<PathBuf, String> {
-    let target = install_bundle(&bundle_cache_root(), zip_bytes, expected_sha)?;
+    let root = bundle_cache_root();
+    let target = install_bundle(&root, zip_bytes, expected_sha)?;
+    prune_old_bundles(&root, &target, KEEP_PREVIOUS_BUNDLES);
     register_dll_search_dir(&target);
     Ok(target)
+}
+
+fn is_bundle_dir_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn bundle_last_used(dir: &Path) -> std::time::SystemTime {
+    std::fs::metadata(dir.join(MARKER_FILE))
+        .and_then(|m| m.modified())
+        .or_else(|_| std::fs::metadata(dir).and_then(|m| m.modified()))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+}
+
+fn touch_bundle_marker(dir: &Path) {
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(MARKER_FILE))
+        .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+}
+
+/// Best-effort cleanup of old extracted portable bundles.
+/// Keeps `active_dir` plus the `keep_previous` most recently used bundles.
+/// Only removes a directory after an atomic rename succeeds so a bundle held
+/// open by another running process is left completely intact.
+fn prune_old_bundles(root: &Path, active_dir: &Path, keep_previous: usize) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut previous: Vec<(PathBuf, String, std::time::SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == active_dir || !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if name.starts_with(".prune-") {
+            let _ = std::fs::remove_dir_all(&path);
+        } else if name.starts_with(".stage-") {
+            let stale = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age > STALE_STAGE_MAX_AGE);
+            if stale {
+                let trash = root.join(format!(".prune-{name}-{}", std::process::id()));
+                if std::fs::rename(&path, &trash).is_ok() {
+                    let _ = std::fs::remove_dir_all(&trash);
+                }
+            }
+        } else if is_bundle_dir_name(&name) {
+            let last_used = bundle_last_used(&path);
+            previous.push((path, name, last_used));
+        }
+    }
+    previous.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+    for (path, name, _) in previous.into_iter().skip(keep_previous) {
+        let trash = root.join(format!(".prune-{name}-{}", std::process::id()));
+        if std::fs::rename(&path, &trash).is_ok() {
+            let _ = std::fs::remove_dir_all(&trash);
+        }
+    }
 }
 
 /// Publish a complete resource set at once; a previous process can keep its own DLLs mapped.
@@ -148,6 +216,7 @@ fn install_bundle(root: &Path, zip_bytes: &[u8], expected_sha: &str) -> Result<P
     }
     let target = root.join(expected);
     if is_bundle_intact(&target, expected) {
+        touch_bundle_marker(&target);
         return Ok(target);
     }
     std::fs::create_dir_all(root).map_err(|e| format!("Cannot create bundle cache: {e}"))?;
@@ -379,6 +448,72 @@ mod tests {
         resource[40] ^= 1;
         assert!(parse_portable_resource(&resource).is_err());
         assert!(parse_portable_resource(b"short").is_err());
+    }
+
+    #[test]
+    fn prune_old_bundles_keeps_active_and_recent_previous_and_skips_locked() {
+        let root = std::env::temp_dir().join(format!("v2-bundle-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let files = |data: &'static [u8]| {
+            SENTINELS.iter().map(|s| (*s, data)).collect::<Vec<_>>()
+        };
+        let active_sha = "a".repeat(64);
+        let active = install_bundle(&root, &build_test_zip(&files(b"active")), &active_sha).unwrap();
+
+        let base_time = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        let mut prev_dirs = Vec::new();
+        for (i, ch) in ['1', '2', '3', '4'].into_iter().enumerate() {
+            let sha = ch.to_string().repeat(64);
+            let dir = install_bundle(&root, &build_test_zip(&files(b"prev")), &sha).unwrap();
+            let marker_time = base_time + std::time::Duration::from_secs((i as u64 + 1) * 10);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join(MARKER_FILE))
+                .unwrap()
+                .set_modified(marker_time)
+                .unwrap();
+            prev_dirs.push(dir);
+        }
+
+        let unrelated = root.join("user-folder");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        let fresh_stage = root.join(".stage-live-1");
+        std::fs::create_dir_all(&fresh_stage).unwrap();
+
+        // Lock the oldest previous bundle ("1") so rename fails on Windows.
+        let locked_dll = prev_dirs[0].join("onnxruntime.dll");
+        let lock = {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                opts.share_mode(1);
+            }
+            opts.open(&locked_dll).unwrap()
+        };
+
+        prune_old_bundles(&root, &active, 2);
+
+        assert!(active.is_dir(), "active bundle must remain");
+        assert!(prev_dirs[3].is_dir(), "newest previous (4) must remain");
+        assert!(prev_dirs[2].is_dir(), "second newest previous (3) must remain");
+        assert!(!prev_dirs[1].exists(), "third newest unlocked previous (2) must be pruned");
+        assert!(unrelated.is_dir(), "unrelated folder must remain");
+        assert!(fresh_stage.is_dir(), "fresh stage folder must remain");
+        #[cfg(windows)]
+        {
+            assert!(prev_dirs[0].is_dir(), "locked previous (1) must remain intact");
+            assert!(prev_dirs[0].join(MARKER_FILE).is_file(), "locked marker must remain intact");
+            assert!(locked_dll.is_file(), "locked dll must remain intact");
+        }
+
+        drop(lock);
+        prune_old_bundles(&root, &active, 2);
+        assert!(!prev_dirs[0].exists(), "previously locked (1) must be pruned after release");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
 }
