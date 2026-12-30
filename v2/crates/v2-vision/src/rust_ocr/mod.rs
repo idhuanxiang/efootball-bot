@@ -38,7 +38,7 @@ impl OcrCacheStats {
     #[must_use]
     pub fn hit_rate(&self) -> Option<f64> {
         let total = self.hits.saturating_add(self.misses);
-        (total > 0).then(|| self.hits as f64 / total as f64)
+        if total > 0 { Some(self.hits as f64 / total as f64) } else { None }
     }
 }
 
