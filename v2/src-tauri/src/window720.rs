@@ -313,6 +313,10 @@ fn recover_with_inventory(
                 let is_min_or_hidden =
                     s.show == SW_SHOWMINIMIZED.0 as u32 || s.show == SW_HIDE.0 as u32;
                 let is_max = s.show == SW_SHOWMAXIMIZED.0 as u32;
+                let direct_outer = (!is_min_or_hidden && !is_max)
+                    .then_some(s.outer)
+                    .flatten()
+                    .filter(|&[l, t, r, b]| r > l && b > t);
                 let mut style_ok = false;
                 let mut size_ok = false;
                 let mut last_size = None;
@@ -321,63 +325,42 @@ fn recover_with_inventory(
                     if !same_window() || !game(h) || GetPropW(h, MARK).0 as usize != s.pid as usize {
                         return Err("恢复过程中窗口身份失效，保留原记录".into());
                     }
-                    if !is_min_or_hidden && IsIconic(h).as_bool() {
-                        let _ = ShowWindow(h, SW_RESTORE);
-                    }
-                    let style = (GetWindowLongW(h, GWL_STYLE) & !mask) | (s.style & mask);
-                    SetWindowLongW(h, GWL_STYLE, style);
-                    SetWindowPlacement(h, &p).map_err(|e| e.to_string())?;
-                    if !is_min_or_hidden && !is_max {
-                        if let Some([l, t, r, b]) = s.outer {
-                            if r > l && b > t {
-                                let (width, height) = corrected_outer.unwrap_or((r - l, b - t));
-                                let rect = RECT { left: l, top: t, right: r, bottom: b };
-                                let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-                                let mut info = MONITORINFO {
-                                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                                    ..Default::default()
-                                };
-                                let (x, y) = if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                                    let area = if s.style as u32 & WS_CAPTION.0 == 0 {
-                                        info.rcMonitor
-                                    } else { info.rcWork };
-                                    reachable_origin([l, t, width, height], area)
-                                } else { (l, t) };
-                                SetWindowPos(
-                                    h,
-                                    None,
-                                    x,
-                                    y,
-                                    width,
-                                    height,
-                                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOCOPYBITS,
-                                )
-                                .map_err(|e| e.to_string())?;
-                            } else {
-                                SetWindowPos(
-                                    h,
-                                    None,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
-                                )
-                                .map_err(|e| e.to_string())?;
-                            }
-                        } else {
-                            SetWindowPos(
-                                h,
-                                None,
-                                0,
-                                0,
-                                0,
-                                0,
-                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
-                            )
-                            .map_err(|e| e.to_string())?;
+                    if let Some([l, t, r, b]) = direct_outer {
+                        if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
+                            let _ = ShowWindow(h, SW_RESTORE);
                         }
+                        let style = (GetWindowLongW(h, GWL_STYLE) & !mask) | (s.style & mask);
+                        SetWindowLongW(h, GWL_STYLE, style);
+                        let (width, height) = corrected_outer.unwrap_or((r - l, b - t));
+                        let rect = RECT { left: l, top: t, right: r, bottom: b };
+                        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+                        let mut info = MONITORINFO {
+                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        let (x, y) = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                            let area = if s.style as u32 & WS_CAPTION.0 == 0 {
+                                info.rcMonitor
+                            } else { info.rcWork };
+                            reachable_origin([l, t, width, height], area)
+                        } else { (l, t) };
+                        SetWindowPos(
+                            h,
+                            None,
+                            x,
+                            y,
+                            width,
+                            height,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOCOPYBITS,
+                        )
+                        .map_err(|e| e.to_string())?;
                     } else {
+                        if !is_min_or_hidden && IsIconic(h).as_bool() {
+                            let _ = ShowWindow(h, SW_RESTORE);
+                        }
+                        let style = (GetWindowLongW(h, GWL_STYLE) & !mask) | (s.style & mask);
+                        SetWindowLongW(h, GWL_STYLE, style);
+                        SetWindowPlacement(h, &p).map_err(|e| e.to_string())?;
                         SetWindowPos(
                             h,
                             None,
@@ -451,6 +434,59 @@ fn recover_with_inventory(
         return Err("原窗口在删除记录前身份失效，保留记录待核实".into());
     }
     std::fs::remove_file(file).map_err(|e| e.to_string())
+}
+
+/// Force DXGI/UE4 to recreate its swapchain without minimizing the window.
+/// Used only after post-restore frame inspection confirms a top-left crop.
+pub(crate) fn nudge_borderless_swapchain(raw: isize, expected_pid: u32) -> Result<(), String> {
+    if raw == 0 || expected_pid == 0 {
+        return Err("窗口或进程信息无效".into());
+    }
+    let h = HWND(raw as _);
+    let same_alive = || unsafe { IsWindow(Some(h)).as_bool() } && pid(h) == expected_pid && game(h);
+    if !same_alive() {
+        return Err("窗口已关闭或进程身份已变化".into());
+    }
+    if unsafe { IsIconic(h).as_bool() || IsZoomed(h).as_bool() } {
+        return Err("窗口处于最小化或最大化状态，跳过尺寸刷新".into());
+    }
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(h, &mut r) }.map_err(|e| format!("读取窗口矩形失败：{e}"))?;
+    let (x, y, w, height) = (r.left, r.top, r.right - r.left, r.bottom - r.top);
+    if w <= 100 || height <= 100 {
+        return Err("窗口尺寸异常，跳过尺寸刷新".into());
+    }
+    unsafe {
+        SetWindowPos(
+            h,
+            None,
+            x,
+            y,
+            w - 2,
+            height - 2,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOCOPYBITS,
+        )
+        .map_err(|e| format!("触发窗口刷新失败：{e}"))?;
+    }
+    repaint_client(h);
+    thread::sleep(Duration::from_millis(120));
+    if !same_alive() {
+        return Err("刷新期间窗口已关闭或进程身份已变化".into());
+    }
+    unsafe {
+        SetWindowPos(
+            h,
+            None,
+            x,
+            y,
+            w,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOCOPYBITS,
+        )
+        .map_err(|e| format!("恢复窗口尺寸失败：{e}"))?;
+    }
+    repaint_client(h);
+    Ok(())
 }
 
 /// Use the same order at application startup, worker admission and rescue.
@@ -999,6 +1035,85 @@ mod tests {
                 (orig_rect.left, orig_rect.top, orig_rect.right, orig_rect.bottom)
             );
             assert!(!path(&dir).exists());
+
+            SetWindowLongPtrW(h, GWLP_WNDPROC, original_proc);
+            DestroyWindow(h).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn borderless_restore_uses_single_resize_and_nudge_checks_pid() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RESIZE_EVENTS: AtomicUsize = AtomicUsize::new(0);
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        unsafe extern "system" fn test_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_SIZE {
+                RESIZE_EVENTS.fetch_add(1, Ordering::Relaxed);
+            }
+            if msg == WM_GETMINMAXINFO {
+                let limits = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
+                limits.ptMaxTrackSize.x = 4096;
+                limits.ptMaxTrackSize.y = 4096;
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(h, msg, wp, lp) }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "efb-nudge-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe {
+            let h = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Window720 nudge"),
+                WS_POPUP | WS_VISIBLE,
+                20,
+                30,
+                960,
+                540,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let original_proc =
+                SetWindowLongPtrW(h, GWLP_WNDPROC, test_proc as *const () as isize);
+            let mut orig_rect = RECT::default();
+            GetWindowRect(h, &mut orig_rect).unwrap();
+            let orig_size = size(h).unwrap();
+
+            let mut guard = Window720::new(&dir);
+            guard.configure(true, (640, 360), true);
+            guard.bind(h.0 as isize).unwrap();
+            assert_eq!(size(h).unwrap(), (640, 360));
+
+            RESIZE_EVENTS.store(0, Ordering::Relaxed);
+            guard.rollback_and_release().unwrap();
+            assert_eq!(RESIZE_EVENTS.load(Ordering::Relaxed), 1, "direct_outer restore must emit one resize");
+            assert_eq!(size(h).unwrap(), orig_size);
+
+            let owner = std::process::id();
+            assert!(nudge_borderless_swapchain(h.0 as isize, owner.wrapping_add(1)).is_err());
+            RESIZE_EVENTS.store(0, Ordering::Relaxed);
+            nudge_borderless_swapchain(h.0 as isize, owner).unwrap();
+            assert!(RESIZE_EVENTS.load(Ordering::Relaxed) >= 2, "nudge must shrink then restore");
+            assert!(!IsIconic(h).as_bool(), "nudge must never minimize");
+            let mut after = RECT::default();
+            GetWindowRect(h, &mut after).unwrap();
+            assert_eq!(
+                (after.left, after.top, after.right, after.bottom),
+                (orig_rect.left, orig_rect.top, orig_rect.right, orig_rect.bottom)
+            );
+            assert_eq!(size(h).unwrap(), orig_size);
 
             SetWindowLongPtrW(h, GWLP_WNDPROC, original_proc);
             DestroyWindow(h).unwrap();

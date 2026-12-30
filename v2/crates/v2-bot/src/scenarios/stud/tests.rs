@@ -2733,3 +2733,568 @@ fn release_replay_stud_dual_focus_conflict_waits_without_spending_budget() {
         assert_eq!(s.main_menu_down_probes, 3);
     }
 }
+
+#[test]
+fn buy_skips_sort_when_top_two_cards_are_verified_zero_gp() {
+    use super::{Phase, StudScenario, StudScreen};
+    use crate::{BotAction, Word};
+    let make = |extra: Vec<Word>| {
+        let mut list = obs(&[]);
+        list.probes.has_pixels = true;
+        list.words = vec![
+            Word { text: "普通球员".into(), x: 0.14, y: 0.08, w: 0.08, h: 0.04, score: 0.95 },
+            Word { text: "排序".into(), x: 0.30, y: 0.93, w: 0.04, h: 0.03, score: 0.95 },
+            Word { text: "筛选".into(), x: 0.56, y: 0.93, w: 0.04, h: 0.03, score: 0.95 },
+            Word { text: "G 0".into(), x: 0.77, y: 0.25, w: 0.04, h: 0.03, score: 0.95 },
+            Word { text: "0".into(), x: 0.78, y: 0.43, w: 0.02, h: 0.03, score: 0.95 },
+        ];
+        list.words.extend(extra);
+        list
+    };
+    let by_name = make(vec![
+        Word { text: "Gedeon Verlaine".into(), x: 0.26, y: 0.24, w: 0.14, h: 0.03, score: 0.95 },
+        Word { text: "Raquel Lombardi".into(), x: 0.26, y: 0.41, w: 0.14, h: 0.03, score: 0.95 },
+    ]);
+    let by_badge = make(vec![
+        Word { text: "55 GK".into(), x: 0.15, y: 0.24, w: 0.05, h: 0.03, score: 0.92 },
+        Word { text: "56 SS".into(), x: 0.15, y: 0.41, w: 0.05, h: 0.03, score: 0.92 },
+    ]);
+    for list in [by_name, by_badge] {
+        assert!(super::contract_list_already_free_sorted(&list));
+        let mut s = StudScenario::buy();
+        s.gk_left = 1;
+        s.phase = Phase::BuySortOpen;
+        assert_eq!(s.buy_sort_open(StudScreen::ContractPlayerList, &list), BotAction::DpadUp);
+        assert!(s.sort_skipped);
+        assert_eq!(s.phase, Phase::BuyDetail);
+    }
+}
+
+#[test]
+fn buy_does_not_skip_sort_on_paid_split_stale_or_single_zero_list() {
+    use super::{Phase, StudScenario, StudScreen};
+    use crate::{BotAction, Word};
+    let w = |text: &str, x: f32, y: f32, score: f32| Word {
+        text: text.into(),
+        x,
+        y,
+        w: 0.03,
+        h: 0.03,
+        score,
+    };
+    let make = |prices: Vec<Word>, cards: Vec<Word>| {
+        let mut o = obs(&[]);
+        o.probes.has_pixels = true;
+        o.words = vec![
+            w("普通球员", 0.14, 0.08, 0.95),
+            w("排序", 0.30, 0.93, 0.95),
+            w("筛选", 0.56, 0.93, 0.95),
+        ];
+        o.words.extend(prices);
+        o.words.extend(cards);
+        o
+    };
+    let ok_cards = || {
+        vec![
+            w("Gedeon Verlaine", 0.26, 0.24, 0.95),
+            w("Raquel Lombardi", 0.26, 0.41, 0.95),
+        ]
+    };
+    let mut stale = make(vec![w("0", 0.77, 0.25, 0.95), w("0", 0.77, 0.43, 0.95)], ok_cards());
+    stale.evidence_stale = true;
+
+    for candidate in [
+        make(vec![w("10,000", 0.77, 0.25, 0.95), w("0", 0.77, 0.43, 0.95)], ok_cards()),
+        make(vec![w("10", 0.76, 0.25, 0.95), w("000", 0.80, 0.25, 0.95), w("0", 0.77, 0.43, 0.95)], ok_cards()),
+        make(vec![w("0", 0.77, 0.25, 0.95)], ok_cards()),
+        make(vec![w("0", 0.77, 0.25, 0.95), w("0", 0.77, 0.43, 0.50)], ok_cards()),
+        // Two 0 GP rows without card identity features must still sort.
+        make(vec![w("0", 0.77, 0.25, 0.95), w("0", 0.77, 0.43, 0.95)], vec![]),
+        // Filtered/wrong-order 0 GP rows (Row 1 DMF or Row 2 GK) must still sort.
+        make(
+            vec![w("0", 0.77, 0.25, 0.95), w("0", 0.77, 0.43, 0.95)],
+            vec![w("58 DMF", 0.15, 0.24, 0.95), w("56 SS", 0.15, 0.41, 0.95)],
+        ),
+        make(
+            vec![w("0", 0.77, 0.25, 0.95), w("0", 0.77, 0.43, 0.95)],
+            vec![w("55 GK", 0.15, 0.24, 0.95), w("56 GK", 0.15, 0.41, 0.95)],
+        ),
+        stale,
+    ] {
+        assert!(!super::contract_list_already_free_sorted(&candidate));
+        let mut s = StudScenario::buy();
+        s.gk_left = 1;
+        s.phase = Phase::BuySortOpen;
+        assert_eq!(s.buy_sort_open(StudScreen::ContractPlayerList, &candidate), BotAction::PressX);
+        assert!(!s.sort_skipped);
+        assert!(s.force_sort);
+        assert_eq!(s.phase, Phase::BuySortNavigate);
+    }
+}
+
+#[test]
+fn buy_falls_back_to_forced_sort_when_skipped_sort_picks_wrong_position() {
+    use super::{Phase, StudScenario, StudScreen};
+    use crate::{BotAction, Word};
+    let mut s = StudScenario::buy();
+    s.gk_left = 1;
+    s.buying_gk = true;
+    s.sort_skipped = true;
+    s.phase = Phase::BuyDetail;
+
+    let mut wrong_detail = obs(&[]);
+    wrong_detail.probes.has_pixels = true;
+    wrong_detail.words = vec![
+        Word { text: "商品详情".into(), x: 0.14, y: 0.08, w: 0.08, h: 0.04, score: 0.95 },
+        Word { text: "签下".into(), x: 0.85, y: 0.92, w: 0.05, h: 0.03, score: 0.95 },
+        Word { text: "SS".into(), x: 0.32, y: 0.21, w: 0.03, h: 0.03, score: 0.95 },
+    ];
+    let back = s.buy_detail(StudScreen::ContractDetail, &wrong_detail);
+    assert_eq!(back, BotAction::Back.with_wait(600));
+    assert!(!s.sort_skipped);
+    assert!(s.force_sort);
+    assert_eq!(s.phase, Phase::BuySortOpen);
+
+    let mut list = obs(&[]);
+    list.probes.has_pixels = true;
+    list.words = vec![
+        Word { text: "普通球员".into(), x: 0.14, y: 0.08, w: 0.08, h: 0.04, score: 0.95 },
+        Word { text: "排序".into(), x: 0.30, y: 0.93, w: 0.04, h: 0.03, score: 0.95 },
+        Word { text: "筛选".into(), x: 0.56, y: 0.93, w: 0.04, h: 0.03, score: 0.95 },
+        Word { text: "0".into(), x: 0.77, y: 0.25, w: 0.02, h: 0.03, score: 0.95 },
+        Word { text: "0".into(), x: 0.77, y: 0.43, w: 0.02, h: 0.03, score: 0.95 },
+        Word { text: "Gedeon Verlaine".into(), x: 0.26, y: 0.24, w: 0.14, h: 0.03, score: 0.95 },
+        Word { text: "Raquel Lombardi".into(), x: 0.26, y: 0.41, w: 0.14, h: 0.03, score: 0.95 },
+    ];
+    assert!(super::contract_list_already_free_sorted(&list));
+    assert_eq!(s.buy_sort_open(StudScreen::ContractPlayerList, &list), BotAction::PressX);
+    assert_eq!(s.phase, Phase::BuySortNavigate);
+}
+
+#[test]
+fn train_filter_jumps_directly_to_visible_target_row_without_queuing_confirm() {
+    use super::{Phase, StudScenario, StudScreen};
+    use crate::{BotAction, Word};
+    let w = |text: &str, y: f32| Word {
+        text: text.into(),
+        x: 0.24,
+        y: y - 0.015,
+        w: 0.10,
+        h: 0.03,
+        score: 0.95,
+    };
+    let mut filter = obs(&[]);
+    filter.probes.has_pixels = true;
+    filter.words = vec![
+        w("俱乐部球队", 0.214),
+        w("类别", 0.281),
+        w("国家/地区", 0.348),
+        w("最佳位置", 0.415),
+        w("卡牌类型", 0.482),
+        w("加成类型", 0.548),
+        w("实时更新评价", 0.615),
+        w("球员技巧", 0.682),
+        w("比赛风格", 0.748),
+        w("培育", 0.815),
+        Word { text: "完成".into(), x: 0.47, y: 0.90, w: 0.06, h: 0.03, score: 0.95 },
+    ];
+
+    // From 最佳位置 (0.415) -> 培育 (0.815): 6 rows down, no Confirm queued.
+    filter.probes.stud_filter_focus_y = Some(0.415);
+    assert_eq!(super::filter_focus_plan(&filter, "培育"), Some((BotAction::DpadDown, 6)));
+    let mut s = StudScenario::train();
+    s.phase = Phase::TrainFilterTraining;
+    assert_eq!(s.train_filter_training(StudScreen::Filter, &filter), BotAction::DpadDown);
+    for _ in 0..5 {
+        assert_eq!(s.seq.next(), Some(BotAction::DpadDown));
+    }
+    assert_eq!(s.seq.next(), None);
+
+    // From 俱乐部球队 (0.214) -> 最佳位置 (0.415): 3 rows down, no Confirm queued.
+    filter.probes.stud_filter_focus_y = Some(0.214);
+    assert_eq!(super::filter_focus_plan(&filter, "最佳位置"), Some((BotAction::DpadDown, 3)));
+    s.phase = Phase::TrainFilterPosition;
+    assert_eq!(s.train_filter_position(StudScreen::Filter, &filter), BotAction::DpadDown);
+    for _ in 0..2 {
+        assert_eq!(s.seq.next(), Some(BotAction::DpadDown));
+    }
+    assert_eq!(s.seq.next(), None);
+}
+
+#[test]
+fn train_filter_confirms_only_when_focus_matches_target_and_steps_once_for_done() {
+    use crate::{BotAction, Word};
+    let w = |text: &str, y: f32| Word {
+        text: text.into(),
+        x: 0.24,
+        y: y - 0.015,
+        w: 0.10,
+        h: 0.03,
+        score: 0.95,
+    };
+    let mut filter = obs(&[]);
+    filter.probes.has_pixels = true;
+    filter.words = vec![
+        w("最佳位置", 0.415),
+        w("培育", 0.815),
+        Word { text: "完成".into(), x: 0.47, y: 0.915, w: 0.06, h: 0.03, score: 0.95 },
+    ];
+
+    filter.probes.stud_filter_focus_y = Some(0.415);
+    assert_eq!(super::filter_focus_plan(&filter, "最佳位置"), Some((BotAction::Confirm, 1)));
+    assert_eq!(super::filter_focus_plan(&filter, "完成"), Some((BotAction::DpadDown, 1)));
+
+    filter.probes.stud_filter_focus_y = Some(0.93);
+    assert_eq!(super::filter_focus_plan(&filter, "培育"), Some((BotAction::DpadUp, 1)));
+    assert_eq!(super::filter_focus_plan(&filter, "完成"), Some((BotAction::Confirm, 1)));
+}
+
+#[test]
+fn train_filter_top_row_to_position_recovers_if_game_drops_key() {
+    use super::{Phase, StudScenario, StudScreen};
+    use crate::{BotAction, Word};
+    let w = |text: &str, y: f32| Word {
+        text: text.into(),
+        x: 0.24,
+        y: y - 0.015,
+        w: 0.10,
+        h: 0.03,
+        score: 0.95,
+    };
+    let mut filter = obs(&[]);
+    filter.probes.has_pixels = true;
+    filter.words = vec![
+        w("俱乐部球队", 0.214),
+        w("类别", 0.281),
+        w("国家/地区", 0.348),
+        w("最佳位置", 0.415),
+        w("卡牌类型", 0.482),
+        w("加成类型", 0.548),
+        w("实时更新评价", 0.615),
+        w("球员技巧", 0.682),
+        w("比赛风格", 0.748),
+        w("培育", 0.815),
+        Word { text: "完成".into(), x: 0.47, y: 0.90, w: 0.06, h: 0.03, score: 0.95 },
+    ];
+
+    // Starting at top row 俱乐部球队 (0.214) -> 最佳位置 (0.415): 3 downs, no Confirm queued.
+    filter.probes.stud_filter_focus_y = Some(0.214);
+    let mut s = StudScenario::train();
+    s.phase = Phase::TrainFilterPosition;
+    assert_eq!(s.train_filter_position(StudScreen::Filter, &filter), BotAction::DpadDown);
+    assert_eq!(s.seq.next(), Some(BotAction::DpadDown));
+    assert_eq!(s.seq.next(), Some(BotAction::DpadDown));
+    assert_eq!(s.seq.next(), None);
+
+    // Dropped keypress simulation: landed 1 row short on 国家/地区 (0.348).
+    filter.probes.stud_filter_focus_y = Some(0.348);
+    assert_eq!(s.train_filter_position(StudScreen::Filter, &filter), BotAction::DpadDown);
+    assert_eq!(s.seq.next(), None);
+
+    // Next fresh frame landed on 最佳位置 (0.415): now Confirm.
+    filter.probes.stud_filter_focus_y = Some(0.415);
+    assert_eq!(s.train_filter_position(StudScreen::Filter, &filter), BotAction::Confirm);
+    assert_eq!(s.seq.next(), None);
+
+    // Overshoot recovery: start from 最佳位置 (0.415) -> 培育 (0.815), drain 6 downs.
+    s.phase = Phase::TrainFilterTraining;
+    assert_eq!(s.train_filter_training(StudScreen::Filter, &filter), BotAction::DpadDown);
+    for _ in 0..5 {
+        assert_eq!(s.seq.next(), Some(BotAction::DpadDown));
+    }
+    assert_eq!(s.seq.next(), None);
+
+    // Simulated overshoot below 培育 (0.882 -> 1 row below 0.815): must step Up 1, not Confirm.
+    filter.probes.stud_filter_focus_y = Some(0.882);
+    assert_eq!(s.train_filter_training(StudScreen::Filter, &filter), BotAction::DpadUp);
+    assert_eq!(s.seq.next(), None);
+
+    // Corrected frame on 培育 (0.815): Confirm.
+    filter.probes.stud_filter_focus_y = Some(0.815);
+    assert_eq!(s.train_filter_training(StudScreen::Filter, &filter), BotAction::Confirm);
+    assert_eq!(s.seq.next(), None);
+}
+
+#[test]
+fn train_filter_and_free_list_work_with_windowed_titlebar_offset() {
+    use crate::{BotAction, Word};
+    let title_h = 31.0_f32;
+    let client_h = 720.0_f32;
+    let frame_h = client_h + title_h;
+    let y_off = title_h / frame_h;
+    let y_scale = client_h / frame_h;
+    let fy = |client_y: f32| y_off + client_y * y_scale;
+    let w = |text: &str, client_cy: f32| Word {
+        text: text.into(),
+        x: 0.24,
+        y: fy(client_cy) - 0.015,
+        w: 0.10,
+        h: 0.03,
+        score: 0.95,
+    };
+
+    let mut filter = obs(&[]);
+    filter.probes.has_pixels = true;
+    filter.probes.client_y_offset = y_off;
+    filter.probes.client_y_scale = y_scale;
+    filter.words = vec![
+        w("俱乐部球队", 0.214),
+        w("类别", 0.281),
+        w("国家/地区", 0.348),
+        w("最佳位置", 0.415),
+        w("卡牌类型", 0.482),
+        w("加成类型", 0.548),
+        w("实时更新评价", 0.615),
+        w("球员技巧", 0.682),
+        w("比赛风格", 0.748),
+        w("培育", 0.815),
+        Word { text: "完成".into(), x: 0.47, y: fy(0.915) - 0.015, w: 0.06, h: 0.03, score: 0.95 },
+    ];
+
+    filter.probes.stud_filter_focus_y = Some(fy(0.214));
+    assert_eq!(super::filter_focus_plan(&filter, "最佳位置"), Some((BotAction::DpadDown, 3)));
+    filter.probes.stud_filter_focus_y = Some(fy(0.415));
+    assert_eq!(super::filter_focus_plan(&filter, "培育"), Some((BotAction::DpadDown, 6)));
+    assert_eq!(super::filter_focus_plan(&filter, "最佳位置"), Some((BotAction::Confirm, 1)));
+    filter.probes.stud_filter_focus_y = Some(fy(0.93));
+    assert_eq!(super::filter_focus_plan(&filter, "培育"), Some((BotAction::DpadUp, 1)));
+    assert_eq!(super::filter_focus_plan(&filter, "完成"), Some((BotAction::Confirm, 1)));
+
+    let mut list = obs(&[]);
+    list.probes.has_pixels = true;
+    list.probes.client_y_offset = y_off;
+    list.probes.client_y_scale = y_scale;
+    list.words = vec![
+        Word { text: "普通球员".into(), x: 0.14, y: fy(0.08), w: 0.08, h: 0.04, score: 0.95 },
+        Word { text: "排序".into(), x: 0.30, y: fy(0.93), w: 0.04, h: 0.03, score: 0.95 },
+        Word { text: "筛选".into(), x: 0.56, y: fy(0.93), w: 0.04, h: 0.03, score: 0.95 },
+        Word { text: "0".into(), x: 0.77, y: fy(0.25), w: 0.02, h: 0.03, score: 0.95 },
+        Word { text: "0".into(), x: 0.77, y: fy(0.43), w: 0.02, h: 0.03, score: 0.95 },
+        Word { text: "Gedeon Verlaine".into(), x: 0.26, y: fy(0.24), w: 0.14, h: 0.03, score: 0.95 },
+        Word { text: "Raquel Lombardi".into(), x: 0.26, y: fy(0.41), w: 0.14, h: 0.03, score: 0.95 },
+    ];
+    assert!(super::contract_list_already_free_sorted(&list));
+
+    list.words[4].text = "100".into();
+    assert!(!super::contract_list_already_free_sorted(&list));
+}
+
+#[test]
+#[ignore = "requires local OCR models and optional EFB_STUD_FREE_LIST / EFB_STUD_FILTER_* images"]
+fn actual_free_list_and_filter_multi_resolution_both_tiers() {
+    use v2_core::config::OcrModelTier;
+    use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+
+    fn resize_bgra(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+        if sw == dw && sh == dh {
+            return src.to_vec();
+        }
+        let mut dst = vec![0u8; (dw * dh * 4) as usize];
+        let x_ratio = (sw.saturating_sub(1)) as f32 / (dw.saturating_sub(1).max(1)) as f32;
+        let y_ratio = (sh.saturating_sub(1)) as f32 / (dh.saturating_sub(1).max(1)) as f32;
+        for y in 0..dh {
+            let sy = y as f32 * y_ratio;
+            let y0 = sy.floor() as u32;
+            let y1 = (y0 + 1).min(sh - 1);
+            let fy = sy - y0 as f32;
+            for x in 0..dw {
+                let sx = x as f32 * x_ratio;
+                let x0 = sx.floor() as u32;
+                let x1 = (x0 + 1).min(sw - 1);
+                let fx = sx - x0 as f32;
+                let i00 = ((y0 * sw + x0) * 4) as usize;
+                let i10 = ((y0 * sw + x1) * 4) as usize;
+                let i01 = ((y1 * sw + x0) * 4) as usize;
+                let i11 = ((y1 * sw + x1) * 4) as usize;
+                let di = ((y * dw + x) * 4) as usize;
+                for c in 0..4 {
+                    let top = src[i00 + c] as f32 * (1.0 - fx) + src[i10 + c] as f32 * fx;
+                    let bot = src[i01 + c] as f32 * (1.0 - fx) + src[i11 + c] as f32 * fx;
+                    dst[di + c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        dst
+    }
+
+    fn pad_titlebar_bgra(src: &[u8], w: u32, h: u32, title_h: u32) -> Vec<u8> {
+        let mut dst = vec![0u8; (w * (h + title_h) * 4) as usize];
+        for px in dst[..(w * title_h * 4) as usize].as_chunks_mut::<4>().0 {
+            px[0] = 240;
+            px[1] = 240;
+            px[2] = 240;
+            px[3] = 255;
+        }
+        let dst_start = (w * title_h * 4) as usize;
+        dst[dst_start..].copy_from_slice(src);
+        dst
+    }
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let model = root.join("src/EfootballBot/models");
+    let free_list = std::env::var("EFB_STUD_FREE_LIST").ok().filter(|s| !s.is_empty());
+    let filter_imgs = [
+        ("POS", std::env::var("EFB_STUD_FILTER_POS").ok().filter(|s| !s.is_empty())),
+        ("TRAIN", std::env::var("EFB_STUD_FILTER_TRAIN").ok().filter(|s| !s.is_empty())),
+        ("RATING", std::env::var("EFB_STUD_FILTER_RATING").ok().filter(|s| !s.is_empty())),
+    ];
+
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        for det_limit in [0u32, 640u32] {
+            let mut vision = Vision::from_models_dir(
+                &model,
+                Ep::Cpu,
+                VisionOptions {
+                    tier,
+                    det_limit,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            if let Some(ref path) = free_list {
+                let (raw, sw, sh) = load_image_bgra(std::path::Path::new(path)).unwrap();
+                for (dw, dh) in [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)] {
+                    let bgra = resize_bgra(&raw, sw, sh, dw, dh);
+                    let frame = Frame { bgra, w: dw, h: dh, stride: dw * 4, dbg: String::new() };
+                    let cfg = v2_core::AppConfig {
+                        ocr_tier: tier,
+                        ..Default::default()
+                    };
+                    let mut e = crate::engine::BotEngine::new(cfg);
+                    e.register(Box::new(StudScenario::buy()));
+                    let observed = e.observe(&frame, &mut vision).unwrap();
+                    let screen = super::classify_stud(&observed);
+                    let skip = super::contract_list_already_free_sorted(&observed);
+                    println!(
+                        "FREE_LIST tier={tier:?} det={det_limit} res={dw}x{dh} screen={screen:?} skip={skip}"
+                    );
+                    if !skip {
+                        let band: Vec<_> = observed
+                            .words
+                            .iter()
+                            .filter(|w| {
+                                let y = observed.probes.client_y(crate::scenarios::cy(w));
+                                (0.18..=0.55).contains(&y)
+                            })
+                            .map(|w| {
+                                format!(
+                                    "{:?}@({:.3},{:.3},{:.2})",
+                                    w.text,
+                                    crate::scenarios::cx(w),
+                                    observed.probes.client_y(crate::scenarios::cy(w)),
+                                    w.score
+                                )
+                            })
+                            .collect();
+                        println!("  WORDS_Y18_55={}", band.join(" | "));
+                    }
+                }
+            }
+
+            if det_limit == 0 {
+                for (dw, dh) in [(1280, 720), (1920, 1080), (2560, 1440)] {
+                    for (tag, img_opt) in &filter_imgs {
+                        let Some(path) = img_opt else { continue; };
+                        let (raw, sw, sh) = load_image_bgra(std::path::Path::new(path)).unwrap();
+                        let bgra = resize_bgra(&raw, sw, sh, dw, dh);
+                        let frame = Frame { bgra, w: dw, h: dh, stride: dw * 4, dbg: String::new() };
+                        let cfg = v2_core::AppConfig {
+                            ocr_tier: tier,
+                            ..Default::default()
+                        };
+                        let mut e = crate::engine::BotEngine::new(cfg);
+                        e.register(Box::new(StudScenario::train()));
+                        let observed = e.observe(&frame, &mut vision).unwrap();
+                        let screen = super::classify_stud(&observed);
+                        let focus = observed.probes.stud_filter_focus_y;
+                        let p_pos = super::filter_focus_plan(&observed, "最佳位置");
+                        let p_train = super::filter_focus_plan(&observed, "培育");
+                        let p_rating = super::filter_focus_plan(&observed, "球员评价");
+                        let p_done = super::filter_focus_plan(&observed, "完成");
+                        println!(
+                            "FILTER_{tag} tier={tier:?} res={dw}x{dh} screen={screen:?} focus={focus:?} pos={p_pos:?} train={p_train:?} rating={p_rating:?} done={p_done:?}"
+                        );
+                    }
+                }
+
+                // Windowed titlebar simulation: 31px white titlebar above 1280x720 client area (1280x751).
+                if let Some(ref path) = free_list {
+                    let (raw, sw, sh) = load_image_bgra(std::path::Path::new(path)).unwrap();
+                    let client = resize_bgra(&raw, sw, sh, 1280, 720);
+                    let bgra = pad_titlebar_bgra(&client, 1280, 720, 31);
+                    let frame = Frame { bgra, w: 1280, h: 751, stride: 1280 * 4, dbg: String::new() };
+                    let cfg = v2_core::AppConfig {
+                        ocr_tier: tier,
+                        ..Default::default()
+                    };
+                    let mut e = crate::engine::BotEngine::new(cfg);
+                    e.register(Box::new(StudScenario::buy()));
+                    let observed = e.observe(&frame, &mut vision).unwrap();
+                    let screen = super::classify_stud(&observed);
+                    let skip = super::contract_list_already_free_sorted(&observed);
+                    println!(
+                        "FREE_LIST tier={tier:?} det=0 res=1280x751_titlebar screen={screen:?} skip={skip} off={:.4} scale={:.4} dialog={} loading={}",
+                        observed.probes.client_y_offset,
+                        observed.probes.client_y_scale,
+                        observed.probes.dialog_panel_on_black,
+                        observed.probes.corner_loading_verified,
+                    );
+                    if !skip {
+                        let band: Vec<_> = observed
+                            .words
+                            .iter()
+                            .filter(|w| {
+                                let y = observed.probes.client_y(crate::scenarios::cy(w));
+                                (0.18..=0.55).contains(&y)
+                            })
+                            .map(|w| {
+                                format!(
+                                    "{:?}@({:.3},{:.3},{:.2})",
+                                    w.text,
+                                    crate::scenarios::cx(w),
+                                    observed.probes.client_y(crate::scenarios::cy(w)),
+                                    w.score
+                                )
+                            })
+                            .collect();
+                        println!("  WORDS_Y18_55={}", band.join(" | "));
+                    }
+                    assert_eq!(
+                        screen,
+                        super::StudScreen::ContractPlayerList,
+                        "FREE_LIST 1280x751_titlebar misclassified for {tier:?}: screen={screen:?}"
+                    );
+                }
+
+                for (tag, img_opt) in &filter_imgs {
+                    let Some(path) = img_opt else { continue; };
+                    let (raw, sw, sh) = load_image_bgra(std::path::Path::new(path)).unwrap();
+                    let client = resize_bgra(&raw, sw, sh, 1280, 720);
+                    let bgra = pad_titlebar_bgra(&client, 1280, 720, 31);
+                    let frame = Frame { bgra, w: 1280, h: 751, stride: 1280 * 4, dbg: String::new() };
+                    let cfg = v2_core::AppConfig {
+                        ocr_tier: tier,
+                        ..Default::default()
+                    };
+                    let mut e = crate::engine::BotEngine::new(cfg);
+                    e.register(Box::new(StudScenario::train()));
+                    let observed = e.observe(&frame, &mut vision).unwrap();
+                    let screen = super::classify_stud(&observed);
+                    let focus = observed.probes.stud_filter_focus_y;
+                    let p_pos = super::filter_focus_plan(&observed, "最佳位置");
+                    let p_train = super::filter_focus_plan(&observed, "培育");
+                    let p_rating = super::filter_focus_plan(&observed, "球员评价");
+                    let p_done = super::filter_focus_plan(&observed, "完成");
+                    println!(
+                        "FILTER_{tag} tier={tier:?} res=1280x751_titlebar screen={screen:?} focus={focus:?} pos={p_pos:?} train={p_train:?} rating={p_rating:?} done={p_done:?}"
+                    );
+                    assert!(
+                        screen == super::StudScreen::Filter && focus.is_some(),
+                        "FILTER_{tag} 1280x751_titlebar failed for {tier:?}: screen={screen:?} focus={focus:?}"
+                    );
+                }
+            }
+        }
+    }
+}

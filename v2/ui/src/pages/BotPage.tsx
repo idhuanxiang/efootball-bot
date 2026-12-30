@@ -980,193 +980,250 @@ export default function BotPage({
                         {isIdle ? <div className="shrink-0 self-center">{primaryAction}</div> : null}
                       </div>
                       <StudGuardPanel guard={studGuard} />
-                      {running && !viewingOtherTask && !statusError && !status?.stop_pending && status?.decision && (() => {
-                        const stageTone = decisionStageTone(evidence?.stage);
-                        const summaryText =
-                          evidence?.hint ||
-                          status.decision.notice ||
-                          status.current_screen ||
-                          "正在识别";
-                        const detailText = status.decision.detail?.trim() ?? "";
-                        const showDetail =
-                          detailText.length > 0 &&
-                          detailText !== summaryText &&
-                          !(status.decision.fresh === false && detailText.includes("等待新识别"));
-                        const showFocus =
-                          Boolean(
-                            evidence?.focus &&
-                              evidence.stage !== "insufficient_evidence" &&
-                              evidence.stage !== "waiting_game",
-                          );
-                        const hasPageObservation = Boolean(
-                          evidence?.receipt?.observedPage || evidence?.receipt?.delayedPage,
+                      {(() => {
+                        const runStepLabel =
+                          statusError ??
+                          recovery ??
+                          (!running && !status?.steam_rotation_active && missingGoals.length > 0 && !transition
+                            ? `还有 ${missingGoals.length} 项任务需要设置结束目标`
+                            : describeRunStep(
+                                status,
+                                modules.find((m) => m.id === status?.active_scenario)?.display_name,
+                                transition,
+                              ));
+                        const runStepEta =
+                          running &&
+                          !paused &&
+                          !statusError &&
+                          status?.task_status &&
+                          !status.active_scenario?.startsWith("intlstud")
+                            ? (taskPresentation(status.task_status, status.paused).eta ?? null)
+                            : null;
+                        const showUnifiedDetails = Boolean(
+                          running &&
+                            !paused &&
+                            !pausePending &&
+                            !viewingOtherTask &&
+                            !statusError &&
+                            !recovery &&
+                            !transition &&
+                            !status?.stop_pending &&
+                            status?.decision,
                         );
                         return (
-                          <details
-                            className="group min-w-0 overflow-hidden rounded-xl border"
-                            style={{
-                              background: "var(--surface-subtle)",
-                              borderColor: "var(--border)",
-                            }}
-                          >
-                            <summary className="flex cursor-pointer list-none items-center justify-between gap-2.5 px-3 py-2 text-xs select-none [&::-webkit-details-marker]:hidden">
-                              <div className="flex min-w-0 flex-1 items-center gap-2">
-                                <span
-                                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium"
+                          <>
+                            {showUnifiedDetails && status?.decision && (() => {
+                              const inSteadyMatch =
+                                (status.page_kind === "in_match" || status.current_screen === "比赛中") &&
+                                (!status.decision.code ||
+                                  status.decision.code === "stale_evidence" ||
+                                  status.decision.code === "match_idle");
+                              const stageTone = decisionStageTone(
+                                inSteadyMatch ? "waiting_game" : evidence?.stage,
+                              );
+                              const stageLabel = inSteadyMatch
+                                ? "比赛中"
+                                : (evidence?.stageLabel ?? "运行中");
+                              const summaryText = inSteadyMatch
+                                ? "比赛进行中，低频巡检画面"
+                                : (evidence?.hint ||
+                                  status.decision.notice ||
+                                  status.current_screen ||
+                                  "正在识别");
+                              const detailText = status.decision.detail?.trim() ?? "";
+                              const showDetail =
+                                !inSteadyMatch &&
+                                detailText.length > 0 &&
+                                detailText !== summaryText &&
+                                !(status.decision.fresh === false && detailText.includes("等待新识别"));
+                              const showFocus = Boolean(
+                                evidence?.focus &&
+                                  evidence.stage !== "insufficient_evidence" &&
+                                  evidence.stage !== "waiting_game",
+                              );
+                              const hasPageObservation = Boolean(
+                                evidence?.receipt?.observedPage || evidence?.receipt?.delayedPage,
+                              );
+                              return (
+                                <details
+                                  className="group min-w-0 overflow-hidden rounded-xl border"
                                   style={{
-                                    color: stageTone.text,
-                                    background: stageTone.bg,
-                                    borderColor: stageTone.border,
+                                    background: "var(--surface-subtle)",
+                                    borderColor: "var(--border)",
                                   }}
                                 >
-                                  <span
-                                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                                    style={{ background: stageTone.dot }}
-                                  />
-                                  {evidence?.stageLabel ?? "运行中"}
-                                </span>
-                                <span
-                                  className="min-w-0 truncate text-[13px]"
-                                  style={{ color: "var(--text-primary)" }}
-                                >
-                                  {summaryText}
-                                </span>
-                              </div>
-                              <span
-                                className="flex shrink-0 items-center gap-1 text-[11px]"
-                                style={{ color: "var(--text-muted)" }}
-                              >
-                                详情
-                                <svg
-                                  width="12"
-                                  height="12"
-                                  viewBox="0 0 12 12"
-                                  fill="none"
-                                  aria-hidden="true"
-                                  className="transition-transform duration-150 group-open:rotate-180"
-                                >
-                                  <path
-                                    d="M3 4.5L6 7.5L9 4.5"
-                                    stroke="currentColor"
-                                    strokeWidth="1.4"
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                  />
-                                </svg>
-                              </span>
-                            </summary>
-                            <div
-                              className="space-y-2 border-t px-3 py-2.5 text-xs"
-                              style={{
-                                borderColor: "var(--border)",
-                                color: "var(--text-secondary)",
-                              }}
-                            >
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex items-center gap-2">
-                                  <span style={{ color: "var(--text-muted)" }}>识别状态</span>
-                                  <span
-                                    className="font-medium"
+                                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2.5 px-3 py-2 text-xs select-none [&::-webkit-details-marker]:hidden">
+                                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                                      <span
+                                        className="inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium"
+                                        style={{
+                                          color: stageTone.text,
+                                          background: stageTone.bg,
+                                          borderColor: stageTone.border,
+                                        }}
+                                      >
+                                        <span
+                                          className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                          style={{ background: stageTone.dot }}
+                                        />
+                                        {stageLabel}
+                                      </span>
+                                      <span
+                                        className="min-w-0 truncate text-[13px]"
+                                        style={{ color: "var(--text-primary)" }}
+                                      >
+                                        {summaryText}
+                                      </span>
+                                    </div>
+                                    <div className="flex shrink-0 items-center gap-2 text-[11px]">
+                                      {runStepEta ? (
+                                        <span
+                                          className="tabular-nums"
+                                          style={{ color: "var(--text-secondary)" }}
+                                        >
+                                          {runStepEta}
+                                        </span>
+                                      ) : null}
+                                      <span
+                                        className="flex items-center gap-1"
+                                        style={{ color: "var(--text-muted)" }}
+                                      >
+                                        详情
+                                        <svg
+                                          width="12"
+                                          height="12"
+                                          viewBox="0 0 12 12"
+                                          fill="none"
+                                          aria-hidden="true"
+                                          className="transition-transform duration-150 group-open:rotate-180"
+                                        >
+                                          <path
+                                            d="M3 4.5L6 7.5L9 4.5"
+                                            stroke="currentColor"
+                                            strokeWidth="1.4"
+                                            strokeLinecap="round"
+                                            strokeLinejoin="round"
+                                          />
+                                        </svg>
+                                      </span>
+                                    </div>
+                                  </summary>
+                                  <div
+                                    className="space-y-2 border-t px-3 py-2.5 text-xs"
                                     style={{
-                                      color: status.decision.fresh
-                                        ? "var(--text-primary)"
-                                        : "var(--warn)",
+                                      borderColor: "var(--border)",
+                                      color: "var(--text-secondary)",
                                     }}
                                   >
-                                    {status.decision.fresh ? "本帧已识别" : "等待新识别"}
-                                  </span>
-                                </div>
-                                <div className="flex items-center gap-1.5 tabular-nums">
-                                  <span>第 {status.decision.frame} 帧</span>
-                                  {(status.decision.consecutive ?? 0) >= 3 && (
-                                    <span
-                                      className="rounded-full border px-1.5 py-0.5 text-[10px] font-medium"
-                                      style={{
-                                        borderColor: "var(--border)",
-                                        background: "var(--surface-hover)",
-                                        color: "var(--text-secondary)",
-                                      }}
-                                    >
-                                      连续 {status.decision.consecutive} 帧
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                              {showDetail && (
-                                <p className="break-words leading-5">{detailText}</p>
-                              )}
-                              {status.recent_input && evidence?.receipt && (
-                                <div
-                                  className="space-y-1.5 border-t pt-2"
-                                  style={{ borderColor: "var(--border)" }}
-                                >
-                                  <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <span
-                                      className="text-[11px] font-medium"
-                                      style={{ color: "var(--text-muted)" }}
-                                    >
-                                      最近按键
-                                    </span>
-                                    <span
-                                      className="tabular-nums"
-                                      style={{ color: "var(--text-primary)" }}
-                                    >
-                                      {status.recent_input.action} · 第 {status.recent_input.frame} 帧
-                                    </span>
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="flex items-center gap-2">
+                                        <span style={{ color: "var(--text-muted)" }}>识别状态</span>
+                                        <span
+                                          className="font-medium"
+                                          style={{
+                                            color: status.decision.fresh
+                                              ? "var(--text-primary)"
+                                              : inSteadyMatch
+                                                ? "var(--text-secondary)"
+                                                : "var(--warn)",
+                                          }}
+                                        >
+                                          {status.decision.fresh
+                                            ? "本帧已识别"
+                                            : inSteadyMatch
+                                              ? "低频巡检（省电跳过）"
+                                              : "等待新识别"}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-1.5 tabular-nums">
+                                        <span>第 {status.decision.frame} 帧</span>
+                                        {(status.decision.consecutive ?? 0) >= 3 && (
+                                          <span
+                                            className="rounded-full border px-1.5 py-0.5 text-[10px] font-medium"
+                                            style={{
+                                              borderColor: "var(--border)",
+                                              background: "var(--surface-hover)",
+                                              color: "var(--text-secondary)",
+                                            }}
+                                          >
+                                            连续 {status.decision.consecutive} 帧
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                    {!inSteadyMatch && runStepLabel && runStepLabel !== summaryText && (
+                                      <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                                        当前步骤：{runStepLabel}
+                                      </p>
+                                    )}
+                                    {showDetail && (
+                                      <p className="break-words leading-5">{detailText}</p>
+                                    )}
+                                    {status.recent_input && evidence?.receipt && (
+                                      <div
+                                        className="space-y-1.5 border-t pt-2"
+                                        style={{ borderColor: "var(--border)" }}
+                                      >
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <span
+                                            className="text-[11px] font-medium"
+                                            style={{ color: "var(--text-muted)" }}
+                                          >
+                                            最近按键
+                                          </span>
+                                          <span
+                                            className="tabular-nums"
+                                            style={{ color: "var(--text-primary)" }}
+                                          >
+                                            {status.recent_input.action} · 第 {status.recent_input.frame} 帧
+                                          </span>
+                                        </div>
+                                        <p className="break-words">
+                                          回执：{evidence.receipt.submission}
+                                        </p>
+                                        {evidence.receipt.observedPage && (
+                                          <p className="break-words">
+                                            后续画面：{evidence.receipt.observedPage}
+                                          </p>
+                                        )}
+                                        {showFocus && (
+                                          <p className="break-words">{evidence.focus}</p>
+                                        )}
+                                        {evidence.receipt.delayedPage && (
+                                          <p className="break-words">
+                                            延迟复核：{evidence.receipt.delayedPage}
+                                          </p>
+                                        )}
+                                        {hasPageObservation && (
+                                          <p
+                                            className="text-[11px]"
+                                            style={{ color: "var(--text-muted)" }}
+                                          >
+                                            仅表示画面观测结果，不代表业务完成。
+                                          </p>
+                                        )}
+                                      </div>
+                                    )}
                                   </div>
-                                  <p className="break-words">
-                                    回执：{evidence.receipt.submission}
-                                  </p>
-                                  {evidence.receipt.observedPage && (
-                                    <p className="break-words">
-                                      后续画面：{evidence.receipt.observedPage}
-                                    </p>
-                                  )}
-                                  {showFocus && (
-                                    <p className="break-words">{evidence.focus}</p>
-                                  )}
-                                  {evidence.receipt.delayedPage && (
-                                    <p className="break-words">
-                                      延迟复核：{evidence.receipt.delayedPage}
-                                    </p>
-                                  )}
-                                  {hasPageObservation && (
-                                    <p
-                                      className="text-[11px]"
-                                      style={{ color: "var(--text-muted)" }}
-                                    >
-                                      仅表示画面观测结果，不代表业务完成。
-                                    </p>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          </details>
+                                </details>
+                              );
+                            })()}
+                            {running && paused && !pausePending && (
+                              <Muted>已暂停；是否已归还实体手柄须另行核实。若仍无法手动操作，请停止挂机。</Muted>
+                            )}
+                            {running && !statusError && !status?.stop_pending && status?.next_task_label && (
+                              <p className="text-sm">当前账号下一项 · {status.next_task_label}</p>
+                            )}
+                            {showRunStep && !viewingOtherTask && !showUnifiedDetails ? (
+                              <RunStepIndicator
+                                active={running && !paused && !pausePending && !status?.stop_pending && !recovery && !statusError}
+                                label={runStepLabel}
+                                meta={runStepEta}
+                              />
+                            ) : null}
+                          </>
                         );
                       })()}
-                      {running && paused && !pausePending && (
-                        <Muted>已暂停；是否已归还实体手柄须另行核实。若仍无法手动操作，请停止挂机。</Muted>
-                      )}
-                      {running && !statusError && !status?.stop_pending && status?.next_task_label && (
-                        <p className="text-sm">当前账号下一项 · {status.next_task_label}</p>
-                      )}
-                      {showRunStep && !viewingOtherTask ? (
-                        <RunStepIndicator
-                          active={running && !paused && !pausePending && !status?.stop_pending && !recovery && !statusError}
-                          label={statusError ?? recovery ?? (!running && !status?.steam_rotation_active && missingGoals.length > 0 && !transition
-                            ? `还有 ${missingGoals.length} 项任务需要设置结束目标`
-                            : describeRunStep(status, modules.find((m) => m.id === status?.active_scenario)?.display_name, transition))}
-                          meta={
-                            running &&
-                            !paused &&
-                            !statusError &&
-                            status?.task_status &&
-                            !status.active_scenario?.startsWith("intlstud")
-                              ? (taskPresentation(status.task_status, status.paused).eta ?? null)
-                              : null
-                          }
-                        />
-                      ) : null}
                       {running && !paused && !statusError && status?.last_fault_hint && (
                         <p className="mt-1.5 text-xs" style={{ color: "var(--warn)" }}>
                           当前卡点提示：{status.last_fault_hint}

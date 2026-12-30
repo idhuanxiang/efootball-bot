@@ -146,6 +146,78 @@ pub(super) fn verify_resize_render_with_loading(
     }
 }
 
+/// After restoring the original window size on session end, inspect fresh
+/// frames for a stuck top-left DXGI swapchain crop (e.g. 1280×720 inside a
+/// 2560×1440 borderless window). Only nudges after two consecutive cropped
+/// frames, and never disturbs black loading screens or closed windows.
+#[cfg(target_os = "windows")]
+pub(super) fn verify_restored_window_canvas(
+    capturer: &mut dyn v2_vision::Capturer,
+    expected_client: (i32, i32),
+    max_nudges: usize,
+    per_attempt_budget: Duration,
+    mut window_alive: impl FnMut() -> bool,
+    mut nudge: impl FnMut() -> Result<(), String>,
+) -> Result<usize, String> {
+    for attempt in 0..=max_nudges {
+        capturer.discard_frames_before(Instant::now());
+        let mut cropped_streak = 0usize;
+        let deadline = Instant::now() + per_attempt_budget;
+        let mut nudged = false;
+        while Instant::now() < deadline {
+            if !window_alive() {
+                return Ok(attempt);
+            }
+            let frame = match capturer.next_frame(80) {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                Err(_) => return Ok(attempt),
+            };
+            let health = capture_recovery::analyze_frame_render_completeness(
+                &frame.bgra,
+                frame.w,
+                frame.h,
+                frame.stride,
+                Some(expected_client),
+            );
+            capturer.recycle(frame.bgra);
+            match health {
+                capture_recovery::RenderHealth::Complete => return Ok(attempt),
+                capture_recovery::RenderHealth::TopLeftCropped {
+                    active_w_ratio,
+                    active_h_ratio,
+                } => {
+                    cropped_streak += 1;
+                    if cropped_streak >= 2 {
+                        if attempt < max_nudges {
+                            nudge()?;
+                            nudged = true;
+                            break;
+                        }
+                        return Err(format!(
+                            "恢复后画面仍停留在左上角裁切（约 {:.0}%×{:.0}%）",
+                            active_w_ratio * 100.0,
+                            active_h_ratio * 100.0
+                        ));
+                    }
+                }
+                capture_recovery::RenderHealth::Black
+                | capture_recovery::RenderHealth::InvalidGeometry => {
+                    cropped_streak = 0;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        if !nudged {
+            return Ok(attempt);
+        }
+    }
+    Ok(max_nudges)
+}
+
 /// Parking preserves the client dimensions but moving the window can still
 /// upset the render surface. Verify new complete frames after parking before
 /// allowing gameplay input. Roll back immediately on a failed/cancelled check.
@@ -1203,6 +1275,7 @@ fn worker_loop_windows(deps: LoopDeps) {
                 .then(|| pad.last_pad_submit_error().unwrap_or_else(|| "原因未知".into()));
             // Stop the parking watchdog before restoring original placement;
             // report the outcome instead of relying on a silent Drop.
+            let was_parked = tick_state.parker.is_some() || parker::recovery_pending(&data_dir);
             if let Some(mut parking) = tick_state.parker.take() {
                 match parking.stop_checked_with_cancel(|| false) {
                     Ok(()) => lock(&state).push_log("info", "[窗口恢复] 停靠恢复：已核验解除后台停靠（或游戏窗口已关闭）"),
@@ -1220,10 +1293,50 @@ fn worker_loop_windows(deps: LoopDeps) {
                     e.is_faulted() || (!e.task_completed() && !e.finish_current_match_stopped()));
             if parker::recovery_pending(&data_dir) {
                 lock(&state).push_log("warn", "[窗口恢复] 原窗口恢复：停靠仍未核实，暂不恢复原尺寸；两份恢复记录保留，下次按顺序重试");
-            } else if let Some(restoration) = tick_state.window720.restore_for_session_end(faulted) {
-                match restoration {
-                    Ok(()) => lock(&state).push_log("info", "[窗口恢复] 原窗口恢复：已核验原游戏窗口恢复"),
-                    Err(e) => lock(&state).push_log("warn", format!("[窗口恢复] 原窗口恢复：未核实，保留恢复记录：{e}")),
+            } else {
+                if was_parked {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                if let Some(restoration) = tick_state.window720.restore_for_session_end(faulted) {
+                    match restoration {
+                        Ok(()) => {
+                            let hwnd = tick_state.hwnd;
+                            let pid = tick_state.capture_pid;
+                            let canvas_check = if pid != 0
+                                && crate::window720::window_pid(hwnd) == pid
+                                && !crate::window720::is_minimized(hwnd)
+                                && tick_state.capturer.backend_name() == "wgc"
+                            {
+                                client_size_of(hwnd).map(|restored_client| {
+                                    verify_restored_window_canvas(
+                                        &mut tick_state.capturer,
+                                        restored_client,
+                                        2,
+                                        Duration::from_millis(700),
+                                        || {
+                                            crate::window720::window_pid(hwnd) == pid
+                                                && !crate::window720::is_minimized(hwnd)
+                                        },
+                                        || crate::window720::nudge_borderless_swapchain(hwnd, pid),
+                                    )
+                                })
+                            } else {
+                                None
+                            };
+                            match canvas_check {
+                                Some(Ok(n)) if n > 0 => lock(&state).push_log(
+                                    "info",
+                                    format!("[窗口恢复] 原窗口恢复：检测到左上角渲染裁切，已自动刷新窗口尺寸并核验铺满（{n} 次）"),
+                                ),
+                                Some(Err(e)) => lock(&state).push_log(
+                                    "warn",
+                                    format!("[窗口恢复] 原窗口恢复：几何尺寸已恢复，但画面完整度未核实（{e}）"),
+                                ),
+                                _ => lock(&state).push_log("info", "[窗口恢复] 原窗口恢复：已核验原游戏窗口恢复"),
+                            }
+                        }
+                        Err(e) => lock(&state).push_log("warn", format!("[窗口恢复] 原窗口恢复：未核实，保留恢复记录：{e}")),
+                    }
                 }
             }
             // Both guards still have their Drop recovery as a final fallback.

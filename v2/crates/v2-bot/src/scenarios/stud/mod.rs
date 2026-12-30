@@ -268,6 +268,93 @@ pub(crate) fn contract_player_is_gk(obs: &Observation) -> Option<bool> {
     positions.next().is_none().then_some(first)
 }
 
+/// Check whether the standard-player list already starts with two verified
+/// free (0 GP) target cards: Row 1 GK (`Gedeon Verlaine` or `GK` badge) and
+/// Row 2 Outfield (`Raquel Lombardi` or non-GK position badge).
+/// Any non-zero digit in the price column or position contradiction vetoes skipping.
+pub(crate) fn contract_list_already_free_sorted(obs: &Observation) -> bool {
+    const OUTFIELD_POSITIONS: [&str; 12] = [
+        "CF", "SS", "LWF", "RWF", "AMF", "LMF", "RMF", "CMF", "DMF", "LB", "RB", "CB",
+    ];
+    if obs.evidence_stale
+        || obs.mostly_black
+        || !obs.probes.has_pixels
+        || obs.probes.dialog_panel_on_black
+        || obs.probes.corner_loading_verified
+        || classify_stud(obs) != StudScreen::ContractPlayerList
+    {
+        return false;
+    }
+    let mut row1_zero = false;
+    let mut row2_zero = false;
+    let mut row1_gk = false;
+    let mut row1_outfield = false;
+    let mut row1_known_gk = false;
+    let mut row2_outfield = false;
+    let mut row2_gk = false;
+    let mut row2_known_outfield = false;
+    for w in &obs.words {
+        let x = cx(w);
+        let y = obs.probes.client_y(cy(w));
+        let raw = w.text.trim();
+        if (0.72..=0.86).contains(&x) && (0.20..=0.51).contains(&y) {
+            if raw.chars().any(|c| matches!(c, '1'..='9')) {
+                return false;
+            }
+            if !w.score.is_finite() || w.score < 0.80 {
+                continue;
+            }
+            let cleaned = raw
+                .trim_start_matches(['G', 'g', '©', 'Ⓒ', '(', ')', ' '])
+                .trim();
+            if cleaned == "0" {
+                if (0.21..=0.33).contains(&y) {
+                    row1_zero = true;
+                } else if (0.37..=0.50).contains(&y) {
+                    row2_zero = true;
+                }
+            }
+            continue;
+        }
+        if !w.score.is_finite() || w.score < 0.75 {
+            continue;
+        }
+        if (0.13..=0.22).contains(&x) && (0.20..=0.51).contains(&y) {
+            let pos = raw
+                .to_ascii_uppercase()
+                .trim_start_matches(|c: char| c.is_ascii_digit() || c.is_whitespace())
+                .trim()
+                .to_string();
+            let is_gk = pos == "GK";
+            let is_outfield = OUTFIELD_POSITIONS.contains(&pos.as_str());
+            if (0.20..=0.34).contains(&y) {
+                row1_gk |= is_gk;
+                row1_outfield |= is_outfield;
+            } else if (0.36..=0.51).contains(&y) {
+                row2_gk |= is_gk;
+                row2_outfield |= is_outfield;
+            }
+        } else if (0.22..=0.55).contains(&x) {
+            let lower = raw.to_ascii_lowercase();
+            if (0.20..=0.33).contains(&y)
+                && (lower.contains("gedeon") || lower.contains("verlaine"))
+            {
+                row1_known_gk = true;
+            } else if (0.36..=0.50).contains(&y)
+                && (lower.contains("raquel") || lower.contains("lombardi"))
+            {
+                row2_known_outfield = true;
+            }
+        }
+    }
+    row1_zero
+        && (row1_gk || row1_known_gk)
+        && !row1_outfield
+        && row2_zero
+        && (row2_outfield || row2_known_outfield)
+        && !row2_gk
+}
+
 /// Verified non-payment buy navigation menus (`ContractPlayerList`, `ContractHome`, `SortPopup`).
 /// Never claims `PaymentConfirm`, `AcquiredPopup`, `PostAcquire`, or `ContractDetail`.
 pub(crate) fn owns_buy_menu(obs: &Observation) -> bool {
@@ -324,8 +411,38 @@ pub(crate) fn describe_stud_screen(mode: &str, obs: &Observation) -> Option<&'st
     })
 }
 
-/// One verified move (or A only when the intended control is highlighted).
-fn filter_focus_action(obs: &Observation, label: &str) -> Option<BotAction> {
+/// Estimate vertical spacing between adjacent rows in the filter list.
+fn filter_row_step(obs: &Observation) -> f32 {
+    let mut ys: Vec<f32> = obs
+        .words
+        .iter()
+        .filter(|w| (0.19..0.49).contains(&w.x) && (0.15..0.88).contains(&cy(w)))
+        .map(cy)
+        .collect();
+    ys.sort_by(f32::total_cmp);
+    let mut rows: Vec<f32> = Vec::new();
+    for y in ys {
+        if rows.last().is_none_or(|&prev| y - prev > 0.025) {
+            rows.push(y);
+        }
+    }
+    let mut gaps: Vec<f32> = rows
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|gap| (0.050..=0.085).contains(gap))
+        .collect();
+    if gaps.is_empty() {
+        0.0667
+    } else {
+        gaps.sort_by(f32::total_cmp);
+        gaps[gaps.len() / 2]
+    }
+}
+
+/// Plan a verified move (direction + step count) or A only when highlighted.
+/// Multi-step moves never enqueue Confirm; the next fresh OCR frame must verify
+/// that the highlight landed on the target row before pressing A.
+fn filter_focus_plan(obs: &Observation, label: &str) -> Option<(BotAction, usize)> {
     if obs.evidence_stale || obs.mostly_black { return None; }
     let focus = obs.probes.stud_filter_focus_y?;
     let mut matches = obs.words.iter().filter(|w| {
@@ -335,9 +452,22 @@ fn filter_focus_action(obs: &Observation, label: &str) -> Option<BotAction> {
     });
     let y = cy(matches.next()?);
     if matches.next().is_some() { return None; }
-    Some(if (y - focus).abs() <= 0.023 { BotAction::Confirm }
-        else if y < focus { BotAction::DpadUp }
-        else { BotAction::DpadDown })
+    if (y - focus).abs() <= 0.023 {
+        return Some((BotAction::Confirm, 1));
+    }
+    let dir = if y < focus { BotAction::DpadUp } else { BotAction::DpadDown };
+    let steps = if label == "完成" || focus > 0.88 {
+        1
+    } else {
+        let step = filter_row_step(obs);
+        (((y - focus).abs() / step).round() as usize).clamp(1, 8)
+    };
+    Some((dir, steps))
+}
+
+/// One verified move (or A only when the intended control is highlighted).
+fn filter_focus_action(obs: &Observation, label: &str) -> Option<BotAction> {
+    filter_focus_plan(obs, label).map(|(action, _)| action)
 }
 
 /// 界面分类（C# `StudTrainingBrain.Classify` 原样移植，判定顺序一致）。
@@ -726,6 +856,8 @@ pub struct StudScenario {
     sort_flips: i32,
     sort_price_moves: u8,
     sort_close_frames: u8,
+    sort_skipped: bool,
+    force_sort: bool,
     wrong_candidates: u8,
     category_review_since: Option<Instant>,
     filter_reset: bool,
@@ -826,6 +958,8 @@ impl StudScenario {
             sort_flips: 0,
             sort_price_moves: 0,
             sort_close_frames: 0,
+            sort_skipped: false,
+            force_sort: false,
             wrong_candidates: 0,
             category_review_since: None,
             filter_reset: false,
@@ -1134,6 +1268,8 @@ impl StudScenario {
         self.focus_moves = 0;
         self.review_reason = None;
         self.wrong_candidates = 0;
+        self.sort_skipped = false;
+        self.force_sort = false;
         self.filter_reset = false;
         self.training_entry_retries = 0;
         self.position_started = false;
@@ -1501,13 +1637,22 @@ impl StudScenario {
         }
     }
 
-    fn buy_sort_open(&mut self, screen: StudScreen) -> BotAction {
+    fn buy_sort_open(&mut self, screen: StudScreen, obs: &Observation) -> BotAction {
         match screen {
             StudScreen::SortPopup => {
+                self.sort_skipped = false;
                 self.phase = Phase::BuySortNavigate;
                 BotAction::Wait(300)
             }
             StudScreen::ContractPlayerList => {
+                let check_skip = !self.force_sort;
+                self.force_sort = true;
+                if check_skip && contract_list_already_free_sorted(obs) {
+                    self.sort_skipped = true;
+                    self.phase = Phase::BuyPick;
+                    return self.buy_pick(screen);
+                }
+                self.sort_skipped = false;
                 self.phase = Phase::BuySortNavigate;
                 BotAction::PressX
             }
@@ -1538,6 +1683,7 @@ impl StudScenario {
             StudScreen::ContractPlayerList => {
                 // The sort dialog cannot be considered verified merely
                 // because it disappeared (e.g. a dropped A or user B).
+                self.force_sort = true;
                 self.phase = Phase::BuySortOpen;
                 BotAction::Wait(300)
             }
@@ -1570,6 +1716,7 @@ impl StudScenario {
     fn buy_sort_close(&mut self, screen: StudScreen) -> BotAction {
         match screen {
             StudScreen::ContractPlayerList => {
+                self.sort_skipped = false;
                 self.phase = Phase::BuyPick;
                 if self.sort_close_frames == 0 {
                     BotAction::Wait(400)
@@ -1631,6 +1778,15 @@ impl StudScenario {
                         BotAction::Confirm
                     }
                     Some(_) => {
+                        // If we skipped sorting on the fast path, fall back to
+                        // an explicit price sort before retrying selection.
+                        if self.sort_skipped {
+                            self.sort_skipped = false;
+                            self.force_sort = true;
+                            self.phase = Phase::BuySortOpen;
+                            self.category_review_since = None;
+                            return BotAction::Back.with_wait(600);
+                        }
                         // Equal-priced cards can reorder or a move can be missed.
                         // Back out before opening a payment dialog.
                         if self.wrong_candidates >= 4 {
@@ -1949,7 +2105,11 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::Filter => {
-                if let Some(action) = filter_focus_action(obs, "最佳位置") {
+                if let Some((action, steps)) = filter_focus_plan(obs, "最佳位置") {
+                    if steps > 1 && matches!(action, BotAction::DpadUp | BotAction::DpadDown) {
+                        self.seq.push_n(action.clone(), steps);
+                        return self.seq.next().unwrap_or(action);
+                    }
                     return action;
                 }
                 // 筛选：上×9 归位 → 下×3（最佳位置）→ A。
@@ -2000,7 +2160,11 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::Filter => {
-                if let Some(action) = filter_focus_action(obs, "培育") {
+                if let Some((action, steps)) = filter_focus_plan(obs, "培育") {
+                    if steps > 1 && matches!(action, BotAction::DpadUp | BotAction::DpadDown) {
+                        self.seq.push_n(action.clone(), steps);
+                        return self.seq.next().unwrap_or(action);
+                    }
                     return action;
                 }
                 // 筛选：上×9 归位 → 下×9（培育）→ A。
@@ -2076,7 +2240,11 @@ impl StudScenario {
                 BotAction::Wait(300)
             }
             StudScreen::Filter => {
-                if let Some(action) = filter_focus_action(obs, "球员评价") {
+                if let Some((action, steps)) = filter_focus_plan(obs, "球员评价") {
+                    if steps > 1 && matches!(action, BotAction::DpadUp | BotAction::DpadDown) {
+                        self.seq.push_n(action.clone(), steps);
+                        return self.seq.next().unwrap_or(action);
+                    }
                     return action;
                 }
                 // 筛选：上×9 归位 → 下×10（球员评价）→ A。
@@ -2938,7 +3106,7 @@ impl Scenario for StudScenario {
         match self.phase {
             Phase::BuyGoContract => self.buy_go_contract(screen, obs),
             Phase::BuyGoNormal => self.buy_go_normal(screen, obs),
-            Phase::BuySortOpen => self.buy_sort_open(screen),
+            Phase::BuySortOpen => self.buy_sort_open(screen, obs),
             Phase::BuySortNavigate => self.buy_sort_navigate(screen),
             Phase::BuySortConfirm => self.buy_sort_confirm(screen, obs),
             Phase::BuySortClose => self.buy_sort_close(screen),
