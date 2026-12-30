@@ -126,12 +126,43 @@ function Verify-UserData($Fixtures) {
         }
     }
 }
+function Wait-Uninstalled([scriptblock]$Observe,[int]$TimeoutMs=20000,[int]$IntervalMs=200) {
+    # NSIS can self-copy to a temporary process. Even after the launcher
+    # exits successfully, wait for the observable uninstall postconditions.
+    # This is not a successful exit if a file or registry key remains.
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $clean = 0
+    do {
+        $state = & $Observe
+        if (!$state.RegistryPresent -and !$state.ExePresent -and !$state.UninstallerPresent) {
+            $clean++
+            if ($clean -ge 2) { return $watch.ElapsedMilliseconds }
+        } else {
+            $clean = 0
+        }
+        if ($watch.ElapsedMilliseconds -ge $TimeoutMs) {
+            throw "Uninstall postconditions not met after $($watch.ElapsedMilliseconds)ms: registry=$($state.RegistryPresent), executable=$($state.ExePresent), uninstaller=$($state.UninstallerPresent)"
+        }
+        Start-Sleep -Milliseconds $IntervalMs
+    } while ($true)
+}
 function Uninstall-Checked([string]$InstallDir,[string]$Exe,$Fixtures) {
     # No /DELETEAPPDATA. Check registry and exact executable removal as well
     # as preserved fixtures; leave runner cleanup to the disposable runner.
-    Run-Checked (Join-Path $InstallDir 'uninstall.exe') '/S'
-    if ((Test-Path -LiteralPath $reg) -or (Test-Path -LiteralPath $Exe)) { throw 'Uninstall left program/registry behind' }
+    $uninstaller = Join-Path $InstallDir 'uninstall.exe'
+    Run-Checked $uninstaller '/S'
+    $observe = {
+        [PSCustomObject]@{
+            RegistryPresent = Test-Path -LiteralPath $reg
+            ExePresent = Test-Path -LiteralPath $Exe
+            UninstallerPresent = Test-Path -LiteralPath $uninstaller
+        }
+    }
+    $initial = & $observe
+    Write-Host "Uninstall launcher exited: registry=$($initial.RegistryPresent), executable=$($initial.ExePresent), uninstaller=$($initial.UninstallerPresent)"
+    $elapsed = Wait-Uninstalled $observe
     Verify-UserData $Fixtures
+    Write-Host "Uninstall postconditions verified in $($elapsed)ms"
 }
 
 $oldLocal = $env:LOCALAPPDATA
