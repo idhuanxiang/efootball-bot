@@ -98,8 +98,8 @@ impl WeeklyScenario {
             }
         }
 
-        let direction_up = focus.and_then(index).map_or_else(
-            || self.difficulty_attempts > 6,
+        let direction_up = focus.and_then(index).map_or(
+            self.difficulty_attempts > 6,
             |from| wanted_idx < from,
         );
         let (direction, label) = if direction_up {

@@ -27,7 +27,7 @@ pub(super) struct ProxyWatch {
 impl ProxyWatch {
     pub(super) fn new(enabled: bool, now: Instant) -> Self {
         Self {
-            first: enabled.then(|| now + PROXY_SEEN_FIRST_CHECK_DELAY),
+            first: if enabled { Some(now + PROXY_SEEN_FIRST_CHECK_DELAY) } else { None },
             ..Self::default()
         }
     }

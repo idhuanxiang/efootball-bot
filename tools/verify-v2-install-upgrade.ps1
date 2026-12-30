@@ -58,6 +58,22 @@ function Same-File([string]$Actual,[string]$Expected) {
         throw "File missing or SHA-256 differs: $Actual"
     }
 }
+# Tauri CLI 2.13.1 patches the first bundle-type token before making
+# the NSIS archive and restores the original thin EXE afterward.
+# See tauri-bundler/src/bundle.rs at tag tauri-cli-v2.13.1.
+# Derive the exact expected binary without normalizing the installed file.
+function Get-ExpectedNsisHash([byte[]]$Bytes) {
+    $token = '__TAURI_BUNDLE_TYPE_VAR_UNK'
+    $replacement = [Text.Encoding]::ASCII.GetBytes('__TAURI_BUNDLE_TYPE_VAR_NSS')
+    $index = [Text.Encoding]::GetEncoding(28591).GetString($Bytes).IndexOf($token, [StringComparison]::Ordinal)
+    if ($index -lt 0) { throw 'Thin EXE has no Tauri bundle-type marker' }
+    $expected = [byte[]]$Bytes.Clone()
+    [Array]::Copy($replacement, 0, $expected, $index, $replacement.Length)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($sha.ComputeHash($expected)).Replace('-', '') }
+    finally { $sha.Dispose() }
+}
+$expectedNsisHash = Get-ExpectedNsisHash ([IO.File]::ReadAllBytes($thin))
 function Verify-Install([string]$InstallDir,[string]$ExpectedVersion,[bool]$Candidate) {
     $installed = Get-ItemProperty -LiteralPath $reg
     if ($installed.DisplayVersion -ne $ExpectedVersion -or
@@ -69,7 +85,10 @@ function Verify-Install([string]$InstallDir,[string]$ExpectedVersion,[bool]$Cand
     $exe = Join-Path $InstallDir $mainName
     if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Main executable missing' }
     if ($Candidate) {
-        Same-File $exe $thin
+        $actualHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+        if ($actualHash -ne $expectedNsisHash) {
+            throw "Installed EXE SHA-256 differs: expected NSIS-patched $expectedNsisHash, actual $actualHash ($exe)"
+        }
         $staged = (Resolve-Path -LiteralPath 'v2/src-tauri/resources').Path
         foreach ($src in Get-ChildItem -LiteralPath $staged -File -Recurse) {
             Same-File (Join-Path $InstallDir ([IO.Path]::GetRelativePath($staged,$src.FullName))) $src.FullName
