@@ -1321,7 +1321,11 @@ impl MatchBrain {
         };
         if !is_difficulty_choice(obs) && !is_game_settings_dialog(obs) {
             if has_cancel_words(obs) {
-                if obs.probes.has_pixels && matches!(obs.popup_buttons.as_slice(), [b] if !b.is_confirm) {
+                if obs.probes.has_pixels
+                    && (obs.probes.unlabelled_popup_button
+                        || crate::engine::popup_safety::sensitive_reason(obs).is_some()
+                        || !matches!(obs.popup_buttons.as_slice(), [b] if b.is_confirm))
+                {
                     return BotAction::Wait(popup_wait);
                 }
                 if streak >= CONFIRM_REPOSITION_ROUNDS {
@@ -1601,6 +1605,7 @@ impl MatchBrain {
         }
         // 认不出的普通界面（非比赛上下文）：等 3 轮还认不出，再按原逻辑试探。
         if !in_match
+            && !(probes.has_pixels && matches!(page, PageKind::DifficultyPage))
             && streak >= UNKNOWN_PROBE_A_STREAK
             && streak < escape_at
             && obs.word_count() > 0

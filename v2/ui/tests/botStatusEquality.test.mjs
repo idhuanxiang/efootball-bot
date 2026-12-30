@@ -62,4 +62,12 @@ test("decision, recent_input, and navigation subfield changes refresh UI state",
   assert.equal(sameBotStatus(full, { ...full, recent_input: { ...full.recent_input, game_read: true } }), false);
   assert.equal(sameBotStatus(full, { ...full, navigation: { ...full.navigation, focus_after: 1 } }), false);
   assert.equal(sameBotStatus(full, { ...full, navigation: { ...full.navigation, observed: "MatchHub" } }), false);
+  const withMatches = {
+    ...full,
+    config_applied: { revision: 1, applied: true, error: null, needs_restart: [] },
+    recent_matches: [{ match_id: "m1", scenario: "intl", started_at: "2026-12-30T00:00:00Z", duration_secs: 600, key_match: false }],
+  };
+  assert.equal(sameBotStatus(withMatches, structuredClone(withMatches)), true);
+  assert.equal(sameBotStatus(withMatches, { ...withMatches, config_applied: { ...withMatches.config_applied, applied: false } }), false);
+  assert.equal(sameBotStatus(withMatches, { ...withMatches, recent_matches: [{ ...withMatches.recent_matches[0], key_match: true }] }), false);
 });

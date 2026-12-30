@@ -1080,6 +1080,9 @@ impl StudScenario {
             self.stop_requested = false;
             self.seq.clear();
             self.seq_screen = None;
+            self.main_menu_down_armed = false;
+            self.main_menu_down_probes = 0;
+            self.main_menu_down_settled = false;
             if let Err(e) = self.persist_guard(None) { return self.abort(&e); }
             return BotAction::Wait(400);
         }
@@ -1111,6 +1114,9 @@ impl StudScenario {
     fn invalidate_unsubmitted_selection(&mut self) {
         if self.skill_completed { self.credit_training(); }
         self.clear_dialog_navigation();
+        self.main_menu_down_armed = false;
+        self.main_menu_down_probes = 0;
+        self.main_menu_down_settled = false;
         self.seq.clear_main_menu_position();
         self.guide = ReturnToHomeGuide::new();
         self.pm = PostMatchActivityController::new();

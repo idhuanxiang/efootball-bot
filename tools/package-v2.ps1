@@ -12,8 +12,9 @@ if ($Version -cnotmatch '^([2-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(
 $tauri = (Get-Content -LiteralPath 'v2/src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
 $cargo = [regex]::Match((Get-Content -LiteralPath 'v2/src-tauri/Cargo.toml' -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
 $lock = [regex]::Match((Get-Content -LiteralPath 'v2/Cargo.lock' -Raw), '(?m)^name = "efootball-bot"\r?\nversion = "([^"]+)"').Groups[1].Value
-if ($tauri -cne $Version -or $cargo -cne $Version -or $lock -cne $Version) {
-    throw "Version mismatch (requested=$Version, Tauri=$tauri, Cargo=$cargo, Cargo.lock=$lock)"
+$uiPkg = (Get-Content -LiteralPath 'v2/ui/package.json' -Raw | ConvertFrom-Json).version
+if ($tauri -cne $Version -or $cargo -cne $Version -or $lock -cne $Version -or $uiPkg -cne $Version) {
+    throw "Version mismatch (requested=$Version, Tauri=$tauri, Cargo=$cargo, Cargo.lock=$lock, UI=$uiPkg)"
 }
 $code = [regex]::Escape("## v$Version")
 $note = [regex]::Match((Get-Content -LiteralPath 'CHANGELOG.md' -Raw), "(?ms)^$code[ \t]*\r?\n(.*?)(?=^## |\z)")

@@ -48,12 +48,17 @@ jobs:
           if tauri_ver != ver:
               raise SystemExit(f"tauri.conf.json version mismatch: expected {ver}, got {tauri_ver}")
 
+          ui_pkg = json.loads(pathlib.Path("v2/ui/package.json").read_text(encoding="utf-8-sig"))
+          ui_ver = ui_pkg["version"]
+          if ui_ver != ver:
+              raise SystemExit(f"v2/ui/package.json version mismatch: expected {ver}, got {ui_ver}")
+
           changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8-sig")
           match = re.search(rf"(?ms)^## {re.escape(tag)}[ \t]*\r?\n(.*?)(?=^## |\Z)", changelog)
           if not match or not match.group(1).strip():
               raise SystemExit(f"CHANGELOG.md is missing a non-empty '## {tag}' section")
 
-          print(f"Preflight OK: {tag} matches Cargo.toml, tauri.conf.json, and CHANGELOG.md")
+          print(f"Preflight OK: {tag} matches Cargo.toml, tauri.conf.json, v2/ui/package.json, and CHANGELOG.md")
           PY
 
       - name: Setup Node
@@ -71,7 +76,7 @@ jobs:
         working-directory: v2/ui
 
       - name: Run frontend unit tests
-        run: node --test tests/*.test.mjs
+        run: node --test
         working-directory: v2/ui
 
       - name: Type-check and build frontend

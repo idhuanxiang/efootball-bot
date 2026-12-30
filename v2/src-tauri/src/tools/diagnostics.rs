@@ -24,6 +24,11 @@ static BEARER: LazyLock<Regex> =
 static USER_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)([a-z]:(?:\\+|/)users(?:\\+|/)|/(?:home|users)/)[^\\/\r\n"':]+"#).unwrap()
 });
+static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b").unwrap()
+});
+static STEAMID64: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b7656119\d{10}\b").unwrap());
 
 pub(super) struct Redactor {
     values: Vec<String>,
@@ -45,6 +50,8 @@ impl Redactor {
         text = PRIVATE_FIELD.replace_all(&text, MASK).into_owned();
         text = BEARER.replace_all(&text, MASK).into_owned();
         text = USER_PATH.replace_all(&text, "${1}[已隐藏]").into_owned();
+        text = EMAIL.replace_all(&text, MASK).into_owned();
+        text = STEAMID64.replace_all(&text, MASK).into_owned();
         for value in &self.values {
             // Never replace arbitrary one-character values across a whole log.
             // A labeled short secret is already removed by the rules above.
@@ -187,19 +194,31 @@ fn read_log_tail(path: &Path) -> std::io::Result<String> {
     Ok(text.trim_start_matches('\u{feff}').to_owned())
 }
 
-pub(super) fn export_recent_logs(source: &Path, dest: &Path, redactor: &Redactor) -> Vec<PathBuf> {
-    recent_log_paths(source)
-        .into_iter()
-        .filter_map(|(name, path)| {
-            let text = read_log_tail(&path).ok()?;
-            if text.is_empty() {
-                return None;
+pub(super) fn export_recent_logs_with_skipped(
+    source: &Path,
+    dest: &Path,
+    redactor: &Redactor,
+) -> (Vec<PathBuf>, Vec<String>) {
+    let mut exported = Vec::new();
+    let mut skipped = Vec::new();
+    for (name, path) in recent_log_paths(source) {
+        let text = match read_log_tail(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                skipped.push(format!("{name} ({:?})", err.kind()));
+                continue;
             }
-            let dest = dest.join(format!("logs_{name}"));
-            fs::write(&dest, redactor.text(&text)).ok()?;
-            Some(dest)
-        })
-        .collect()
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let dest = dest.join(format!("logs_{name}"));
+        match fs::write(&dest, redactor.text(&text)) {
+            Ok(()) => exported.push(dest),
+            Err(err) => skipped.push(format!("{name} (write {:?})", err.kind())),
+        }
+    }
+    (exported, skipped)
 }
 
 /// Collect only allowlisted fields: no machine/user name, event message, path or dump.
@@ -369,14 +388,20 @@ retry Bearer ABCDEFGHIJKLMN
         #[cfg(unix)]
         std::os::unix::fs::symlink(&log, from.join("bot-20261208-180002-1.yml")).unwrap();
 
-        let exported = export_recent_logs(&from, &to, &Redactor::new(&json!({})));
+        let (exported, skipped) =
+            export_recent_logs_with_skipped(&from, &to, &Redactor::new(&json!({})));
         assert_eq!(exported.len(), 1);
+        assert!(skipped.iter().any(|s| s.contains("bot-20261208-180000-2.yml")), "{skipped:?}");
         let result = fs::read_to_string(&exported[0]).unwrap();
         assert!(result.len() < 100, "{result}");
         assert!(result.contains("runtime ready"));
         assert!(!result.contains("private.invalid"));
         assert!(!result.contains("cut-partial-secret"));
         assert_eq!(fs::read_to_string(log).unwrap(), original);
+        let redactor = Redactor::new(&json!({}));
+        let redacted = redactor.text("acct foo.bar@example.com id 76561198012345678 v5.0.2");
+        assert!(!redacted.contains("example.com") && !redacted.contains("76561198012345678"));
+        assert!(redacted.contains("v5.0.2"));
         fs::remove_dir_all(temp).unwrap();
     }
 }

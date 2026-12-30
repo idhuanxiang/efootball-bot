@@ -332,6 +332,7 @@ pub(super) fn worker_loop_windows_tick(
                     let message = "透明穿透停靠后持续黑屏，未能确认窗口已还原，停止挂机并保留恢复记录";
                     lock(state).note_error(message.into());
                     lock(state).note_stop_reason(message.into());
+                    pad.panic_release();
                     break StopReason::WindowUnavailable;
                 }
             }

@@ -1487,10 +1487,12 @@ impl BotEngine {
         self.last_decision_reason = None;
         self.foreground_notice_confirm_this_tick = false;
         self.dialog_review.clear_pending_confirm();
+        self.clear_pending_queue_return_press();
         let action = self.reviewed_decision(&frame_page, fresh_ocr, &mut reread);
         let reserved_stud = self.active.filter(|&i| !self.cfg.dry_run && self.scenarios[i].stud_debit_requested());
         let reserved_weekly_track = self.active.filter(|&i| !self.cfg.dry_run && self.scenarios[i].reward_track_confirm_pending());
         let reserved_notice = self.foreground_notice_confirm_this_tick;
+        let reserved_queue_return = !self.cfg.dry_run && self.has_pending_queue_return_press();
         let reserved_dialog = !self.cfg.dry_run && action.is_confirm()
             && self.dialog_review.has_pending_confirm();
         let requested_input = !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap);
@@ -1532,6 +1534,7 @@ impl BotEngine {
             }
             if reserved_notice { self.popup.finish_notice_input(false); }
             if reserved_dialog { self.dialog_review.reject_confirmation(); }
+            if reserved_queue_return { self.finish_queue_return_press(false); }
             if frame_expired || target_changed {
                 self.last_feedback_submitted = false;
                 self.last_feedback_press = None;
@@ -1634,6 +1637,10 @@ impl BotEngine {
                 self.wait_watch.force_read = true;
                 self.diagnostic_reason("notice_not_submitted", "本次确认未提交，保留次数并重新识别。");
             }
+        }
+        if reserved_queue_return {
+            let sent = self.last_feedback_submitted && !matches!(action.inner(), BotAction::Nothing | BotAction::Wait(_));
+            self.finish_queue_return_press(sent);
         }
         let decision_json = || {
             let reviews = vision.small_line_reviews();

@@ -50,6 +50,7 @@ const hints: Record<string, string> = {
   stud_training_menu: "由技巧工坊训练流程处理",
   ladder_promotion: "AI 排位提前晋级，按焦点逐步操作",
   post_match_replay_footer: "赛后回放或统计页准备下一步",
+  league_postmatch_footer: "赛后积分榜或比赛日结果页，核验底栏后推进",
   campaign_reward_review: "正在复核赛后活动奖励",
   next_footer: "检测到右下角推进提示",
   dialog_review: "正在复核弹窗按钮与焦点",

@@ -648,3 +648,25 @@ fn pre_kickoff_cutscene_presses_confirm_even_without_skip_or_chinese() {
         BotAction::Confirm.with_wait(500)
     );
 }
+
+#[test]
+fn pixel_has_confirm_with_cancel_and_empty_buttons_waits() {
+    let mut brain = MatchBrain::new();
+    let mut o = obs(vec![w("确定", 0.45, 0.70), w("取消", 0.55, 0.70)]);
+    o.probes.has_pixels = true;
+    o.probes.unlabelled_popup_button = true;
+    let text = DecisionText::new(&o);
+    for streak in 0..4 {
+        let act = brain.decide_has_confirm(&o, &text, streak);
+        assert!(matches!(act, BotAction::Wait(_)), "streak {streak} emitted {act:?}");
+    }
+}
+
+#[test]
+fn pixel_difficulty_page_never_hits_unknown_probe_confirm() {
+    let mut brain = MatchBrain::new();
+    let mut o = obs(vec![w("选择赛事等级", 0.50, 0.08), w("业余", 0.50, 0.40)]);
+    o.probes.has_pixels = true;
+    let act = brain.decide_unknown(&o, &o.probes, PageKind::DifficultyPage, UNKNOWN_PROBE_A_STREAK);
+    assert!(!act.is_confirm(), "pixel DifficultyPage must not blind-confirm: {act:?}");
+}

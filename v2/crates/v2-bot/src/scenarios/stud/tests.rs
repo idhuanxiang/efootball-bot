@@ -2408,3 +2408,32 @@ fn release_replay_stud_same_top_focus_never_refills_down_budget() {
     assert_eq!(s.step(&bottom, &cfg), BotAction::Confirm.with_wait(1800));
     assert_eq!(s.step(&top, &cfg), down);
 }
+
+#[test]
+fn release_replay_stud_pause_resume_rearms_top_focus_budget() {
+    use crate::BotAction;
+    let mut s = StudScenario::buy();
+    let cfg = v2_core::AppConfig::default();
+    let mut top = submenu("游戏主菜单", &[
+        ("比赛", 0.147, 0.82), ("我的球队", 0.323, 0.82), ("合约", 0.50, 0.82),
+    ]);
+    top.probes.has_pixels = true;
+    top.probes.stud_top_focus_verified = true;
+    let down = BotAction::DpadDown.with_wait(350);
+    let mut sent = 0;
+    for _ in 0..10 {
+        sent += usize::from(s.step(&top, &cfg) == down);
+    }
+    assert_eq!(sent, 4);
+    assert_eq!(s.step(&top, &cfg), BotAction::Wait(350));
+    // Explicit pause/resume lets a human reposition focus; budget must re-arm once.
+    let t0 = std::time::Instant::now();
+    s.on_pause_changed(true, t0);
+    s.on_pause_changed(false, t0 + std::time::Duration::from_secs(2));
+    let mut rearmed_sent = 0;
+    for _ in 0..10 {
+        rearmed_sent += usize::from(s.step(&top, &cfg) == down);
+    }
+    assert_eq!(rearmed_sent, 4);
+    assert_eq!(s.step(&top, &cfg), BotAction::Wait(350));
+}

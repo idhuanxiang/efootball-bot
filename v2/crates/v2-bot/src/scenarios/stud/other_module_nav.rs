@@ -29,14 +29,11 @@ pub(crate) fn verified_other_module_back(obs: &Observation) -> Option<&'static s
     // sometimes joins its icon OCR to the label, which the generic modal
     // guard rightly treats as suspicious elsewhere. Exempt precisely the
     // located, exact tile word only on the independently verified home.
-    let mut local = obs.clone();
-    if league_home {
-        local.replace_words(obs.words.iter().filter(|w| {
-            !(crate::ocr_norm::normalize_text(&w.text) == "兑换积分"
-                && (0.36..=0.50).contains(&scenarios::cx(w))
-                && (0.35..=0.42).contains(&scenarios::cy(w)))
-        }).cloned().collect());
-    }
+    let local = if league_home {
+        screen_predicates::without_league_home_exchange_tile(obs)
+    } else {
+        obs.clone()
+    };
     if crate::engine::popup_safety::sensitive_reason(&local).is_some() {
         return None;
     }

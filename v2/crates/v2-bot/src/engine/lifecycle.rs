@@ -27,14 +27,17 @@ impl BotEngine {
     // ---- 热键 / 暂停（Ctrl+T 语义走 v2_input::HotkeyState）----
 
     fn notify_pause(&mut self, paused: bool) {
+        let at = Instant::now();
+        self.on_queue_return_pause_changed(paused, at);
         if let Some(i) = self.active {
-            self.scenarios[i].on_pause_changed(paused, Instant::now());
+            self.scenarios[i].on_pause_changed(paused, at);
         }
     }
 
     pub(super) fn clear_liveness(&mut self) {
         self.cancel_pending_restart_request();
         if self.session.paused { self.dialog_review.pause_reset(); }
+        self.invalidate_handoff_frame();
         self.input_receipts.begin_session();
         self.page_transition.observation = None;
         self.page_transition.observation_receipt_seq = None;

@@ -52,5 +52,9 @@ foreach ($test in $cases.Keys) {
         foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
     }
 }
-Write-Host "Passed $passed. Missing groups $($missing.Count)."
+if ($missing.Count) {
+    Write-Host "Passed $passed. Missing groups $($missing.Count): $($missing -join ', ')"
+} else {
+    Write-Host "Passed $passed. Missing groups 0."
+}
 if (!$passed -or ($RequireAll -and $missing.Count)) { throw "Incomplete private replay" }

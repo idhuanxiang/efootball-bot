@@ -146,23 +146,21 @@ pub(super) fn decode_yolo_head_into(
                 continue;
             }
             let [x, y, w, h] = [at(0, c), at(1, c), at(2, c), at(3, c)];
-            if extended && (!valid_coords([x, y, w, h]) || w <= 0.0 || h <= 0.0) {
+            if !valid_coords([x, y, w, h]) || w <= 0.0 || h <= 0.0 {
                 continue;
             }
             scratch.push(map_box(x, y, w, h, best_s, best as i32, scale, ox, oy));
         }
     }
-    if extended {
-        scratch.retain(|d| {
-            valid_coords([d.x, d.y, d.w, d.h])
-                && d.w > 0.0
-                && d.h > 0.0
-                && d.x < img.w as f32
-                && d.y < img.h as f32
-                && d.x + d.w > 0.0
-                && d.y + d.h > 0.0
-        });
-    }
+    scratch.retain(|d| {
+        valid_coords([d.x, d.y, d.w, d.h])
+            && d.w > 0.0
+            && d.h > 0.0
+            && d.x < img.w as f32
+            && d.y < img.h as f32
+            && d.x + d.w > 0.0
+            && d.y + d.h > 0.0
+    });
     if scratch.is_empty() {
         return Vec::new();
     }
@@ -170,26 +168,14 @@ pub(super) fn decode_yolo_head_into(
     let kept = nms_in_place(scratch, iou_thresh, extended);
     let inv_w = 1.0 / img.w as f32;
     let inv_h = 1.0 / img.h as f32;
-    if extended {
-        return scratch[..kept]
-            .iter()
-            .filter_map(|d| {
-                let x = (d.x * inv_w).clamp(0.0, 1.0);
-                let y = (d.y * inv_h).clamp(0.0, 1.0);
-                let w = ((d.x + d.w) * inv_w).clamp(0.0, 1.0) - x;
-                let h = ((d.y + d.h) * inv_h).clamp(0.0, 1.0) - y;
-                (w > 0.0 && h > 0.0).then_some(Detect { x, y, w, h, ..*d })
-            })
-            .collect();
-    }
     scratch[..kept]
         .iter()
-        .map(|d| Detect {
-            x: (d.x * inv_w).clamp(0.0, 1.0),
-            y: (d.y * inv_h).clamp(0.0, 1.0),
-            w: (d.w * inv_w).clamp(0.0, 1.0),
-            h: (d.h * inv_h).clamp(0.0, 1.0),
-            ..*d
+        .filter_map(|d| {
+            let x = (d.x * inv_w).clamp(0.0, 1.0);
+            let y = (d.y * inv_h).clamp(0.0, 1.0);
+            let w = ((d.x + d.w) * inv_w).clamp(0.0, 1.0) - x;
+            let h = ((d.y + d.h) * inv_h).clamp(0.0, 1.0) - y;
+            (w > 0.0 && h > 0.0).then_some(Detect { x, y, w, h, ..*d })
         })
         .collect()
 }
@@ -485,5 +471,33 @@ mod tests {
         );
         assert_eq!(out_ct.len(), 1);
         assert_eq!(out_ct[0].c, 3);
+    }
+
+    #[test]
+    fn eleven_class_decoder_clips_box_extent_and_drops_non_finite() {
+        let blank = Bgra { data: &[], w: 640, h: 360, stride: 2560 };
+        let mut scratch = Vec::new();
+        let data = [
+            // Starts off left edge (-20px) with width 100px -> visible right edge is 80px.
+            -20.0f32, 10.0, 80.0, 50.0, 0.9, 2.0,
+            // Non-finite coordinate with valid score must be rejected.
+            f32::NAN, 10.0, 80.0, 50.0, 0.95, 2.0,
+        ];
+        let out = decode_yolo_head_into(
+            &[1, 2, 6],
+            &data,
+            0.25,
+            0.45,
+            1.0,
+            0,
+            0,
+            &blank,
+            11,
+            &mut scratch,
+            None,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].x, 0.0);
+        assert!((out[0].w - 80.0 / 640.0).abs() < 1e-6, "got w={}", out[0].w);
     }
 }

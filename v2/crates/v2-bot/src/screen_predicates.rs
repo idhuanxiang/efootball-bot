@@ -581,3 +581,15 @@ pub(crate) fn verified_league_overview_back(obs: &Observation) -> bool {
             && range.contains(&cx(w)) && (0.43..=0.85).contains(&cy(w))
             && w.text.chars().filter(|c|c.is_alphabetic()).count()>=2).count()>=2)
 }
+
+/// Strip the fixed league-home exchange-points navigation tile token so
+/// generic modal safety checks do not misclassify it as a spending dialog.
+pub(crate) fn without_league_home_exchange_tile(obs: &Observation) -> Observation {
+    let mut local = obs.clone();
+    local.replace_words(obs.words.iter().filter(|w| {
+        !(norm(&w.text) == "兑换积分"
+            && (0.36..=0.50).contains(&cx(w))
+            && (0.35..=0.42).contains(&cy(w)))
+    }).cloned().collect());
+    local
+}

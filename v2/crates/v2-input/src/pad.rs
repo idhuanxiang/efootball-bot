@@ -408,7 +408,18 @@ impl<'a> PadWriter<'a> {
     pub fn proxy_reply(&self) -> ProxyReply {
         let base = self.buf.as_ptr();
         unsafe {
-            let seen = read_i64(base, off::PROXY_SEEN_MS);
+            // ABI v1 places proxy_seen_ms at a 4-byte aligned offset written as two u32s.
+            // Retry hi1/lo/hi2 to avoid torn reads across the 2^32 ms (~49.7d) boundary.
+            let mut seen = 0i64;
+            for _ in 0..4 {
+                let hi1 = read_u32(base, off::PROXY_SEEN_MS + 4);
+                let lo = read_u32(base, off::PROXY_SEEN_MS);
+                let hi2 = read_u32(base, off::PROXY_SEEN_MS + 4);
+                seen = ((u64::from(hi2) << 32) | u64::from(lo)) as i64;
+                if hi1 == hi2 {
+                    break;
+                }
+            }
             fence(Ordering::Acquire);
             ProxyReply {
                 seen_at_ms: (seen > 0).then_some(seen as u64),

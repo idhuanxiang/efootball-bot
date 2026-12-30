@@ -38,6 +38,7 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.inference_threads_active === b.inference_threads_active &&
     a.inference_fallback_cpu === b.inference_fallback_cpu &&
     a.config_applied?.revision === b.config_applied?.revision &&
+    a.config_applied?.applied === b.config_applied?.applied &&
     a.config_applied?.error === b.config_applied?.error &&
     (a.config_applied?.needs_restart ?? []).length === (b.config_applied?.needs_restart ?? []).length &&
     (a.config_applied?.needs_restart ?? []).every((v, i) => v === (b.config_applied?.needs_restart ?? [])[i]) &&
@@ -114,6 +115,16 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.navigation?.frame === b.navigation?.frame &&
     a.navigation?.observed_frame === b.navigation?.observed_frame &&
     a.match_id === b.match_id &&
+    (a.recent_matches ?? []).length === (b.recent_matches ?? []).length &&
+    (a.recent_matches ?? []).every((m, i) => {
+      const n = (b.recent_matches ?? [])[i];
+      return !!n
+        && m.match_id === n.match_id
+        && m.scenario === n.scenario
+        && m.started_at === n.started_at
+        && m.duration_secs === n.duration_secs
+        && m.key_match === n.key_match;
+    }) &&
     a.recent_issue?.ts === b.recent_issue?.ts &&
     a.recent_issue?.level === b.recent_issue?.level &&
     a.recent_issue?.message === b.recent_issue?.message &&

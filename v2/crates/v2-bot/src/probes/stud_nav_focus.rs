@@ -4,7 +4,7 @@
 //! page context. Coordinates are normalized and represent the actual focused
 //! rectangle, not a guessed menu item or remembered controller position.
 
-use super::bgra::BgraView;
+use super::bgra::{client_vertical_bounds, BgraView};
 use crate::screen_predicates::{cx, cy, norm};
 use crate::Word;
 use v2_vision::Frame;
@@ -36,6 +36,15 @@ fn frac(n: usize, x: f32) -> usize {
     (n as f32 * x).round().clamp(0.0, n.saturating_sub(1) as f32) as usize
 }
 
+fn y_px(top_off: f32, client_h: f32, h: usize, y: f32) -> usize {
+    (top_off + client_h * y).round().clamp(0.0, h.saturating_sub(1) as f32) as usize
+}
+
+fn client_cy(w: &Word, top_off: f32, client_h: f32, h: usize) -> f32 {
+    if client_h <= 0.0 { return cy(w); }
+    (cy(w) * h as f32 - top_off) / client_h
+}
+
 fn neutral_edge(v: &BgraView<'_>, x: usize, y: usize, ox: usize, oy: usize) -> bool {
     let (b, g, r) = v.px(x, y);
     let lo = b.min(g).min(r);
@@ -50,12 +59,12 @@ fn neutral_edge(v: &BgraView<'_>, x: usize, y: usize, ox: usize, oy: usize) -> b
     lo.saturating_sub(ob.max(og).max(or)) >= 23
 }
 
-fn horizontal(v: &BgraView<'_>, x: f32, y: f32, span: f32, upper: bool) -> f32 {
+fn horizontal(v: &BgraView<'_>, top_off: f32, client_h: f32, x: f32, y: f32, span: f32, upper: bool) -> f32 {
     let xa = frac(v.w, x - span);
     let xb = frac(v.w, x + span);
-    let ya = frac(v.h, y - 0.006);
-    let yb = frac(v.h, y + 0.006);
-    let step = (v.h as f32 * 0.004).round().max(2.0) as usize;
+    let ya = y_px(top_off, client_h, v.h, y - 0.006);
+    let yb = y_px(top_off, client_h, v.h, y + 0.006);
+    let step = (client_h * 0.004).round().max(2.0) as usize;
     let count = (xa..=xb).filter(|&xx| (ya..=yb).any(|yy| {
         let oy = if upper { yy.saturating_sub(step) } else { (yy + step).min(v.h - 1) };
         neutral_edge(v, xx, yy, xx, oy)
@@ -63,12 +72,12 @@ fn horizontal(v: &BgraView<'_>, x: f32, y: f32, span: f32, upper: bool) -> f32 {
     count as f32 / (xb - xa + 1) as f32
 }
 
-fn vertical(v: &BgraView<'_>, x: f32, shape: Shape, left: bool) -> f32 {
+fn vertical(v: &BgraView<'_>, top_off: f32, client_h: f32, x: f32, shape: Shape, left: bool) -> f32 {
     let xa = frac(v.w, x - 0.003);
     let xb = frac(v.w, x + 0.003);
     let trim = (shape.bottom - shape.top) * 0.25;
-    let ya = frac(v.h, shape.top + trim);
-    let yb = frac(v.h, shape.bottom - trim);
+    let ya = y_px(top_off, client_h, v.h, shape.top + trim);
+    let yb = y_px(top_off, client_h, v.h, shape.bottom - trim);
     let step = (v.w as f32 * 0.003).round().max(2.0) as usize;
     let count = (ya..=yb).filter(|&yy| (xa..=xb).any(|xx| {
         let ox = if left { xx.saturating_sub(step) } else { (xx + step).min(v.w - 1) };
@@ -77,7 +86,7 @@ fn vertical(v: &BgraView<'_>, x: f32, shape: Shape, left: bool) -> f32 {
     count as f32 / (yb - ya + 1) as f32
 }
 
-fn find(v: &BgraView<'_>, shapes: &[Shape]) -> Option<Candidate> {
+fn find(v: &BgraView<'_>, top_off: f32, client_h: f32, shapes: &[Shape]) -> Option<Candidate> {
     let mut candidates = Vec::new();
     for &shape in shapes {
         // Sweep possible card centres; don't map a label to a fixed slot.
@@ -85,12 +94,12 @@ fn find(v: &BgraView<'_>, shapes: &[Shape]) -> Option<Candidate> {
         // positional variation from scaling and animation.
         let mut x = shape.half_width + 0.004;
         while x <= 1.0 - shape.half_width - 0.004 {
-            let left = vertical(v, x - shape.half_width, shape, true);
+            let left = vertical(v, top_off, client_h, x - shape.half_width, shape, true);
             if left >= 0.65 {
-                let right = vertical(v, x + shape.half_width, shape, false);
+                let right = vertical(v, top_off, client_h, x + shape.half_width, shape, false);
                 if right >= 0.65 {
-                    let top = horizontal(v, x, shape.top, shape.edge_span, true);
-                    let bottom = horizontal(v, x, shape.bottom, shape.edge_span, false);
+                    let top = horizontal(v, top_off, client_h, x, shape.top, shape.edge_span, true);
+                    let bottom = horizontal(v, top_off, client_h, x, shape.bottom, shape.edge_span, false);
                     if top >= 0.55 && bottom >= 0.55 {
                         candidates.push(Candidate {
                             x,
@@ -112,39 +121,39 @@ fn find(v: &BgraView<'_>, shapes: &[Shape]) -> Option<Candidate> {
     Some(best)
 }
 
-fn main_context(words: &[Word]) -> bool {
+fn main_context(words: &[Word], top_off: f32, client_h: f32, h: usize) -> bool {
     // Two distinct bottom tile labels in the same row are required, including
     // at least one of the three core entrances. Header OCR alone is not focus.
     let labels = ["比赛", "我的球队", "合约", "任务", "每日小游戏"];
     let hits = labels.map(|label| words.iter().any(|w| {
-        (0.79..=0.86).contains(&cy(w)) && norm(&w.text) == label
+        (0.79..=0.86).contains(&client_cy(w, top_off, client_h, h)) && norm(&w.text) == label
     }));
     hits.iter().filter(|&&hit| hit).count() >= 2 && hits[..3].iter().any(|&hit| hit)
 }
 
-fn submenu_context(words: &[Word]) -> bool {
-    let title = words.iter().any(|w| cx(w) < 0.29 && (0.04..=0.17).contains(&cy(w))
+fn submenu_context(words: &[Word], top_off: f32, client_h: f32, h: usize) -> bool {
+    let title = words.iter().any(|w| cx(w) < 0.29 && (0.04..=0.17).contains(&client_cy(w, top_off, client_h, h))
         && ["合约", "我的球队"].contains(&norm(&w.text).as_str()));
     title && words.iter().any(|w| {
-        (0.24..=0.86).contains(&cy(w))
+        (0.24..=0.86).contains(&client_cy(w, top_off, client_h, h))
             && ["特殊球员名单", "组合包", "可自定义物品", "普通球员", "普通主教练",
                 "比赛计划", "球员", "球衣", "自定义球场"].iter()
                 .any(|label| norm(&w.text) == *label)
     })
 }
 
-fn top_focus(v: &BgraView<'_>, words: &[Word]) -> bool {
+fn top_focus(v: &BgraView<'_>, top_off: f32, client_h: f32, words: &[Word]) -> bool {
     // Unfocused active tab is grey. Only a genuinely white pill behind a
     // top-row word establishes top focus; scattered white text cannot pass.
     words.iter().any(|w| {
         let x = cx(w);
-        let y = cy(w);
+        let y = client_cy(w, top_off, client_h, v.h);
         if !(0.22..=0.78).contains(&x) || !(0.04..=0.12).contains(&y)
             || !["游戏主菜单", "商店", "学院", "额外选项"].contains(&norm(&w.text).as_str()) {
             return false;
         }
         [0.058, 0.096].iter().all(|&row| {
-            let yy = frac(v.h, row);
+            let yy = y_px(top_off, client_h, v.h, row);
             let xa = frac(v.w, x - 0.053);
             let xb = frac(v.w, x + 0.053);
             let bright = (xa..=xb).filter(|&xx| {
@@ -163,16 +172,18 @@ fn top_focus(v: &BgraView<'_>, words: &[Word]) -> bool {
 /// None is intentional when focus is unverified or the screenshot is in flight.
 pub(super) fn stud_nav_focus(frame: &Frame, words: &[Word]) -> (Option<f32>, Option<f32>, bool, Option<f32>) {
     let Some(v) = BgraView::from_frame(frame) else { return (None, None, false, None) };
-    if main_context(words) {
-        let bottom = find(&v, &[MAIN]);
-        let top = top_focus(&v, words);
+    let (top_off, client_h) = client_vertical_bounds(frame);
+    let (top_off, client_h) = (top_off as f32, client_h as f32);
+    if main_context(words, top_off, client_h, v.h) {
+        let bottom = find(&v, top_off, client_h, &[MAIN]);
+        let top = top_focus(&v, top_off, client_h, words);
         if bottom.is_some() && top {
             return (None, None, false, None);
         }
         return (bottom.map(|c| c.x), None, top, None);
     }
-    if submenu_context(words) {
-        let card = find(&v, &SUBMENU);
+    if submenu_context(words, top_off, client_h, v.h) {
+        let card = find(&v, top_off, client_h, &SUBMENU);
         return (None, card.map(|c| c.x), false, card.map(|c| c.y));
     }
     (None, None, false, None)
@@ -283,5 +294,41 @@ mod tests {
         let black = Frame { bgra: vec![0; 640 * 360 * 4], w: 640, h: 360, stride: 640 * 4, dbg: String::new() };
         assert_eq!(stud_nav_focus(&black, &words_main()), (None, None, false, None));
         assert_eq!(stud_nav_focus(&black, &words_sub("合约", "普通球员")), (None, None, false, None));
+    }
+
+    #[test]
+    fn windowed_titlebar_frame_preserves_main_top_and_submenu_focus() {
+        let pad_titlebar = |f: &Frame, bar: u32| -> Frame {
+            let h = f.h + bar;
+            let mut bgra = vec![20u8; (f.w * h * 4) as usize];
+            bgra[(bar * f.stride) as usize..].copy_from_slice(&f.bgra);
+            Frame { bgra, w: f.w, h, stride: f.stride, dbg: format!("{}+bar{bar}", f.dbg) }
+        };
+        let shift_words = |words: Vec<Word>, bar: f32, client_h: f32| -> Vec<Word> {
+            let total_h = client_h + bar;
+            words.into_iter().map(|mut w| {
+                w.y = (bar + w.y * client_h) / total_h;
+                w.h = w.h * client_h / total_h;
+                w
+            }).collect()
+        };
+        let bar = 39u32;
+        for (name, expected, top) in [
+            ("stud_01_main_menu.png", Some(0.5), false),
+            ("stud_02_main_menu_myteam.png", None, true),
+        ] {
+            let raw = image(name);
+            let padded = pad_titlebar(&raw, bar);
+            let words = shift_words(words_main(), bar as f32, raw.h as f32);
+            let (main, sub, tab, sub_y) = stud_nav_focus(&padded, &words);
+            assert!(expected.map_or(main.is_none(), |x| close(main, x)), "{name} {main:?}");
+            assert_eq!((sub, tab, sub_y), (None, top, None), "{name}");
+        }
+        let raw = image("stud_04_contract_normal.png");
+        let padded = pad_titlebar(&raw, bar);
+        let words = shift_words(words_sub("合约", "普通球员"), bar as f32, raw.h as f32);
+        let (main, sub, tab, sub_y) = stud_nav_focus(&padded, &words);
+        assert!(close(sub, 0.8) && close(sub_y, 0.344), "{sub:?} {sub_y:?}");
+        assert_eq!((main, tab), (None, false));
     }
 }

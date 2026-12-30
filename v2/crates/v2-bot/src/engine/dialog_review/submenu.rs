@@ -115,14 +115,11 @@ pub(super) fn submenu_normal_anchor(id: &str, obs: &Observation, page: PageKind)
     // The genuine league-home points tile is navigation evidence, not a
     // transaction. Its noisy icon can merge with the exact text in OCR.
     // Exclude only that located token for this recovery-cycle bookkeeping.
-    let mut local = obs.clone();
-    if id == "intl" {
-        local.replace_words(obs.words.iter().filter(|w| {
-            !(crate::ocr_norm::normalize_text(&w.text)=="兑换积分"
-                && (0.36..=0.50).contains(&crate::scenarios::cx(w))
-                && (0.35..=0.42).contains(&crate::scenarios::cy(w)))
-        }).cloned().collect());
-    }
+    let local = if id == "intl" {
+        crate::screen_predicates::without_league_home_exchange_tile(obs)
+    } else {
+        obs.clone()
+    };
     if crate::engine::popup_safety::sensitive_reason(&local).is_some() { return None; }
     let menu = classify_menu(obs);
     if menu == MenuScreen::MainMenu && ["比赛", "我的球队", "合约", "商店"].iter().filter(|x|label(**x)).count() >= 3 {

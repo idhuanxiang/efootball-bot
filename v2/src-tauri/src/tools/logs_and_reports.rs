@@ -202,7 +202,15 @@ pub(super) fn write_diag_report(
     write_text(&cfg_path, &config)?;
     files.push(cfg_path);
     // 只导出近期应用日志的有限尾部，不复制统计、服务器表、其他日志或转储。
-    files.extend(diagnostics::export_recent_logs(&host.logs_dir(), dir, &redactor));
+    let (recent_logs, skipped_logs) =
+        diagnostics::export_recent_logs_with_skipped(&host.logs_dir(), dir, &redactor);
+    if !skipped_logs.is_empty() {
+        let skipped_path = dir.join("logs_skipped.txt");
+        if write_text(&skipped_path, &format!("已跳过日志:\n{}\n", skipped_logs.join("\n"))).is_ok() {
+            files.push(skipped_path);
+        }
+    }
+    files.extend(recent_logs);
     let count = zip_files(&files, zip_path)?;
     Ok(DiagReport {
         summary,

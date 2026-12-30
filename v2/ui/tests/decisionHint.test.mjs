@@ -83,6 +83,10 @@ test("five-state classification separates waiting, insufficient evidence, submit
   assert.equal(decisionHint({ decision: { code: "league_debit_focus_review", frame: 7, fresh: true } }).hint, "正在核对消费弹窗焦点");
   assert.equal(decisionHint({ decision: { code: "weekly_settings_level_unread", frame: 7, fresh: true } }).stage, "insufficient_evidence");
   assert.equal(decisionHint({ decision: { code: "weekly_open_settings", frame: 7, fresh: true } }).hint, "准备打开周活动设置");
+  assert.equal(
+    decisionHint({ decision: { code: "league_postmatch_footer", frame: 7, fresh: true } }).hint,
+    "赛后积分榜或比赛日结果页，核验底栏后推进"
+  );
 
   // Stale recent_input must NOT lock stage on suppressed/idle/paused or far-future frames.
   const oldProgressed = { frame: 5, submitted: true, accepted: true, task: "intl", session_id: 2, game_read: true, page_before: "主菜单", page_after: "比赛页", observed_frame: 6 };

@@ -12,7 +12,8 @@
 //!   拆成两把锁是有意的：`run_step` 里的 `execute` 会睡（按键保持/间隔、
 //!   `Wait` 最长 4000ms），若与停止标志共用一把锁，`bot_stop` 会被挡在
 //!   `Wait` 后面；现在 `bot_stop` 只锁 `state`，总能立即置停止标志。
-//!   两把锁从不同时嵌套持有（工作线程先放引擎锁再拿状态锁），无死锁环。
+//!   工作线程私有持有 `owned: Arc<Mutex<Option<BotEngine>>>`，UI 命令仅锁 `state`；
+//!   工作线程内嵌套锁顺序固定为 `engine -> state -> ring`，无死锁环。
 //!
 //! Linux 降级（已知事实，不假装工作）：
 //! 捕获（DXGI/WGC）与手柄共享内存都是 Windows-only，`open_capturer` 在

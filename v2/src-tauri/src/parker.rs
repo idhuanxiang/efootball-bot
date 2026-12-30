@@ -722,7 +722,7 @@ fn foreground_geometry_usable(hwnd: windows::Win32::Foundation::HWND, owner_pid:
 /// inside the nearest surviving working area instead of verifying an offscreen
 /// coordinate that no longer makes the window reachable.
 #[cfg(target_os = "windows")]
-fn reachable_restore_geometry(geometry: (i32, i32, i32, i32)) -> Result<(i32, i32, i32, i32), String> {
+fn reachable_restore_geometry(geometry: (i32, i32, i32, i32), is_framed: bool) -> Result<(i32, i32, i32, i32), String> {
     use windows::Win32::{Foundation::RECT, Graphics::Gdi::{MonitorFromRect, GetMonitorInfoW,
         MONITOR_DEFAULTTONEAREST, MONITORINFO}};
     let (x,y,w,h) = geometry;
@@ -733,7 +733,8 @@ fn reachable_restore_geometry(geometry: (i32, i32, i32, i32)) -> Result<(i32, i3
     if monitor.0.is_null() || !unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
         return Err("无法核实可用显示器，保留停靠记录".into());
     }
-    let (rx, ry) = crate::window720::reachable_origin([x, y, w, h], info.rcMonitor);
+    let bounds = if is_framed { info.rcWork } else { info.rcMonitor };
+    let (rx, ry) = crate::window720::reachable_origin([x, y, w, h], bounds);
     Ok((rx, ry, w, h))
 }
 
@@ -750,8 +751,9 @@ fn restore_window_rect_checked(
     hwnd: windows::Win32::Foundation::HWND, owner_pid: u32,
     geometry: (i32, i32, i32, i32), foreground_yield: bool,
 ) -> Result<(), String> {
-    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindowAsync, SW_SHOWNOACTIVATE,
-        SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, IsIconic,
+        ShowWindowAsync, SW_SHOWNOACTIVATE, SetWindowPos, HWND_TOP, SWP_NOACTIVATE,
+        SWP_NOZORDER, WS_CAPTION};
     let actual = read_window_geometry(hwnd, owner_pid)?;
     if unsafe { IsIconic(hwnd).as_bool() } {
         let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) };
@@ -759,7 +761,8 @@ fn restore_window_rect_checked(
     }
     // The user may have brought the game to a different valid monitor.
     // Accept that only when foreground, fully visible, and exactly sized.
-    let goal = reachable_restore_geometry(geometry)?;
+    let is_framed = (unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_CAPTION.0) != 0;
+    let goal = reachable_restore_geometry(geometry, is_framed)?;
     let accepted = |actual| geometry_matches(actual, goal, 2, 2)
         || (foreground_yield && foreground_geometry_usable(hwnd, owner_pid, actual, geometry));
     if accepted(actual) { return Ok(()); }

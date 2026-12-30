@@ -55,20 +55,35 @@ const R2_DEFAULT_BASE: &str = "https://pub-e6a361994f044baaaf4850ed7c9f2449.r2.d
 /// GitHub 仓库（配置 `Update.Repository` 为空时的默认值）。
 const DEFAULT_REPO: &str = "idhuanxiang/efootball-bot";
 
+fn is_allowed_update_base(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return authority == "127.0.0.1"
+            || authority.starts_with("127.0.0.1:")
+            || authority == "localhost"
+            || authority.starts_with("localhost:")
+            || authority == "[::1]"
+            || authority.starts_with("[::1]:");
+    }
+    false
+}
+
 /// 更新源基址（C# `Updater` 同款优先级：环境变量 → 配置 → 内置常量）。
+/// 仅允许 `https://` 或回环地址 `http://`（供本地测试），其余回退默认源。
 pub(super) fn update_base(cfg: &AppConfig) -> String {
     if let Ok(v) = std::env::var("EFOOTBALL_UPDATE_BASE") {
-        if !v.trim().is_empty() {
-            return v.trim().trim_end_matches('/').to_string();
+        let candidate = v.trim().trim_end_matches('/');
+        if !candidate.is_empty() && is_allowed_update_base(candidate) {
+            return candidate.to_string();
         }
     }
-    if !cfg.update.primary_base_url.trim().is_empty() {
-        return cfg
-            .update
-            .primary_base_url
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
+    let candidate = cfg.update.primary_base_url.trim().trim_end_matches('/');
+    if !candidate.is_empty() && is_allowed_update_base(candidate) {
+        return candidate.to_string();
     }
     R2_DEFAULT_BASE.to_string()
 }
@@ -664,14 +679,22 @@ fn pick_exe_in_dir(dir: &Path, current_name: Option<&str>) -> Option<PathBuf> {
     exes.into_iter().next()
 }
 
-/// 解 zip 到目标目录（拒绝绝对路径与 `..` 穿越；只解 deflate/store）。
+const MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// 解 zip 到目标目录（拒绝绝对路径与 `..` 穿越；限制累计解压体积防 zip bomb）。
 pub(super) fn extract_update_zip(zip_path: &Path, dest: &Path) -> Result<PathBuf, String> {
+    extract_update_zip_capped(zip_path, dest, MAX_EXTRACT_BYTES)
+}
+
+fn extract_update_zip_capped(zip_path: &Path, dest: &Path, max_bytes: u64) -> Result<PathBuf, String> {
+    use std::io::Read;
     let file = fs::File::open(zip_path).map_err(|e| format!("打开更新包失败：{e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("更新包不是有效的 zip：{e}"))?;
     fs::create_dir_all(dest).map_err(|e| format!("创建解包目录失败：{e}"))?;
+    let mut total_written: u64 = 0;
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| format!("读更新包条目失败：{e}"))?;
         // `enclosed_name` 已过滤绝对路径与 `..` 穿越，None 的条目跳过。
@@ -685,8 +708,15 @@ pub(super) fn extract_update_zip(zip_path: &Path, dest: &Path) -> Result<PathBuf
             if let Some(parent) = out.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("创建解包目录失败：{e}"))?;
             }
+            let remaining = max_bytes.saturating_sub(total_written);
             let mut f = fs::File::create(&out).map_err(|e| format!("解包写文件失败：{e}"))?;
-            std::io::copy(&mut entry, &mut f).map_err(|e| format!("解包写文件失败：{e}"))?;
+            let written = std::io::copy(&mut entry.take(remaining.saturating_add(1)), &mut f)
+                .map_err(|e| format!("解包写文件失败：{e}"))?;
+            total_written = total_written.saturating_add(written);
+            if total_written > max_bytes {
+                let _ = fs::remove_file(&out);
+                return Err("更新包解压体积超出安全上限".to_string());
+            }
         }
     }
     find_extracted_exe(dest)
@@ -2112,6 +2142,35 @@ mod installability_tests {
             other => Err(format!("unexpected url: {other}")),
         });
         assert!(enriched.notes.contains("维护守卫联动"));
+    }
+
+    #[test]
+    fn update_base_rejects_non_loopback_http_and_zip_cap_rejects_oversized_entry() {
+        assert!(is_allowed_update_base("https://example.com/v2"));
+        assert!(is_allowed_update_base("http://127.0.0.1:8080/v2"));
+        assert!(is_allowed_update_base("http://localhost:9000"));
+        assert!(is_allowed_update_base("http://[::1]:9000"));
+        assert!(!is_allowed_update_base("http://attacker.example/v2"));
+        assert!(!is_allowed_update_base("ftp://example.com/v2"));
+
+        let dir = std::env::temp_dir().join(format!("v2-upd-zipcap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("small.zip");
+        let out_dir = dir.join("out");
+        {
+            use std::io::Write;
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("payload.exe", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&vec![0u8; 2048]).unwrap();
+            writer.finish().unwrap();
+        }
+        let err = extract_update_zip_capped(&zip_path, &out_dir, 512).unwrap_err();
+        assert!(err.contains("上限"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

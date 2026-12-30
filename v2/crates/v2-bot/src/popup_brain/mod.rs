@@ -1384,12 +1384,15 @@ pub enum ReconnectVerdict {
     Act,
 }
 
+const STRUCTURAL_MAX_ACT_ROUNDS: u32 = 6;
+
 /// 掉线弹窗的连轮判定（引擎每轮观察一次）：文字证据一票通过；
 /// 只有版式证据时要连续 [`STRUCTURAL_CONFIRM_ROUNDS`] 轮都成立才动手。
 /// 无像素帧时版式路径不启用，`observe` 只认文字证据。
 #[derive(Debug, Default)]
 pub struct ReconnectWatch {
     structural_hits: u32,
+    structural_act_rounds: u32,
 }
 
 impl ReconnectWatch {
@@ -1415,6 +1418,7 @@ impl ReconnectWatch {
     ) -> (ReconnectVerdict, bool) {
         if PopupBrain::is_reconnect_dialog(obs) {
             self.structural_hits = 0;
+            self.structural_act_rounds = 0;
             return (ReconnectVerdict::Act, true);
         }
         let structural = probes.has_pixels
@@ -1424,17 +1428,23 @@ impl ReconnectWatch {
         if structural {
             self.structural_hits += 1;
             if self.structural_hits >= STRUCTURAL_CONFIRM_ROUNDS {
-                return (ReconnectVerdict::Act, false);
+                self.structural_act_rounds = self.structural_act_rounds.saturating_add(1);
+                if self.structural_act_rounds <= STRUCTURAL_MAX_ACT_ROUNDS {
+                    return (ReconnectVerdict::Act, false);
+                }
+                return (ReconnectVerdict::None, false);
             }
             return (ReconnectVerdict::Pending, false);
         }
         self.structural_hits = 0;
+        self.structural_act_rounds = 0;
         (ReconnectVerdict::None, false)
     }
 
     /// 清零（重新开始挂机 / 换局时调用，别让上一局的版式证据串场）。
     pub fn reset(&mut self) {
         self.structural_hits = 0;
+        self.structural_act_rounds = 0;
     }
 
     /// 当前连续版式命中轮数（日志与测试用；无像素帧时恒为 0）。

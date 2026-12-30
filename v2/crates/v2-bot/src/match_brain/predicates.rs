@@ -152,7 +152,7 @@ pub(super) fn popup_button_count(obs: &Observation, min_score: f32) -> usize {
 }
 
 /// 是否含取消类按钮词（取消 / 关闭 / 稍后 / 离开 / 退出；不含底栏「返回」以对齐 C#）。
-pub(super) fn has_cancel_words(obs: &Observation) -> bool {
+pub(crate) fn has_cancel_words(obs: &Observation) -> bool {
     contains(obs, "取消")
         || contains(obs, "关闭")
         || contains(obs, "稍后")

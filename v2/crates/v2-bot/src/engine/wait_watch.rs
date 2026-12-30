@@ -10,8 +10,13 @@ pub(super) struct WaitWatch {
     stage: usize,
     reason: Option<&'static str>,
     focus: Option<usize>,
+    sustained_start: Option<Instant>,
+    sustained_last: Option<Instant>,
+    sustained_page: Option<PageKind>,
     pub(super) force_read: bool,
 }
+
+const SUSTAINED_WAIT_STOP_SECS: u64 = 90;
 
 #[derive(Debug, PartialEq)]
 enum Review {
@@ -22,9 +27,38 @@ enum Review {
 }
 
 impl WaitWatch {
+    fn reset_short(&mut self) {
+        self.start = None;
+        self.last = None;
+        self.page = None;
+        self.stage = 0;
+        self.reason = None;
+        self.focus = None;
+    }
+
+    fn sample_sustained(&mut self, page: PageKind, action: &BotAction, now: Instant) -> bool {
+        if !matches!(action, BotAction::Wait(1..)) {
+            self.sustained_start = None;
+            self.sustained_last = None;
+            self.sustained_page = None;
+            return false;
+        }
+        if self.sustained_page != Some(page)
+            || self
+                .sustained_last
+                .is_some_and(|last| now.saturating_duration_since(last) > Duration::from_secs(10))
+        {
+            self.sustained_start = Some(now);
+            self.sustained_page = Some(page);
+        }
+        self.sustained_last = Some(now);
+        let age = now.saturating_duration_since(*self.sustained_start.get_or_insert(now));
+        age >= Duration::from_secs(SUSTAINED_WAIT_STOP_SECS)
+    }
+
     fn sample(&mut self, page: PageKind, action: &BotAction, now: Instant) -> Option<Review> {
         if !matches!(action, BotAction::Wait(1..=1000)) {
-            *self = Self::default();
+            self.reset_short();
             return None;
         }
         if self.page != Some(page)
@@ -32,7 +66,7 @@ impl WaitWatch {
                 .last
                 .is_some_and(|last| now.saturating_duration_since(last) > Duration::from_secs(5))
         {
-            *self = Self::default();
+            self.reset_short();
             self.page = Some(page);
         }
         self.last = Some(now);
@@ -60,6 +94,54 @@ impl BotEngine {
         action: &BotAction,
         now: Instant,
     ) {
+        let stud_owned = matches!(
+            self.active_scenario_id(),
+            Some("intlstud" | "intlstudbuy" | "intlstudtrain")
+        );
+        let sustained_eligible = !self.cfg.dry_run
+            && !self.collection_guard
+            && !self.session.paused
+            && !self.match_active
+            && !obs.mostly_black
+            && !obs.evidence_stale
+            && obs.probes.has_pixels
+            && !obs.probes.pitch_like
+            && !self.outage_watch.is_active()
+            && self.queue_return.is_none()
+            && !stud_owned
+            && matches!(
+                page,
+                PageKind::MainMenu
+                    | PageKind::MatchHub
+                    | PageKind::LeaguePage
+                    | PageKind::PointsPage
+                    | PageKind::ItemList
+                    | PageKind::Unknown
+                    | PageKind::HasConfirm
+                    | PageKind::DifficultyPage
+            );
+        if sustained_eligible {
+            if self.wait_watch.sample_sustained(page, action, now) {
+                let elapsed = now
+                    .saturating_duration_since(self.wait_watch.sustained_start.unwrap_or(now))
+                    .as_secs();
+                self.mark_recoverable_navigation_stop(obs);
+                self.stop_for_fault(format!(
+                    "持续等待超时（{elapsed} 秒无按键推进），页面 {}，已停止。",
+                    page.describe()
+                ));
+                self.diag_logs.push(format!(
+                    "[导航保护] 持续等待超时 {elapsed} 秒，页面 {}，停止并请求保存诊断",
+                    page.describe()
+                ));
+                self.wait_watch = WaitWatch::default();
+                return;
+            }
+        } else {
+            self.wait_watch.sustained_start = None;
+            self.wait_watch.sustained_last = None;
+            self.wait_watch.sustained_page = None;
+        }
         if self.cfg.dry_run
             || self.collection_guard
             || self.session.paused
@@ -79,7 +161,7 @@ impl BotEngine {
                     | PageKind::Unknown
             )
         {
-            self.wait_watch = WaitWatch::default();
+            self.wait_watch.reset_short();
             return;
         }
         let optional = (page == PageKind::LeaguePage)
@@ -91,12 +173,12 @@ impl BotEngine {
                 || !obs.popup_buttons.is_empty()
                 || obs.contains_any(&["付款确认", "执行训练课", "选择要使用的物品", "取消"]))
         {
-            self.wait_watch = WaitWatch::default();
+            self.wait_watch.reset_short();
             return;
         }
         let reason = optional.or_else(|| self.scenarios[i].menu_wait_reason(obs));
         let Some(reason) = reason else {
-            self.wait_watch = WaitWatch::default();
+            self.wait_watch.reset_short();
             return;
         };
         let focus = match page {
@@ -203,6 +285,21 @@ mod tests {
         ] {
             assert_eq!(tick(n, p, a), None);
         }
+    }
+
+    #[test]
+    fn sustained_mixed_long_waits_without_input_trigger_watchdog() {
+        let mut w = WaitWatch::default();
+        let now = Instant::now();
+        let mut triggered = false;
+        for step in 0..20 {
+            let act = if step % 2 == 0 { BotAction::Wait(250) } else { BotAction::Wait(1200) };
+            if w.sample_sustained(PageKind::LeaguePage, &act, now + Duration::from_secs(step * 5)) {
+                triggered = true;
+                break;
+            }
+        }
+        assert!(triggered, "alternating Wait(250)/Wait(1200) for 95s without input must trigger watchdog");
     }
 }
 

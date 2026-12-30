@@ -22,7 +22,9 @@ pub(super) fn handoff_target_for(next_task: Option<&str>) -> HandoffTarget {
 pub(super) struct QueueReturn {
     start: Instant,
     last: Option<Instant>,
+    paused_at: Option<Instant>,
     presses: u8,
+    pending_press: Option<(Option<Instant>, Option<PageKind>)>,
     target_seen: Option<PageKind>,
     target: HandoffTarget,
     completed_task: Option<String>,
@@ -35,7 +37,9 @@ impl Default for QueueReturn {
         Self {
             start: Instant::now(),
             last: None,
+            paused_at: None,
             presses: 0,
+            pending_press: None,
             target_seen: None,
             target: HandoffTarget::MainMenu,
             completed_task: None,
@@ -51,7 +55,9 @@ impl QueueReturn {
         Self {
             start: Instant::now(),
             last: None,
+            paused_at: None,
             presses: 0,
+            pending_press: None,
             target_seen: None,
             target,
             completed_task: Some(completed_task),
@@ -65,6 +71,42 @@ impl BotEngine {
     pub(super) fn invalidate_handoff_frame(&mut self) {
         if let Some(state) = &mut self.queue_return {
             state.target_seen = None;
+        }
+    }
+
+    pub(super) fn on_queue_return_pause_changed(&mut self, paused: bool, at: Instant) {
+        let Some(state) = &mut self.queue_return else { return };
+        if paused {
+            state.paused_at.get_or_insert(at);
+            state.target_seen = None;
+        } else if let Some(start) = state.paused_at.take() {
+            state.start += at.saturating_duration_since(start.max(state.start));
+            if let Some(last) = &mut state.last {
+                *last += at.saturating_duration_since(start.max(*last));
+            }
+            state.target_seen = None;
+        }
+    }
+
+    pub(super) fn clear_pending_queue_return_press(&mut self) {
+        if let Some(state) = &mut self.queue_return {
+            state.pending_press = None;
+        }
+    }
+
+    pub(super) fn has_pending_queue_return_press(&self) -> bool {
+        self.queue_return
+            .as_ref()
+            .is_some_and(|state| state.pending_press.is_some())
+    }
+
+    pub(super) fn finish_queue_return_press(&mut self, submitted: bool) {
+        let Some(state) = &mut self.queue_return else { return };
+        let Some((prev_last, prev_last_back)) = state.pending_press.take() else { return };
+        if !submitted {
+            state.presses = state.presses.saturating_sub(1);
+            state.last = prev_last;
+            state.last_back = prev_last_back;
         }
     }
 
@@ -85,6 +127,7 @@ impl BotEngine {
     pub(super) fn review_queue_return(&mut self, obs: &Observation, page: PageKind, fresh: bool, now: Instant) -> BotAction {
         let gap = self.input_gap_left(now);
         let Some(state) = &mut self.queue_return else { return BotAction::Nothing };
+        state.pending_press = None;
         self.last_page = PageKind::Unknown;
         self.last_screen_label = None;
         let is_chain = state.next_task.is_some();
@@ -94,8 +137,17 @@ impl BotEngine {
             let target = state.target;
             let presses = state.presses;
             self.queue_return = None;
+            self.return_after_goal = false;
+            self.queue_chain.clear();
+            // Preserve `task_completed` for the outgoing task while marking the
+            // handoff faulted so `poll_side_channels()` cannot re-arm QueueReturn.
+            self.session.faulted = true;
             self.session.stopped = true;
             self.session.failure_dump_requested = true;
+            self.session.stop_note = Some(format!(
+                "任务接力超时（目标={target:?}，最后页面={}，已按键={presses}），已停止队列并保留当前游戏",
+                page.describe()
+            ));
             let labels: Vec<&str> = obs.popup_buttons.iter().map(|b| b.label.as_str()).collect();
             self.diag_logs.push(format!("[任务接力] 未核实交接入口，保留当前游戏并重新定位 · 目标={target:?} 最后页面={} 已按键={presses} 新识别={fresh} 过期={} 黑屏={} 按钮数={} 按钮={labels:?}",
                 page.describe(), obs.evidence_stale, obs.mostly_black, obs.popup_buttons.len()));
@@ -125,6 +177,7 @@ impl BotEngine {
                 if let Some(state) = self.queue_return.as_mut() {
                     state.target_seen = None;
                     if action.is_confirm() {
+                        state.pending_press = Some((state.last, state.last_back));
                         state.presses += 1;
                         state.last = Some(now);
                         state.last_back = None;
@@ -202,6 +255,7 @@ impl BotEngine {
                     && state.last.is_some_and(|at|now.duration_since(at)<Duration::from_millis(1800)) {
                     return wait;
                 }
+                state.pending_press = Some((state.last, state.last_back));
                 state.presses += 1;
                 state.last=Some(now);
                 state.last_back=Some(page);
@@ -269,6 +323,7 @@ impl BotEngine {
         {
             return wait;
         }
+        state.pending_press = Some((state.last, state.last_back));
         state.last_back = (action == BotAction::Back).then_some(page);
         state.presses += 1;
         state.last = Some(now);
@@ -479,5 +534,70 @@ mod loader_handoff_tests {
             assert!(matches!(e.review_queue_return(&main_menu, PageKind::MainMenu, true, t), BotAction::Wait(_)));
             assert_eq!(e.active_scenario_id(), Some("intlstudtrain"), "{tier:?} reverse switched to intlstudtrain");
         }
+    }
+
+    #[test]
+    fn release_replay_queue_return_timeout_faults_and_never_reenters() {
+        let mut e = queued("intl", "intlweekly");
+        e.set_queue_chain(vec!["intlweekly".into()]);
+        e.session.stopped = false;
+        e.session.task_completed = true;
+        e.queue_return.as_mut().unwrap().start = Instant::now() - Duration::from_secs(36);
+        let obs = Observation::default();
+        assert_eq!(
+            e.review_queue_return(&obs, PageKind::Unknown, true, Instant::now()),
+            BotAction::Nothing
+        );
+        assert!(e.session.stopped);
+        assert!(e.session.faulted);
+        assert!(e.session.task_completed, "outgoing task completion must be preserved on handoff timeout");
+        assert!(e.session.failure_dump_requested);
+        assert!(e.queue_return.is_none());
+        let out = e.poll_side_channels();
+        assert!(out.stop_requested);
+        assert!(e.queue_return.is_none(), "timeout must never re-arm QueueReturn");
+        assert!(e.is_stopped());
+    }
+
+    #[test]
+    fn queue_return_pause_shifts_deadline_and_clears_target_seen() {
+        let mut e = queued("intl", "intlstudtrain");
+        let now = Instant::now();
+        let mut main = Observation::default();
+        main.probes.has_pixels = true;
+        assert!(matches!(e.review_queue_return(&main, PageKind::MainMenu, true, now), BotAction::Wait(_)));
+        assert_eq!(e.queue_return.as_ref().unwrap().target_seen, Some(PageKind::MainMenu));
+        e.set_paused(true);
+        // Simulate 40s pause elapsed by backdating start and paused_at.
+        if let Some(state) = e.queue_return.as_mut() {
+            state.start = now - Duration::from_secs(40);
+            state.paused_at = Some(now - Duration::from_secs(40));
+        }
+        e.set_paused(false);
+        assert_eq!(e.queue_return.as_ref().unwrap().target_seen, None);
+        assert!(!e.is_stopped());
+        let resume_at = Instant::now();
+        // First fresh MainMenu frame after resume must only re-arm target_seen, not time out or switch.
+        assert!(matches!(e.review_queue_return(&main, PageKind::MainMenu, true, resume_at), BotAction::Wait(_)));
+        assert!(!e.is_stopped(), "paused time must not trigger QueueReturn timeout");
+        assert_eq!(e.active_scenario_id(), Some("intl"));
+        assert_eq!(e.queue_return.as_ref().unwrap().target_seen, Some(PageKind::MainMenu));
+    }
+
+    #[test]
+    fn queue_return_unsubmitted_press_rolls_back_budget() {
+        let mut e = queued("intl", "intlweekly");
+        let now = Instant::now();
+        let mut league = Observation::default();
+        league.probes.has_pixels = true;
+        league.replace_words(vec![word("返回", 0.08, 0.90)]);
+        assert_eq!(e.review_queue_return(&league, PageKind::LeaguePage, true, now), BotAction::Back);
+        assert_eq!(e.queue_return.as_ref().unwrap().presses, 1);
+        assert!(e.has_pending_queue_return_press());
+        e.finish_queue_return_press(false);
+        let state = e.queue_return.as_ref().unwrap();
+        assert_eq!(state.presses, 0);
+        assert!(state.last.is_none());
+        assert!(state.last_back.is_none());
     }
 }

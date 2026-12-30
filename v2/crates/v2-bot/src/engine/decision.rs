@@ -572,6 +572,8 @@ impl BotEngine {
         match verdict {
             ReconnectVerdict::Act | ReconnectVerdict::Pending
                 if !text_evidence && ((league_debit_owned && spend_prompt) || obs.probes.unlabelled_popup_button
+                    || obs.popup_buttons.iter().any(|b| dialog_review::ordinary(b)
+                        && matches!(b.label.as_str(), "ok" | "确定" | "确认"))
                     || PopupBrain::is_current_known_notice(obs, self.active_scenario_id() == Some("intl"),
                         self.active_scenario_id() == Some("intlladder") && page == PageKind::HasConfirm)
                     || (matches!(self.active_scenario_id(), Some("intlstudbuy" | "intlstudtrain" | "intlstud"))
@@ -686,11 +688,16 @@ impl BotEngine {
         if fresh_ocr && page != PageKind::Unknown && !next_footer { self.dialog_review.clear_unknown(); }
         // 赛后统计/回放页的右下角「下一步」属于比赛收尾推进，不走未知页
         // 的普通菜单重试。这样同一张回放帧不会被当成普通未知页反复确认。
-        if page == PageKind::FullTime
+        if fresh_ocr
+            && !self.collection_guard
+            && page == PageKind::FullTime
             && next_footer
             && (crate::match_brain::is_replay_cutscene(obs)
                 || obs.contains_any(&["比赛统计", "比赛回放", "精彩回放"]))
             && obs.popup_buttons.is_empty()
+            && !dialog_review::protected(obs)
+            && !crate::match_brain::has_cancel_words(obs)
+            && popup_safety::sensitive_reason(obs).is_none()
         {
             self.diagnostic_reason("post_match_replay_footer", "赛后回放或统计页检测到下一步底栏，按 A 推进。");
             return BotAction::Confirm.with_wait(800);
@@ -1359,5 +1366,62 @@ mod diagnostic_reason_tests {
         };
         assert_eq!(engine.tick(&delete_popup), BotAction::Wait(150));
         assert_eq!(engine.last_decision_reason.unwrap().code, "degraded_high_risk_guard");
+    }
+
+    #[test]
+    fn release_replay_structural_non_reconnect_modal_never_traps_forever() {
+        let mut engine = BotEngine::new(AppConfig::default());
+        engine.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+        assert!(engine.set_active("intl"));
+
+        let mut obs = Observation {
+            words: vec![
+                crate::Word { text: "异常".into(), x: 0.46, y: 0.40, w: 0.08, h: 0.04, score: 0.98 },
+                crate::Word { text: "OK".into(), x: 0.46, y: 0.72, w: 0.08, h: 0.04, score: 0.98 },
+            ],
+            ..Default::default()
+        };
+        obs.probes.has_pixels = true;
+        obs.probes.dialog_panel_on_black = true;
+        let mut trapped = 0usize;
+        for _ in 0..12 {
+            let act = engine.tick(&obs);
+            if act == BotAction::Wait(VERIFIED_POPUP_RECHECK_MS) {
+                trapped += 1;
+            }
+        }
+        assert!(trapped <= 6, "structural fallback must release non-reconnect modal, trapped={trapped}");
+    }
+
+    #[test]
+    fn fulltime_replay_footer_requires_fresh_safe_ocr() {
+        let mut engine = BotEngine::new(AppConfig::default());
+        engine.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+        assert!(engine.set_active("intl"));
+
+        let mut obs = Observation {
+            words: vec![
+                crate::Word { text: "全场".into(), x: 0.45, y: 0.12, w: 0.10, h: 0.05, score: 0.98 },
+                crate::Word { text: "比赛统计".into(), x: 0.42, y: 0.25, w: 0.16, h: 0.05, score: 0.98 },
+                crate::Word { text: "下一步".into(), x: 0.84, y: 0.88, w: 0.10, h: 0.05, score: 0.98 },
+            ],
+            ..Default::default()
+        };
+        obs.probes.has_pixels = true;
+        obs.probes.blue_advance_button = true;
+
+        let stale = engine.tick_with_fragment_reread(&obs, false, &mut |_| None);
+        assert!(!stale.is_confirm(), "stale OCR must not confirm FullTime replay footer: {stale:?}");
+        assert_ne!(engine.last_decision_reason.as_ref().map(|r| r.code), Some("post_match_replay_footer"));
+
+        engine.collection_guard = true;
+        let _guarded = engine.tick_with_fragment_reread(&obs, true, &mut |_| None);
+        assert_ne!(engine.last_decision_reason.as_ref().map(|r| r.code), Some("post_match_replay_footer"));
+
+        engine.collection_guard = false;
+        let mut sensitive = obs;
+        sensitive.words.push(crate::Word { text: "取消".into(), x: 0.45, y: 0.60, w: 0.10, h: 0.05, score: 0.98 });
+        let _sens = engine.tick_with_fragment_reread(&sensitive, true, &mut |_| None);
+        assert_ne!(engine.last_decision_reason.as_ref().map(|r| r.code), Some("post_match_replay_footer"));
     }
 }
