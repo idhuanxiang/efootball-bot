@@ -409,12 +409,22 @@ impl<'a> PadWriter<'a> {
         let base = self.buf.as_ptr();
         unsafe {
             // ABI v1 places proxy_seen_ms at a 4-byte aligned offset written as two u32s.
-            // Retry hi1/lo/hi2 to avoid torn reads across the 2^32 ms (~49.7d) boundary.
+            // Use atomic loads when 4-byte aligned (falling back to volatile reads on unaligned
+            // test slices) so LLVM cannot fold hi1/lo/hi2 into one non-atomic movq.
+            let seen_ptr = base.add(off::PROXY_SEEN_MS);
+            let load_u32 = |byte_off: usize| -> u32 {
+                let p = seen_ptr.add(byte_off).cast::<u32>();
+                if (p as usize).is_multiple_of(std::mem::align_of::<std::sync::atomic::AtomicU32>()) {
+                    (*p.cast::<std::sync::atomic::AtomicU32>()).load(Ordering::Acquire)
+                } else {
+                    std::ptr::read_volatile(p)
+                }
+            };
             let mut seen = 0i64;
             for _ in 0..4 {
-                let hi1 = read_u32(base, off::PROXY_SEEN_MS + 4);
-                let lo = read_u32(base, off::PROXY_SEEN_MS);
-                let hi2 = read_u32(base, off::PROXY_SEEN_MS + 4);
+                let hi1 = load_u32(4);
+                let lo = load_u32(0);
+                let hi2 = load_u32(4);
                 seen = ((u64::from(hi2) << 32) | u64::from(lo)) as i64;
                 if hi1 == hi2 {
                     break;
@@ -874,5 +884,22 @@ mod tests {
         assert_ne!(flags_after & FLAG_PANIC, 0);
         let r = PadReader::new(&buf).unwrap();
         assert_eq!(r.read_snapshot().unwrap().state(), PadState::neutral());
+    }
+
+    #[test]
+    fn proxy_reply_reads_u64_seen_ms_across_49d_rollover_and_rejects_future() {
+        let mut buf = fresh_buffer();
+        let expected: u64 = 0x0000_0001_0000_0042;
+        buf[off::PROXY_SEEN_MS..off::PROXY_SEEN_MS + 4]
+            .copy_from_slice(&(expected as u32).to_le_bytes());
+        buf[off::PROXY_SEEN_MS + 4..off::PROXY_SEEN_MS + 8]
+            .copy_from_slice(&((expected >> 32) as u32).to_le_bytes());
+        let reply = PadWriter::new(&mut buf).unwrap().proxy_reply();
+        assert_eq!(reply.seen_at_ms, Some(expected));
+        assert_eq!(reply.age_ms(expected - 1), None);
+        assert!(!reply.fresh(expected - 1, 1500));
+        assert!(!reply.observed_after(expected - 10, expected - 1));
+        assert_eq!(reply.age_ms(expected + 100), Some(100));
+        assert!(reply.fresh(expected + 100, 1500));
     }
 }

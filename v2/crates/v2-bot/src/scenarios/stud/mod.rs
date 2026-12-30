@@ -435,7 +435,7 @@ pub fn classify_stud(obs: &Observation) -> StudScreen {
     if obs.probes.stud_submenu_focus_x.is_some() && obs.probes.stud_submenu_focus_y.is_some()
         && !obs.evidence_stale && !obs.mostly_black && !obs.probes.dialog_panel_on_black {
         let title = |label: &str| obs.words.iter().any(|w|
-            cx(w) < 0.29 && (0.04..=0.17).contains(&cy(w))
+            cx(w) < 0.29 && (0.04..=0.17).contains(&obs.probes.client_y(cy(w)))
                 && crate::ocr_norm::normalize_text(&w.text) == label);
         if title("合约") { return StudScreen::ContractHome; }
         if title("我的球队") { return StudScreen::MyTeamHome; }
@@ -1287,6 +1287,12 @@ impl StudScenario {
             && !obs.probes.dialog_panel_on_black && !obs.probes.unlabelled_popup_button
             && !obs.probes.corner_loading_verified
             && !obs.popup_buttons.iter().any(|b| (0.24..0.83).contains(&b.center_y))
+            && crate::engine::popup_safety::sensitive_reason(obs).is_none()
+            && !obs.contains_any(&[
+                "付款确认", "付款", "支付", "购买", "是否购买", "消耗", "花费", "扣除",
+                "签约", "解约", "出售", "删除", "放弃", "取消", "抽取",
+                "执行训练课", "选择要使用的物品", "使用GP", "使用金币",
+            ])
     }
 
     fn step_main_menu(&mut self, obs: &Observation, target: &str) -> BotAction {
@@ -1294,7 +1300,10 @@ impl StudScenario {
             return BotAction::Wait(350);
         }
         // A conflicting pair of outlines is not proof of progress.
-        if obs.probes.stud_top_focus_verified && obs.probes.stud_main_focus_x.is_some() {
+        if obs.probes.stud_focus_conflict
+            || (obs.probes.stud_top_focus_verified && obs.probes.stud_main_focus_x.is_some())
+        {
+            self.review_reason = Some("主菜单同时检测到顶部和底部焦点边框，等待重读");
             return BotAction::Wait(350);
         }
         if obs.probes.stud_main_focus_x.is_some_and(f32::is_finite) {
@@ -1349,7 +1358,7 @@ impl StudScenario {
             return BotAction::Wait(350);
         };
         let matching: Vec<usize> = obs.words.iter().filter_map(|word| {
-            if !(0.79..=0.86).contains(&cy(word)) || (cx(word) - x).abs() > 0.075 {
+            if !(0.79..=0.86).contains(&obs.probes.client_y(cy(word))) || (cx(word) - x).abs() > 0.075 {
                 return None;
             }
             let normalized = crate::ocr_norm::normalize_text(&word.text);
@@ -1382,7 +1391,7 @@ impl StudScenario {
         };
         let half_height = if (y - 0.522).abs() < 0.04 { 0.35 } else { 0.16 };
         let focused: Vec<(&str, usize)> = obs.words.iter().filter_map(|word| {
-            let (wx, wy) = (cx(word), cy(word));
+            let (wx, wy) = (cx(word), obs.probes.client_y(cy(word)));
             if !(0.24..=0.87).contains(&wy) || (wx - x).abs() > 0.145
                 || (wy - y).abs() > half_height { return None; }
             let normalized = crate::ocr_norm::normalize_text(&word.text);
@@ -1395,7 +1404,7 @@ impl StudScenario {
             // visible target label. Never emit Confirm without a verified label
             // and matching Y rectangle on the focused card itself.
             let target_xs: Vec<f32> = obs.words.iter().filter_map(|word| {
-                let (wx, wy) = (cx(word), cy(word));
+                let (wx, wy) = (cx(word), obs.probes.client_y(cy(word)));
                 if !(0.24..=0.87).contains(&wy) { return None; }
                 (crate::ocr_norm::normalize_text(&word.text) == target).then_some(wx)
             }).collect();

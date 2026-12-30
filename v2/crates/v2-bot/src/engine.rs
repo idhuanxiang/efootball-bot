@@ -433,6 +433,7 @@ pub struct BotEngine {
     input_not_responding: bool,
     return_after_goal: bool,
     queue_return: Option<queue_return::QueueReturn>,
+    defer_queue_handoff_commit: bool,
     queue_chain: VecDeque<String>,
     pending_queue_handoff: Option<(String, String)>,
     /// 连续异常次数（G32：指数退避 1s→8s；10 次升级触发 failure-dump 信号）。
@@ -586,6 +587,7 @@ impl BotEngine {
             input_not_responding: false,
             return_after_goal: false,
             queue_return: None,
+            defer_queue_handoff_commit: false,
             queue_chain: VecDeque::new(),
             pending_queue_handoff: None,
             step_faults: faults::StepFaults::default(),
@@ -1149,6 +1151,11 @@ impl BotEngine {
         self.session.task_completed
     }
 
+    #[must_use]
+    pub fn is_faulted(&self) -> bool {
+        self.session.faulted
+    }
+
     /// 读取本次停机原因（不消费）。
     #[must_use]
     pub fn stop_note(&self) -> Option<&str> {
@@ -1488,7 +1495,9 @@ impl BotEngine {
         self.foreground_notice_confirm_this_tick = false;
         self.dialog_review.clear_pending_confirm();
         self.clear_pending_queue_return_press();
+        self.defer_queue_handoff_commit = true;
         let action = self.reviewed_decision(&frame_page, fresh_ocr, &mut reread);
+        self.defer_queue_handoff_commit = false;
         let reserved_stud = self.active.filter(|&i| !self.cfg.dry_run && self.scenarios[i].stud_debit_requested());
         let reserved_weekly_track = self.active.filter(|&i| !self.cfg.dry_run && self.scenarios[i].reward_track_confirm_pending());
         let reserved_notice = self.foreground_notice_confirm_this_tick;
@@ -1535,6 +1544,7 @@ impl BotEngine {
             if reserved_notice { self.popup.finish_notice_input(false); }
             if reserved_dialog { self.dialog_review.reject_confirmation(); }
             if reserved_queue_return { self.finish_queue_return_press(false); }
+            self.rollback_pending_queue_handoff();
             if frame_expired || target_changed {
                 self.last_feedback_submitted = false;
                 self.last_feedback_press = None;
@@ -1556,6 +1566,9 @@ impl BotEngine {
                 pad.publish(&PadState::neutral());
                 pad.heartbeat(pad_tick_ms());
             }
+            return Ok(BotAction::Nothing);
+        }
+        if !self.commit_pending_queue_handoff() {
             return Ok(BotAction::Nothing);
         }
         self.phase_probe.mark(EnginePhase::Input);

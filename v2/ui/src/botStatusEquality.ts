@@ -38,7 +38,8 @@ export function sameBotStatus(a: BotStatus | null, b: BotStatus | null): boolean
     a.inference_threads_active === b.inference_threads_active &&
     a.inference_fallback_cpu === b.inference_fallback_cpu &&
     a.config_applied?.revision === b.config_applied?.revision &&
-    a.config_applied?.applied === b.config_applied?.applied &&
+    (a.config_applied?.applied ?? []).length === (b.config_applied?.applied ?? []).length &&
+    (a.config_applied?.applied ?? []).every((v, i) => v === (b.config_applied?.applied ?? [])[i]) &&
     a.config_applied?.error === b.config_applied?.error &&
     (a.config_applied?.needs_restart ?? []).length === (b.config_applied?.needs_restart ?? []).length &&
     (a.config_applied?.needs_restart ?? []).every((v, i) => v === (b.config_applied?.needs_restart ?? [])[i]) &&

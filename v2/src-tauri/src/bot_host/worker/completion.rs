@@ -12,17 +12,38 @@ pub(super) enum SessionEnd {
 }
 
 impl SessionEnd {
-    pub(super) fn classify(engine: Option<&BotEngine>, stopped: bool, saved: bool) -> Self {
-        let Some(e) = engine else { return Self::Stopped };
-        if !stopped || !saved || e.config().dry_run { return Self::Stopped; }
-        if e.task_completed() {
-            Self::Completed { at_home: !e.match_active()
-                && e.last_page_kind() == v2_bot::match_brain::PageKind::MainMenu }
-        } else if e.queue_navigation_stalled() {
+    fn classify_state(
+        stopped: bool,
+        saved: bool,
+        dry_run: bool,
+        task_completed: bool,
+        faulted: bool,
+        at_home: bool,
+        queue_navigation_stalled: bool,
+    ) -> Self {
+        if !stopped || !saved || dry_run { return Self::Stopped; }
+        if task_completed && !faulted {
+            Self::Completed { at_home }
+        } else if !faulted && queue_navigation_stalled {
             Self::NavigationStall
         } else {
             Self::Stopped
         }
+    }
+
+    pub(super) fn classify(engine: Option<&BotEngine>, stopped: bool, saved: bool) -> Self {
+        let Some(e) = engine else { return Self::Stopped };
+        let at_home = !e.match_active()
+            && e.last_page_kind() == v2_bot::match_brain::PageKind::MainMenu;
+        Self::classify_state(
+            stopped,
+            saved,
+            e.config().dry_run,
+            e.task_completed(),
+            e.is_faulted(),
+            at_home,
+            e.queue_navigation_stalled(),
+        )
     }
 
     // True only for a standalone task still allowed to run completion actions.
@@ -55,6 +76,18 @@ fn terminal_state_rejects_stale_canceled_and_failed_workers() {
     st.last_error = None;
     token.store(true, Ordering::Release);
     assert!(!goal.publish(&mut st, &token));
+    assert!(!st.rotation_completed);
+}
+
+#[test]
+fn faulted_handoff_timeout_is_not_classified_as_completed() {
+    let outcome = SessionEnd::classify_state(
+        true, true, false, true, true, true, false,
+    );
+    assert_eq!(outcome, SessionEnd::Stopped);
+    let mut st = HostState::default();
+    let token = st.stop.clone();
+    assert!(!outcome.publish(&mut st, &token));
     assert!(!st.rotation_completed);
 }
 

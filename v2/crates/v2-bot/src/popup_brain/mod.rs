@@ -1385,6 +1385,8 @@ pub enum ReconnectVerdict {
 }
 
 const STRUCTURAL_MAX_ACT_ROUNDS: u32 = 6;
+const STRUCTURAL_MAX_PENDING_ROUNDS: u32 = 6;
+const STRUCTURAL_CLEAR_RESET_ROUNDS: u32 = 3;
 
 /// 掉线弹窗的连轮判定（引擎每轮观察一次）：文字证据一票通过；
 /// 只有版式证据时要连续 [`STRUCTURAL_CONFIRM_ROUNDS`] 轮都成立才动手。
@@ -1393,6 +1395,8 @@ const STRUCTURAL_MAX_ACT_ROUNDS: u32 = 6;
 pub struct ReconnectWatch {
     structural_hits: u32,
     structural_act_rounds: u32,
+    structural_pending_rounds: u32,
+    structural_clear_streak: u32,
 }
 
 impl ReconnectWatch {
@@ -1419,6 +1423,8 @@ impl ReconnectWatch {
         if PopupBrain::is_reconnect_dialog(obs) {
             self.structural_hits = 0;
             self.structural_act_rounds = 0;
+            self.structural_pending_rounds = 0;
+            self.structural_clear_streak = 0;
             return (ReconnectVerdict::Act, true);
         }
         let structural = probes.has_pixels
@@ -1426,6 +1432,7 @@ impl ReconnectWatch {
             && obs.word_count() <= STRUCTURAL_MAX_OCR_WORDS
             && !looks_like_other_dialog(obs);
         if structural {
+            self.structural_clear_streak = 0;
             self.structural_hits += 1;
             if self.structural_hits >= STRUCTURAL_CONFIRM_ROUNDS {
                 self.structural_act_rounds = self.structural_act_rounds.saturating_add(1);
@@ -1434,10 +1441,20 @@ impl ReconnectWatch {
                 }
                 return (ReconnectVerdict::None, false);
             }
-            return (ReconnectVerdict::Pending, false);
+            self.structural_pending_rounds = self.structural_pending_rounds.saturating_add(1);
+            if self.structural_pending_rounds <= STRUCTURAL_MAX_PENDING_ROUNDS {
+                return (ReconnectVerdict::Pending, false);
+            }
+            return (ReconnectVerdict::None, false);
         }
         self.structural_hits = 0;
-        self.structural_act_rounds = 0;
+        self.structural_clear_streak = self.structural_clear_streak.saturating_add(1);
+        if self.structural_clear_streak >= STRUCTURAL_CLEAR_RESET_ROUNDS
+            || (!probes.dialog_panel_on_black && obs.word_count() > STRUCTURAL_MAX_OCR_WORDS)
+        {
+            self.structural_act_rounds = 0;
+            self.structural_pending_rounds = 0;
+        }
         (ReconnectVerdict::None, false)
     }
 
@@ -1445,6 +1462,8 @@ impl ReconnectWatch {
     pub fn reset(&mut self) {
         self.structural_hits = 0;
         self.structural_act_rounds = 0;
+        self.structural_pending_rounds = 0;
+        self.structural_clear_streak = 0;
     }
 
     /// 当前连续版式命中轮数（日志与测试用；无像素帧时恒为 0）。

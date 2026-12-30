@@ -2437,3 +2437,148 @@ fn release_replay_stud_pause_resume_rearms_top_focus_budget() {
     assert_eq!(rearmed_sent, 4);
     assert_eq!(s.step(&top, &cfg), BotAction::Wait(350));
 }
+
+#[test]
+fn release_replay_stud_navigation_blocks_purchase_overlay_without_buttons() {
+    use crate::BotAction;
+    use std::path::Path;
+    use v2_core::config::OcrModelTier;
+    use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let img_path = repo.join("tests/EfootballBot.Tests/TestData/stud/stud_01_main_menu.png");
+    let models = repo.join("src/EfootballBot/models");
+    let (bgra, w, h) = load_image_bgra(&img_path).unwrap();
+    let frame = Frame { bgra, w, h, stride: w * 4, dbg: "stud_01_main_menu.png".into() };
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let cfg = v2_core::AppConfig { ocr_tier: tier, dry_run: true, ..Default::default() };
+        let mut vision = Vision::from_models_dir(&models, Ep::Cpu, VisionOptions { tier, ..Default::default() }).unwrap();
+        let mut engine = crate::engine::BotEngine::new(cfg.clone());
+        let base_obs = engine.observe(&frame, &mut vision).unwrap();
+        // Clean real main menu frame keeps normal navigation confirmation speed.
+        let mut clean_s = StudScenario::buy();
+        let clean_act = clean_s.step(&base_obs, &cfg);
+        assert_eq!(clean_act, BotAction::Confirm.with_wait(1800), "{tier:?} clean main menu: {clean_act:?}");
+        // Synthetic purchase overlay without recognized buttons must never confirm or move.
+        let mut overlay = base_obs.clone();
+        let mut words = overlay.words.clone();
+        words.push(crate::Word { text: "是否购买".into(), x: 0.42, y: 0.36, w: 0.16, h: 0.05, score: 0.99 });
+        words.push(crate::Word { text: "100 GP".into(), x: 0.44, y: 0.48, w: 0.12, h: 0.04, score: 0.99 });
+        overlay.replace_words(words);
+        overlay.popup_buttons.clear();
+        let mut blocked_s = StudScenario::buy();
+        let blocked_act = blocked_s.step(&overlay, &cfg);
+        assert_eq!(blocked_act, BotAction::Wait(350), "{tier:?} purchase overlay: {blocked_act:?}");
+    }
+}
+
+#[test]
+fn stud_wgc_titlebar_coordinates_match_client_focus_end_to_end() {
+    use crate::BotAction;
+    let pad_titlebar = |f: &v2_vision::Frame, bar: u32| -> v2_vision::Frame {
+        let h = f.h + bar;
+        let mut bgra = vec![20u8; (f.w * h * 4) as usize];
+        bgra[(bar * f.stride) as usize..].copy_from_slice(&f.bgra);
+        v2_vision::Frame { bgra, w: f.w, h, stride: f.stride, dbg: format!("{}+bar{bar}", f.dbg) }
+    };
+    let shift_word = |text: &str, cx_val: f32, cy_val: f32, bar: f32, client_h: f32| -> crate::Word {
+        let total_h = client_h + bar;
+        let h = 0.03 * client_h / total_h;
+        let cy_frame = (bar + cy_val * client_h) / total_h;
+        crate::Word { text: text.into(), x: cx_val - 0.04, y: cy_frame - h * 0.5, w: 0.08, h, score: 0.98 }
+    };
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let (bgra_m, wm, hm) = v2_vision::load_image_bgra(
+        &repo.join("tests/EfootballBot.Tests/TestData/stud/stud_01_main_menu.png")
+    ).unwrap();
+    let raw_m = v2_vision::Frame { bgra: bgra_m, w: wm, h: hm, stride: wm * 4, dbg: "main".into() };
+    let (bgra_c, wc, hc) = v2_vision::load_image_bgra(
+        &repo.join("tests/EfootballBot.Tests/TestData/stud/stud_04_contract_normal.png")
+    ).unwrap();
+    let raw_c = v2_vision::Frame { bgra: bgra_c, w: wc, h: hc, stride: wc * 4, dbg: "contract".into() };
+
+    let clone_frame = |f: &v2_vision::Frame| v2_vision::Frame {
+        bgra: f.bgra.clone(), w: f.w, h: f.h, stride: f.stride, dbg: f.dbg.clone(),
+    };
+    for bar in [0u32, 39u32] {
+        let fm = if bar == 0 { clone_frame(&raw_m) } else { pad_titlebar(&raw_m, bar) };
+        let mw = vec![
+            shift_word("游戏主菜单", 0.28, 0.08, bar as f32, hm as f32),
+            shift_word("比赛", 0.147, 0.82, bar as f32, hm as f32),
+            shift_word("我的球队", 0.323, 0.82, bar as f32, hm as f32),
+            shift_word("合约", 0.50, 0.82, bar as f32, hm as f32),
+        ];
+        let mut om = crate::Observation::default();
+        om.replace_words(mw);
+        om.probes = crate::probes::compute_screen_probes(&fm, &om.words);
+        assert_eq!(StudScenario::stud_main_menu_action(&om, "合约"), BotAction::Confirm.with_wait(1800), "bar={bar}");
+
+        let fc = if bar == 0 { clone_frame(&raw_c) } else { pad_titlebar(&raw_c, bar) };
+        // Boundary heading at client y=0.15 -> full-frame y=0.194 (> 0.17) when bar=39.
+        let cw = vec![
+            shift_word("合约", 0.10, 0.15, bar as f32, hc as f32),
+            shift_word("普通球员", 0.80, 0.34, bar as f32, hc as f32),
+        ];
+        let mut oc = crate::Observation::default();
+        oc.replace_words(cw);
+        oc.probes = crate::probes::compute_screen_probes(&fc, &oc.words);
+        assert_eq!(super::classify_stud(&oc), super::StudScreen::ContractHome, "bar={bar}");
+        assert_eq!(StudScenario::enter_submenu_tile(super::StudScreen::ContractHome, &oc, "普通球员"),
+            BotAction::Confirm.with_wait(1600), "bar={bar}");
+    }
+}
+
+#[test]
+fn release_replay_stud_dual_focus_conflict_waits_without_spending_budget() {
+    use crate::BotAction;
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let (mut bgra, w, h) = v2_vision::load_image_bgra(
+        &repo.join("tests/EfootballBot.Tests/TestData/stud/stud_02_main_menu_myteam.png")
+    ).unwrap();
+    let stride = w * 4;
+    // Draw a crisp bright bottom tile outline (with dark exterior backing so it beats real tile art)
+    // onto the real top-tab-focused screenshot.
+    let (l, r) = ((w as f32 * (0.50 - 0.086)).round() as usize, (w as f32 * (0.50 + 0.086)).round() as usize);
+    let (t, b) = ((h as f32 * 0.592).round() as usize, (h as f32 * 0.808).round() as usize);
+    for y in t.saturating_sub(6)..=(b + 6).min(h as usize - 1) {
+        for x in l.saturating_sub(6)..=(r + 6).min(w as usize - 1) {
+            let on_inner = (x == l || x == r || x == l + 1 || x == r - 1) && y >= t && y <= b
+                || (y == t || y == b || y == t + 1 || y == b - 1) && x >= l && x <= r;
+            let on_outer = (x < l || x > r) && y >= t.saturating_sub(6) && y <= b + 6
+                || (y < t || y > b) && x >= l.saturating_sub(6) && x <= r + 6;
+            if on_inner {
+                let i = y * stride as usize + x * 4;
+                bgra[i..i + 3].fill(220);
+            } else if on_outer {
+                let i = y * stride as usize + x * 4;
+                bgra[i..i + 3].fill(15);
+            }
+        }
+    }
+    let frame = v2_vision::Frame { bgra, w, h, stride, dbg: "dual_focus".into() };
+    let mut obs = Observation::default();
+    obs.replace_words(vec![
+        Word { text: "游戏主菜单".into(), x: 0.26, y: 0.068, w: 0.04, h: 0.024, score: 0.95 },
+        Word { text: "比赛".into(), x: 0.127, y: 0.808, w: 0.04, h: 0.024, score: 0.95 },
+        Word { text: "我的球队".into(), x: 0.303, y: 0.808, w: 0.04, h: 0.024, score: 0.95 },
+        Word { text: "合约".into(), x: 0.48, y: 0.808, w: 0.04, h: 0.024, score: 0.95 },
+    ]);
+    obs.probes = crate::probes::compute_screen_probes(&frame, &obs.words);
+    assert!(obs.probes.stud_focus_conflict, "dual outline must expose stud_focus_conflict");
+    assert_eq!(obs.probes.stud_main_focus_x, None);
+    assert!(!obs.probes.stud_top_focus_verified);
+
+    let mut s = StudScenario::buy();
+    let cfg = v2_core::AppConfig::default();
+    let mut top = obs.clone();
+    top.probes.stud_focus_conflict = false;
+    top.probes.stud_top_focus_verified = true;
+    // Arm budget with 1 initial DpadDown (3 probes remain).
+    assert_eq!(s.step(&top, &cfg), BotAction::DpadDown.with_wait(350));
+    assert_eq!(s.main_menu_down_probes, 3);
+    // Repeated dual-focus conflict frames must Wait without emitting DpadDown or draining budget.
+    for _ in 0..4 {
+        assert_eq!(s.step(&obs, &cfg), BotAction::Wait(350));
+        assert_eq!(s.main_menu_down_probes, 3);
+    }
+}

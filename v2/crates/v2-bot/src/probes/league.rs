@@ -1227,7 +1227,10 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         let text = crate::ocr_norm::normalize_text(&w.text);
         text.contains("挑战") || text.contains("战清单") || text.contains("比赛次数上限")
     });
-    let (stud_main_focus_x, stud_submenu_focus_x, stud_top_focus_verified, stud_submenu_focus_y) =
+    let (top_off, client_h) = super::bgra::client_vertical_bounds(frame);
+    let client_y_offset = (top_off / frame.h as f64) as f32;
+    let client_y_scale = (client_h / frame.h as f64) as f32;
+    let (stud_main_focus_x, stud_submenu_focus_x, stud_top_focus_verified, stud_submenu_focus_y, stud_focus_conflict) =
         super::stud_nav_focus::stud_nav_focus(frame, words);
     let stud_skill_panel = skill_result_panel(frame, &v, words);
     let (stud_player_actions_panel, stud_player_actions_first_focused) =
@@ -1307,6 +1310,9 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         stud_submenu_focus_x,
         stud_submenu_focus_y,
         stud_top_focus_verified,
+        stud_focus_conflict,
+        client_y_offset,
+        client_y_scale,
         stud_training_uncompleted_selected: stud_is_uncompleted_training_selected(frame, words),
     }
 }

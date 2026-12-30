@@ -1196,8 +1196,8 @@ fn worker_loop_windows(deps: LoopDeps) {
                     format!("[窗口恢复] 停靠恢复：停机阶段重试：{}", outcome.message()));
             }
             let faulted = !stop.load(Ordering::Acquire)
-                && !lock(&engine).as_ref().is_some_and(|e|
-                    e.task_completed() || e.finish_current_match_stopped());
+                && lock(&engine).as_ref().is_none_or(|e|
+                    e.is_faulted() || (!e.task_completed() && !e.finish_current_match_stopped()));
             if parker::recovery_pending(&data_dir) {
                 lock(&state).push_log("warn", "[窗口恢复] 原窗口恢复：停靠仍未核实，暂不恢复原尺寸；两份恢复记录保留，下次按顺序重试");
             } else if let Some(restoration) = tick_state.window720.restore_for_session_end(faulted) {

@@ -454,7 +454,7 @@ impl MatchBrain {
     /// ≥ `ESCAPE_BACK_MIN_INTERVAL` 时按一次 B；连续 B 逃生达到换招次数后
     /// 升级为“上 → A → B”（与 [`Self::periodic_back`] 同款升级规则）。
     /// 未到阈值 / 在节流内返回 `None`（调用方继续原有逻辑，不盲等）。
-    fn timed_escape(&mut self, ctx: PageKind, threshold: Duration) -> Option<BotAction> {
+    fn timed_escape(&mut self, ctx: PageKind, threshold: Duration, has_pixels: bool) -> Option<BotAction> {
         let since = self.streak_since?;
         if since.elapsed() < threshold {
             return None;
@@ -467,7 +467,8 @@ impl MatchBrain {
         self.escape_back_at = Some(Instant::now());
         let k = self.escape_back_count;
         self.escape_back_count += 1;
-        let escalate = k >= BACK_FAIL_ESCALATIONS - 1
+        let escalate = !has_pixels
+            && k >= BACK_FAIL_ESCALATIONS - 1
             && (k - (BACK_FAIL_ESCALATIONS - 1)).is_multiple_of(BACK_FAIL_ESCALATIONS);
         if escalate {
             // C# `GamepadBackAfterConfirm, 3000`（Up 250ms 间隔同 `PadUpConfirm` 口径）。
@@ -1113,7 +1114,7 @@ impl MatchBrain {
         match page {
             PageKind::MainMenu => self.decide_main_menu(obs, streak),
             PageKind::MatchHub => self.decide_match_hub(obs, streak),
-            PageKind::ItemList => self.decide_item_list(streak),
+            PageKind::ItemList => self.decide_item_list(streak, probes.has_pixels),
             PageKind::HasConfirm => self.decide_has_confirm(obs, &text, streak),
             PageKind::LeaguePage => self.decide_league_page(obs, &text, streak),
             PageKind::LeagueSquadPage => BotAction::Back.with_wait(2500),
@@ -1143,7 +1144,7 @@ impl MatchBrain {
                 }
             }
             PageKind::PurchaseDialog => self.decide_purchase_dialog(obs, streak),
-            PageKind::PointsPage => self.decide_points_page(streak),
+            PageKind::PointsPage => self.decide_points_page(streak, probes.has_pixels),
             PageKind::InMatch => self.decide_in_match(obs, probes, streak),
             PageKind::MatchPause => self.decide_match_pause(obs, &text),
             PageKind::BootSplash => {
@@ -1201,7 +1202,7 @@ impl MatchBrain {
 
     /// C# 主菜单入口：下移后先用新的底部画面定格，再执行左右归位动作。
     fn decide_main_menu(&mut self, obs: &Observation, streak: u32) -> BotAction {
-        if let Some(action) = self.timed_escape(PageKind::MainMenu, NAV_ESCAPE_DURATION) {
+        if let Some(action) = self.timed_escape(PageKind::MainMenu, NAV_ESCAPE_DURATION, obs.probes.has_pixels) {
             self.main_menu_lowered = false;
             return action;
         }
@@ -1222,7 +1223,7 @@ impl MatchBrain {
     /// G37：有像素焦点格时以焦点视觉为准（`HubTileLocator::IsFocusedOnTarget`）；
     /// 焦点明确在别卡 → 右移；判不出才退回标题词判据（C# frame == null 降级路径）。
     fn decide_match_hub(&mut self, obs: &Observation, streak: u32) -> BotAction {
-        if let Some(action) = self.timed_escape(PageKind::MatchHub, NAV_ESCAPE_DURATION) {
+        if let Some(action) = self.timed_escape(PageKind::MatchHub, NAV_ESCAPE_DURATION, obs.probes.has_pixels) {
             return action;
         }
         let confirm_wait = if streak >= STUCK_STREAK { 5000 } else { 2500 };
@@ -1245,8 +1246,8 @@ impl MatchBrain {
     }
 
     /// 物品列表：A 选中当前焦点行；多轮无效 B 退出由购买状态机重导航。
-    fn decide_item_list(&mut self, streak: u32) -> BotAction {
-        if let Some(action) = self.timed_escape(PageKind::ItemList, NAV_ESCAPE_DURATION) {
+    fn decide_item_list(&mut self, streak: u32, has_pixels: bool) -> BotAction {
+        if let Some(action) = self.timed_escape(PageKind::ItemList, NAV_ESCAPE_DURATION, has_pixels) {
             return action;
         }
         BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2500 })
@@ -1417,8 +1418,8 @@ impl MatchBrain {
     }
 
     /// 积分页：进入「我的联赛物品」；导航失效时 B 回退重导航。
-    fn decide_points_page(&mut self, streak: u32) -> BotAction {
-        if let Some(action) = self.timed_escape(PageKind::PointsPage, NAV_ESCAPE_DURATION) {
+    fn decide_points_page(&mut self, streak: u32, has_pixels: bool) -> BotAction {
+        if let Some(action) = self.timed_escape(PageKind::PointsPage, NAV_ESCAPE_DURATION, has_pixels) {
             return action;
         }
         BotAction::Confirm.with_wait(if streak >= STUCK_STREAK { 5000 } else { 2500 })
@@ -1438,7 +1439,7 @@ impl MatchBrain {
         // 比赛中超时兜底：远超一场比赛时长仍停留才 B 逃生（墙钟 30 分钟，
         // 且两次 B 之间至少隔 10s——旧轮数口径在 Rust 拍速下 1~2 分钟就 B，
         // 之后每拍都 B，B 在比赛中是铲球键）。
-        if let Some(action) = self.timed_escape(PageKind::InMatch, IN_MATCH_ESCAPE_DURATION) {
+        if let Some(action) = self.timed_escape(PageKind::InMatch, IN_MATCH_ESCAPE_DURATION, obs.probes.has_pixels) {
             return action;
         }
         // 右上角「跳过比赛✅」横幅：按暂停键打开暂停菜单（对局获胜二次把关在 MatchPause）。
@@ -1617,7 +1618,7 @@ impl MatchBrain {
         //（30 轮 + 120s 双重门，B9：旧轮数口径在 Rust 拍速下 10~20 秒就 B）。
         // 墙钟未到时不 Wait，直接落到下面的过场快按兜底。
         if in_match && streak >= escape_at && obs.word_count() > 0 {
-            if let Some(action) = self.timed_escape(page, UNKNOWN_ESCAPE_IN_MATCH_DURATION) {
+            if let Some(action) = self.timed_escape(page, UNKNOWN_ESCAPE_IN_MATCH_DURATION, probes.has_pixels) {
                 return action;
             }
         } else if streak >= escape_at && obs.word_count() > 0 {
@@ -1712,7 +1713,8 @@ impl MatchBrain {
         period: u32,
     ) -> BotAction {
         let k = (streak - threshold) / period.max(1);
-        let escalate = k >= BACK_FAIL_ESCALATIONS - 1
+        let escalate = !obs.probes.has_pixels
+            && k >= BACK_FAIL_ESCALATIONS - 1
             && (k - (BACK_FAIL_ESCALATIONS - 1)).is_multiple_of(BACK_FAIL_ESCALATIONS);
         if escalate {
             // C# `GamepadBackAfterConfirm, 3000`（Up 250ms 间隔同 `PadUpConfirm` 口径）。

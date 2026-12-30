@@ -242,11 +242,26 @@ pub struct ScreenProbes {
     pub stud_submenu_focus_x: Option<f32>,
     pub stud_submenu_focus_y: Option<f32>,
     pub stud_top_focus_verified: bool,
+    /// True when both top-tab pill and bottom-tile outline appear simultaneously.
+    pub stud_focus_conflict: bool,
+    /// Vertical client-area mapping for windowed WGC frames containing a title bar.
+    pub client_y_offset: f32,
+    pub client_y_scale: f32,
     /// 种马培育筛选页是否已高亮选中「未完成培育」行。
     pub stud_training_uncompleted_selected: bool,
 }
 
 impl ScreenProbes {
+    /// Convert full-frame normalized Y to client-area normalized Y when a title bar was detected.
+    #[must_use]
+    pub(crate) fn client_y(&self, frame_y: f32) -> f32 {
+        if self.client_y_scale > 0.0 && self.client_y_scale < 0.999 {
+            (frame_y - self.client_y_offset) / self.client_y_scale
+        } else {
+            frame_y
+        }
+    }
+
     /// A verified loader is a veto even over readable background text.
     /// A weak corner hint is only a veto without independent evidence.
     /// This predicate never grants permission to issue a key.

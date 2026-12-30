@@ -695,6 +695,7 @@ impl BotEngine {
             && (crate::match_brain::is_replay_cutscene(obs)
                 || obs.contains_any(&["比赛统计", "比赛回放", "精彩回放"]))
             && obs.popup_buttons.is_empty()
+            && !obs.probes.corner_loading_verified
             && !dialog_review::protected(obs)
             && !crate::match_brain::has_cancel_words(obs)
             && popup_safety::sensitive_reason(obs).is_none()
@@ -1419,9 +1420,127 @@ mod diagnostic_reason_tests {
         assert_ne!(engine.last_decision_reason.as_ref().map(|r| r.code), Some("post_match_replay_footer"));
 
         engine.collection_guard = false;
-        let mut sensitive = obs;
-        sensitive.words.push(crate::Word { text: "取消".into(), x: 0.45, y: 0.60, w: 0.10, h: 0.05, score: 0.98 });
-        let _sens = engine.tick_with_fragment_reread(&sensitive, true, &mut |_| None);
+        let mut sensitive = obs.clone();
+        let mut sw = sensitive.words.clone();
+        sw.push(crate::Word { text: "取消".into(), x: 0.45, y: 0.60, w: 0.10, h: 0.05, score: 0.98 });
+        sensitive.replace_words(sw);
+        let sens = engine.tick_with_fragment_reread(&sensitive, true, &mut |_| None);
         assert_ne!(engine.last_decision_reason.as_ref().map(|r| r.code), Some("post_match_replay_footer"));
+        assert!(!sens.is_confirm(), "FullTime with cancel word must not confirm: {sens:?}");
+
+        let mut loading = obs.clone();
+        loading.probes.corner_loading_verified = true;
+        let load_act = engine.tick_with_fragment_reread(&loading, true, &mut |_| None);
+        assert!(!load_act.is_confirm(), "FullTime with verified loader must not confirm: {load_act:?}");
+
+        // Clean FullTime replay footer still advances immediately on tick 1.
+        assert!(engine.tick_with_fragment_reread(&obs, true, &mut |_| None).is_confirm());
+    }
+
+    #[test]
+    fn release_replay_modal_escape_never_blind_confirms_on_pixel_frame() {
+        struct RecordingPad {
+            a_pressed: bool,
+        }
+        impl v2_input::PadSink for RecordingPad {
+            fn publish(&mut self, state: &v2_input::PadState) {
+                if (state.buttons & v2_input::buttons::A) != 0 {
+                    self.a_pressed = true;
+                }
+            }
+            fn heartbeat(&mut self, _: u64) {}
+            fn panic_release(&mut self) {}
+        }
+        struct OkSource;
+        impl crate::engine::Capturer for OkSource {
+            fn next_frame(&mut self, _: u32) -> std::io::Result<Option<v2_vision::Frame>> { Ok(None) }
+            fn input_target_valid(&self) -> bool { true }
+            fn backend_name(&self) -> &'static str { "test" }
+            fn recycle(&mut self, _: Vec<u8>) {}
+        }
+
+        let mut engine = BotEngine::new(AppConfig { dry_run: false, ..Default::default() });
+        engine.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+        assert!(engine.set_active("intl"));
+
+        let mut obs = Observation {
+            words: vec![
+                crate::Word { text: "异常".into(), x: 0.46, y: 0.40, w: 0.08, h: 0.04, score: 0.98 },
+                crate::Word { text: "取消".into(), x: 0.46, y: 0.72, w: 0.08, h: 0.04, score: 0.98 },
+            ],
+            ..Default::default()
+        };
+        obs.probes.has_pixels = true;
+        obs.probes.dialog_panel_on_black = true;
+
+        let mut pad = RecordingPad { a_pressed: false };
+        let mut src = OkSource;
+        for step in 0..55 {
+            let act = engine.tick(&obs);
+            assert!(!act.is_confirm(), "step {step} emitted confirm: {act:?}");
+            assert!(!matches!(act.inner(), BotAction::DpadUp), "step {step} emitted DpadUp: {act:?}");
+            if !matches!(act.inner(), BotAction::Nothing | BotAction::Wait(_) | BotAction::IdleTap) {
+                let _ = engine.execute_on_observation(
+                    act.inner().clone(),
+                    &obs,
+                    crate::engine::FrameEvidence::from_observation(&obs, true, true, false),
+                    0,
+                    &mut src,
+                    &mut pad,
+                );
+            }
+        }
+        assert!(!pad.a_pressed, "modal escape must never press A on dummy pad");
+    }
+
+    #[test]
+    fn release_replay_reconnect_structural_flicker_budget_stays_bounded() {
+        let mut obs = Observation {
+            words: vec![
+                crate::Word { text: "异常".into(), x: 0.46, y: 0.40, w: 0.08, h: 0.04, score: 0.98 },
+                crate::Word { text: "取消".into(), x: 0.46, y: 0.72, w: 0.08, h: 0.04, score: 0.98 },
+            ],
+            ..Default::default()
+        };
+        obs.probes.has_pixels = true;
+        obs.probes.dialog_panel_on_black = true;
+        let mut blank = Observation::default();
+        blank.probes.has_pixels = true;
+        blank.probes.dialog_panel_on_black = true;
+        // A flicker frame with too many words drops structural matching for 1 tick.
+        let mut flicker = obs.clone();
+        let mut fw = flicker.words.clone();
+        for i in 0..6 {
+            fw.push(crate::Word { text: format!("字{i}"), x: 0.1, y: 0.1 + i as f32 * 0.05, w: 0.05, h: 0.03, score: 0.9 });
+        }
+        flicker.replace_words(fw);
+
+        for period in [0usize, 8, 2] {
+            let mut watch = crate::popup_brain::ReconnectWatch::new();
+            let (mut act, mut pending) = (0usize, 0usize);
+            for i in 0..48usize {
+                let is_flicker = period != 0 && (i + 1) % period == 0;
+                let frame = if is_flicker { &flicker } else { &obs };
+                match watch.observe_with_probes(frame, &frame.probes).0 {
+                    crate::popup_brain::ReconnectVerdict::Act => act += 1,
+                    crate::popup_brain::ReconnectVerdict::Pending => pending += 1,
+                    crate::popup_brain::ReconnectVerdict::None => {}
+                }
+            }
+            assert!(act <= 6, "period={period} exceeded structural Act cap: act={act}, pending={pending}");
+            assert!(pending <= 6, "period={period} exceeded structural Pending cap: act={act}, pending={pending}");
+        }
+        // Sustained clear departure (3 non-modal frames) resets budget cleanly for a new modal.
+        let mut watch = crate::popup_brain::ReconnectWatch::new();
+        for _ in 0..10 {
+            let _ = watch.observe_with_probes(&obs, &obs.probes);
+        }
+        let mut clear = Observation::default();
+        clear.probes.has_pixels = true;
+        for _ in 0..3 {
+            assert_eq!(watch.observe_with_probes(&clear, &clear.probes).0, crate::popup_brain::ReconnectVerdict::None);
+        }
+        assert_eq!(watch.observe_with_probes(&obs, &obs.probes).0, crate::popup_brain::ReconnectVerdict::Pending);
+        assert_eq!(watch.observe_with_probes(&obs, &obs.probes).0, crate::popup_brain::ReconnectVerdict::Act);
     }
 }

@@ -19,12 +19,26 @@ pub(super) fn handoff_target_for(next_task: Option<&str>) -> HandoffTarget {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PendingHandoff {
+    FirstTargetSeen,
+    CommitChain {
+        page: PageKind,
+        completed_task: Option<String>,
+        next_id: String,
+    },
+    CommitLegacy {
+        page: PageKind,
+    },
+}
+
 pub(super) struct QueueReturn {
     start: Instant,
     last: Option<Instant>,
     paused_at: Option<Instant>,
     presses: u8,
     pending_press: Option<(Option<Instant>, Option<PageKind>)>,
+    pending_handoff: Option<PendingHandoff>,
     target_seen: Option<PageKind>,
     target: HandoffTarget,
     completed_task: Option<String>,
@@ -40,6 +54,7 @@ impl Default for QueueReturn {
             paused_at: None,
             presses: 0,
             pending_press: None,
+            pending_handoff: None,
             target_seen: None,
             target: HandoffTarget::MainMenu,
             completed_task: None,
@@ -58,6 +73,7 @@ impl QueueReturn {
             paused_at: None,
             presses: 0,
             pending_press: None,
+            pending_handoff: None,
             target_seen: None,
             target,
             completed_task: Some(completed_task),
@@ -110,6 +126,72 @@ impl BotEngine {
         }
     }
 
+    pub(super) fn rollback_pending_queue_handoff(&mut self) {
+        if let Some(state) = &mut self.queue_return {
+            if state.pending_handoff.take().is_some() {
+                state.target_seen = None;
+            }
+        }
+    }
+
+    /// Commit a deferred queue handoff only after window identity, frame age,
+    /// and stop token checks pass. Returns `false` if an unregistered target faulted.
+    pub(super) fn commit_pending_queue_handoff(&mut self) -> bool {
+        let pending = self.queue_return.as_mut().and_then(|state| state.pending_handoff.take());
+        match pending {
+            Some(PendingHandoff::CommitChain { page, completed_task, next_id }) => {
+                self.apply_queue_handoff_chain(page, completed_task, next_id)
+            }
+            Some(PendingHandoff::CommitLegacy { page }) => {
+                self.apply_queue_handoff_legacy(page);
+                true
+            }
+            Some(PendingHandoff::FirstTargetSeen) | None => true,
+        }
+    }
+
+    fn apply_queue_handoff_chain(
+        &mut self,
+        page: PageKind,
+        completed_task: Option<String>,
+        next_id: String,
+    ) -> bool {
+        let hub_name = if page == PageKind::MatchHub { "比赛大厅" } else { "主菜单" };
+        self.queue_return = None;
+        if self.queue_chain.front().map(String::as_str) == Some(next_id.as_str()) {
+            self.queue_chain.pop_front();
+        }
+        if self.set_active(&next_id) {
+            self.session.stopped = false;
+            self.session.task_completed = false;
+            self.session.stop_note = None;
+            self.return_after_goal = !self.queue_chain.is_empty();
+            self.last_page = page;
+            self.last_screen_label = None;
+            self.wait_watch.force_read = true;
+            if let Some(done_id) = completed_task {
+                self.pending_queue_handoff = Some((done_id, next_id.clone()));
+            }
+            self.diag_logs.push(format!("[任务接力] 已在{hub_name}核实入口，无缝衔接下一项：{next_id}"));
+            true
+        } else {
+            self.session.task_completed = false;
+            self.return_after_goal = false;
+            self.queue_chain.clear();
+            self.stop_for_fault(format!("任务接力目标 {next_id} 未注册，已停止队列"));
+            self.diag_logs.push(format!("[任务接力] 下一项 {next_id} 未注册，停止队列"));
+            false
+        }
+    }
+
+    fn apply_queue_handoff_legacy(&mut self, page: PageKind) {
+        self.queue_return = None;
+        self.last_page = page;
+        self.last_screen_label = None;
+        self.session.stopped = true;
+        self.diag_logs.push("[任务接力] 已核实主菜单，复用游戏窗口".into());
+    }
+
     pub fn enable_queue_return(&mut self) {
         self.return_after_goal = true;
     }
@@ -128,12 +210,15 @@ impl BotEngine {
         let gap = self.input_gap_left(now);
         let Some(state) = &mut self.queue_return else { return BotAction::Nothing };
         state.pending_press = None;
+        state.pending_handoff = None;
         self.last_page = PageKind::Unknown;
         self.last_screen_label = None;
         let is_chain = state.next_task.is_some();
         let timeout = if is_chain { Duration::from_secs(35) } else { Duration::from_secs(12) };
         let max_presses = if is_chain { 14 } else { 5 };
-        if now.duration_since(state.start) >= timeout {
+        // During a paused single-step, freeze timeout evaluation at `paused_at`.
+        let effective_now = state.paused_at.map_or(now, |paused_at| paused_at.min(now));
+        if effective_now.saturating_duration_since(state.start) >= timeout {
             let target = state.target;
             let presses = state.presses;
             self.queue_return = None;
@@ -187,6 +272,9 @@ impl BotEngine {
             }
         }
         let Some(state) = &mut self.queue_return else { return wait };
+        // Prioritize verified workshop subpages and semantic spending guards
+        // before accepting a general `MainMenu`/`MatchHub` handoff target.
+        let stud_exit = verified_stud_exit(obs);
         let at_target = match state.target {
             HandoffTarget::MainMenu => page == PageKind::MainMenu,
             HandoffTarget::MatchHubOrMainMenu => {
@@ -196,49 +284,46 @@ impl BotEngine {
             }
         };
         if at_target
+            && stud_exit.is_none()
+            && !sensitive
+            && crate::engine::popup_safety::sensitive_reason(obs).is_none()
             && obs.popup_buttons.is_empty()
             && !DialogReview::has_next_footer(obs)
-            && !obs.contains_any(&["确认", "取消", "付款", "购买", "消耗", "删除"])
+            && !obs.contains_any(&[
+                "确认", "取消", "付款", "购买", "消耗", "删除",
+                "使用GP", "使用金币", "执行训练课", "选择要使用的物品",
+            ])
         {
             // Two different eligible pages in a transition are not a stable destination.
             if state.target_seen.replace(page) != Some(page) {
+                if self.defer_queue_handoff_commit {
+                    state.pending_handoff = Some(PendingHandoff::FirstTargetSeen);
+                }
                 return wait;
             }
             let next_task = state.next_task.clone();
             let completed_task = state.completed_task.clone();
             if let Some(next_id) = next_task {
-                let hub_name = if page == PageKind::MatchHub { "比赛大厅" } else { "主菜单" };
-                self.queue_return = None;
-                if self.queue_chain.front().map(String::as_str) == Some(next_id.as_str()) {
-                    self.queue_chain.pop_front();
-                }
-                if self.set_active(&next_id) {
-                    self.session.stopped = false;
-                    self.session.task_completed = false;
-                    self.session.stop_note = None;
-                    self.return_after_goal = !self.queue_chain.is_empty();
-                    self.last_page = page;
-                    self.last_screen_label = None;
-                    self.wait_watch.force_read = true;
-                    if let Some(done_id) = completed_task {
-                        self.pending_queue_handoff = Some((done_id, next_id.clone()));
-                    }
-                    self.diag_logs.push(format!("[任务接力] 已在{hub_name}核实入口，无缝衔接下一项：{next_id}"));
+                if self.defer_queue_handoff_commit {
+                    state.pending_handoff = Some(PendingHandoff::CommitChain {
+                        page,
+                        completed_task,
+                        next_id,
+                    });
                     return BotAction::Wait(400);
                 }
-                self.session.task_completed = false;
-                self.return_after_goal = false;
-                self.queue_chain.clear();
-                self.stop_for_fault(format!("任务接力目标 {next_id} 未注册，已停止队列"));
-                self.diag_logs.push(format!("[任务接力] 下一项 {next_id} 未注册，停止队列"));
+                return if self.apply_queue_handoff_chain(page, completed_task, next_id) {
+                    BotAction::Wait(400)
+                } else {
+                    BotAction::Nothing
+                };
+            }
+            if self.defer_queue_handoff_commit {
+                state.pending_handoff = Some(PendingHandoff::CommitLegacy { page });
                 return BotAction::Nothing;
             }
             // Legacy `enable_queue_return()` path (no `next_task`): stop at verified MainMenu.
-            self.queue_return = None;
-            self.last_page = page;
-            self.last_screen_label = None;
-            self.session.stopped = true;
-            self.diag_logs.push("[任务接力] 已核实主菜单，复用游戏窗口".into());
+            self.apply_queue_handoff_legacy(page);
             return BotAction::Nothing;
         }
         state.target_seen = None;
@@ -246,7 +331,7 @@ impl BotEngine {
         // workshop departure contract. A live receipt cannot be skipped as a
         // generic navigation page. Existing foreground receipt review ran
         // above, preserving completed-task acknowledgement behavior.
-        if let Some(intent)=verified_stud_exit(obs) {
+        if let Some(intent) = stud_exit {
             if state.presses >= max_presses || obs.probes.loading_veto(true) {
                 return wait;
             }
@@ -599,5 +684,167 @@ mod loader_handoff_tests {
         assert_eq!(state.presses, 0);
         assert!(state.last.is_none());
         assert!(state.last_back.is_none());
+    }
+
+    #[test]
+    fn queue_return_single_step_after_long_pause_does_not_timeout() {
+        let mut e = queued("intl", "intlstudtrain");
+        e.set_paused(true);
+        let paused_at = Instant::now() - Duration::from_secs(40);
+        if let Some(state) = e.queue_return.as_mut() {
+            state.start = paused_at - Duration::from_secs(5);
+            state.paused_at = Some(paused_at);
+        }
+        e.request_step();
+        let mut obs = Observation::default();
+        obs.probes.has_pixels = true;
+        let act = e.review_queue_return(&obs, PageKind::Unknown, true, Instant::now());
+        assert!(matches!(act, BotAction::Wait(_)), "single step after long pause must not time out: {act:?}");
+        assert!(!e.is_stopped());
+        assert!(e.queue_return.is_some());
+    }
+
+    #[test]
+    fn release_replay_queue_handoff_requires_valid_window_identity() {
+        use std::path::Path;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use v2_core::config::OcrModelTier;
+        use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+
+        struct SeqSource {
+            frame: Frame,
+            valid_seq: Vec<bool>,
+            idx: Arc<AtomicUsize>,
+            checks: Arc<AtomicUsize>,
+        }
+        impl Capturer for SeqSource {
+            fn next_frame(&mut self, _: u32) -> std::io::Result<Option<Frame>> {
+                Ok(Some(Frame {
+                    bgra: self.frame.bgra.clone(),
+                    w: self.frame.w,
+                    h: self.frame.h,
+                    stride: self.frame.stride,
+                    dbg: self.frame.dbg.clone(),
+                }))
+            }
+            fn input_target_valid(&self) -> bool {
+                self.checks.fetch_add(1, Ordering::SeqCst);
+                let i = self.idx.load(Ordering::SeqCst).min(self.valid_seq.len() - 1);
+                self.valid_seq[i]
+            }
+            fn backend_name(&self) -> &'static str { "test" }
+            fn recycle(&mut self, _: Vec<u8>) {}
+        }
+        struct DummyPad;
+        impl v2_input::PadSink for DummyPad {
+            fn publish(&mut self, _: &v2_input::PadState) {}
+            fn heartbeat(&mut self, _: u64) {}
+            fn panic_release(&mut self) {}
+        }
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let (bgra, w, h) = load_image_bgra(
+            &repo.join("tests/EfootballBot.Tests/TestData/stud/stud_12_main_menu_after.png")
+        ).unwrap();
+        let frame = Frame { bgra, w, h, stride: w * 4, dbg: "main".into() };
+        let mut vision = Vision::from_models_dir(
+            repo.join("src/EfootballBot/models"), Ep::Cpu,
+            VisionOptions { tier: OcrModelTier::Tiny, ..Default::default() },
+        ).unwrap();
+
+        // Case [true, false]: second frame loses window identity -> handoff must NOT commit.
+        let mut e = queued("intl", "intlstudtrain");
+        e.set_queue_chain(vec!["intlstudtrain".into()]);
+        let idx = Arc::new(AtomicUsize::new(0));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let mut src = SeqSource {
+            frame: Frame { bgra: frame.bgra.clone(), w: frame.w, h: frame.h, stride: frame.stride, dbg: frame.dbg.clone() },
+            valid_seq: vec![true, false],
+            idx: Arc::clone(&idx),
+            checks: Arc::clone(&checks),
+        };
+        let mut pad = DummyPad;
+        let a1 = e.run_step(&mut src, &mut vision, &mut pad).unwrap();
+        assert!(matches!(a1, BotAction::Wait(_)));
+        idx.store(1, Ordering::SeqCst);
+        let a2 = e.run_step(&mut src, &mut vision, &mut pad).unwrap();
+        assert_eq!(a2, BotAction::Nothing);
+        assert_eq!(e.active_scenario_id(), Some("intl"), "must not switch scenario on invalid window");
+        assert!(e.queue_return.is_some());
+        let out = e.poll_side_channels();
+        assert_eq!(out.handoff_switched, None);
+        assert_eq!(out.queue_task_completed, None);
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+
+        // Case [false, true, true]: invalid frame 1 rolls back target_seen, requiring 2 valid frames after.
+        let mut e2 = queued("intl", "intlstudtrain");
+        e2.set_queue_chain(vec!["intlstudtrain".into()]);
+        let idx2 = Arc::new(AtomicUsize::new(0));
+        let checks2 = Arc::new(AtomicUsize::new(0));
+        let mut src2 = SeqSource { frame, valid_seq: vec![false, true, true], idx: Arc::clone(&idx2), checks: Arc::clone(&checks2) };
+        let b1 = e2.run_step(&mut src2, &mut vision, &mut pad).unwrap();
+        assert_eq!(b1, BotAction::Nothing);
+        assert_eq!(e2.queue_return.as_ref().unwrap().target_seen, None);
+        idx2.store(1, Ordering::SeqCst);
+        let b2 = e2.run_step(&mut src2, &mut vision, &mut pad).unwrap();
+        assert!(matches!(b2, BotAction::Wait(_)));
+        assert_eq!(e2.active_scenario_id(), Some("intl"), "first valid frame after rejection must not switch");
+        idx2.store(2, Ordering::SeqCst);
+        let _b3 = e2.run_step(&mut src2, &mut vision, &mut pad).unwrap();
+        assert_eq!(e2.active_scenario_id(), Some("intlstudtrain"));
+        let out2 = e2.poll_side_channels();
+        assert_eq!(out2.handoff_switched.as_deref(), Some("intlstudtrain"));
+        assert_eq!(out2.queue_task_completed.as_deref(), Some("intl"));
+    }
+
+    #[test]
+    fn release_replay_queue_handoff_rejects_contract_subpage_and_sensitive_main_menu() {
+        use std::path::Path;
+        use v2_core::config::OcrModelTier;
+        use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let root = repo.join("tests/EfootballBot.Tests/TestData");
+        let models = repo.join("src/EfootballBot/models");
+        let observe = |rel: &str, cfg: &AppConfig, vision: &mut Vision| {
+            let (bgra, w, h) = load_image_bgra(&root.join(rel)).unwrap();
+            let f = Frame { bgra, w, h, stride: w * 4, dbg: rel.into() };
+            let mut p = BotEngine::new(cfg.clone());
+            p.observe(&f, vision).unwrap()
+        };
+        for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+            let cfg = AppConfig { ocr_tier: tier, dry_run: true, ..Default::default() };
+            let mut vision = Vision::from_models_dir(&models, Ep::Cpu, VisionOptions { tier, ..Default::default() }).unwrap();
+            let contract_sub = observe("stud/stud_05_contract_normal_list.png", &cfg, &mut vision);
+            let main_menu = observe("stud/stud_12_main_menu_after.png", &cfg, &mut vision);
+
+            let mut e = queued("intlstudbuy", "intl");
+            let t = Instant::now();
+            let act1 = e.review_queue_return(&contract_sub, PageKind::MainMenu, true, t);
+            assert_eq!(act1, BotAction::Back, "{tier:?} contract subpage must Back, got {act1:?}");
+            assert_eq!(e.active_scenario_id(), Some("intlstudbuy"));
+            let act2 = e.review_queue_return(&contract_sub, PageKind::MainMenu, true, t + Duration::from_millis(1900));
+            assert_eq!(act2, BotAction::Back, "{tier:?} contract subpage must not hand off on frame 2: {act2:?}");
+            assert_eq!(e.active_scenario_id(), Some("intlstudbuy"));
+
+            // Clean main menu still hands off cleanly in 2 frames.
+            let mut clean = queued("intlstudbuy", "intl");
+            assert!(matches!(clean.review_queue_return(&main_menu, PageKind::MainMenu, true, t), BotAction::Wait(_)));
+            assert!(matches!(clean.review_queue_return(&main_menu, PageKind::MainMenu, true, t + Duration::from_millis(350)), BotAction::Wait(_)));
+            assert_eq!(clean.active_scenario_id(), Some("intl"), "{tier:?} clean main menu hands off");
+
+            // Sensitive text overlays on MainMenu must block handoff across both frames.
+            for needle in ["支付", "花费", "签约", "抽取", "扣除", "使用GP", "执行训练课", "付款", "购买", "取消", "是否要消耗"] {
+                let mut sens = main_menu.clone();
+                let mut words = sens.words.clone();
+                words.push(crate::Word { text: needle.into(), x: 0.44, y: 0.42, w: 0.12, h: 0.04, score: 0.99 });
+                sens.replace_words(words);
+                let mut se = queued("intl", "intlstudtrain");
+                let _ = se.review_queue_return(&sens, PageKind::MainMenu, true, t);
+                let _ = se.review_queue_return(&sens, PageKind::MainMenu, true, t + Duration::from_millis(350));
+                assert_eq!(se.active_scenario_id(), Some("intl"), "{tier:?} sensitive '{needle}' must block handoff");
+            }
+        }
     }
 }

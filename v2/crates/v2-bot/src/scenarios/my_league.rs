@@ -1669,7 +1669,17 @@ impl Scenario for MyLeagueScenario {
             }
             MenuScreen::HasConfirm => BotAction::Nothing,
             MenuScreen::MatchStartPage => BotAction::Confirm,
-            MenuScreen::FullTime => BotAction::Confirm,
+            MenuScreen::FullTime => {
+                if obs.probes.has_pixels
+                    && (obs.probes.corner_loading_verified
+                        || crate::match_brain::has_cancel_words(obs)
+                        || crate::engine::popup_safety::sensitive_reason(obs).is_some())
+                {
+                    BotAction::Wait(350)
+                } else {
+                    BotAction::Confirm
+                }
+            }
             // B1：比赛中不回 IdleTap——IdleTap 是死动作（只发中性状态），
             // 且会抢占 MatchBrain 的跳过/回放快按/无 HUD 快按/推进键决策。
             // 回 Nothing 把决策权交给 MatchBrain；它真在踢时自会回 IdleTap。

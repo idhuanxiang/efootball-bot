@@ -167,26 +167,26 @@ fn top_focus(v: &BgraView<'_>, top_off: f32, client_h: f32, words: &[Word]) -> b
 }
 
 /// Returns (bottom-main-focus-x, workshop-submenu-focus-x,
-/// verified-top-tab-focus, workshop-submenu-focus-y).
-/// The last coordinate distinguishes vertically stacked cards sharing X.
+/// verified-top-tab-focus, workshop-submenu-focus-y, dual-focus-conflict).
+/// The Y coordinate distinguishes vertically stacked cards sharing X.
 /// None is intentional when focus is unverified or the screenshot is in flight.
-pub(super) fn stud_nav_focus(frame: &Frame, words: &[Word]) -> (Option<f32>, Option<f32>, bool, Option<f32>) {
-    let Some(v) = BgraView::from_frame(frame) else { return (None, None, false, None) };
+pub(super) fn stud_nav_focus(frame: &Frame, words: &[Word]) -> (Option<f32>, Option<f32>, bool, Option<f32>, bool) {
+    let Some(v) = BgraView::from_frame(frame) else { return (None, None, false, None, false) };
     let (top_off, client_h) = client_vertical_bounds(frame);
     let (top_off, client_h) = (top_off as f32, client_h as f32);
     if main_context(words, top_off, client_h, v.h) {
         let bottom = find(&v, top_off, client_h, &[MAIN]);
         let top = top_focus(&v, top_off, client_h, words);
         if bottom.is_some() && top {
-            return (None, None, false, None);
+            return (None, None, false, None, true);
         }
-        return (bottom.map(|c| c.x), None, top, None);
+        return (bottom.map(|c| c.x), None, top, None, false);
     }
     if submenu_context(words, top_off, client_h, v.h) {
         let card = find(&v, top_off, client_h, &SUBMENU);
-        return (None, card.map(|c| c.x), false, card.map(|c| c.y));
+        return (None, card.map(|c| c.x), false, card.map(|c| c.y), false);
     }
-    (None, None, false, None)
+    (None, None, false, None, false)
 }
 
 #[cfg(test)]
@@ -238,9 +238,9 @@ mod tests {
         ] {
             let frame = image(name);
             for f in [&frame, &half(&frame)] {
-                let (main, sub, tab, sub_y) = stud_nav_focus(f, &words_main());
+                let (main, sub, tab, sub_y, conflict) = stud_nav_focus(f, &words_main());
                 assert!(expected.map_or(main.is_none(), |x| close(main, x)), "{name} {} {main:?}", f.w);
-                assert_eq!((sub, tab, sub_y), (None, top, None), "{name} {}", f.w);
+                assert_eq!((sub, tab, sub_y, conflict), (None, top, None, false), "{name} {}", f.w);
             }
         }
     }
@@ -256,9 +256,9 @@ mod tests {
         ] {
             let frame = image(name);
             for f in [&frame, &half(&frame)] {
-                let (main, sub, tab, sub_y) = stud_nav_focus(f, &words_sub(title, item));
+                let (main, sub, tab, sub_y, conflict) = stud_nav_focus(f, &words_sub(title, item));
                 assert!(close(sub, x) && close(sub_y, y), "{name} {} {sub:?} {sub_y:?}", f.w);
-                assert_eq!((main, tab), (None, false));
+                assert_eq!((main, tab, conflict), (None, false, false));
             }
         }
     }
@@ -281,19 +281,19 @@ mod tests {
         let mut frame = Frame { bgra: vec![0; 640 * 360 * 4], w: 640, h: 360, stride: 640 * 4, dbg: String::new() };
         let words = words_sub("合约", "普通主教练");
         draw(&mut frame, SUBMENU[2]);
-        let (_, x, _, y) = stud_nav_focus(&frame, &words);
-        assert!(close(x, 0.8) && close(y, 0.6995));
+        let (_, x, _, y, conflict) = stud_nav_focus(&frame, &words);
+        assert!(close(x, 0.8) && close(y, 0.6995) && !conflict);
         draw(&mut frame, SUBMENU[1]);
-        assert_eq!(stud_nav_focus(&frame, &words), (None, None, false, None));
+        assert_eq!(stud_nav_focus(&frame, &words), (None, None, false, None, false));
     }
 
     #[test]
     fn no_focus_without_page_context_or_card_outline() {
         let frame = image("stud_03_contract_home.png");
-        assert_eq!(stud_nav_focus(&frame, &[]), (None, None, false, None));
+        assert_eq!(stud_nav_focus(&frame, &[]), (None, None, false, None, false));
         let black = Frame { bgra: vec![0; 640 * 360 * 4], w: 640, h: 360, stride: 640 * 4, dbg: String::new() };
-        assert_eq!(stud_nav_focus(&black, &words_main()), (None, None, false, None));
-        assert_eq!(stud_nav_focus(&black, &words_sub("合约", "普通球员")), (None, None, false, None));
+        assert_eq!(stud_nav_focus(&black, &words_main()), (None, None, false, None, false));
+        assert_eq!(stud_nav_focus(&black, &words_sub("合约", "普通球员")), (None, None, false, None, false));
     }
 
     #[test]
@@ -320,15 +320,15 @@ mod tests {
             let raw = image(name);
             let padded = pad_titlebar(&raw, bar);
             let words = shift_words(words_main(), bar as f32, raw.h as f32);
-            let (main, sub, tab, sub_y) = stud_nav_focus(&padded, &words);
+            let (main, sub, tab, sub_y, conflict) = stud_nav_focus(&padded, &words);
             assert!(expected.map_or(main.is_none(), |x| close(main, x)), "{name} {main:?}");
-            assert_eq!((sub, tab, sub_y), (None, top, None), "{name}");
+            assert_eq!((sub, tab, sub_y, conflict), (None, top, None, false), "{name}");
         }
         let raw = image("stud_04_contract_normal.png");
         let padded = pad_titlebar(&raw, bar);
         let words = shift_words(words_sub("合约", "普通球员"), bar as f32, raw.h as f32);
-        let (main, sub, tab, sub_y) = stud_nav_focus(&padded, &words);
+        let (main, sub, tab, sub_y, conflict) = stud_nav_focus(&padded, &words);
         assert!(close(sub, 0.8) && close(sub_y, 0.344), "{sub:?} {sub_y:?}");
-        assert_eq!((main, tab), (None, false));
+        assert_eq!((main, tab, conflict), (None, false, false));
     }
 }

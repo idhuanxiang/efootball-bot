@@ -25,10 +25,10 @@ static USER_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)([a-z]:(?:\\+|/)users(?:\\+|/)|/(?:home|users)/)[^\\/\r\n"':]+"#).unwrap()
 });
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b").unwrap()
+    Regex::new(r"(?i)(?-u:\b)[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?-u:\b)").unwrap()
 });
 static STEAMID64: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b7656119\d{10}\b").unwrap());
+    LazyLock::new(|| Regex::new(r"(?-u:\b)7656119\d{10}(?-u:\b)").unwrap());
 
 pub(super) struct Redactor {
     values: Vec<String>,
@@ -402,6 +402,11 @@ retry Bearer ABCDEFGHIJKLMN
         let redacted = redactor.text("acct foo.bar@example.com id 76561198012345678 v5.0.2");
         assert!(!redacted.contains("example.com") && !redacted.contains("76561198012345678"));
         assert!(redacted.contains("v5.0.2"));
+        let cjk = redactor.text("账号foo.bar@example.com异常 玩家76561198012345678掉线 编号176561198012345678正常 版本v5.0.2正常");
+        assert!(!cjk.contains("example.com"), "{cjk}");
+        assert!(!cjk.contains("玩家76561198012345678"), "{cjk}");
+        assert!(cjk.contains("176561198012345678"), "18-digit number must not match SteamID64: {cjk}");
+        assert!(cjk.contains("版本v5.0.2正常"), "{cjk}");
         fs::remove_dir_all(temp).unwrap();
     }
 }
