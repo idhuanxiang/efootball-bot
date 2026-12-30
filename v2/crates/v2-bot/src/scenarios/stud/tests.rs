@@ -2255,3 +2255,113 @@ fn release_replay_stud_account_change_after_initialization_stops_before_navigati
     assert!(s.stop_reason().unwrap().contains("账号已发生变化"));
     assert!(super::journal::guard_summary(&dir,2).unwrap().is_none());
 }
+
+#[test]
+fn stud_step_guide_enforces_verified_other_module_guards() {
+    let mut s = StudScenario::buy();
+    let cfg = v2_core::AppConfig::default();
+    let w_at = |text: &str, x: f32, y: f32| crate::Word {
+        text: text.into(), x, y, w: 0.06, h: 0.035, score: 0.98,
+    };
+    // Raw unguarded keywords without visible 返回 must NOT trigger Back in StudScenario::step.
+    for raw in [
+        vec![w_at("挑战清单", 0.10, 0.10)],
+        vec![w_at("对阵AI", 0.30, 0.12), w_at("对阵玩家", 0.60, 0.12)],
+        vec![w_at("活动列表", 0.10, 0.10)],
+        vec![w_at("天梯", 0.10, 0.10)],
+    ] {
+        let mut frame = Observation::default();
+        frame.probes.has_pixels = true;
+        frame.replace_words(raw);
+        assert!(!s.step(&frame, &cfg).is_back(), "raw keyword must not bypass verified_other_module_back");
+    }
+    // Valid other-module page with bottom-left 返回 works, while stale/loading/modal/sensitive block it.
+    let mut valid = Observation::default();
+    valid.probes.has_pixels = true;
+    valid.replace_words(vec![
+        w_at("对阵AI类别", 0.18, 0.65),
+        w_at("对阵玩家类别", 0.62, 0.65),
+        w_at("返回", 0.08, 0.92),
+    ]);
+    for variant in 0..4 {
+        let mut blocked = valid.clone();
+        match variant {
+            0 => blocked.evidence_stale = true,
+            1 => {
+                blocked.probes.corner_loading_spinner = true;
+                blocked.probes.corner_loading_verified = true;
+            }
+            2 => blocked.probes.dialog_panel_on_black = true,
+            3 => blocked.words.push(w_at("购买", 0.45, 0.50)),
+            _ => unreachable!(),
+        }
+        let mut guard_s = StudScenario::buy();
+        assert!(!guard_s.step(&blocked, &cfg).is_back(), "blocked variant {variant}");
+    }
+    let mut ok_s = StudScenario::buy();
+    assert!(ok_s.step(&valid, &cfg).is_back());
+}
+
+#[test]
+fn stud_main_menu_banner_down_probes_are_bounded_and_cold_unknown_waits() {
+    use crate::BotAction;
+    let mut s = StudScenario::buy();
+    let cfg = v2_core::AppConfig::default();
+    let mut frame = submenu("游戏主菜单", &[
+        ("比赛", 0.147, 0.82), ("我的球队", 0.323, 0.82), ("合约", 0.50, 0.82),
+    ]);
+    frame.probes.has_pixels = true;
+    // Cold start with neither top nor bottom focus waits and never presses Down or Confirm.
+    assert_eq!(s.step(&frame, &cfg), BotAction::Wait(350));
+    assert_eq!(s.main_menu_down_probes, 0);
+    // Top tab verified -> DpadDown and arms bounded probes.
+    frame.probes.stud_top_focus_verified = true;
+    assert_eq!(s.step(&frame, &cfg), BotAction::DpadDown.with_wait(350));
+    assert_eq!(s.main_menu_down_probes, 3);
+    // Intermediate banner (neither top nor bottom focus) settles 1 frame before each bounded Down (max 3).
+    frame.probes.stud_top_focus_verified = false;
+    for _ in 0..3 {
+        assert_eq!(s.step(&frame, &cfg), BotAction::Wait(350));
+        assert_eq!(s.step(&frame, &cfg), BotAction::DpadDown.with_wait(350));
+    }
+    assert_eq!(s.step(&frame, &cfg), BotAction::Wait(350));
+    assert_eq!(s.step(&frame, &cfg), BotAction::Wait(350));
+    // Re-arm via top tab, settle once, step through banner, then land on target bottom tile.
+    frame.probes.stud_top_focus_verified = true;
+    assert_eq!(s.step(&frame, &cfg), BotAction::DpadDown.with_wait(350));
+    frame.probes.stud_top_focus_verified = false;
+    assert_eq!(s.step(&frame, &cfg), BotAction::Wait(350));
+    assert_eq!(s.step(&frame, &cfg), BotAction::DpadDown.with_wait(350));
+    frame.probes.stud_main_focus_x = Some(0.50);
+    assert_eq!(s.step(&frame, &cfg), BotAction::Confirm.with_wait(1800));
+    assert_eq!(s.main_menu_down_probes, 0);
+}
+
+#[test]
+fn stud_submenu_unknown_focused_card_steps_toward_visible_target_without_confirming() {
+    use crate::BotAction;
+    // Unknown seasonal card focused at x=0.2 while 普通球员 is unambiguously visible at x=0.8.
+    let rows = [("节日特辑", 0.08, 0.72), ("组合包", 0.42, 0.72), ("普通球员", 0.80, 0.35)];
+    let left_unknown = focused_submenu("合约", &rows, 0.2, 0.522);
+    assert_eq!(
+        StudScenario::enter_submenu_tile(super::StudScreen::ContractHome, &left_unknown, "普通球员"),
+        BotAction::DpadRight.with_wait(350)
+    );
+    // Even if focused card outline is near x=0.8, if its focused label doesn't match target
+    // (e.g., typo/misread), NEVER confirm.
+    let near_typo = focused_submenu("合约", &[("节日特辑", 0.69, 0.35), ("普通球", 0.69, 0.79)], 0.8, 0.344);
+    assert_eq!(
+        StudScenario::enter_submenu_tile(super::StudScreen::ContractHome, &near_typo, "普通球员"),
+        BotAction::Wait(350)
+    );
+    // Target absent -> Wait(350), and buy_go_normal populates an actionable review_reason.
+    let missing_target = focused_submenu("合约", &[("节日特辑", 0.08, 0.72)], 0.2, 0.522);
+    let mut s = StudScenario::buy();
+    s.phase = super::Phase::BuyGoNormal;
+    assert_eq!(s.buy_go_normal(super::StudScreen::ContractHome, &missing_target), BotAction::Wait(350));
+    assert_eq!(s.review_reason, Some("子菜单焦点卡片标题未命中目标列表"));
+    let mut no_outline = missing_target;
+    no_outline.probes.stud_submenu_focus_x = None;
+    assert_eq!(s.buy_go_normal(super::StudScreen::ContractHome, &no_outline), BotAction::Wait(350));
+    assert_eq!(s.review_reason, Some("子菜单未核实当前卡片焦点边框"));
+}

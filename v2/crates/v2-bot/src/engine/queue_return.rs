@@ -216,21 +216,6 @@ impl BotEngine {
                 && crate::scenarios::cy(w) > 0.84);
         let non_modal_buttons = obs.popup_buttons.iter()
             .all(|b| matches!(b.label.as_str(), "继续" | "前往比赛" | "进入" | "比赛计划"));
-        let stud_screen = crate::scenarios::stud::classify_training_stud(obs);
-        let is_stud_back = matches!(
-            stud_screen,
-            crate::scenarios::stud::StudScreen::ContractHome
-                | crate::scenarios::stud::StudScreen::ContractPlayerList
-                | crate::scenarios::stud::StudScreen::MyTeamHome
-                | crate::scenarios::stud::StudScreen::SquadList
-                | crate::scenarios::stud::StudScreen::TrainingPlayerDetail
-                | crate::scenarios::stud::StudScreen::PlayerActions
-        );
-        let is_stud_contract = matches!(
-            stud_screen,
-            crate::scenarios::stud::StudScreen::ContractHome
-                | crate::scenarios::stud::StudScreen::ContractPlayerList
-        );
         let is_weekly_back = matches!(
             crate::scenarios::weekly::classify_weekly(obs),
             crate::scenarios::weekly::WkScreen::EventsList
@@ -245,11 +230,12 @@ impl BotEngine {
         );
         let is_hub_or_league = page == PageKind::LeaguePage
             || (page == PageKind::MatchHub && state.target == HandoffTarget::MainMenu);
+        // Workshop pages are handled exclusively by `verified_stud_exit(obs)` above.
         let safe_module_back = page != PageKind::MainMenu
             && has_back
             && non_modal_buttons
             && !DialogReview::has_next_footer(obs)
-            && (is_hub_or_league || is_stud_back || is_weekly_back || is_ladder_back)
+            && (is_hub_or_league || is_weekly_back || is_ladder_back)
             && !obs.probes.pitch_like
             && !obs.contains_any(&[
                 "付款", "支付", "购买", "使用金币", "覆盖", "消耗", "消耗GP", "使用物品", "使用的物品", "删除",
@@ -257,7 +243,7 @@ impl BotEngine {
                 "执行训练课", "选择要使用的物品", "解约", "出售", "重置", "离开比赛", "放弃",
                 "取消", "扣除", "花费", "签约", "抽取",
             ])
-            && (is_stud_contract || !obs.contains_any(&["合约"]))
+            && !obs.contains_any(&["合约"])
             && !obs.words.iter().any(|w| w.text.contains("兑换") && !w.text.contains("兑换积分"));
         if state.presses >= max_presses || (!safe_module_back && guarded) || sensitive {
             return wait;
@@ -406,6 +392,92 @@ mod loader_handoff_tests {
                 assert_eq!(status.handoff_switched.as_deref(), Some(next));
                 assert_eq!(status.queue_task_completed.as_deref(), Some(completed));
             }
+        }
+    }
+
+    #[test]
+    fn release_replay_four_module_queue_handoff_real_frames() {
+        use std::path::Path;
+        use v2_core::config::OcrModelTier;
+        use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let root = repo.join("tests/EfootballBot.Tests/TestData");
+        let models = repo.join("src/EfootballBot/models");
+        let observe = |rel: &str, cfg: &AppConfig, vision: &mut Vision| {
+            let (bgra, w, h) = load_image_bgra(&root.join(rel)).unwrap();
+            let f = Frame { bgra, w, h, stride: w * 4, dbg: rel.into() };
+            let mut p = BotEngine::new(cfg.clone());
+            p.observe(&f, vision).unwrap()
+        };
+        for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+            let cfg = AppConfig { ocr_tier: tier, dry_run: true, ..Default::default() };
+            let mut vision = Vision::from_models_dir(&models, Ep::Cpu, VisionOptions { tier, ..Default::default() }).unwrap();
+            let exit_chain = [
+                ("stud/stud_31_item_select.png", PageKind::Unknown),
+                ("stud/stud_29_skill_training.png", PageKind::Unknown),
+                ("stud/stud_27_player_actions.png", PageKind::Unknown),
+                ("stud/stud_26_player_detail.png", PageKind::Unknown),
+                ("stud/stud_25_squad_after_filter.png", PageKind::Unknown),
+                ("stud/stud_13_myteam_home.png", PageKind::Unknown),
+            ];
+            let observed_chain: Vec<_> = exit_chain.iter()
+                .map(|(rel, page)| (rel, *page, observe(rel, &cfg, &mut vision)))
+                .collect();
+            let payment = observe("stud/stud_09_payment.png", &cfg, &mut vision);
+            let main_menu = observe("stud/stud_12_main_menu_after.png", &cfg, &mut vision);
+            let match_hub = observe("matchhub_user_1.png", &cfg, &mut vision);
+            let league_home = observe("user_focus_go.png", &cfg, &mut vision);
+
+            // Forward: workshop 6-layer real exit -> match modules, with mid-chain stale/ring/payment guards.
+            for next in ["intl", "intlweekly", "intlladder"] {
+                let mut e = queued("intlstudtrain", next);
+                let mut t = Instant::now();
+                for (name, page, obs) in &observed_chain {
+                    let mut stale = obs.clone();
+                    stale.evidence_stale = true;
+                    assert!(matches!(e.review_queue_return(&stale, *page, true, t), BotAction::Wait(_)), "{tier:?} {next} stale {name}");
+                    t += Duration::from_millis(350);
+                    let mut ring = obs.clone();
+                    ring.probes.corner_loading_spinner = true;
+                    ring.probes.corner_loading_verified = true;
+                    assert!(matches!(e.review_queue_return(&ring, *page, true, t), BotAction::Wait(_)), "{tier:?} {next} ring {name}");
+                    t += Duration::from_millis(350);
+                    let act = e.review_queue_return(obs, *page, true, t);
+                    assert_eq!(act, BotAction::Back, "{tier:?} {next} exit {name}: {act:?}");
+                    t += Duration::from_millis(1900);
+                }
+                // Live payment modal mid-handoff must never confirm or back out.
+                let pay_act = e.review_queue_return(&payment, PageKind::PaymentConfirmDialog, true, t);
+                assert!(!pay_act.is_confirm() && !pay_act.is_back(), "{tier:?} {next} payment: {pay_act:?}");
+                t += Duration::from_millis(350);
+                // Two fresh MainMenu frames switch cleanly to the next module.
+                assert!(matches!(e.review_queue_return(&main_menu, PageKind::MainMenu, true, t), BotAction::Wait(_)));
+                assert_eq!(e.queue_return.as_ref().unwrap().target_seen, Some(PageKind::MainMenu));
+                t += Duration::from_millis(350);
+                let mut ring_menu = main_menu.clone();
+                ring_menu.probes.corner_loading_spinner = true;
+                ring_menu.probes.corner_loading_verified = true;
+                assert!(matches!(e.review_queue_return(&ring_menu, PageKind::MainMenu, true, t), BotAction::Wait(_)));
+                assert_eq!(e.queue_return.as_ref().unwrap().target_seen, None);
+                t += Duration::from_millis(350);
+                assert!(matches!(e.review_queue_return(&main_menu, PageKind::MainMenu, true, t), BotAction::Wait(_)));
+                t += Duration::from_millis(350);
+                assert!(matches!(e.review_queue_return(&main_menu, PageKind::MainMenu, true, t), BotAction::Wait(_)));
+                assert_eq!(e.active_scenario_id(), Some(next), "{tier:?} switched to {next}");
+            }
+
+            // Reverse: league home -> match hub (must Back, not hand off) -> real main menu (2 frames) -> workshop.
+            let mut e = queued("intl", "intlstudtrain");
+            let mut t = Instant::now();
+            assert_eq!(e.review_queue_return(&league_home, PageKind::LeaguePage, true, t), BotAction::Back);
+            t += Duration::from_millis(1900);
+            assert_eq!(e.review_queue_return(&match_hub, PageKind::MatchHub, true, t), BotAction::Back);
+            assert_eq!(e.active_scenario_id(), Some("intl"));
+            t += Duration::from_millis(1900);
+            assert!(matches!(e.review_queue_return(&main_menu, PageKind::MainMenu, true, t), BotAction::Wait(_)));
+            t += Duration::from_millis(350);
+            assert!(matches!(e.review_queue_return(&main_menu, PageKind::MainMenu, true, t), BotAction::Wait(_)));
+            assert_eq!(e.active_scenario_id(), Some("intlstudtrain"), "{tier:?} reverse switched to intlstudtrain");
         }
     }
 }

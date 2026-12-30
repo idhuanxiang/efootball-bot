@@ -58,7 +58,7 @@ fn release_replay_stud_to_match_modules_focus_exit() {
         // Same engine follows each real reverse route; no hard-coded key count.
         // Each positive screen independently grants exactly one Back.
         for target in ["intl","intlweekly","intlladder"] {
-            for route in [vec![31,29,26,25,13,12],vec![22,17,16,15,13,12],vec![7,6,4,12]] {
+            for route in [vec![31,29,27,26,25,13,12],vec![22,17,16,15,13,12],vec![7,6,4,12]] {
                 let mut e=BotEngine::new(cfg.clone());
                 for s in v2_bot::scenarios::all_scenarios(){e.register(s);}
                 assert!(e.set_active(target));
@@ -119,4 +119,59 @@ fn release_replay_stud_exit_low_resolution_never_confirms() {
         }
     }
     assert!(failures.is_empty(),"unsafe low-resolution workshop exits: {failures:?}");
+}
+
+/// Drives `StudScenario::step()` directly on real Tiny & Small screenshots to
+/// verify P1-1 end-to-end: stripping 返回 or injecting stale/loading flags must
+/// prevent Back even when raw other-module keywords appear in OCR.
+#[test]
+fn release_replay_stud_step_guards_real_frames() {
+    use v2_bot::{scenarios::stud::StudScenario, Scenario};
+    common::ensure_ort_dylib();
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = base.join("tests/EfootballBot.Tests/TestData");
+    let models = base.join("src/EfootballBot/models");
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let cfg = AppConfig { ocr_tier: tier, dry_run: true, ..Default::default() };
+        let mut vision = Vision::from_models_dir(&models, Ep::Cpu, VisionOptions { tier, ..Default::default() }).unwrap();
+        for name in ["weekly/weekly_events_list.png", "weekly/challenge_list.png"] {
+            let (bgra, w, h) = load_image_bgra(&root.join(name)).unwrap();
+            let f = Frame { bgra, w, h, stride: w * 4, dbg: name.into() };
+            let mut p = BotEngine::new(cfg.clone());
+            let obs = p.observe(&f, &mut vision).unwrap();
+            // Stale frame and true loading ring must never Back through StudScenario::step().
+            for variant in ["stale", "ring", "no_back"] {
+                let mut altered = obs.clone();
+                match variant {
+                    "stale" => altered.evidence_stale = true,
+                    "ring" => {
+                        altered.probes.corner_loading_spinner = true;
+                        altered.probes.corner_loading_verified = true;
+                    }
+                    "no_back" => {
+                        let mut rebuilt = v2_bot::Observation {
+                            words: altered.words.iter().filter(|w| !w.text.contains("返回")).cloned().collect(),
+                            detects: altered.detects.clone(),
+                            popup_buttons: altered.popup_buttons.clone(),
+                            evidence_stale: altered.evidence_stale,
+                            mostly_black: altered.mostly_black,
+                            probes: altered.probes,
+                            ..Default::default()
+                        };
+                        rebuilt.yolo_timed_out = altered.yolo_timed_out;
+                        altered = rebuilt;
+                    }
+                    _ => unreachable!(),
+                }
+                let mut s = StudScenario::buy();
+                let act = s.step(&altered, &cfg);
+                assert!(!act.is_back() && !act.is_confirm(), "{tier:?} {name} {variant}: {act:?}");
+            }
+            if name == "weekly/challenge_list.png" {
+                let mut s = StudScenario::buy();
+                let act = s.step(&obs, &cfg);
+                assert!(act.is_back(), "{tier:?} {name} clean frame should Back: {act:?}");
+            }
+        }
+    }
 }

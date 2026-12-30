@@ -2093,3 +2093,44 @@
             }
         }
     }
+
+    #[test]
+    fn release_replay_six_layer_submenu_allows_one_retry_and_still_caps() {
+        let mut e = BotEngine::new(AppConfig { dry_run: true, ..Default::default() });
+        for scenario in crate::scenarios::all_scenarios() { e.register(scenario); }
+        assert!(e.set_active("intl"));
+        let w = |text: &str, x: f32, y: f32| crate::Word {
+            text: text.into(), x, y, w: 0.06, h: 0.035, score: 0.98,
+        };
+        let page = |words: Vec<crate::Word>| {
+            let mut o = Observation::default();
+            o.probes.has_pixels = true;
+            o.replace_words(words);
+            o
+        };
+        let skill_item = page(vec![
+            w("技巧训练", 0.08, 0.09), w("选择要使用的物品", 0.48, 0.25),
+            w("选择", 0.35, 0.54), w("随机", 0.62, 0.54), w("取消", 0.48, 0.72),
+        ]);
+        let skill_train = page(vec![w("技巧训练", 0.08, 0.09), w("附加技巧", 0.50, 0.19), w("技巧列表", 0.42, 0.92), w("关闭", 0.89, 0.06)]);
+        let player_actions = page(vec![w("球员动作", 0.58, 0.12), w("技巧训练", 0.58, 0.36), w("取消", 0.58, 0.92)]);
+        let player_detail = page(vec![w("能力点", 0.50, 0.25), w("返回", 0.08, 0.92), w("球员动作", 0.35, 0.92), w("切换显示", 0.62, 0.92)]);
+        let squad_list = page(vec![w("储备球员", 0.14, 0.09), w("数量:10/900", 0.30, 0.09), w("返回", 0.08, 0.92)]);
+        let my_team = page(vec![w("我的球队", 0.08, 0.09), w("比赛计划", 0.15, 0.70), w("返回", 0.08, 0.92)]);
+        let now = Instant::now();
+        // 6 distinct layers + 1 retried Back on SquadList = 7 Backs must succeed without stopping.
+        for (i, frame) in [&skill_item, &skill_train, &player_actions, &player_detail, &squad_list, &squad_list, &my_team].into_iter().enumerate() {
+            let act = e.leave_wrong_submenu(frame, PageKind::Unknown, true, now + Duration::from_secs(3 * i as u64));
+            assert!(act.as_ref().is_some_and(|a| a.is_back()), "step {i}: {act:?}");
+            assert!(!e.is_stopped(), "step {i} must not fuse");
+        }
+        // Exceeding SUBMENU_CHAIN_LIMIT (9) still fuses cleanly.
+        for i in 7..9 {
+            let frame = if i % 2 == 0 { &squad_list } else { &my_team };
+            let act = e.leave_wrong_submenu(frame, PageKind::Unknown, true, now + Duration::from_secs(3 * i as u64));
+            assert!(act.as_ref().is_some_and(|a| a.is_back()), "step {i}: {act:?}");
+        }
+        let stopped = e.leave_wrong_submenu(&skill_item, PageKind::Unknown, true, now + Duration::from_secs(27));
+        assert_eq!(stopped, Some(BotAction::Nothing));
+        assert!(e.is_stopped());
+    }

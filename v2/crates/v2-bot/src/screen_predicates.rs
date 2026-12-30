@@ -450,10 +450,12 @@ pub(crate) fn verified_league_postmatch_next(obs: &Observation) -> bool {
         cx(w) >= 0.78 && cy(w) > 0.84
     };
     let exact_next = obs.words.iter().any(|w| footer_text(w)
+        && w.score.is_finite() && w.score >= 0.70
         && matches!(w.text.trim(), "下一步" | "下一步A" | "下一步a"));
-    // The small model may see only the last two glyphs at 640x360.
-    // The partial caption needs pixel focus AND the proven numeric table
-    // below, not a generic fuzzy word match or a YOLO class alone.
+    // At 640x360 the small model may drop the leading/trailing glyph on the
+    // footer button. Accept partial text only with pixel focus (`blue_advance_button`),
+    // `!back_only_footer`, and independent structural proof from either
+    // `league_matchday_results_layout` or the standings `row_evidence` check below.
     let partial_next = obs.words.iter().any(|w| footer_text(w) && w.score >= 0.70
         && matches!(w.text.trim(), "一步" | "下一"));
     if !exact_next && !partial_next { return false; }

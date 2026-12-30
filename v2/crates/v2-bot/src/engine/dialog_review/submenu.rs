@@ -2,7 +2,7 @@ use super::*;
 use super::notice::shared_inbox_heading;
 
 const SUBMENU_SAME_LIMIT: u8 = 3;
-const SUBMENU_CHAIN_LIMIT: u8 = 6;
+const SUBMENU_CHAIN_LIMIT: u8 = 9;
 const SUBMENU_LOOP_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Default)]

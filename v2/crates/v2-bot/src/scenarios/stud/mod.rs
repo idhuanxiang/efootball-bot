@@ -764,6 +764,10 @@ pub struct StudScenario {
     journal: Option<journal::Binding>,
     /// 待发动作队列创建时的界面（B8 守卫：排空期间分类变了就清队列交回决策）。
     seq_screen: Option<StudScreen>,
+    /// 主菜单从顶部页签下移后允许的有界单步下移复核次数（防中间横幅死等 90s）。
+    main_menu_down_probes: u8,
+    /// 下移后先等待一帧复核再决定是否继续单步下移（避开动画过渡帧）。
+    main_menu_down_settled: bool,
 }
 
 impl StudScenario {
@@ -851,6 +855,8 @@ impl StudScenario {
             start_config: None,
             journal: None,
             seq_screen: None,
+            main_menu_down_probes: 0,
+            main_menu_down_settled: false,
         }
     }
 
@@ -1259,7 +1265,7 @@ impl StudScenario {
                 self.phase = Phase::BuySortOpen;
                 BotAction::Wait(300)
             }
-            StudScreen::MainMenu => Self::stud_main_menu_action(obs, "合约"),
+            StudScreen::MainMenu => self.step_main_menu(obs, "合约"),
             StudScreen::Unknown if Self::is_other_module_menu(obs) => {
                 BotAction::Back.with_wait(1200)
             }
@@ -1272,6 +1278,39 @@ impl StudScenario {
             && !obs.probes.dialog_panel_on_black && !obs.probes.unlabelled_popup_button
             && !obs.probes.corner_loading_verified
             && !obs.popup_buttons.iter().any(|b| (0.24..0.83).contains(&b.center_y))
+    }
+
+    fn step_main_menu(&mut self, obs: &Observation, target: &str) -> BotAction {
+        if !Self::verified_navigation_frame(obs) {
+            return BotAction::Wait(350);
+        }
+        if obs.probes.stud_top_focus_verified && obs.probes.stud_main_focus_x.is_none() {
+            self.main_menu_down_probes = 3;
+            self.main_menu_down_settled = false;
+            self.review_reason = None;
+            return BotAction::DpadDown.with_wait(350);
+        }
+        if obs.probes.stud_main_focus_x.is_some() {
+            self.main_menu_down_probes = 0;
+            self.main_menu_down_settled = false;
+            let action = Self::stud_main_menu_action(obs, target);
+            self.review_reason = matches!(action, BotAction::Wait(_))
+                .then_some("主菜单底部焦点标签未命中，等待重读");
+            return action;
+        }
+        if self.main_menu_down_probes > 0 {
+            if !self.main_menu_down_settled {
+                self.main_menu_down_settled = true;
+                self.review_reason = Some("主菜单下移后暂未见底栏焦点，等待复核");
+                return BotAction::Wait(350);
+            }
+            self.main_menu_down_probes -= 1;
+            self.main_menu_down_settled = false;
+            self.review_reason = Some("主菜单下移后暂未见底栏焦点，继续单步下移复核");
+            return BotAction::DpadDown.with_wait(350);
+        }
+        self.review_reason = Some("主菜单未核实当前焦点边框，等待重读");
+        BotAction::Wait(350)
     }
 
     /// Main menu navigation is closed-loop: every move must be derived from
@@ -1331,7 +1370,28 @@ impl StudScenario {
             labels.iter().copied().find(|(label, _)| *label == normalized).or_else(||
                 (screen == StudScreen::MyTeamHome && normalized == "球场").then_some(("自定义球场", 2)))
         }).collect();
-        let Some(&(label, rank)) = focused.first() else { return BotAction::Wait(350); };
+        let Some(&(label, rank)) = focused.first() else {
+            // If an unknown seasonal card or single-char OCR miss is currently
+            // outlined, allow bounded directional stepping toward an unambiguous
+            // visible target label. Never emit Confirm without a verified label
+            // and matching Y rectangle on the focused card itself.
+            let target_xs: Vec<f32> = obs.words.iter().filter_map(|word| {
+                let (wx, wy) = (cx(word), cy(word));
+                if !(0.24..=0.87).contains(&wy) { return None; }
+                (crate::ocr_norm::normalize_text(&word.text) == target).then_some(wx)
+            }).collect();
+            if let Some(&first_x) = target_xs.first() {
+                if target_xs.iter().all(|&tx| (tx - first_x).abs() <= 0.15) {
+                    if first_x - x > 0.16 {
+                        return BotAction::DpadRight.with_wait(350);
+                    }
+                    if x - first_x > 0.16 {
+                        return BotAction::DpadLeft.with_wait(350);
+                    }
+                }
+            }
+            return BotAction::Wait(350);
+        };
         if focused.iter().any(|&other| other != (label, rank)) { return BotAction::Wait(350); }
         if label == target {
             // Confirm only the actual upper Normal Players half-card or
@@ -1356,7 +1416,17 @@ impl StudScenario {
                 self.phase = Phase::BuySortOpen;
                 BotAction::Wait(300)
             }
-            StudScreen::ContractHome => Self::enter_submenu_tile(screen, obs, "普通球员"),
+            StudScreen::ContractHome => {
+                let action = Self::enter_submenu_tile(screen, obs, "普通球员");
+                if matches!(action, BotAction::Wait(_)) {
+                    self.review_reason = Some(if obs.probes.stud_submenu_focus_x.is_none() || obs.probes.stud_submenu_focus_y.is_none() {
+                        "子菜单未核实当前卡片焦点边框"
+                    } else {
+                        "子菜单焦点卡片标题未命中目标列表"
+                    });
+                }
+                action
+            }
             StudScreen::MainMenu => {
                 self.phase = Phase::BuyGoContract;
                 BotAction::Wait(200)
@@ -1679,7 +1749,7 @@ impl StudScenario {
                 self.phase = Phase::TrainFilterReset;
                 BotAction::Wait(300)
             }
-            StudScreen::MainMenu => Self::stud_main_menu_action(obs, "我的球队"),
+            StudScreen::MainMenu => self.step_main_menu(obs, "我的球队"),
             StudScreen::Unknown if Self::is_other_module_menu(obs) => {
                 BotAction::Back.with_wait(1200)
             }
@@ -1702,7 +1772,17 @@ impl StudScenario {
                 self.phase = Phase::TrainFilterReset;
                 BotAction::Wait(300)
             }
-            StudScreen::MyTeamHome => Self::enter_submenu_tile(screen, obs, "球员"),
+            StudScreen::MyTeamHome => {
+                let action = Self::enter_submenu_tile(screen, obs, "球员");
+                if matches!(action, BotAction::Wait(_)) {
+                    self.review_reason = Some(if obs.probes.stud_submenu_focus_x.is_none() || obs.probes.stud_submenu_focus_y.is_none() {
+                        "子菜单未核实当前卡片焦点边框"
+                    } else {
+                        "子菜单焦点卡片标题未命中目标列表"
+                    });
+                }
+                action
+            }
             StudScreen::MainMenu => {
                 self.phase = Phase::TrainGoMyTeam;
                 BotAction::Wait(200)
@@ -2455,6 +2535,8 @@ impl Scenario for StudScenario {
     fn clear_dialog_navigation(&mut self) {
         self.seq.clear();
         self.seq_screen = None;
+        self.main_menu_down_probes = 0;
+        self.main_menu_down_settled = false;
     }
 
     fn on_pause_changed(&mut self, paused: bool, at: Instant) {
@@ -2709,24 +2791,20 @@ impl Scenario for StudScenario {
                 return self.abort("流程轮数超限");
             }
         }
-        // G07：启动引导——停在别的模块页时 B 收敛回主菜单；本模块流程页
-        // （合约/球员列表/筛选/培训页）命中即跳过，半途续接。
-        // Stud 没有共享比赛页磁贴行，`is_match_hub` 恒 false（只收到主菜单）。
+        // G07：启动引导——只允许经 `other_module_nav::verified_other_module_back`
+        // 核验过的安全退出页（新鲜帧、非加载、可见「返回」、无敏感弹窗）触发 B。
         if let Some(a) = self.guide.step(
             screen == StudScreen::MainMenu,
             screen != StudScreen::Unknown,
-            // 其他模块残留页的词证据（联赛站位/物品页、周活动、天梯专有词）。
-            crate::screen_predicates::is_league_squad_page_text(obs)
-                || obs.contains_joined("我的联赛物品")
-                || obs.contains_joined("活动列表")
-                || obs.contains_joined("挑战清单")
-                || obs.contains_joined("对阵AI")
-                || obs.contains_joined("对阵玩家")
-                || obs.contains_joined("天梯"),
+            Self::is_other_module_menu(obs),
             false,
             false,
         ) {
             return a;
+        }
+        if screen != StudScreen::MainMenu {
+            self.main_menu_down_probes = 0;
+            self.main_menu_down_settled = false;
         }
         self.screen_since.get_or_insert(now);
         self.last_progress_at.get_or_insert(now);

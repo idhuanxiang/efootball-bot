@@ -100,6 +100,8 @@ $expectedLibReplays = @(
     'engine::queue_return::loader_handoff_tests::release_replay_verified_loader_breaks_destination_confirmation_for_four_modules',
     'engine::queue_return::loader_handoff_tests::release_replay_verified_loader_blocks_queue_return_actions_without_spending_budget',
     'engine::queue_return::loader_handoff_tests::release_replay_four_module_ordered_handoffs_reject_stale_or_sensitive_frames',
+    'engine::queue_return::loader_handoff_tests::release_replay_four_module_queue_handoff_real_frames',
+    'engine::dialog_review::tests::release_replay_six_layer_submenu_allows_one_retry_and_still_caps',
     'scenarios::stud::other_module_nav::tests::release_replay_stud_reverse_navigation_real_frames',
     'scenarios::stud::is_at_menu_tests::release_replay_stud_forward_navigation_both_tiers',
     'popup_brain::tests::release_replay_same_layout_reward_changes_require_fresh_reads_and_keep_budget',
@@ -454,4 +456,4 @@ Invoke-ReplaySuite -CargoArgs (@(
 Invoke-ReplaySuite -CargoArgs @(
     'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'stud_shared_navigation_replay',
     '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
-) -ExpectedTests @('release_replay_stud_to_match_modules_focus_exit', 'release_replay_stud_exit_low_resolution_never_confirms')
+) -ExpectedTests @('release_replay_stud_to_match_modules_focus_exit', 'release_replay_stud_exit_low_resolution_never_confirms', 'release_replay_stud_step_guards_real_frames')
