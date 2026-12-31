@@ -110,8 +110,10 @@ pub(super) fn worker_loop_windows_tick(
         }) else { break StopReason::EngineStop; };
         // A fresh WGC frame after minimize is not evidence that the game
         // has resumed polling input. Release the pad before restoring it.
-        if tick.parker.is_some() && crate::window720::is_minimized(tick.hwnd) {
-            pad.publish(&v2_input::PadState::neutral());
+        if tick.parker.is_some() && crate::window720::is_minimized(tick.hwnd)
+            && capture_recovery::capture_identity_matches(tick.hwnd, tick.capture_pid)
+        {
+            pad.panic_release();
             lock(state).note_stop_reason("停靠中的游戏被最小化，停止操作并恢复窗口和输入".into());
             break StopReason::WindowUnavailable;
         }
@@ -568,7 +570,7 @@ pub(super) fn worker_loop_windows_tick(
                 compat_mode = e.config().timing.compat_mode;
                 let park_restore = e.take_park_restore_request();
                 let requested = e.take_failure_dump_request();
-                let dump = requested || (stopped && !e.task_completed() && !e.finish_current_match_stopped()
+                let dump = requested || (stopped && e.needs_failure_evidence_on_stop()
                     && !stop.load(Ordering::Acquire) && lock(state).rotation_owner.is_some());
                 // 停机原因（用户可读）。只在真的停机那一拍取一次，
                 // 由下面写进运行日志与 `stop_reason` 字段。
@@ -1023,6 +1025,8 @@ pub(super) fn worker_loop_windows_tick(
             }
         }
     };
+    // Archiving a failure can block on disk. End XInput ownership first.
+    pad.release_session_proxy();
     // Preserve failure evidence at the actual worker exit, before cleanup or
     // another session can replace it. Use terminal semantics, not text matching.
     // User stops, requested finish-current and completed tasks never overwrite
@@ -1030,7 +1034,7 @@ pub(super) fn worker_loop_windows_tick(
     let failed = match reason {
         StopReason::UserStop | StopReason::AppExit => false,
         StopReason::EngineStop => !stop.load(Ordering::Acquire)
-            && lock(engine).as_ref().is_none_or(|e| !e.task_completed() && !e.finish_current_match_stopped()),
+            && lock(engine).as_ref().is_none_or(BotEngine::needs_failure_evidence_on_stop),
         _ => true,
     };
     if failed {

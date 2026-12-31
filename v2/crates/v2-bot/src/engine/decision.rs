@@ -432,19 +432,26 @@ impl BotEngine {
         if fresh_ocr && !obs.evidence_stale {
             self.observed_page_seq = self.observed_page_seq.wrapping_add(1);
         }
-        if page == PageKind::InMatch && obs.probes.pitch_like && !obs.probes.mostly_light_page {
+        let league_match_conflict = page == PageKind::InMatch && self.active_scenario_id() == Some("intl")
+            && crate::scenarios::my_league::is_weekly_residual(obs);
+        // 冲突画面不能累积开赛帧数。已有比赛和明确的实时比分仍按原规则跟踪。
+        let ambiguous_start = league_match_conflict && !self.match_active
+            && !crate::match_brain::has_live_match_hud(obs);
+        if page == PageKind::InMatch && obs.probes.pitch_like && !obs.probes.mostly_light_page && !ambiguous_start {
             self.steady_in_match_streak = self.steady_in_match_streak.saturating_add(1);
         } else {
             self.steady_in_match_streak = 0;
         }
         let prior_loop = self.last_loop_diag_at;
-        self.record_page_history(page, fresh_ocr.then_some(obs));
+        // 冲突帧不给开赛或切页提供证据，但必须继续推进结算停机时限。
+        let session_page = if ambiguous_start { PageKind::Unknown } else { page };
+        self.record_page_history(session_page, fresh_ocr.then_some(obs));
         self.note_hard_case(obs, page, prior_loop != self.last_loop_diag_at);
         self.match_brain.observe_page(page, obs);
-        self.observe_match_session(page, obs);
+        self.observe_match_session(session_page, obs);
 
         // G15①：比赛中满级提示（OCR 含“满级”+ 60s 节流 → maxed_count）。
-        if page == PageKind::InMatch && obs.contains_joined("满级") {
+        if session_page == PageKind::InMatch && obs.contains_joined("满级") {
             let now = Instant::now();
             if self
                 .last_maxed_at
@@ -840,9 +847,7 @@ impl BotEngine {
         // `HasConfirm`（排除难度选择页/画面设置弹窗/专属拦截）时再交给 `PopupBrain`）。
         if let Some(i) = self.active {
             // 开球过场可能早于比赛计数。冲突帧不交给残留页导航，否则会误发 B。
-            if page == PageKind::InMatch && self.scenarios[i].id() == "intl"
-                && crate::scenarios::my_league::is_weekly_residual(obs)
-            {
+            if league_match_conflict {
                 let wait = BotAction::Wait(150);
                 self.review_short_wait(i, page, obs, &wait, now);
                 if self.session.stopped {
@@ -1095,6 +1100,15 @@ impl BotEngine {
         }
         let now = Instant::now();
         if self.page_history.back().is_some_and(|v| v.page == page) {
+            // 同次停留只补齐缺失的首次有效识别，不刷新计时或覆盖已有结论。
+            if page == PageKind::LeaguePage
+                && self.page_history.back().is_some_and(|v| v.league_view.is_none())
+            {
+                let view = fresh.and_then(|obs| self.league_view(page, obs));
+                if let Some(last) = self.page_history.back_mut() {
+                    last.league_view = view;
+                }
+            }
             return;
         }
         if self.page_history.len() >= 10 {

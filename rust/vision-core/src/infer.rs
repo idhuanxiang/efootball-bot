@@ -76,20 +76,48 @@ static ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
 
 /// ort 全进程只允许一个 Environment：OCR 与 YOLO 共用。
 ///
-/// 初始化失败（如缺 `libonnxruntime.so` / `onnxruntime.dll`）返回 `Err`，不 panic：
-/// 调用方（`YoloEngine::new` / `OcrEngine::new` / `build_reread_session`）按
-/// “引擎不可用”降级或向上传错，宿主进程不因此崩溃。初始化结果只尝试一次
-///（`OnceLock`：失败后每次调用都返回同一份错误，不重复加载动态库）。
+/// 显式加载动态库，避免 ort 首次访问 API 时将加载错误转成 panic。
+/// DLL 加载失败允许修复后重试。成功加载后仍只创建一个 Environment。
 pub fn env() -> Result<&'static ort::environment::Environment, Box<dyn std::error::Error>> {
-    match ENV.get_or_init(|| {
-        ort::init()
-            .with_name("vision-core")
-            .build()
-            .map_err(|e| e.to_string())
-    }) {
+    let result = if let Some(result) = ENV.get() {
+        result
+    } else {
+        let path = std::env::var_os("ORT_DYLIB_PATH").filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+                format!("{DLL_PREFIX}onnxruntime{DLL_SUFFIX}").into()
+            });
+        let builder = ort::init_from(&path).map_err(runtime_load_error)?;
+        ENV.get_or_init(|| builder.with_name("vision-core").build().map_err(|e| e.to_string()))
+    };
+    match result {
         Ok(env) => Ok(env),
         Err(e) => Err(format!("初始化 ONNX Runtime 环境失败: {e}").into()),
     }
+}
+
+fn runtime_load_error(error: ort::LoadDynamicError) -> String {
+    use std::error::Error;
+    use ort::LoadDynamicError::*;
+    let reason = match error {
+        Dlopen { error, path } => {
+            // libloading 的外层 Display 只有 LoadLibraryExW failed，系统错误在 source 内。
+            let detail = error.source().map(|s| s.to_string()).unwrap_or_else(|| error.to_string());
+            let advice = if path.is_absolute() && !path.is_file() {
+                "未找到运行库文件，请修复或重新安装完整程序包"
+            } else if cfg!(windows) {
+                "请核对程序包是否完整及 Microsoft Visual C++ x64 运行库是否可用"
+            } else {
+                "请检查运行库及其依赖"
+            };
+            format!("{detail}。{advice}")
+        }
+        MissingApi { .. } => "运行库缺少 OrtGetApiBase 接口，请使用随包版本".into(),
+        BadVersion { version_str, .. } => format!("运行库版本 {version_str} 不兼容，请使用随包版本"),
+        InvalidVersionString => "无法读取运行库版本，请使用随包版本".into(),
+    };
+    format!("ONNX Runtime 加载失败：{reason}")
 }
 
 /// 推理后端：cpu / dml（DirectML，需带 DML 的 onnxruntime.dll）
@@ -459,6 +487,39 @@ impl OcrEngine {
 mod tests {
     use super::{decode_yolo_head, ep_registration_available, rec_layout, Ep};
     use crate::preproc::Bgra;
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_runtime_returns_windows_error_without_panicking() {
+        // ORT caches the first successful library process-wide. Isolate the
+        // failure from other tests and never change the parent environment.
+        const CHILD: &str = "EFB_TEST_ORT_LOAD_FAILURE";
+        if let Ok(expected) = std::env::var(CHILD) {
+            for _ in 0..2 {
+                let message = super::env().err().expect("invalid DLL loaded").to_string();
+                assert!(message.contains(&expected) && message.contains("ONNX Runtime"), "{message}");
+                assert!(!message.contains("efb-ort-test-"), "{message}");
+            }
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("efb-ort-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dll = root.join("onnxruntime.dll");
+        let mut failures = Vec::new();
+        for code in ["126", "193"] {
+            if code == "193" { std::fs::write(&dll, b"invalid DLL").unwrap(); }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "infer::tests::invalid_runtime_returns_windows_error_without_panicking"])
+                .env(CHILD, code).env("ORT_DYLIB_PATH", &dll).output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if !output.status.success() || !stdout.contains("1 passed") {
+                failures.push(format!("{stdout} {}", String::from_utf8_lossy(&output.stderr)));
+            }
+        }
+        std::fs::remove_file(dll).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+    }
 
     #[test]
     fn yolo_timeout_discards_output_and_recovers_on_new_frame() {

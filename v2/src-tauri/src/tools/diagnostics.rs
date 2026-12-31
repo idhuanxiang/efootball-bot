@@ -232,6 +232,14 @@ pub(super) fn windows_summary() -> String {
     const SCRIPT: &str = r#"
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
+'[VC++ x64 system runtime files]'
+foreach ($dll in 'MSVCP140.dll','MSVCP140_1.dll','VCRUNTIME140.dll','VCRUNTIME140_1.dll') {
+  try {
+    $path = Join-Path ([Environment]::SystemDirectory) $dll
+    $v = (Get-Item -LiteralPath $path -ErrorAction Stop).VersionInfo
+    '{0} {1}.{2}.{3}.{4}' -f $dll,$v.FileMajorPart,$v.FileMinorPart,$v.FileBuildPart,$v.FilePrivatePart
+  } catch { "$dll unavailable" }
+}
 '[GPU/Driver]'
 try {
   $gpus = @(Get-CimInstance Win32_VideoController -OperationTimeoutSec 4 -ErrorAction Stop |

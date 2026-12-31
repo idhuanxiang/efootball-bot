@@ -213,10 +213,13 @@ pub(super) fn ensure_model_pack_inner(app: AppHandle, host: &BotHost) -> Result<
             notes.push(format!("YOLO 模型已下载并恢复 {restored} 个文件"));
         }
     }
-    // ORT 动态库（仅 Windows）：第二阶段起不再随安装包带 dll，缺失时下载恢复。
-    // Linux 用系统/ORT_DYLIB_PATH 的 .so，不走这条。
+    // 文件就位后核实实际加载，不能将缺少传递依赖误报为修复成功。
     #[cfg(target_os = "windows")]
-    notes.push(ensure_ort_dll(&app)?);
+    {
+        let note = ensure_ort_dll(&app)?;
+        v2_vision::check_runtime()?;
+        notes.push(note);
+    }
     Ok(OkMessage {
         ok: true,
         message: notes.join("；"),

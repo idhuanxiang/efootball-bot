@@ -14,6 +14,11 @@ pub use vision_core::infer::{
 pub use vision_core::ocr::Word;
 pub use vision_core::preproc::Bgra;
 
+/// 与实际推理共用同一个环境。文件存在不代表 Windows 可以加载其依赖。
+pub fn check_runtime() -> Result<(), String> {
+    vision_core::infer::env().map(|_| ()).map_err(|e| e.to_string())
+}
+
 pub mod inference_selection;
 mod inference_evidence;
 mod frame_layout;

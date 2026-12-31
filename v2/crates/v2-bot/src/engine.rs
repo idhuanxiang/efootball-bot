@@ -1168,6 +1168,12 @@ impl BotEngine {
         self.session.faulted
     }
 
+    /// 停机时是否需要保留故障证据。手动停止和退出由宿主单独处理。
+    pub fn needs_failure_evidence_on_stop(&self) -> bool {
+        // 接力超时保留上一项达标状态，但不能因此丢失本次接力故障。
+        self.is_faulted() || (!self.task_completed() && !self.finish_current_match_stopped())
+    }
+
     /// 读取本次停机原因（不消费）。
     #[must_use]
     pub fn stop_note(&self) -> Option<&str> {
@@ -1353,7 +1359,8 @@ impl BotEngine {
             && (self.stale_watch.overdue(500) || std::mem::take(&mut self.wait_watch.force_read) || self.progress.needs_confirmation() || self.progress.review_due(Instant::now()));
         let focus_review = (self.page_transition.focus_review.is_some()
             || self.page_transition.difficulty_review.is_some()) && !mostly_black;
-        let force_ocr = (!self.session.paused && !mostly_black && self.dialog_review.needs_read())
+        let force_ocr = (!self.session.paused && !mostly_black
+            && (self.dialog_review.needs_read() || self.handoff_ocr_due(Instant::now())))
             || scenario_force_ocr || foreground_notice_force_ocr || recovery_review || focus_review
             || (self.step_faults.count > 0 && !mostly_black);
         let review_start = vision.small_line_reviews();
@@ -1691,8 +1698,7 @@ impl BotEngine {
             inference_fault: obs.yolo_timed_out || self.ocr_stale_failures > 0,
             unchanged_focus: matches!(feedback_observation, Some((_, "no_change_seen"))) && !obs.evidence_stale,
             black: obs.mostly_black,
-            terminal_fault: (self.session.stopped && !self.session.task_completed
-                && !self.finish_current_match_stopped())
+            terminal_fault: (self.session.stopped && self.needs_failure_evidence_on_stop())
                 || self.active.is_some_and(|i| self.scenarios[i].should_stop() && !self.scenarios[i].goal_completed()),
         }, &build);
         let exec_ms = execute_cost.as_millis();

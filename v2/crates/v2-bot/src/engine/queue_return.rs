@@ -39,7 +39,7 @@ pub(super) struct QueueReturn {
     presses: u8,
     pending_press: Option<(Option<Instant>, Option<PageKind>)>,
     pending_handoff: Option<PendingHandoff>,
-    target_seen: Option<PageKind>,
+    target_seen: Option<(PageKind, Instant)>,
     target: HandoffTarget,
     completed_task: Option<String>,
     next_task: Option<String>,
@@ -65,6 +65,10 @@ impl Default for QueueReturn {
 }
 
 impl QueueReturn {
+    fn cooling_down(&self, now: Instant) -> bool {
+        self.last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(950))
+    }
+
     pub(super) fn for_chain(completed_task: String, next_task: String) -> Self {
         let target = handoff_target_for(Some(&next_task));
         Self {
@@ -207,6 +211,11 @@ impl BotEngine {
         self.return_after_goal || !self.queue_chain.is_empty()
     }
 
+    // 在实际取帧时判定，不能提前猜下一帧是否已过冷却。其他安全复核仍独立强制读取。
+    pub(super) fn handoff_ocr_due(&self, now: Instant) -> bool {
+        self.queue_return.as_ref().is_some_and(|state| !state.cooling_down(now))
+    }
+
     // During handoff the finished scenario cannot send inputs or count another match.
     pub(super) fn review_queue_return(&mut self, obs: &Observation, page: PageKind, fresh: bool, now: Instant) -> BotAction {
         let gap = self.input_gap_left(now);
@@ -221,7 +230,10 @@ impl BotEngine {
         // During a paused single-step, freeze timeout evaluation at `paused_at`.
         let effective_now = state.paused_at.map_or(now, |paused_at| paused_at.min(now));
         if effective_now.saturating_duration_since(state.start) >= timeout {
-            let target = state.target;
+            let target = match state.target {
+                HandoffTarget::MainMenu => "主菜单",
+                HandoffTarget::MatchHubOrMainMenu => "比赛大厅或主菜单",
+            };
             let presses = state.presses;
             self.queue_return = None;
             self.return_after_goal = false;
@@ -233,22 +245,30 @@ impl BotEngine {
             self.session.faulted = true;
             self.session.stopped = true;
             self.session.failure_dump_requested = true;
-            self.session.stop_note = Some(format!(
-                "任务接力超时（目标={target:?}，最后页面={}，已按键={presses}），已停止队列并保留当前游戏",
+            let last = if obs.mostly_black {
+                "黑屏"
+            } else if !obs.probes.has_pixels || obs.evidence_stale || !fresh {
+                "未取得新识别结果"
+            } else if obs.probes.loading_veto(true) {
+                "加载中"
+            } else {
                 page.describe()
+            };
+            self.session.stop_note = Some(format!(
+                "任务接力超时，{} 秒内未核实{target}（最后画面：{last}），已停止队列并保留当前游戏",
+                timeout.as_secs()
             ));
             let labels: Vec<&str> = obs.popup_buttons.iter().map(|b| b.label.as_str()).collect();
-            self.diag_logs.push(format!("[任务接力] 未核实交接入口，保留当前游戏并重新定位 · 目标={target:?} 最后页面={} 已按键={presses} 新识别={fresh} 过期={} 黑屏={} 按钮数={} 按钮={labels:?}",
+            self.diag_logs.push(format!("[任务接力] 接力超时，已停止队列并保留当前游戏 · 目标={target} 最后页面={} 已按键={presses} 新识别={fresh} 过期={} 黑屏={} 按钮数={} 按钮={labels:?}",
                 page.describe(), obs.evidence_stale, obs.mostly_black, obs.popup_buttons.len()));
             return BotAction::Nothing;
         }
-        self.wait_watch.force_read = true;
         let wait = BotAction::Wait(300);
         if !fresh || obs.evidence_stale || !obs.probes.has_pixels || obs.mostly_black
             || !gap.is_zero() || self.match_active || obs.probes.pitch_like || obs.probes.dialog_panel_on_black
             || obs.probes.unlabelled_popup_button || obs.probes.weekly_footer_unlabelled_button
             || obs.probes.loading_veto(true)
-            || state.last.is_some_and(|at| now.duration_since(at) < Duration::from_millis(950))
+            || state.cooling_down(now)
         {
             state.target_seen = None;
             return wait;
@@ -300,7 +320,9 @@ impl BotEngine {
             ])
         {
             // Two different eligible pages in a transition are not a stable destination.
-            if state.target_seen.replace(page) != Some(page) {
+            if !state.target_seen.replace((page, now)).is_some_and(|(prior, at)| {
+                prior == page && !frame_health::input_evidence_expired(at, now)
+            }) {
                 if self.defer_queue_handoff_commit {
                     state.pending_handoff = Some(PendingHandoff::FirstTargetSeen);
                 }
@@ -474,7 +496,7 @@ mod loader_handoff_tests {
             main.replace_words(vec![word("比赛", 0.15, 0.82), word("我的球队", 0.45, 0.82), word("合约", 0.65, 0.82)]);
             let now = Instant::now();
             assert!(matches!(e.review_queue_return(&main, PageKind::MainMenu, true, now), BotAction::Wait(_)));
-            assert_eq!(e.queue_return.as_ref().unwrap().target_seen, Some(PageKind::MainMenu));
+            assert_eq!(e.queue_return.as_ref().unwrap().target_seen.map(|(page, _)| page), Some(PageKind::MainMenu));
             main.probes.corner_loading_verified = true;
             main.probes.corner_loading_spinner = true;
             assert!(matches!(e.review_queue_return(&main, PageKind::MainMenu, true, now + Duration::from_millis(350)), BotAction::Wait(_)));
@@ -512,7 +534,7 @@ mod loader_handoff_tests {
                     (PageKind::MatchHub, hub, now)
                 };
                 assert!(matches!(e.review_queue_return(&frame, destination, true, start), BotAction::Wait(_)));
-                assert_eq!(e.queue_return.as_ref().unwrap().target_seen, Some(destination));
+                assert_eq!(e.queue_return.as_ref().unwrap().target_seen.map(|(page, _)| page), Some(destination));
                 let mut sensitive = frame.clone();
                 let mut words = frame.words.clone();
                 words.push(word("取消", 0.52, 0.78));
@@ -597,7 +619,7 @@ mod loader_handoff_tests {
                 t += Duration::from_millis(350);
                 // Two fresh MainMenu frames switch cleanly to the next module.
                 assert!(matches!(e.review_queue_return(&main_menu, PageKind::MainMenu, true, t), BotAction::Wait(_)));
-                assert_eq!(e.queue_return.as_ref().unwrap().target_seen, Some(PageKind::MainMenu));
+                assert_eq!(e.queue_return.as_ref().unwrap().target_seen.map(|(page, _)| page), Some(PageKind::MainMenu));
                 t += Duration::from_millis(350);
                 let mut ring_menu = main_menu.clone();
                 ring_menu.probes.corner_loading_spinner = true;
@@ -671,13 +693,45 @@ mod loader_handoff_tests {
     }
 
     #[test]
+    fn handoff_expired_target_requires_two_current_observations() {
+        let mut main = Observation::default();
+        main.probes.has_pixels = true;
+        for (from, to) in [("intl", "intlweekly"), ("intlweekly", "intlladder"),
+            ("intlladder", "intlstudtrain"), ("intlstudbuy", "intl")] {
+            let mut e = queued(from, to);
+            let now = Instant::now();
+            for secs in [0, 6] {
+                e.review_queue_return(&main, PageKind::MainMenu, true, now + Duration::from_secs(secs));
+                assert!(e.queue_return.is_some(), "expired evidence switched {from} to {to}");
+            }
+            e.review_queue_return(&main, PageKind::MainMenu, true, now + Duration::from_millis(6350));
+            assert_eq!(e.active_scenario_id(), Some(to));
+        }
+    }
+
+    #[test]
+    fn handoff_fault_keeps_evidence_after_outgoing_goal() {
+        let mut e = queued("intl", "intlweekly");
+        e.session.task_completed = true;
+        assert!(!e.needs_failure_evidence_on_stop());
+        e.review_queue_return(&Observation::default(), PageKind::Unknown, true,
+            Instant::now() + Duration::from_secs(36));
+        assert!(e.is_faulted() && e.task_completed());
+        assert!(e.needs_failure_evidence_on_stop());
+        assert!(e.stop_note().unwrap().contains("35 秒内未核实比赛大厅或主菜单（最后画面：未取得新识别结果）"));
+        let logs = e.poll_side_channels().logs;
+        assert!(logs.iter().any(|s| s.starts_with("[任务接力] 接力超时")));
+        assert!(!logs.iter().any(|s| s.contains("重新定位")));
+    }
+
+    #[test]
     fn queue_return_pause_shifts_deadline_and_clears_target_seen() {
         let mut e = queued("intl", "intlstudtrain");
         let now = Instant::now();
         let mut main = Observation::default();
         main.probes.has_pixels = true;
         assert!(matches!(e.review_queue_return(&main, PageKind::MainMenu, true, now), BotAction::Wait(_)));
-        assert_eq!(e.queue_return.as_ref().unwrap().target_seen, Some(PageKind::MainMenu));
+        assert_eq!(e.queue_return.as_ref().unwrap().target_seen.map(|(page, _)| page), Some(PageKind::MainMenu));
         e.set_paused(true);
         // Simulate 40s pause elapsed by backdating start and paused_at.
         if let Some(state) = e.queue_return.as_mut() {
@@ -692,7 +746,7 @@ mod loader_handoff_tests {
         assert!(matches!(e.review_queue_return(&main, PageKind::MainMenu, true, resume_at), BotAction::Wait(_)));
         assert!(!e.is_stopped(), "paused time must not trigger QueueReturn timeout");
         assert_eq!(e.active_scenario_id(), Some("intl"));
-        assert_eq!(e.queue_return.as_ref().unwrap().target_seen, Some(PageKind::MainMenu));
+        assert_eq!(e.queue_return.as_ref().unwrap().target_seen.map(|(page, _)| page), Some(PageKind::MainMenu));
     }
 
     #[test]
@@ -822,6 +876,30 @@ mod loader_handoff_tests {
         let out2 = e2.poll_side_channels();
         assert_eq!(out2.handoff_switched.as_deref(), Some("intlstudtrain"));
         assert_eq!(out2.queue_task_completed.as_deref(), Some("intl"));
+
+        // 同一主菜单在接力按键冷却内不必逐帧强制 OCR，冷却后仍须两次真实读取。
+        let mut cool = queued("intl", "intlstudtrain");
+        cool.cfg.timing.ocr_interval_ms = 5000;
+        cool.queue_return.as_mut().unwrap().last = Some(Instant::now());
+        cool.run_step(&mut src2, &mut vision, &mut pad).unwrap();
+        let initial = cool.last_ocr_at.unwrap();
+        let mut reads = 0;
+        for _ in 0..3 {
+            cool.queue_return.as_mut().unwrap().last = Some(Instant::now());
+            let before = cool.last_ocr_at;
+            let action = cool.run_step(&mut src2, &mut vision, &mut pad).unwrap();
+            assert!(matches!(action, BotAction::Wait(_)));
+            reads += usize::from(before != cool.last_ocr_at);
+        }
+        assert_eq!(reads, 0, "redundant OCR during submission cooldown");
+        assert_eq!(cool.last_ocr_at, Some(initial));
+        cool.queue_return.as_mut().unwrap().last = Some(Instant::now() - Duration::from_secs(1));
+        cool.run_step(&mut src2, &mut vision, &mut pad).unwrap();
+        assert_eq!(cool.active_scenario_id(), Some("intl"));
+        let first = cool.last_ocr_at.unwrap();
+        assert!(first > initial);
+        cool.run_step(&mut src2, &mut vision, &mut pad).unwrap();
+        assert_eq!(cool.active_scenario_id(), Some("intlstudtrain"));
     }
 
     #[test]

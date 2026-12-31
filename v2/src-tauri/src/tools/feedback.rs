@@ -899,6 +899,7 @@ impl Snapshot {
             if let (Some(at), Some(start)) = (ms, status.started_at_ms) {
                 if at >= start {
                     let code = match log.message.as_str() {
+                        m if m.starts_with("[任务接力] 接力超时") => Some("queue_timeout"),
                         m if m.starts_with("[任务接力] 未核实交接入口") => Some("queue_relocate"),
                         m if m.starts_with("[任务接力] 已在") && m.contains("核实入口") => Some("queue_reuse"),
                         m if m.starts_with("[任务接力] 重试 ") => Some("queue_retry"),

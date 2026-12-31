@@ -154,6 +154,18 @@ impl Plan {
             static SERIAL: Mutex<()> = Mutex::new(());
             let _permit = lock(&SERIAL);
             if job.cancel.load(Ordering::Acquire) { return; }
+            if let Err(error) = v2_vision::check_runtime() {
+                let mut st = lock(&host);
+                if st.calibration.as_ref().is_some_and(|current| Arc::ptr_eq(current, &job)) {
+                    // 不把运行库错误缓存成“CPU 胜出”，下次启动可在修复后重新测速。
+                    st.calibration = None;
+                    let _ = job.result.set([None; 2]);
+                    if !job.cancel.load(Ordering::Acquire) {
+                        st.push_log("warn", format!("[视觉] 无法测速：{error}"));
+                    }
+                }
+                return;
+            }
             let (winners, message) = job.run();
             let mut st = lock(&host);
             if !job.cancel.load(Ordering::Acquire) {

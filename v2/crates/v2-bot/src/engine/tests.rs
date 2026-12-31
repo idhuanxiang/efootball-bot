@@ -2149,6 +2149,70 @@ fn league_kickoff_conflicting_weekly_detection_must_not_escape() {
 }
 
 #[test]
+fn league_kickoff_repeated_conflicts_do_not_start_a_phantom_match() {
+    let mut engine = test_engine();
+    engine.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+    assert!(engine.set_active("intl"));
+    let mut obs = words_obs(&["对阵AI", "对阵玩家", "巡回活动"]);
+    obs.probes.has_pixels = true;
+    obs.probes.pitch_like = true;
+    assert!(!crate::match_brain::has_live_match_hud(&obs));
+    for _ in 0..=STEADY_IN_MATCH_MIN_STREAK {
+        let frame = FramePage::new(&obs);
+        frame.known.set(Some((engine.match_brain.page_classifier_context(), PageKind::InMatch)));
+        engine.tick_frame(&frame, true, &mut |_| None);
+        assert!(!engine.match_active(), "ambiguous pitch opened a match");
+    }
+    obs.replace_words(vec![Word { text: "35:10".into(), x: 0.05, y: 0.05, w: 0.05, h: 0.03, score: 0.99 }]);
+    for _ in 0..STEADY_IN_MATCH_MIN_STREAK { engine.tick(&obs); }
+    assert!(engine.match_active());
+    assert_eq!(engine.matches_started, 1);
+}
+
+#[test]
+fn league_kickoff_conflict_does_not_freeze_requested_settlement_stop() {
+    let mut engine = test_engine();
+    engine.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+    assert!(engine.set_active("intl"));
+    engine.force_match_started_secs_ago(120);
+    assert!(engine.request_finish_current_match());
+    engine.observe_match_session(PageKind::FullTime, &words_obs(&["全场比赛结束"]));
+    assert!(engine.finish_current_settling_at.is_some() && !engine.match_active());
+    engine.finish_current_settling_at = Some(Instant::now() - MATCH_STOP_SETTLEMENT_MAX_WAIT);
+    let mut obs = words_obs(&["对阵AI", "对阵玩家", "巡回活动"]);
+    obs.probes.has_pixels = true;
+    obs.probes.pitch_like = true;
+    let frame = FramePage::new(&obs);
+    frame.known.set(Some((engine.match_brain.page_classifier_context(), PageKind::InMatch)));
+    engine.tick_frame(&frame, true, &mut |_| None);
+    assert!(engine.is_stopped() && engine.finish_current_match_stopped());
+    assert!(engine.stop_note().unwrap().contains("未核验结算"));
+}
+
+#[test]
+fn late_league_evidence_fills_one_visit_without_renewing_loop_budget() {
+    use PageKind::{HasConfirm, LeaguePage};
+    let mut e = test_engine();
+    e.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+    assert!(e.set_active("intl"));
+    let table = words_obs(&["排名", "球队", "场数", "净胜球"]);
+    let home = words_obs(&["排名", "比赛记录", "最近5场比赛", "前往比赛", "积分"]);
+    e.record_page_history(HasConfirm, None);
+    e.record_page_history(LeaguePage, None);
+    let original = e.page_history.back().unwrap().at;
+    e.record_page_history(LeaguePage, Some(&table));
+    assert_eq!(e.page_history.back().unwrap().at, original);
+    for _ in 0..2 {
+        e.record_page_history(HasConfirm, None);
+        e.record_page_history(LeaguePage, Some(&home));
+    }
+    assert!(e.last_loop_diag_at.is_none(), "late standings evidence lost");
+    e.record_page_history(HasConfirm, None);
+    e.record_page_history(LeaguePage, Some(&home));
+    assert!(e.last_loop_diag_at.is_some());
+}
+
+#[test]
 fn league_kickoff_conflict_watchdog_excludes_real_pitch_and_stops_stalled_menu() {
     let mut engine = test_engine();
     engine.cfg.dry_run = false;

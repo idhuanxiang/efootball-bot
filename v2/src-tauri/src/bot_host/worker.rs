@@ -568,6 +568,14 @@ fn worker_loop_windows(deps: LoopDeps) {
     };
     lock(&state).push_log(level, message);
 
+    // 提前核实实际加载，失败时不调整窗口、不绑定输入，也不进入降级空转。
+    if let Err(error) = v2_vision::check_runtime() {
+        lock(&state).note_error(format!("[视觉] {error}。本次未接管游戏。"));
+        stop.store(true, Ordering::Release);
+        finish_worker(&state, &stop, StopReason::WorkerStartFailed);
+        return;
+    }
+
     // 模型目录：进程内配置里的 `ModelsDir`（历史段名 `VisionSidecar`） 优先，否则按安装/开发布局找。
     // 视觉选项一并从 `AppConfig.ocr_perf` 取（C12 接线）；手柄后端与接管开关
     // 也在这里一次读出（W3-B(b)(c)(d)）。

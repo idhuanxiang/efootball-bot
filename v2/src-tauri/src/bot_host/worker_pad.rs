@@ -98,15 +98,10 @@ pub(super) struct SessionInput<'a, 'm>(pub(super) &'a mut WorkerPad<'m>);
 #[cfg(windows)]
 impl Drop for SessionInput<'_, '_> {
     fn drop(&mut self) {
-        match self.0 {
-            WorkerPad::Proxy(w) => {
-                if w.owner_epoch(std::process::id()).is_some() && !w.release_confirmed() {
-                    w.panic_release();
-                }
-            }
-            // disconnect submits neutral and frees the virtual slot before
-            // the physical controller is restored.
-            WorkerPad::Viiper(pad) => pad.disconnect(),
+        self.0.release_session_proxy();
+        // Disconnect submits neutral and frees the virtual slot before device restoration.
+        if let WorkerPad::Viiper(pad) = self.0 {
+            pad.disconnect();
         }
     }
 }
@@ -121,6 +116,15 @@ pub(super) struct PausePadLease {
 
 #[cfg(windows)]
 impl WorkerPad<'_> {
+    /// 停机取证前即交还输入。Drop 仍负责异常路径和最后复核，不重复提交已归中的状态。
+    pub(super) fn release_session_proxy(&mut self) {
+        if let Self::Proxy(w) = self {
+            if w.owner_epoch(std::process::id()).is_some() && !w.release_confirmed() {
+                w.panic_release();
+            }
+        }
+    }
+
     pub(super) fn release_for_pause(&mut self, state: &Arc<Mutex<HostState>>) -> Result<PausePadLease, String> {
         let generation = lock(state).session_generation;
         match self {
@@ -403,6 +407,30 @@ fn session_input_hands_back_on_stop_pause_and_unwind_without_touching_another_ow
         if pid == owner { assert!(w.release_confirmed()); }
         else { assert!(w.is_owned(pid)); }
         if paused || pid != owner { assert_eq!(w.seq(), seq); }
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn proxy_released_before_stop_evidence_and_drop_is_idempotent() {
+    use v2_input::{PadWriter, PadState};
+    let owner = std::process::id();
+    for pid in [owner, owner.wrapping_add(1)] {
+        let mut bytes = [0u8; v2_input::pad::STRUCT_SIZE];
+        let mut w = PadWriter::new(&mut bytes).unwrap();
+        w.init(pid);
+        w.set_active(true, false);
+        w.publish(&PadState::neutral().with_button(1));
+        let pressed = w.seq();
+        let mut pad = WorkerPad::Proxy(w);
+        let session = SessionInput(&mut pad);
+        session.0.release_session_proxy();
+        let WorkerPad::Proxy(w) = &*session.0 else { unreachable!() };
+        if pid == owner { assert!(w.release_confirmed()); }
+        else { assert!(w.is_owned(pid) && w.seq() == pressed); }
+        let after = w.seq();
+        drop(session);
+        assert!(matches!(&pad, WorkerPad::Proxy(w) if w.seq() == after));
     }
 }
 
