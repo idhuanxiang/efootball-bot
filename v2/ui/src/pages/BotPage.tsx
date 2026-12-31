@@ -942,13 +942,15 @@ export default function BotPage({
                       挂机时静音游戏
                     </span>
                   );
+                  const hasReconciledOldBatch = selected === "stud" && Boolean(studGuard.displaySummary && !studGuard.displaySummary.pending);
+                  const resumeOldBatchActive = hasReconciledOldBatch && studGuard.resumeOldBatch;
                   const primaryAction = isIdle ? (
                     <AccentButton
                       disabled={busy !== null || rescueBusy || !selectedModule || status?.stop_pending || resumePending || !config || studBlocked || studGuardVisualBlocked}
                       title={studGuardVisualBlocked ? studGuard.displayBlockReason || "暂不能读取当前账号的工坊记录" : studBlocked ? (!inferredStud ? "请至少开启「购买胚子」或「技巧培训」" : "请先设置有效的购买或训练数量") : undefined}
                       onClick={() => requestStart()}
                     >
-                      {status?.stop_pending ? "停止中…" : busy === "start" ? "启动中…" : selected === "stud" && studGuard.displaySummary?.pending ? "请先核账" : queued && (resumeCount > 0 || resumeError) ? "重新开始队列" : config?.SteamRotationEnabled ? "开始自动换号" : queued ? "开始任务队列" : selected === "stud" && studGuard.displaySummary ? "继续旧批次" : "开始挂机"}
+                      {status?.stop_pending ? "停止中…" : busy === "start" ? "启动中…" : selected === "stud" && studGuard.displaySummary?.pending ? "请先核账" : queued && (resumeCount > 0 || resumeError) ? "重新开始队列" : config?.SteamRotationEnabled ? "开始自动换号" : queued ? "开始任务队列" : resumeOldBatchActive ? "继续旧批次" : "开始挂机"}
                     </AccentButton>
                   ) : (
                     <AccentButton
@@ -1246,7 +1248,25 @@ export default function BotPage({
                               : config?.SteamRotationEnabled ? "每个账号只运行当前任务" : "当前账号 · 只运行当前任务"}</span>
                             <GhostButton small onClick={() => pickModule("task-queue")}>任务顺序</GhostButton>
                           </div>
-                          {muteToggle}
+                          <div className="flex flex-wrap items-center gap-4">
+                            {selected === "stud" && (
+                              <span
+                                className="run-mute flex items-center gap-2 text-sm"
+                                style={{ color: resumeOldBatchActive ? undefined : "var(--text-muted)" }}
+                              >
+                                <Toggle
+                                  label="继续旧批次"
+                                  checked={resumeOldBatchActive}
+                                  disabled={busy !== null || studGuard.busy || !resumeOldBatchActive}
+                                  onChange={(v) => {
+                                    if (!v) studGuard.setResumeOldBatch(false);
+                                  }}
+                                />
+                                继续旧批次
+                              </span>
+                            )}
+                            {muteToggle}
+                          </div>
                           {missingGoals.length > 0 && (
                             <div className="flex w-full flex-wrap items-center gap-2" role="status">
                               <span style={{ color: "var(--warn)" }}>前往设置</span>

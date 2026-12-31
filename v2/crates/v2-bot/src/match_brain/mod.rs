@@ -1000,6 +1000,11 @@ impl MatchBrain {
             return crate::popup_brain::PopupBrain::decide_key_match_dialog(obs);
         }
 
+        if page == PageKind::BootSplash && is_live_update_in_progress(obs) {
+            self.clear_sequence();
+            return BotAction::Wait(2500);
+        }
+
         // Popup sequences have also been checked against the current dialog text.
         if let Some(ctx) = self.queue_ctx {
             if ctx == page {

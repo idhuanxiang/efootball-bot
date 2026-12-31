@@ -670,3 +670,84 @@ fn pixel_difficulty_page_never_hits_unknown_probe_confirm() {
     let act = brain.decide_unknown(&o, &o.probes, PageKind::DifficultyPage, UNKNOWN_PROBE_A_STREAK);
     assert!(!act.is_confirm(), "pixel DifficultyPage must not blind-confirm: {act:?}");
 }
+
+#[test]
+fn boot_splash_live_update_waits_and_resumes_login_after_completion() {
+    let mut brain = MatchBrain::new();
+    let boot = obs(vec![
+        w("按“确认”按钮", 0.50, 0.80),
+        w("法律及隐私政策", 0.50, 0.90),
+    ]);
+    let first = brain.decide_with_probes(&boot, &boot.probes);
+    assert_eq!(first, BotAction::DpadDown);
+
+    let updating = obs(vec![
+        w("实时更新正在进行", 0.50, 0.40),
+        w("应用实时更新可确保你使用最新的球队选手名单和球员数据。", 0.50, 0.48),
+        w("2%", 0.50, 0.55),
+        w("按“确认”按钮", 0.50, 0.80),
+        w("法律及隐私政策", 0.50, 0.90),
+    ]);
+    assert_eq!(
+        brain.classify_with_probes(&updating, &updating.probes),
+        PageKind::BootSplash
+    );
+    assert_eq!(
+        brain.decide_with_probes(&updating, &updating.probes),
+        BotAction::Wait(2500)
+    );
+
+    let resumed = brain.decide_with_probes(&boot, &boot.probes);
+    assert_eq!(resumed, BotAction::DpadDown);
+
+    let rating = obs(vec![w("实时更新评价", 0.50, 0.50)]);
+    assert!(!is_live_update_in_progress(&rating));
+}
+
+#[test]
+#[ignore = "requires local OCR models and EFB_LIVE_UPDATE_SHOT image"]
+fn actual_boot_splash_live_update_ocr_both_tiers() {
+    use v2_core::config::OcrModelTier;
+    use v2_vision::{load_image_bgra, Ep, Frame, Vision, VisionOptions};
+
+    let shot = std::env::var("EFB_LIVE_UPDATE_SHOT")
+        .expect("set EFB_LIVE_UPDATE_SHOT to the screenshot path");
+    let (bgra, w, h) = load_image_bgra(std::path::Path::new(&shot)).unwrap();
+    let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let model = root.join("src/EfootballBot/models");
+
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(
+            &model,
+            Ep::Cpu,
+            VisionOptions {
+                tier,
+                det_limit: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cfg = v2_core::AppConfig {
+            ocr_tier: tier,
+            ..Default::default()
+        };
+        let mut engine = crate::engine::BotEngine::new(cfg);
+        let observed = engine.observe(&frame, &mut vision).unwrap();
+        let words: Vec<_> = observed
+            .words
+            .iter()
+            .map(|word| format!("{:?}({:.2})", word.text, word.score))
+            .collect();
+        let live_update = is_live_update_in_progress(&observed);
+        let mut brain = MatchBrain::new();
+        let page = brain.classify_with_probes(&observed, &observed.probes);
+        let action = brain.decide_with_probes(&observed, &observed.probes);
+        println!("TIER={tier:?} res={w}x{h} words={}", words.join(" | "));
+        println!("  joined={:?}", observed.joined_text());
+        println!("  live_update={live_update} page={page:?} action={action:?}");
+        assert!(live_update, "{tier:?} failed to detect live update modal");
+        assert_eq!(page, PageKind::BootSplash, "{tier:?} misclassified page");
+        assert_eq!(action, BotAction::Wait(2500), "{tier:?} did not wait on live update");
+    }
+}

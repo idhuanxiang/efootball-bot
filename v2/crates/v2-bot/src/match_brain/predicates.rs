@@ -320,6 +320,14 @@ pub(crate) fn has_boot_splash_prompt(obs: &Observation) -> bool {
             && (contains(obs, "footbal") || contains(obs, "konami") || contains(obs, "版本")))
 }
 
+/// 标题页上弹出的实时更新进度条弹窗；此时背景仍透出登录提示，不能抢按方向/确认键。
+/// 注意：不会匹配球员详情里的「实时更新评价」。
+pub(crate) fn is_live_update_in_progress(obs: &Observation) -> bool {
+    contains(obs, "实时更新正在进行")
+        || contains(obs, "应用实时更新")
+        || contains(obs, "liveupdateinprogress")
+}
+
 /// 登录奖励盖住主菜单时，背后的顶栏仍可见。
 pub(crate) fn is_login_reward_overlay(obs: &Observation) -> bool {
     contains(obs, "登录奖励")

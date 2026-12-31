@@ -66,15 +66,17 @@ export function sameStudGuardSummary(a: StudGuardSummary | null, b: StudGuardSum
     && a.train_remaining === b.train_remaining && a.trained === b.trained;
 }
 
-export function studGuardBlockReason(read: StudGuardRead, configMode: string | null, config: StudConfigKey, busy: boolean, queued = false): string | null {
+export function studGuardBlockReason(read: StudGuardRead, configMode: string | null, config: StudConfigKey, busy: boolean, queued = false, resumeOldBatch = true): string | null {
   if (busy) return "正在核对工坊记录";
   if (read === null) return "正在读取当前账号的工坊记录";
   if ("error" in read) return read.error;
   if (!validStudGuardReview(read.review)) return "工坊记录内容无法核实，请重新核对";
   const batch = read.review.summary;
   if (batch?.pending !== null && batch?.pending !== undefined) return "存在未决交易，请人工核账后再开始";
-  if (batch && (batch.mode !== configMode || !sameConfigKey(batch.config,config))) return "当前工坊配置或模式与旧批次不同，请恢复原配置或明确结束旧批次";
-  if (batch?.completed && !queued) return "旧批次已完成；如需再次执行，请先明确结束旧批次";
+  if (resumeOldBatch) {
+    if (batch && (batch.mode !== configMode || !sameConfigKey(batch.config,config))) return "当前工坊配置或模式与旧批次不同，可关闭「继续旧批次」按当前配置开始，或恢复原配置继续";
+    if (batch?.completed && !queued) return "旧批次已完成；如需再次执行，请先明确结束旧批次";
+  }
   return null;
 }
 

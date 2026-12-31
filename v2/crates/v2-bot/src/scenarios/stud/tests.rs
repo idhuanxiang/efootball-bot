@@ -3542,3 +3542,55 @@ fn actual_free_list_and_filter_multi_resolution_both_tiers() {
         }
     }
 }
+
+#[test]
+fn insufficient_skill_cards_clears_reconciled_guard_without_touching_pending() {
+    use super::{journal, TrainingEnd};
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!(
+        "efb-stud-insufficient-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cfg = v2_core::AppConfig { dry_run: false, ..Default::default() };
+    cfg.stud_training.skill_card_all = true;
+    cfg.stud_training.skill_card_count = 0;
+
+    let make = || {
+        let mut s = StudScenario::train();
+        s.configure_stud_guard(dir.clone(), Arc::new(|| Some(1)));
+        s.ensure_cfg(&cfg);
+        s.initialize_guard(&cfg).unwrap();
+        s
+    };
+
+    // Case 1: Reconciled ledger (pending: None) is cleared on InsufficientSkillCards.
+    let mut s = make();
+    s.persist_guard(None).unwrap();
+    assert!(journal::guard_summary(&dir, 1).unwrap().is_some());
+    s.finish_training(TrainingEnd::InsufficientSkillCards);
+    assert!(s.should_stop());
+    assert!(!s.goal_completed());
+    assert!(s.stop_reason().unwrap().contains("技能卡数量不足"));
+    assert!(journal::guard_summary(&dir, 1).unwrap().is_none());
+
+    // Case 2: Pending debit on disk must never be discarded; abort safely instead.
+    let mut cfg_pending = cfg;
+    cfg_pending.stud_training.skill_card_all = false;
+    cfg_pending.stud_training.skill_card_count = 1;
+    let mut s2 = StudScenario::train();
+    s2.configure_stud_guard(dir.clone(), Arc::new(|| Some(1)));
+    s2.ensure_cfg(&cfg_pending);
+    s2.initialize_guard(&cfg_pending).unwrap();
+    s2.persist_guard(Some(journal::Pending::Train)).unwrap();
+    assert_eq!(journal::guard_summary(&dir, 1).unwrap().unwrap().pending, Some("train"));
+    s2.finish_training(TrainingEnd::InsufficientSkillCards);
+    assert!(s2.should_stop());
+    assert!(!s2.goal_completed());
+    assert_eq!(journal::guard_summary(&dir, 1).unwrap().unwrap().pending, Some("train"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

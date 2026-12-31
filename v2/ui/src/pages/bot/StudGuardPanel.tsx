@@ -28,6 +28,8 @@ export function useStudGuard(enabled: boolean, sessionKey: string, scope: string
   const [choice, setChoice] = useState<GuardChoice | null>(null);
   const [receipt, setReceipt] = useState<{ key: string; text: string; failed: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [resumeOldBatch, setResumeOldBatch] = useState(false);
+  const lastReconciledToken = useRef<string | null>(null);
   const lock = useRef(false);
   const acquire = () => {
     if (lock.current || !key || latestKey.current !== key) return false;
@@ -46,9 +48,21 @@ export function useStudGuard(enabled: boolean, sessionKey: string, scope: string
   const summary = review?.summary ?? null;
   const displayReview = displayRead && "review" in displayRead ? displayRead.review : null;
   const displaySummary = displayReview?.summary ?? null;
-  const blockReason = studGuardBlockReason(read, configMode, config, busy || !!activeChoice, queued);
-  const displayBlockReason = studGuardBlockReason(displayRead, configMode, config, busy || !!activeChoice, queued);
-  const panelReason = studGuardBlockReason(displayRead, configMode, config, false, queued);
+  const reconciledToken = displaySummary && displaySummary.pending === null ? displaySummary.review_token : null;
+  useEffect(() => {
+    if (!enabled || !reconciledToken) {
+      lastReconciledToken.current = null;
+      setResumeOldBatch(false);
+      return;
+    }
+    if (lastReconciledToken.current !== reconciledToken) {
+      lastReconciledToken.current = reconciledToken;
+      setResumeOldBatch(true);
+    }
+  }, [enabled, reconciledToken]);
+  const blockReason = studGuardBlockReason(read, configMode, config, busy || !!activeChoice, queued, resumeOldBatch);
+  const displayBlockReason = studGuardBlockReason(displayRead, configMode, config, busy || !!activeChoice, queued, resumeOldBatch);
+  const panelReason = studGuardBlockReason(displayRead, configMode, config, false, queued, resumeOldBatch);
   const panelAction = studGuardPanelAction(displayRead, panelReason);
   const readCurrent = () => readReview(configMode ?? "intlstud",config);
 
@@ -139,7 +153,19 @@ export function useStudGuard(enabled: boolean, sessionKey: string, scope: string
         setReceipt({key,text:"账号或批次状态已变化，已重新载入；请核对后再次开始",failed:true});
         return null;
       }
-      return studGuardBlockReason({review:fresh},configMode,config,false,queued) === null ? fresh.start_token : null;
+      if (!resumeOldBatch && fresh.summary && fresh.summary.pending === null) {
+        const receipt = await studGuardDiscard(fresh.summary.review_token);
+        if (!receipt.ok) throw new Error(receipt.message || "清理旧批次失败");
+        const cleaned = await readCurrent();
+        if (latestKey.current !== key) return null;
+        setView({key,sessionKey,read:{review:cleaned}});
+        if (cleaned.summary !== null) {
+          setReceipt({key,text:"账号或批次状态已变化，已重新载入；请核对后再次开始",failed:true});
+          return null;
+        }
+        return studGuardBlockReason({review:cleaned},configMode,config,false,queued,true) === null ? cleaned.start_token : null;
+      }
+      return studGuardBlockReason({review:fresh},configMode,config,false,queued,resumeOldBatch) === null ? fresh.start_token : null;
     } catch (err) {
       if (latestKey.current === key) {
         setView({key,sessionKey,read:{error:friendlyInvokeError(err)}});
@@ -150,7 +176,7 @@ export function useStudGuard(enabled: boolean, sessionKey: string, scope: string
     }
   };
 
-  return { enabled, read, summary, displaySummary, blockReason, displayBlockReason, panelReason, panelAction, busy, activeChoice, receipt:receipt?.key === key ? receipt : null,
+  return { enabled, read, summary, displaySummary, resumeOldBatch, setResumeOldBatch, blockReason, displayBlockReason, panelReason, panelAction, busy, activeChoice, receipt:receipt?.key === key ? receipt : null,
     refresh, select, cancel, confirm, verifyBeforeStart, isBusy:() => lock.current };
 }
 

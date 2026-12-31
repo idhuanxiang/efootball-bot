@@ -1282,6 +1282,14 @@ impl StudScenario {
         self.persist_guard_state(None, completed)
     }
 
+    fn clear_reconciled_guard(&self) -> Result<(), String> {
+        let Some(binding) = &self.journal else { return Ok(()); };
+        if binding.dry_seen { return Ok(()); }
+        let account = binding.verified_account()?;
+        if binding.account != Some(account) { return Err("工坊交易账号未绑定".into()); }
+        journal::discard_reconciled_guard(&binding.dir, account)
+    }
+
     /// 测试/诊断钩子：把熔断计时（流程起点/同屏起点/上次进展）往前拨
     /// `duration`（模拟墙钟流逝；真实运行不调）。
     pub fn fast_forward_clock(&mut self, duration: Duration) {
@@ -1352,11 +1360,18 @@ impl StudScenario {
     /// 培训结束（C# `FinishTrainingAsync`）。
     fn finish_training(&mut self, outcome: TrainingEnd) -> BotAction {
         if self.transaction_sent_at.is_none() {
-            // A finite quota with an exhausted list is a partial batch, not
-            // completion. Keep confirmed counts across a subsequent restart.
-            let completed = outcome == TrainingEnd::QuotaMet
-                || (self.train_all && outcome == TrainingEnd::ListExhausted);
-            if let Err(e) = self.persist_terminal_guard(completed) { return self.abort(&e); }
+            if outcome == TrainingEnd::InsufficientSkillCards {
+                // Out of skill cards means the user has nothing left to run;
+                // clear any reconciled ledger so the next launch starts fresh
+                // while never discarding an unresolved pending debit.
+                if let Err(e) = self.clear_reconciled_guard() { return self.abort(&e); }
+            } else {
+                // A finite quota with an exhausted list is a partial batch, not
+                // completion. Keep confirmed counts across a subsequent restart.
+                let completed = outcome == TrainingEnd::QuotaMet
+                    || (self.train_all && outcome == TrainingEnd::ListExhausted);
+                if let Err(e) = self.persist_terminal_guard(completed) { return self.abort(&e); }
+            }
         }
         self.training_end = Some(outcome);
         self.phase = Phase::TrainStopped;

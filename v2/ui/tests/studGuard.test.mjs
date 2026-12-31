@@ -90,3 +90,24 @@ test("ledger panel is hidden on normal reads and only shows actionable blockers"
   assert.equal(action(read(batch),batch.mode,[2,9,false,15,false]),"discard");
   assert.equal(action(read({...batch,completed:true})),"discard");
 });
+
+test("turning off resumeOldBatch unblocks reconciled old batches without bypassing pending or invalid reads",()=>{
+  const action=(record,mode=batch.mode,cfg=config,queued=false,resumeOldBatch=false)=>
+    studGuardPanelAction(record,studGuardBlockReason(record,mode,cfg,false,queued,resumeOldBatch));
+  // Reconciled old batch with mismatched mode, mismatched config, or completed is unblocked.
+  assert.equal(studGuardBlockReason(read(batch),"intlstudtrain",config,false,false,false),null);
+  assert.equal(studGuardBlockReason(read(batch),batch.mode,[2,9,false,15,false],false,false,false),null);
+  assert.equal(studGuardBlockReason(read({...batch,completed:true}),batch.mode,config,false,false,false),null);
+  assert.equal(action(read(batch),"intlstudtrain"),"hidden");
+  assert.equal(action(read(batch),batch.mode,[2,9,false,15,false]),"hidden");
+  assert.equal(action(read({...batch,completed:true})),"hidden");
+  // Pending debit, unreadable, invalid, or busy must still block even when resumeOldBatch is false.
+  assert.ok(studGuardBlockReason(read({...batch,pending:"train"}),batch.mode,config,false,false,false));
+  assert.equal(action(read({...batch,pending:"train"})),"reconcile");
+  assert.ok(studGuardBlockReason(null,batch.mode,config,false,false,false));
+  assert.ok(studGuardBlockReason({error:"当前账号无法核实"},batch.mode,config,false,false,false));
+  assert.ok(studGuardBlockReason(read(batch,""),batch.mode,config,false,false,false));
+  assert.ok(studGuardBlockReason(read(batch),batch.mode,config,true,false,false));
+  // When resumeOldBatch is true, mismatch message points out the toggle option.
+  assert.match(studGuardBlockReason(read(batch),"intlstudtrain",config,false,false,true),/继续旧批次/);
+});
