@@ -438,7 +438,7 @@ impl BotEngine {
             self.steady_in_match_streak = 0;
         }
         let prior_loop = self.last_loop_diag_at;
-        self.record_page_history(page);
+        self.record_page_history(page, fresh_ocr.then_some(obs));
         self.note_hard_case(obs, page, prior_loop != self.last_loop_diag_at);
         self.match_brain.observe_page(page, obs);
         self.observe_match_session(page, obs);
@@ -839,6 +839,19 @@ impl BotEngine {
         // ① 当前场景优先（C# `BotEngine.cs` + `MatchBrain.Decide.cs`：场景未接管且为
         // `HasConfirm`（排除难度选择页/画面设置弹窗/专属拦截）时再交给 `PopupBrain`）。
         if let Some(i) = self.active {
+            // 开球过场可能早于比赛计数。冲突帧不交给残留页导航，否则会误发 B。
+            if page == PageKind::InMatch && self.scenarios[i].id() == "intl"
+                && crate::scenarios::my_league::is_weekly_residual(obs)
+            {
+                let wait = BotAction::Wait(150);
+                self.review_short_wait(i, page, obs, &wait, now);
+                if self.session.stopped {
+                    return BotAction::Nothing;
+                }
+                self.wait_watch.force_read = true;
+                self.diagnostic_reason("league_match_conflict", "比赛与活动页识别冲突，等待新画面复核。");
+                return wait;
+            }
             let action = self.scenarios[i].step_on_frame(&frame_page.scenario, &self.cfg, reread);
             self.review_short_wait(i, page, obs, &action, now);
             let reason = self.scenarios[i].take_decision_reason();
@@ -1047,13 +1060,31 @@ impl BotEngine {
         let boxes: Vec<_> = obs.detects.iter().take(12).map(|d| {
             format!("{}@{:.3}[{:.3},{:.3},{:.3},{:.3}]", d.c, d.s, d.x, d.y, d.w, d.h)
         }).collect();
-        let history: Vec<_> = self.page_history.iter().rev().take(6).map(|(p, _)| *p).collect();
+        let history: Vec<_> = self.page_history.iter().rev().take(6).map(|visit| visit.page).collect();
         self.hard_case.pending = Some(format!("{reason} page={page:?} recent_first={history:?} xywh={boxes:?}"));
         self.hard_case.last_at = Some(now);
     }
 
-    /// 记录非 InMatch/Unknown 界面跳转历史，并在 60s 内出现连续 3 次 A↔B 往返时输出根因告警（30s 节流）。
-    pub(super) fn record_page_history(&mut self, page: PageKind) {
+    // Only annotate the diagnostic history. Never change classification, actions
+    // or the independent input and stall guards based on these text anchors.
+    fn league_view(&self, page: PageKind, obs: &Observation) -> Option<LeagueView> {
+        if page != PageKind::LeaguePage || obs.evidence_stale || obs.mostly_black
+            || !self.active.is_some_and(|i| self.scenarios[i].id() == "intl")
+        {
+            return None;
+        }
+        let standings = obs.contains_joined("净胜球") && obs.contains_joined("场数")
+            && obs.contains_joined("球队") && obs.contains_joined("排名");
+        let home = obs.contains_joined("前往比赛") && crate::screen_predicates::looks_like_league_home(obs);
+        match (standings, home) {
+            (true, false) => Some(LeagueView::Standings),
+            (false, true) => Some(LeagueView::Home),
+            _ => None,
+        }
+    }
+
+    /// 60 秒内连续三轮 A/B 交替告警。赛后积分榜进入主页时最多再观察一轮。
+    pub(super) fn record_page_history(&mut self, page: PageKind, fresh: Option<&Observation>) {
         // Starting play breaks a menu loop. A missing read alone does not.
         if page == PageKind::InMatch {
             self.page_history.clear();
@@ -1063,33 +1094,44 @@ impl BotEngine {
             return;
         }
         let now = Instant::now();
-        if self.page_history.back().is_some_and(|(p, _)| *p == page) {
+        if self.page_history.back().is_some_and(|v| v.page == page) {
             return;
         }
         if self.page_history.len() >= 10 {
             self.page_history.pop_front();
         }
-        self.page_history.push_back((page, now));
+        let league_view = fresh.and_then(|obs| self.league_view(page, obs));
+        self.page_history.push_back(PageVisit { page, at: now, league_view });
         if self.page_history.len() < 6 {
             return;
         }
         let n = self.page_history.len();
-        let (p0, t0) = self.page_history[n - 6];
-        let p1 = self.page_history[n - 5].0;
-        let p2 = self.page_history[n - 4].0;
-        let p3 = self.page_history[n - 3].0;
-        let p4 = self.page_history[n - 2].0;
-        let (p5, t5) = self.page_history[n - 1];
+        let recent = |offset: usize| &self.page_history[n - 1 - offset];
+        let p0 = recent(5).page;
+        let p1 = recent(4).page;
         if p0 != p1
-            && p0 == p2
-            && p2 == p4
-            && p1 == p3
-            && p3 == p5
-            && t5.duration_since(t0) <= Duration::from_secs(60)
+            && (0..4).all(|i| recent(i).page == recent(i + 2).page)
+            && now.duration_since(recent(5).at) <= Duration::from_secs(60)
             && self
                 .last_loop_diag_at
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
         {
+            // Never reset history on OCR changes. A fourth uninterrupted A/B
+            // pair must warn even if the standings and home text keep flickering.
+            let fourth_pair = n >= 8 && recent(7).page == p0 && recent(6).page == p1;
+            if !fourth_pair && matches!((p0, p1),
+                (PageKind::LeaguePage, PageKind::HasConfirm) | (PageKind::HasConfirm, PageKind::LeaguePage))
+            {
+                let hub = usize::from(page != PageKind::LeaguePage);
+                // Compare the last two distinct views with positive evidence.
+                // A partial read contributes nothing; returning to the table
+                // cancels the exemption immediately.
+                let mut views = [hub, hub + 2, hub + 4].into_iter()
+                    .filter_map(|i| recent(i).league_view);
+                if views.next() == Some(LeagueView::Home) && views.any(|v| v == LeagueView::Standings) {
+                    return;
+                }
+            }
             self.last_loop_diag_at = Some(now);
             let scenario = self.active.map(|i| self.scenarios[i].id()).unwrap_or("-");
             self.diag_logs.push(format!(

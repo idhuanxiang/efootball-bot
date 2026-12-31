@@ -21,6 +21,13 @@ export interface RecentIssueView {
 
 const COLLAPSE_LEN = 72;
 
+export function recentIssueTitle(issue: RecentIssueView): string {
+  if (!issue.hasIssue) return "运行检查";
+  if (issue.source === "recent_issue" && issue.level === "warn"
+    && issue.text === "停止挂机：技能卡数量不足，已停止本次培训") return "技能卡不足";
+  return "最近异常";
+}
+
 /**
  * Resolve BotPage right-rail recent issue using the exact precedence:
  * `recent_issue > last_error > warnings[0] > statusError`.

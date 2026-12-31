@@ -2127,19 +2127,127 @@ fn suspicious_context_is_opt_in_fresh_and_throttled() {
 }
 
 #[test]
+fn league_kickoff_conflicting_weekly_detection_must_not_escape() {
+    let mut engine = test_engine();
+    engine.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+    assert!(engine.set_active("intl"));
+    // The 07:59:29 trace had InMatch at the engine, weekly=true in
+    // navigation, and no counted match yet. Supply synthetic weekly text.
+    let mut obs = words_obs(&["对阵AI", "对阵玩家", "巡回活动"]);
+    obs.probes.has_pixels = true;
+    assert!(crate::scenarios::my_league::is_weekly_residual(&obs));
+    let frame = FramePage::new(&obs);
+    frame.known.set(Some((engine.match_brain.page_classifier_context(), PageKind::InMatch)));
+    let action = engine.tick_frame(&frame, true, &mut |_| None);
+    assert_eq!(engine.last_page, PageKind::InMatch);
+    assert!(!engine.match_active());
+    assert!(matches!(action, BotAction::Wait(_)), "unexpected kickoff action {action:?}");
+    let menu = FramePage::new(&obs);
+    menu.known.set(Some((engine.match_brain.page_classifier_context(), PageKind::Unknown)));
+    let exit = engine.tick_frame(&menu, true, &mut |_| None);
+    assert_eq!(exit.inner(), &BotAction::Back);
+}
+
+#[test]
+fn league_kickoff_conflict_watchdog_excludes_real_pitch_and_stops_stalled_menu() {
+    let mut engine = test_engine();
+    engine.cfg.dry_run = false;
+    engine.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+    assert!(engine.set_active("intl"));
+    let i = engine.active.unwrap();
+    let mut obs = words_obs(&["对阵AI", "对阵玩家", "巡回活动"]);
+    obs.probes.has_pixels = true;
+    let start = Instant::now();
+    for n in 0..=190 {
+        obs.probes.pitch_like = n < 100;
+        engine.review_short_wait(i, PageKind::InMatch, &obs, &BotAction::Wait(150), start + Duration::from_secs(n));
+        assert_eq!(engine.session.stopped, n == 190, "unexpected watchdog state at {n}s");
+    }
+    assert!(engine.take_failure_dump_request());
+}
+
+#[test]
+fn cross_page_league_settlement_replay_distinguishes_progress_from_repetition() {
+    use PageKind::{DifficultyPage, HasConfirm, LeaguePage};
+    // Replay the classified pages and OCR anchors from the 07:58:59–07:59:07
+    // trace. The standings and actual hub share the same LeaguePage label.
+    let table = words_obs(&["降级", "排名", "球队", "场数", "胜", "平", "负", "净胜球"]);
+    let home = words_obs(&["排名", "比赛记录", "最近5场比赛", "前往比赛", "积分"]);
+    let next = words_obs(&["下一步"]);
+    let run = |second: &Observation, last: &Observation, fresh: bool| {
+        let mut e = test_engine();
+        e.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+        assert!(e.set_active("intl"));
+        for (page, obs) in [(HasConfirm, &next), (LeaguePage, &table),
+            (HasConfirm, &table), (LeaguePage, second),
+            (HasConfirm, &next), (LeaguePage, last)] {
+            let frame = FramePage::new(obs);
+            frame.known.set(Some((e.match_brain.page_classifier_context(), page)));
+            e.tick_frame(&frame, fresh, &mut |_| None);
+            assert_eq!(e.last_page, page);
+        }
+        e
+    };
+    let warned = |e: &mut BotEngine| e.poll_side_channels().logs.iter().any(|s| s.contains("跨页循环"));
+    let mut normal = run(&home, &home, true);
+    assert!(!warned(&mut normal), "settlement progressed to the real league hub");
+    assert!(normal.last_loop_diag_at.is_none());
+    let difficulty = words_obs(&["选择赛事等级", "传奇"]);
+    let frame = FramePage::new(&difficulty);
+    frame.known.set(Some((normal.match_brain.page_classifier_context(), DifficultyPage)));
+    normal.tick_frame(&frame, true, &mut |_| None);
+    assert_eq!(normal.last_page, DifficultyPage);
+    assert!(!warned(&mut normal));
+
+    let partial = words_obs(&["排名", "积分"]);
+    assert!(!warned(&mut run(&home, &partial, true)), "a partial read cannot undo observed progress");
+    assert!(warned(&mut run(&table, &table, true)), "same standings repeatedly");
+    assert!(warned(&mut run(&home, &table, true)), "returned to the original standings");
+    assert!(warned(&mut run(&home, &home, false)), "cached OCR is not progress");
+    let mut stale = home.clone();
+    stale.evidence_stale = true;
+    // Stale frames are discarded before dispatch. They must neither advance
+    // nor erase the repeated standings sequence.
+    let mut interrupted = test_engine();
+    interrupted.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+    assert!(interrupted.set_active("intl"));
+    for _ in 0..3 {
+        for (page, obs) in [(HasConfirm, &next), (LeaguePage, &table)] {
+            let frame = FramePage::new(obs);
+            frame.known.set(Some((interrupted.match_brain.page_classifier_context(), page)));
+            interrupted.tick_frame(&frame, true, &mut |_| None);
+        }
+        let before = interrupted.page_history.len();
+        assert!(matches!(interrupted.tick(&stale), BotAction::Wait(_)));
+        assert_eq!(interrupted.page_history.len(), before);
+    }
+    assert!(warned(&mut interrupted), "stale OCR must not break a real loop");
+    // Even conflicting content must not keep renewing a grace period.
+    let mut looping = run(&table, &home, true);
+    assert!(!warned(&mut looping));
+    for (page, obs) in [(HasConfirm, &next), (LeaguePage, &home)] {
+        let frame = FramePage::new(obs);
+        frame.known.set(Some((looping.match_brain.page_classifier_context(), page)));
+        looping.tick_frame(&frame, true, &mut |_| None);
+    }
+    assert!(warned(&mut looping));
+    assert!(looping.last_loop_diag_at.is_some());
+}
+
+#[test]
 fn cross_page_history_does_not_bridge_a_match() {
     let mut engine = test_engine();
     use PageKind::{HasConfirm, InMatch, MatchStartPage};
     // A real transition into play interrupts the sequence of menu pages.
     for page in [MatchStartPage, HasConfirm, MatchStartPage, HasConfirm,
         MatchStartPage, InMatch, HasConfirm] {
-        engine.record_page_history(page);
+        engine.record_page_history(page, None);
     }
     assert!(!engine.poll_side_channels().logs.iter().any(|l| l.contains("跨页循环")));
     assert!(engine.last_loop_diag_at.is_none());
     // A new, uninterrupted alternating sequence must still be reported.
     for page in [MatchStartPage, HasConfirm, MatchStartPage, HasConfirm, MatchStartPage] {
-        engine.record_page_history(page);
+        engine.record_page_history(page, None);
     }
     assert!(engine.poll_side_channels().logs.iter().any(|l| l.contains("跨页循环")));
 }
@@ -2148,8 +2256,8 @@ fn cross_page_history_does_not_bridge_a_match() {
 fn cross_page_ping_pong_emits_root_cause_warning() {
     let mut engine = test_engine();
     for _ in 0..3 {
-        engine.record_page_history(PageKind::MatchHub);
-        engine.record_page_history(PageKind::LeaguePage);
+        engine.record_page_history(PageKind::MatchHub, None);
+        engine.record_page_history(PageKind::LeaguePage, None);
     }
     let outcome = engine.poll_side_channels();
     assert!(

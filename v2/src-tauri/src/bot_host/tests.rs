@@ -556,6 +556,19 @@ fn completed_workshop_is_in_log_but_only_incomplete_stops_are_issues() {
 }
 
 #[test]
+fn verified_match_boundary_is_information_but_unverified_stops_still_warn() {
+    let state = Arc::new(Mutex::new(HostState::default()));
+    lock(&state).note_terminal_reason("本场已结算，已按请求停止挂机".into(), false);
+    assert!(status_snapshot(&state).recent_issue.is_none());
+    assert_eq!(status_snapshot(&state).stop_reason.as_deref(), Some("本场已结算，已按请求停止挂机"));
+    for reason in ["本场已结束，未核验结算返回；已停止且不再开赛", "比赛画面长时间未确认，已停止且未记为结算完成"] {
+        lock(&state).note_terminal_reason(reason.into(), false);
+        let issue = status_snapshot(&state).recent_issue.unwrap();
+        assert!(issue.level == "warn" && issue.message.contains(reason));
+    }
+}
+
+#[test]
 fn completed_weekly_stops_are_visible_without_becoming_an_issue() {
     let state = Arc::new(Mutex::new(HostState::default()));
     let completed = v2_bot::scenarios::weekly::WEEKLY_COMPLETED_STOP_REASON;

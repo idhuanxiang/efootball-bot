@@ -3,7 +3,7 @@ import { motion } from "framer-motion";
 import type { AppConfig, BotStatus } from "../../api";
 import { Card } from "../../components/ui";
 import { scheduleText } from "../../eta";
-import { resolveRecentIssue } from "../../recentIssue";
+import { recentIssueTitle, resolveRecentIssue } from "../../recentIssue";
 import { studFlowLabel, taskSummary } from "../../steamQueuePlan";
 import { BotRailLog } from "./BotRailLog";
 import type { RailStat } from "../../botRailStats";
@@ -184,7 +184,7 @@ export function BotRightRail({
                     return (
                       <>
                         <div className="flex items-center justify-between gap-2">
-                          <h3 className="text-sm font-semibold">{recentIssue.hasIssue ? "最近异常" : "运行检查"}</h3>
+                          <h3 className="text-sm font-semibold">{recentIssueTitle(recentIssue)}</h3>
                           <span className="flex items-center gap-2">
                             {recentIssue.isLong && (
                               <button

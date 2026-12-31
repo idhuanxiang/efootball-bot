@@ -1340,8 +1340,11 @@ mod tests {
         let rec = load_park_record(&dir).unwrap();
         assert!(rec.restore_minimize && rec.restore_taskbar);
         assert!(!has_minimize_button(h));
+        assert!(parked.stop_checked_with_cancel(|| true).is_err());
+        assert!(parked.is_parked() && recovery_pending(&dir));
         assert!(parked.stop_checked());
         assert!(has_minimize_button(h));
+        assert!(has_app_button(h));
         assert!(!recovery_pending(&dir));
         unsafe { DestroyWindow(h).unwrap(); }
         std::fs::remove_dir(&dir).unwrap();
@@ -1375,6 +1378,14 @@ mod tests {
             assert!(parked.stop_checked());
             assert_eq!(before, style());
         }
+        // A stop arriving during hot unpark leaves the same owner for terminal cleanup.
+        let mut parked = Parker::start(hwnd, &dir).unwrap();
+        assert!(parked.stop_checked_with_cancel(|| true).is_err());
+        assert!(parked.is_parked() && recovery_pending(&dir));
+        drop(parked);
+        assert!(!recovery_pending(&dir));
+        assert_eq!(before, style());
+        assert!(window_rect_matches(h, pid, (30, 40, 880, 540)));
         unsafe { DestroyWindow(h).unwrap(); }
         std::fs::remove_dir(&dir).unwrap();
     }

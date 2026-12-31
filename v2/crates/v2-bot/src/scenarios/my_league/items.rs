@@ -369,6 +369,7 @@ pub(super) struct PanelReview {
     pub(super) pending_since: Option<Instant>,
     pub(super) failures: u8,
     pub(super) unreadable: u8,
+    multiplier_misses: u8,
     pub(super) fallback_started: bool,
     pub(super) skip_unreadable: bool,
     pub(super) verified: bool,
@@ -381,7 +382,7 @@ impl PanelReview {
     }
 
     pub(super) fn needs_frame(&self) -> bool {
-        self.pending_since.is_some() || self.unreadable > 0
+        self.pending_since.is_some() || self.unreadable > 0 || matches!(self.multiplier_misses, 1 | 2)
     }
 }
 
@@ -461,7 +462,20 @@ impl MyLeagueScenario {
             self.panel.failures = 0;
             let observed = ["4x", "3x", "2x"].into_iter().find(|level| {
                 is_owned(obs, &MlItemTarget { kind: MlItemKind::ExpBoost, level: (*level).into() })
-            }).unwrap_or("未读到倍率");
+            });
+            if exp.level == "4x" && observed.is_none()
+                && !obs.words.iter().any(|w| w.text.trim() == "无")
+                && !obs.contains_joined("没有正在使用的物品")
+            {
+                // 面板标题可见不代表倍率已读清。两次新帧后复用列表核对及防重复购买保护。
+                self.panel.multiplier_misses += 1;
+                if self.panel.multiplier_misses < 3 {
+                    return BotAction::Wait(200);
+                }
+                return self.fallback_exp_panel(obs, exp);
+            }
+            self.panel.multiplier_misses = 0;
+            let observed = observed.unwrap_or("未读到倍率");
             let action = self.evaluate_panel(obs, targets);
             self.panel.verified = is_owned(obs, exp);
             let outcome = if self.phase == PurchasePhase::GoingPoints {
@@ -492,6 +506,10 @@ impl MyLeagueScenario {
             return BotAction::Wait(220);
         }
         self.panel.interrupt();
+        self.fallback_exp_panel(obs, exp)
+    }
+
+    fn fallback_exp_panel(&mut self, obs: &Observation, exp: &MlItemTarget) -> BotAction {
         if self.panel.fallback_started || self.attempted_items.contains(exp) || self.unverified_items.contains(exp) {
             // The list already made a decision this match. Never submit a second purchase
             // solely because the home panel could not be read after returning.

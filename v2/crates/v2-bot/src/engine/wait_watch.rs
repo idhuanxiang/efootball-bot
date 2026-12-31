@@ -109,7 +109,7 @@ impl BotEngine {
             && !self.outage_watch.is_active()
             && self.queue_return.is_none()
             && !stud_owned
-            && matches!(
+            && (matches!(
                 page,
                 PageKind::MainMenu
                     | PageKind::MatchHub
@@ -119,7 +119,9 @@ impl BotEngine {
                     | PageKind::Unknown
                     | PageKind::HasConfirm
                     | PageKind::DifficultyPage
-            );
+            ) || (page == PageKind::InMatch && self.active_scenario_id() == Some("intl")
+                && matches!(action, BotAction::Wait(_))
+                && crate::scenarios::my_league::is_weekly_residual(obs)));
         if sustained_eligible {
             if self.wait_watch.sample_sustained(page, action, now) {
                 let elapsed = now

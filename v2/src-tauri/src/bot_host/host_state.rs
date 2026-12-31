@@ -874,7 +874,9 @@ impl HostState {
     pub(super) fn note_terminal_reason(&mut self, message: String, completed: bool) {
         if self.stop_reason.as_deref() != Some(message.as_str()) {
             self.stop_reason = Some(message.clone());
-            let level = if completed || message == v2_bot::scenarios::weekly::WEEKLY_COMPLETED_STOP_REASON {
+            let level = if completed || message == BotEngine::FINISH_CURRENT_SETTLED
+                || message == v2_bot::scenarios::weekly::WEEKLY_COMPLETED_STOP_REASON
+            {
                 "info"
             } else {
                 "warn"

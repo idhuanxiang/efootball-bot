@@ -559,8 +559,7 @@ pub(super) fn worker_loop_windows_tick(
                         .filter(|s| !s.failed).map_or(0, |s| s.elapsed.as_millis() as u64))),
                     (e.observed_page_seq(), e.last_page_kind()),
                     e.stud_progress(),
-                    stopped && e.task_completed() && !e.is_faulted()
-                        && e.active_scenario_id().is_some_and(commands::is_stud_mode),
+                    stopped && e.task_completed() && !e.is_faulted(),
                 );
                 ocr_miss = e.take_ocr_miss();
                 hard_case = e.take_hard_case();

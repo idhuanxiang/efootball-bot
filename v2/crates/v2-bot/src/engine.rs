@@ -301,6 +301,18 @@ impl<'a> FramePage<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeagueView {
+    Standings,
+    Home,
+}
+
+struct PageVisit {
+    page: PageKind,
+    at: Instant,
+    league_view: Option<LeagueView>,
+}
+
 pub struct BotEngine {
     cfg: AppConfig,
     collection_guard: bool,
@@ -486,7 +498,7 @@ pub struct BotEngine {
     /// 引擎级根因诊断日志（经 `poll_side_channels` 交给宿主写日志）。
     diag_logs: Vec<String>,
     /// 最近非 InMatch/Unknown 界面跳转历史（检测 A↔B 跨页乒乓循环）。
-    page_history: VecDeque<(PageKind, Instant)>,
+    page_history: VecDeque<PageVisit>,
     /// 上次跨页循环告警时刻（30s 节流）。
     last_loop_diag_at: Option<Instant>,
     diag: DiagState,

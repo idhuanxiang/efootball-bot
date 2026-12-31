@@ -1,6 +1,8 @@
 use super::*;
 
 impl BotEngine {
+    pub const FINISH_CURRENT_SETTLED: &'static str = "本场已结算，已按请求停止挂机";
+
     // ---- 比赛会话跟踪（B3，C# `MatchSessionTracker` 最小移植）----
 
     /// 当前是否在比赛中（会话跟踪器口径，测试与诊断用）。
@@ -50,7 +52,7 @@ impl BotEngine {
             self.session.stop_note = None;
             self.finish_current_settling_at.get_or_insert(Instant::now());
         } else {
-            self.stop_at_match_boundary("本场已结算，已按请求停止挂机");
+            self.stop_at_match_boundary(Self::FINISH_CURRENT_SETTLED);
         }
         true
     }
@@ -165,7 +167,7 @@ impl BotEngine {
                 && (0.32..=0.96).contains(&b.center_y));
         if let Some(since) = self.finish_current_settling_at {
             if clean_menu {
-                self.stop_at_match_boundary("本场已结算，已按请求停止挂机");
+                self.stop_at_match_boundary(Self::FINISH_CURRENT_SETTLED);
                 return;
             }
             if (!obs.evidence_stale && !obs.mostly_black && page == PageKind::MatchStartPage)
@@ -313,7 +315,7 @@ impl BotEngine {
         self.note_match_done(was_key);
         if self.finish_current_requested {
             if clean_menu {
-                self.stop_at_match_boundary("本场已结算，已按请求停止挂机");
+                self.stop_at_match_boundary(Self::FINISH_CURRENT_SETTLED);
             } else {
                 self.finish_current_settling_at.get_or_insert(now);
             }

@@ -96,6 +96,28 @@
     }
 
     #[test]
+    fn exp_panel_partial_multiplier_reread_is_bounded_and_never_rebuys() {
+        let cfg = config();
+        let partial = home(&["使用的物品", "经验值加成"]);
+        let read = |s: &mut MyLeagueScenario, o: &Observation| s.handle_purchase(MenuScreen::LeaguePage, o, &cfg);
+        let mut s = MyLeagueScenario::new();
+        assert!(matches!(read(&mut s, &partial), Some(BotAction::Wait(_))));
+        assert!(s.phase == PurchasePhase::Idle && s.wants_fresh_ocr());
+        let mut stale = partial.clone();
+        stale.evidence_stale = true;
+        read(&mut s, &stale);
+        assert_eq!(read(&mut s, &home(&["使用的物品", "经验值:4x"])), Some(BotAction::RsFlickLeft));
+        assert!(s.purchase_satisfied && s.verify_retries == 0);
+        let mut s = MyLeagueScenario::new();
+        for _ in 0..3 { read(&mut s, &partial); }
+        assert!(s.phase == PurchasePhase::GoingPoints && s.pending_target.is_none());
+        let mut s = MyLeagueScenario::new();
+        s.attempted_items.extend(MyLeagueScenario::configured_items(&cfg));
+        for _ in 0..3 { read(&mut s, &partial); }
+        assert!(s.phase == PurchasePhase::Idle && !s.attempted_items.is_empty());
+    }
+
+    #[test]
     fn exp_panel_lower_boost_needs_shop_but_stale_frames_cannot_authorize_it() {
         let cfg = config();
         for label in ["经验值:2x", "经验值:3x", "无"] {
