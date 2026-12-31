@@ -45,6 +45,7 @@ impl BotEngine {
         self.last_luma_grid = None;
         self.page_stabilizer.reset();
         self.outage_watch.reset();
+        self.match_entry = Default::default();
         self.loop_watch = Default::default();
     }
 
@@ -300,6 +301,7 @@ impl BotEngine {
         self.outage_watch.reset();
         self.stale_watch = Default::default();
         self.wait_watch = Default::default();
+        self.match_entry = Default::default();
         self.loop_watch = Default::default();
         self.steady_in_match_streak = 0;
         self.diag_logs.clear();

@@ -216,6 +216,8 @@ impl BotEngine {
         reread: &mut crate::scenario::FragmentReread<'_>,
     ) -> BotAction {
         let obs = frame_page.obs;
+        let previous_focus = self.match_entry.focus.take();
+        self.match_entry.candidate = None;
         self.last_decision_reason = None;
         self.confirm_pacing = ConfirmPacing::Ordinary;
         self.foreground_notice_confirm_this_tick = false;
@@ -445,7 +447,7 @@ impl BotEngine {
         let prior_loop = self.last_loop_diag_at;
         // 冲突帧不给开赛或切页提供证据，但必须继续推进结算停机时限。
         let session_page = if ambiguous_start { PageKind::Unknown } else { page };
-        self.record_page_history(session_page, fresh_ocr.then_some(obs));
+        self.record_page_history(session_page, fresh_ocr.then_some(&frame_page.scenario));
         self.note_hard_case(obs, page, prior_loop != self.last_loop_diag_at);
         self.match_brain.observe_page(page, obs);
         self.observe_match_session(session_page, obs);
@@ -857,7 +859,18 @@ impl BotEngine {
                 self.diagnostic_reason("league_match_conflict", "比赛与活动页识别冲突，等待新画面复核。");
                 return wait;
             }
+            if let Some(action) = self.review_match_entry(frame_page, page, fresh_ocr, previous_focus, now) {
+                return action;
+            }
             let action = self.scenarios[i].step_on_frame(&frame_page.scenario, &self.cfg, reread);
+            if self.match_entry.blocks_retry(&action) {
+                self.wait_watch.force_read = true;
+                self.diagnostic_reason("match_entry_relocate", "确认后的目标焦点尚未核实，禁止盲按确认或返回。");
+                return BotAction::Wait(250);
+            }
+            if !action.is_confirm() {
+                self.match_entry.candidate = None;
+            }
             self.review_short_wait(i, page, obs, &action, now);
             let reason = self.scenarios[i].take_decision_reason();
             if self.session.stopped {
@@ -1072,24 +1085,38 @@ impl BotEngine {
 
     // Only annotate the diagnostic history. Never change classification, actions
     // or the independent input and stall guards based on these text anchors.
-    fn league_view(&self, page: PageKind, obs: &Observation) -> Option<LeagueView> {
-        if page != PageKind::LeaguePage || obs.evidence_stale || obs.mostly_black
-            || !self.active.is_some_and(|i| self.scenarios[i].id() == "intl")
-        {
+    fn loop_view(&self, page: PageKind, frame: &crate::scenario::ScenarioFrame<'_>) -> Option<LoopView> {
+        let obs = frame.observation;
+        if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black {
             return None;
+        }
+        match self.active_scenario_id()? {
+            "intlweekly" if matches!(page, PageKind::LeaguePage | PageKind::HasConfirm) => {
+                use crate::scenarios::weekly::WkScreen;
+                return match frame.weekly_page() {
+                    WkScreen::ChallengeList if obs.contains_joined("挑战清单")
+                        && obs.contains_joined("返回") => Some(LoopView::WeeklyList),
+                    WkScreen::EventHome if obs.contains_joined("前往比赛")
+                        && obs.contains_joined("主要奖励") => Some(LoopView::WeeklyHome),
+                    WkScreen::EventSettings if obs.contains_joined("活动设置") => Some(LoopView::WeeklySettings),
+                    _ => None,
+                };
+            }
+            "intl" if page == PageKind::LeaguePage => {}
+            _ => return None,
         }
         let standings = obs.contains_joined("净胜球") && obs.contains_joined("场数")
             && obs.contains_joined("球队") && obs.contains_joined("排名");
         let home = obs.contains_joined("前往比赛") && crate::screen_predicates::looks_like_league_home(obs);
         match (standings, home) {
-            (true, false) => Some(LeagueView::Standings),
-            (false, true) => Some(LeagueView::Home),
+            (true, false) => Some(LoopView::Standings),
+            (false, true) => Some(LoopView::Home),
             _ => None,
         }
     }
 
-    /// 60 秒内连续三轮 A/B 交替告警。赛后积分榜进入主页时最多再观察一轮。
-    pub(super) fn record_page_history(&mut self, page: PageKind, fresh: Option<&Observation>) {
+    /// 60 秒内连续三轮交替告警。每次经核实的向前推进最多多观察一轮。
+    pub(super) fn record_page_history(&mut self, page: PageKind, fresh: Option<&crate::scenario::ScenarioFrame<'_>>) {
         // Starting play breaks a menu loop. A missing read alone does not.
         if page == PageKind::InMatch {
             self.page_history.clear();
@@ -1099,14 +1126,15 @@ impl BotEngine {
             return;
         }
         let now = Instant::now();
+        let input = self.last_input_receipt().filter(|r| r.submitted && r.accepted)
+            .map(|r| (r.session_id, r.sequence));
         if self.page_history.back().is_some_and(|v| v.page == page) {
             // 同次停留只补齐缺失的首次有效识别，不刷新计时或覆盖已有结论。
-            if page == PageKind::LeaguePage
-                && self.page_history.back().is_some_and(|v| v.league_view.is_none())
-            {
-                let view = fresh.and_then(|obs| self.league_view(page, obs));
+            if self.page_history.back().is_some_and(|v| v.view.is_none()) {
+                let view = fresh.and_then(|frame| self.loop_view(page, frame));
                 if let Some(last) = self.page_history.back_mut() {
-                    last.league_view = view;
+                    last.view = view;
+                    last.input = input;
                 }
             }
             return;
@@ -1114,8 +1142,8 @@ impl BotEngine {
         if self.page_history.len() >= 10 {
             self.page_history.pop_front();
         }
-        let league_view = fresh.and_then(|obs| self.league_view(page, obs));
-        self.page_history.push_back(PageVisit { page, at: now, league_view });
+        let view = fresh.and_then(|frame| self.loop_view(page, frame));
+        self.page_history.push_back(PageVisit { page, at: now, view, input });
         if self.page_history.len() < 6 {
             return;
         }
@@ -1130,19 +1158,20 @@ impl BotEngine {
                 .last_loop_diag_at
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
         {
-            // Never reset history on OCR changes. A fourth uninterrupted A/B
-            // pair must warn even if the standings and home text keep flickering.
+            // Repeated text changes cannot reset history or any stall deadline.
             let fourth_pair = n >= 8 && recent(7).page == p0 && recent(6).page == p1;
-            if !fourth_pair && matches!((p0, p1),
+            if matches!((p0, p1),
                 (PageKind::LeaguePage, PageKind::HasConfirm) | (PageKind::HasConfirm, PageKind::LeaguePage))
             {
-                let hub = usize::from(page != PageKind::LeaguePage);
-                // Compare the last two distinct views with positive evidence.
-                // A partial read contributes nothing; returning to the table
-                // cancels the exemption immediately.
-                let mut views = [hub, hub + 2, hub + 4].into_iter()
-                    .filter_map(|i| recent(i).league_view);
-                if views.next() == Some(LeagueView::Home) && views.any(|v| v == LeagueView::Standings) {
+                // A reversal is not progress.
+                let mut views = (0..6).filter_map(|i| recent(i).view);
+                let fifth_pair = n >= 10 && recent(9).page == p0 && recent(8).page == p1;
+                if fourth_pair && !fifth_pair && self.weekly_settings_progress() {
+                    return;
+                }
+                if !fourth_pair && views.next().is_some_and(|latest| {
+                    views.find(|&v| v != latest).is_some_and(|v| v.progressed_to(latest))
+                }) {
                     return;
                 }
             }
@@ -1154,6 +1183,22 @@ impl BotEngine {
                 p1.describe(),
             ));
         }
+    }
+
+    // A second distinct forward change can complete the weekly entry chain.
+    // Only a newly observed settings page after a submission qualifies. Do
+    // not grant this exception for a fifth pair or a return to a prior page.
+    fn weekly_settings_progress(&self) -> bool {
+        use LoopView::{WeeklyHome, WeeklyList, WeeklySettings};
+        let mut recent = self.page_history.iter().rev().take(10);
+        let Some(last) = recent.next() else { return false };
+        if last.view != Some(WeeklySettings) { return false; }
+        let Some((session, seq)) = last.input else { return false };
+        let mut views = recent.take(7).filter(|v| v.view.is_some());
+        let Some(home) = views.next() else { return false };
+        home.view == Some(WeeklyHome)
+            && home.input.is_none_or(|(id, before)| id == session && before < seq)
+            && views.find(|v| v.view != Some(WeeklyHome)).is_some_and(|v| v.view == Some(WeeklyList))
     }
 }
 

@@ -915,6 +915,15 @@ impl Scenario for MyLeagueScenario {
         }
     }
 
+    fn recheck_match_entry(&mut self, hub: bool) -> bool {
+        if hub { return self.prepare_hub_return(); }
+        if self.phase != PurchasePhase::Idle || self.swap_active || self.pm.is_active()
+            || self.difficulty_launch_deadline.is_some() { return false; }
+        self.go_match_attempts = 0;
+        self.seq.clear();
+        true
+    }
+
     fn prepare_hub_return(&mut self) -> bool {
         if self.phase != PurchasePhase::Idle || self.swap_active || self.pm.is_active()
             || self.mode_id == "intlswaptest" || self.difficulty_launch_deadline.is_some() {

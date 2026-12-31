@@ -85,6 +85,9 @@ pub trait Scenario: Send {
     /// return from a positively identified match hub. Other tasks opt out.
     fn prepare_hub_return(&mut self) -> bool { false }
 
+    /// Only re-arm navigation. The scenario must still decide whether to submit.
+    fn recheck_match_entry(&mut self, _hub: bool) -> bool { false }
+
     /// Opt in only while waiting for navigation, never for scheduled delays.
     fn navigation_wait_reason(&self) -> Option<&'static str> { None }
 

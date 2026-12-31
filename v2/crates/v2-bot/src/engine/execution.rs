@@ -333,6 +333,11 @@ impl BotEngine {
             }
         }
         if let Some(pressed) = measured.pressed_at {
+            if action.is_confirm() && evidence.ocr == EvidenceOrigin::CurrentFrame
+                && !foreground_notice_confirm && !ladder_promotion_confirm && !reserved_dialog_confirm
+            {
+                self.match_entry.submitted(pressed);
+            }
             self.loop_watch.pressed(self.last_page, obs, &action, pressed);
             self.note_submenu_navigation_press(obs, &action, pressed);
             self.wait_watch.force_read |= self.loop_watch.needs_review();

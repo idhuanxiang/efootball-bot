@@ -657,6 +657,24 @@ pub fn scan_challenge_cards(obs: &Observation) -> Vec<WkChallengeCard> {
     cards
 }
 
+/// The disabled launch tile is still white on a failed, single-attempt challenge.
+/// A modal with the same title must be dismissed by the ordinary popup handler.
+pub(crate) fn failed_challenge_home(obs: &Observation) -> bool {
+    obs.contains_joined("未能完成挑战") && obs.contains_joined("活动信息")
+        && obs.contains_joined("前往比赛") && obs.contains_joined("主要奖励")
+        && obs.contains_joined("返回") && !has_ocr_ok_button(obs)
+}
+
+pub(super) fn failed_number(obs: &Observation) -> Option<i32> {
+    let merged = obs.merged_words();
+    obs.words.iter().chain(merged.iter()).find_map(|w| {
+        if !(0.34..0.72).contains(&w.x) || !(0.18..0.27).contains(&cy(w)) { return None; }
+        let text = norm(&w.text);
+        let digits = text.strip_prefix("未能完成挑战")?;
+        digits.parse::<i32>().ok().filter(|n| (1..=99).contains(n))
+    })
+}
+
 /// Non-points activity home showing an explicitly completed challenge.
 /// The progress and two green badges belong to this layout, not the 100 GP
 /// points-reward gate or a dialog laid over the home.

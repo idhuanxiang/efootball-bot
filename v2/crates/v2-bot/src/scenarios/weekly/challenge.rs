@@ -1,6 +1,12 @@
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlayedChallenge {
+    Number(i32),
+    Unnumbered { right: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChallengeProbe {
     Ready,
     Homed(u8),
@@ -12,7 +18,9 @@ pub(super) enum ChallengeProbe {
 
 impl WeeklyScenario {
     pub(super) fn clear_challenge_scan(&mut self) {
+        self.failed_return = None;
         self.challenge_tried.clear();
+        self.challenge_replay = None;
         self.challenge_active = None;
         self.challenge_checked.clear();
         self.challenge_highest = 0;
@@ -85,6 +93,8 @@ impl WeeklyScenario {
         if Self::challenge_destination(wk, ml, obs)
         {
             self.challenge_probe = ChallengeProbe::Consumed;
+            // This path entered by visible focus only. Never retain an older card ID.
+            self.challenge_active = None;
             self.challenge_attempts = 0;
             self.logs.push("[周活动] 挑战卡：试按 A 后已确认进入挑战流程".into());
             if wk != WkScreen::EventDifficulty && ml != MenuScreen::DifficultyPage {
@@ -158,6 +168,16 @@ impl WeeklyScenario {
         }
     }
 
+    // The stylised numerals can disappear from Tiny OCR together. Require
+    // the goal and the single-attempt label independently on both cards.
+    fn two_single_attempt_cards(obs: &Observation) -> bool {
+        [0.05..0.34, 0.35..0.66].iter().all(|range| {
+            let row = |band: std::ops::Range<f32>, label: &str| obs.words.iter().any(|w|
+                range.contains(&cx(w)) && band.contains(&cy(w)) && crate::ocr_norm::normalize_text(&w.text) == label);
+            row(0.36..0.46, "以1胜为目标") && row(0.46..0.53, "比赛次数上限1")
+        })
+    }
+
     /// When 01 and 02 both visibly have a green check, a missed number must
     /// not turn either completed card into an unverified one. Probe right only
     /// at the focused end; never assume that a third hidden card is complete.
@@ -173,7 +193,7 @@ impl WeeklyScenario {
             && obs.probes.weekly_challenge_second_visible
             && !obs.probes.weekly_challenge_third_visible
             && (obs.probes.weekly_challenge_first_focused ^ obs.probes.weekly_challenge_second_focused)
-            && !cards.is_empty()
+            && (!cards.is_empty() || Self::two_single_attempt_cards(obs))
             && cards.iter().all(|c| c.index == c.slot + 1 && c.checked);
         if !verified {
             self.challenge_pair_focus_moves = 0;
@@ -201,6 +221,173 @@ impl WeeklyScenario {
         Some(BotAction::Back)
     }
 
+    /// Keep the original challenge across the single B. It may return to the
+    /// reset home directly, or to a list where the selected card needs A.
+    pub(super) fn review_failed_challenge(&mut self, wk: WkScreen, obs: &Observation) -> Option<BotAction> {
+        let failed = wk == WkScreen::EventHome && failed_challenge_home(obs);
+        if self.failed_return.is_none() && !failed { return None; }
+        if self.failed_return.is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(15)) {
+            return Some(self.stop_challenge_probe("挑战失败返回后未核实原卡或可重新开赛的主页，已停止"));
+        }
+        let p = &obs.probes;
+        if obs.evidence_stale || obs.mostly_black || !p.has_pixels || p.loading_veto(true)
+            || p.dialog_panel_on_black || p.unlabelled_popup_button || !obs.popup_buttons.is_empty()
+        {
+            return Some(BotAction::Wait(300));
+        }
+        if let Some((id, _)) = self.failed_return {
+            if wk == WkScreen::ChallengeList && Self::challenge_probe_context(obs) {
+                let cards = scan_challenge_cards(obs);
+                if cards.iter().any(|c| c.index == id && c.checked)
+                    || (id == 2 && cards.is_empty() && p.weekly_challenge_checks[1])
+                {
+                    return Some(self.wait_for_played_card(PlayedChallenge::Number(id)));
+                }
+                return self.retry_played_card(obs, &cards);
+            }
+            if wk == WkScreen::EventHome && !failed && is_challenge_card_home(obs)
+                && obs.contains_joined("前往比赛") && !challenge_progress_done(obs)
+                && !obs.contains_joined("未能完成") && !obs.contains_joined("再试一次")
+                && obs.words.iter().any(|w| cx(w) > 0.65 && cy(w) < 0.35
+                    && w.text.replace(' ', "").starts_with("0/"))
+            {
+                self.failed_return = None;
+                self.challenge_pending = None;
+                self.challenge_replay = None;
+                self.challenge_attempts = 0;
+                self.challenge_entry_waits = 0;
+                self.challenge_entry_tries = 0;
+                self.launch_nudge = 0;
+                self.focus_miss_at_advice = false;
+                self.set_phase(WkPhase::LaunchReady);
+                self.logs.push(format!("[周活动] 挑战 {id:02} 胜场已重置，将复核前往比赛"));
+                return Some(BotAction::Wait(250));
+            }
+            return Some(BotAction::Wait(350));
+        }
+        let Some(id) = classify::failed_number(obs) else {
+            return Some(self.wait_failed_number());
+        };
+        if self.challenge_active.is_some_and(|active| active != id)
+            || self.challenge_checked.contains(&id)
+        {
+            return Some(self.stop_challenge_probe("挑战失败编号与原卡或完成记录冲突，已停止"));
+        }
+        self.clear_dialog_navigation();
+        self.difficulty_moves.clear();
+        self.difficulty_active = false;
+        self.challenge_probe = ChallengeProbe::Ready;
+        self.challenge_active = Some(id);
+        self.challenge_replay = Some(PlayedChallenge::Number(id));
+        self.challenge_pending = None;
+        self.challenge_attempts = 0;
+        self.challenge_entry_waits = 0;
+        self.challenge_entry_tries = 0;
+        self.failed_return = Some((id, Instant::now()));
+        self.set_phase(WkPhase::ChallengeList);
+        self.logs.push(format!("[周活动] 未能完成挑战 {id:02}，按 B 返回，等待重进原卡"));
+        self.note_decision("weekly_challenge_failed", "挑战失败详情", "前往比赛已停用，返回并复核原卡。");
+        Some(BotAction::Back.with_wait(650))
+    }
+
+    fn wait_failed_number(&mut self) -> BotAction {
+        if self.challenge_attempts >= 5 {
+            return self.stop_challenge_probe("未能核实失败的挑战编号，已停止");
+        }
+        self.challenge_attempts += 1;
+        BotAction::Wait(300)
+    }
+
+    // A visit is not a win. A numbered entry must match the original ID.
+    // A visual-only entry must still have an identifiable, two-slot layout.
+    fn retry_played_card(&mut self, obs: &Observation, cards: &[WkChallengeCard]) -> Option<BotAction> {
+        let played = self.challenge_replay?;
+        let p = &obs.probes;
+        let slot = match played {
+            PlayedChallenge::Number(id) => {
+                if self.challenge_checked.contains(&id) || self.challenge_active != Some(id) {
+                    self.challenge_replay = None;
+                    return None;
+                }
+                if self.challenge_pending == Some(id) {
+                    if self.challenge_entry_waits >= 5 {
+                        return Some(self.stop_unconfirmed_challenge(id));
+                    }
+                    self.challenge_entry_waits += 1;
+                    self.note_decision("weekly_card_submitted", "挑战清单", "已确认挑战卡，正在等待进入，暂不重复按键。");
+                    return Some(BotAction::Wait(650));
+                }
+                // Large stylised 01/02 can both be missed by OCR. The failure
+                // title supplies the ID only on the verified two-card layout.
+                let failed_pair = id == 2 && self.failed_return.is_some()
+                    && self.challenge_highest <= 2 && !p.weekly_challenge_third_visible
+                    && p.weekly_challenge_checks == [true, false]
+                    && cards.iter().all(|c| c.index == c.slot + 1)
+                    && Self::two_single_attempt_cards(obs);
+                cards.iter().find(|c| c.index == id).map(|c| c.slot as usize)
+                    .or(failed_pair.then_some(1))
+            }
+            PlayedChallenge::Unnumbered { right } => {
+                let anchored = !cards.is_empty() && cards.iter().all(|c| c.index == c.slot + 1)
+                    && !p.weekly_challenge_third_visible && self.challenge_highest <= 2
+                    && (!right || p.weekly_challenge_checks[0]);
+                anchored.then_some(usize::from(right))
+            }
+        };
+        let reliable = Self::challenge_probe_context(obs) && p.has_pixels
+            && obs.popup_buttons.is_empty() && !p.unlabelled_popup_button
+            && (p.weekly_challenge_first_focused ^ p.weekly_challenge_second_focused);
+        let Some(slot) = slot.filter(|&i| reliable && !p.weekly_challenge_locks[i]
+            && (i == 0 || p.weekly_challenge_second_visible)) else {
+            return Some(self.wait_for_played_card(played));
+        };
+        if p.weekly_challenge_checks[slot] {
+            self.challenge_replay = None;
+            if let PlayedChallenge::Number(id) = played {
+                self.challenge_checked.insert(id);
+            }
+            return None;
+        }
+        if self.challenge_attempts >= 5 {
+            return Some(self.wait_for_played_card(played));
+        }
+        self.challenge_attempts += 1;
+        if (slot == 0) != p.weekly_challenge_first_focused {
+            let direction = if slot == 0 { BotAction::DpadLeft } else { BotAction::DpadRight };
+            return Some(direction.with_wait(650));
+        }
+        match played {
+            PlayedChallenge::Number(id) => {
+                self.challenge_pending = Some(id);
+                self.challenge_entry_waits = 0;
+                self.challenge_entry_tries = 1;
+                self.logs.push(format!("[周活动] 赛后挑战 {id:02} 未打勾，已核实焦点和解锁状态，重新进入"));
+            }
+            PlayedChallenge::Unnumbered { .. } => {
+                self.challenge_replay = None;
+                self.challenge_probe = ChallengeProbe::Awaiting { polls: 0, wrong: None };
+                self.logs.push("[周活动] 上场卡号未读全，赛后已核实原位置未完成、无锁且高亮，重新进入一次".into());
+            }
+        }
+        self.note_decision("weekly_card_retry", "挑战清单", "上场挑战未完成，已核实原卡焦点，重新进入。");
+        Some(BotAction::Confirm)
+    }
+
+    fn wait_for_played_card(&mut self, played: PlayedChallenge) -> BotAction {
+        let target = match played {
+            PlayedChallenge::Number(id) => format!("挑战 {id:02}"),
+            PlayedChallenge::Unnumbered { right: true } => "右侧挑战卡".into(),
+            PlayedChallenge::Unnumbered { right: false } => "左侧挑战卡".into(),
+        };
+        if self.challenge_attempts >= 5 {
+            return self.stop_challenge_probe(&format!("赛后未能核实{target}的编号、解锁状态或焦点，已停止周活动"));
+        }
+        self.challenge_attempts += 1;
+        self.logs.push(format!("[周活动] 赛后复核{target}（{}/5），暂不按键", self.challenge_attempts));
+        self.note_decision("weekly_card_review", "挑战清单", "赛后正在复核原卡的编号、绿勾、锁定状态和焦点。");
+        BotAction::Wait(350)
+    }
+
     /// ChallengeList 阶段：逐卡进卡，确认右侧没有更多卡后再退出。
     pub(super) fn handle_challenge_list(&mut self, wk: WkScreen, obs: &Observation) -> Option<BotAction> {
         if matches!(
@@ -215,6 +402,7 @@ impl WeeklyScenario {
                 | WkScreen::PlayerCardRestrictPopup
         ) {
             if let Some(index) = self.challenge_pending.take() {
+                self.challenge_replay = None;
                 self.challenge_tried.insert(index);
                 self.challenge_active = Some(index);
             }
@@ -260,6 +448,7 @@ impl WeeklyScenario {
                     MenuScreen::MatchStartPage | MenuScreen::InMatch | MenuScreen::FullTime
                 ) {
                     if let Some(index) = self.challenge_pending.take() {
+                        self.challenge_replay = None;
                         self.challenge_tried.insert(index);
                         self.challenge_active = Some(index);
                     }
@@ -282,6 +471,9 @@ impl WeeklyScenario {
             return Some(action);
         }
         let cards = scan_challenge_cards(obs);
+        if let Some(action) = self.retry_played_card(obs, &cards) {
+            return Some(action);
+        }
         // If the completed left card is selected, try one reversible right
         // move to recover an unreadable second card. Never infer a card ID.
         let right_unread = !cards.iter().any(|card| card.slot == 1);
@@ -453,13 +645,16 @@ impl WeeklyScenario {
         self.challenge_pending = Some(card.index);
         self.challenge_entry_tries += 1;
         self.challenge_entry_waits = 0;
-        // 局部补读若在归位后认出 01，焦点仍在首卡时不用再左移六次。
+        // 01 已读出且首卡唯一高亮时，首轮也无需再向左归位。
         self.challenge_tail_probes = 0;
-        if card.index == 1 && card.slot == 0
-            && matches!(self.challenge_probe, ChallengeProbe::Homed(_))
+        if card.index == 1 && card.slot == 0 && obs.probes.has_pixels
             && Self::challenge_first_focus(obs)
+            && !obs.probes.weekly_challenge_second_focused
+            && obs.popup_buttons.is_empty() && !obs.probes.unlabelled_popup_button
         {
-            self.challenge_probe = ChallengeProbe::Consumed;
+            if matches!(self.challenge_probe, ChallengeProbe::Homed(_)) {
+                self.challenge_probe = ChallengeProbe::Consumed;
+            }
             return Some(BotAction::Confirm);
         }
         if card.slot == 1 && !card.locked && !card.checked

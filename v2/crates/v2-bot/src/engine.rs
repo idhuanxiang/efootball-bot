@@ -141,6 +141,7 @@ mod frame_health;
 mod lifecycle;
 mod progress;
 mod wait_watch;
+mod match_entry;
 mod loop_watch;
 mod recovery;
 mod input_review;
@@ -302,15 +303,29 @@ impl<'a> FramePage<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LeagueView {
+enum LoopView {
     Standings,
     Home,
+    WeeklyList,
+    WeeklyHome,
+    WeeklySettings,
+}
+
+impl LoopView {
+    fn progressed_to(self, next: Self) -> bool {
+        matches!((self, next),
+            (Self::Standings, Self::Home)
+            | (Self::WeeklyList, Self::WeeklyHome | Self::WeeklySettings)
+            | (Self::WeeklyHome, Self::WeeklySettings))
+    }
 }
 
 struct PageVisit {
     page: PageKind,
     at: Instant,
-    league_view: Option<LeagueView>,
+    view: Option<LoopView>,
+    // Last submission when this view was observed, never a navigation timer.
+    input: Option<(u64, u64)>,
 }
 
 pub struct BotEngine {
@@ -439,6 +454,7 @@ pub struct BotEngine {
     outage_watch: outage_watch::OutageWatch,
     stale_watch: wait_watch::StaleWatch,
     wait_watch: wait_watch::WaitWatch,
+    match_entry: match_entry::EntryWatch,
     loop_watch: loop_watch::LoopWatch,
     field_review: field_review::FieldReview,
     /// 输入活性探针是否已触发停机（G10①）。
@@ -594,6 +610,7 @@ impl BotEngine {
             outage_watch: outage_watch::OutageWatch::default(),
             stale_watch: Default::default(),
             wait_watch: Default::default(),
+            match_entry: Default::default(),
             loop_watch: Default::default(),
             field_review: field_review::FieldReview::default(),
             input_not_responding: false,

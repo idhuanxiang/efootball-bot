@@ -52,12 +52,13 @@ mod popup;
 mod reward;
 mod settings;
 
+pub(crate) use classify::failed_challenge_home;
 pub use reward::is_main_reward_done;
 pub use classify::{WkScreen, is_weekly_only, is_activity_completed, is_team_effort_home, is_player_card_restrict_popup, is_match_plan_invalid_popup, is_squad_lineup_edit, is_auto_config_options_popup, is_challenge_unlock_popup, has_challenge_list_card_numbers, is_advice_panel, is_event_difficulty_page, is_team_confirm_popup, is_region_select_page, is_team_select_page, is_tournament_page, classify_weekly, WkActivitySettings, parse_activity_settings, WkChallengeCard, scan_challenge_cards, is_challenge_card_home, challenge_progress_done, is_intro_detail_panel};
 pub(crate) use classify::{describe_weekly_screen, is_pause_without_skip, verified_footer_notice, is_verified_activity_points_award};
 #[allow(unused_imports)]
 use classify::{INTRO_RECHECK_MS, is_intro_destination, has_squad_sidebar, has_match_tab_row, is_event_difficulty_confirm_popup, has_random_chip, challenge_list_visual_evidence, setup_over_contract_reward, home_notice, verified_home_notice, activity_points_receipt_title, activity_settings_switch_rows, verified_next_opponent, next_opponent_title, verified_loan_players, loan_players_title};
-use challenge::ChallengeProbe;
+use challenge::{ChallengeProbe, PlayedChallenge};
 use popup::{PopupFocusWait, WeeklyPopupId, WeeklyPopupSubmission};
 
 /// 菜单侧流程阶段（C# `WeeklyEventScenario.WkPhase`）。
@@ -152,6 +153,8 @@ pub struct WeeklyScenario {
     slot_entry_return_verified: bool,
     entry_log_state: Option<EntryLogState>,
     challenge_pending: Option<i32>,
+    failed_return: Option<(i32, Instant)>,
+    challenge_replay: Option<PlayedChallenge>,
     challenge_active: Option<i32>,
     challenge_entry_tries: u8,
     challenge_entry_waits: u8,
@@ -260,6 +263,8 @@ impl WeeklyScenario {
             slot_entry_return_verified: false,
             entry_log_state: None,
             challenge_pending: None,
+            failed_return: None,
+            challenge_replay: None,
             challenge_active: None,
             challenge_entry_tries: 0,
             challenge_entry_waits: 0,
@@ -1290,6 +1295,22 @@ impl Scenario for WeeklyScenario {
         }
     }
 
+    fn recheck_match_entry(&mut self, hub: bool) -> bool {
+        if hub && self.phase == WkPhase::Flow {
+            self.hub_step = 0;
+            self.hub_submitted = None;
+            self.hub_entry_rounds = 0;
+            self.reset_hub_position();
+        } else if !hub && self.phase == WkPhase::LaunchReady {
+            self.attempts = 0;
+            self.launch_nudge = 0;
+        } else {
+            return false;
+        }
+        self.seq.clear();
+        true
+    }
+
     fn prepare_hub_return(&mut self) -> bool {
         if self.phase != WkPhase::Flow || self.hub_submitted.is_some() || self.hub_step != 0
             || self.hub_focus_wait_since.is_some() || self.hub_moves > 0
@@ -1406,6 +1427,26 @@ impl Scenario for WeeklyScenario {
         std::mem::take(&mut self.logs)
     }
 
+    fn on_match_ended(&mut self, _cfg: &AppConfig) {
+        // Match frames can bypass scenario dispatch. Only a counted game
+        // renews the launch budget and allows revisiting the played card.
+        if self.phase == WkPhase::LaunchReady {
+            self.attempts = 0;
+            self.launch_nudge = 0;
+            self.focus_miss_at_advice = false;
+            self.clear_dialog_navigation();
+        }
+        self.challenge_replay = match self.challenge_active {
+            Some(id) => Some(PlayedChallenge::Number(id)),
+            None if self.challenge_probe == ChallengeProbe::Consumed => {
+                Some(PlayedChallenge::Unnumbered { right: self.challenge_right_tried })
+            }
+            None => None,
+        };
+        self.challenge_tail_probes = 0;
+        self.challenge_attempts = 0;
+    }
+
     fn check_match_stop(
         &mut self,
         matches_done: i32,
@@ -1424,12 +1465,14 @@ impl Scenario for WeeklyScenario {
             || self.track_confirm.pending_within(Duration::from_secs(3))
             || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. })
             || self.challenge_right_scan_waits.is_some()
+            || self.failed_return.is_some()
             || self.phase == WkPhase::CompletedChallengeReturn
             || self.challenge_pair_focus_moves != 0 || self.challenge_pair_right_probes != 0
             || self.difficulty_submit_deadline.is_some()
             || self.difficulty_modal_polls != 0
             || self.difficulty_modal_submitted
-            || (self.phase == WkPhase::ChallengeList && self.challenge_attempts != 0)
+            || (self.phase == WkPhase::ChallengeList
+                && (self.challenge_attempts != 0 || self.challenge_replay.is_some()))
     }
 
     fn pending_ui_transition(&self) -> Option<&'static str> {
@@ -1625,6 +1668,9 @@ impl Scenario for WeeklyScenario {
                     "弹窗确认后仍未核验到下一页，等待新画面。");
             }
             return action;
+        }
+        if !matches!(self.phase, WkPhase::Retreating | WkPhase::Handoff) {
+            if let Some(action) = self.review_failed_challenge(wk, obs) { return action; }
         }
         // A verified next-opponent notice is distinct from the difficulty modal.
         if verified_next_opponent(obs) || verified_loan_players(obs) {
@@ -1840,6 +1886,12 @@ impl Scenario for WeeklyScenario {
             self.set_phase(WkPhase::CompletedChallengeReturn);
             return BotAction::Back.with_wait(650);
         }
+        if wk == WkScreen::ChallengeList && self.phase == WkPhase::LaunchReady
+            && self.challenge_replay.is_some() && Self::challenge_probe_context(obs)
+        {
+            self.clear_dialog_navigation();
+            self.set_phase(WkPhase::ChallengeList);
+        }
         if wk == WkScreen::ChallengeList && self.phase == WkPhase::ChallengeList {
             if let Some(action) = self.handle_completed_pair(obs) {
                 return action;
@@ -1959,6 +2011,7 @@ impl Scenario for WeeklyScenario {
         {
             if self.phase == WkPhase::ChallengeList {
                 if let Some(index) = self.challenge_pending.take() {
+                    self.challenge_replay = None;
                     self.challenge_tried.insert(index);
                     self.challenge_active = Some(index);
                 }

@@ -905,6 +905,188 @@ fn release_replay_real_frames_match_uncached_decisions() {
 }
 
 #[test]
+#[ignore = "requires local EFB_FAILED_CHALLENGE detail, list and reset home screenshots"]
+fn local_failed_challenge() {
+    use v2_core::config::OcrModelTier;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let paths = std::env::var_os("EFB_FAILED_CHALLENGE").unwrap();
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(
+            root.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
+            v2_vision::VisionOptions { tier, ..Default::default() },
+        ).unwrap();
+        let mut reader = test_engine();
+        let frames: Vec<_> = std::env::split_paths(&paths).map(|file| {
+            let (bgra,w,h) = v2_vision::load_image_bgra(&file).unwrap();
+            let frame = Frame { bgra, w, h, stride: w*4, dbg: String::new() };
+            let o = reader.observe_with_quality(&frame, &mut vision, true, Some(false)).unwrap().observation;
+            let p = &o.probes;
+            println!("{tier:?} {:?} words={:?} buttons={:?} checks={:?} focus={:?} launch={}",
+                crate::scenarios::weekly::classify_weekly(&o),
+                o.words.iter().map(|w| &w.text).collect::<Vec<_>>(), o.popup_buttons,
+                p.weekly_challenge_checks, [p.weekly_challenge_first_focused,p.weekly_challenge_second_focused],
+                p.league_go_match_focused);
+            o
+        }).collect();
+        // The actual screenshot has no right check. Keep OCR, focus and
+        // geometry unchanged and simulate only the post-win check.
+        let mut won = frames[1].clone();
+        assert_eq!(won.probes.weekly_challenge_checks, [true, false]);
+        won.probes.weekly_challenge_checks[1] = true;
+        let mut after_win = r2_engine("intlweekly");
+        let mut moves = 0;
+        let mut returned = false;
+        for _ in 0..8 {
+            let action = after_win.tick(&won);
+            println!("{tier:?} simulated second check {action:?}");
+            match action.inner() {
+                BotAction::DpadRight => moves += 1,
+                BotAction::Wait(_) => {}
+                BotAction::Back => { returned = true; break; }
+                _ => panic!("unexpected completed list action {action:?}"),
+            }
+        }
+        assert!(returned && moves == 2);
+
+        for via_list in [true,false] {
+            let mut e = test_engine();
+            for s in crate::scenarios::all_scenarios() { e.register(s); }
+            assert!(e.set_active("intlweekly"));
+            let review = |e: &mut BotEngine, n: usize| {
+                let a = e.tick(&frames[n]);
+                println!("{tier:?} frame={n} {a:?} {:?}", e.last_decision_reason);
+                a
+            };
+            let a = review(&mut e, 0);
+            assert!(a.is_back() || (matches!(a, BotAction::Wait(_)) && review(&mut e, 0).is_back()));
+            assert!(matches!(review(&mut e, 0), BotAction::Wait(_)));
+            if via_list {
+                assert!((0..4).any(|_| {
+                    let a = review(&mut e, 1);
+                    assert!(a.is_confirm() || matches!(a, BotAction::Wait(_)));
+                    a.is_confirm()
+                }));
+                assert!(matches!(review(&mut e, 1), BotAction::Wait(_)));
+            }
+            assert!((0..6).any(|_| {
+                let a = review(&mut e, 2);
+                assert!(a.is_confirm() || matches!(a, BotAction::Wait(_)));
+                a.is_confirm()
+            }));
+        }
+    }
+}
+
+fn r2_engine(mode: &str) -> BotEngine {
+    let mut e = test_engine();
+    for s in crate::scenarios::all_scenarios() { e.register(s); }
+    assert!(e.set_active(mode));
+    e
+}
+
+#[test]
+fn r2_hub_budget_is_shared_across_flicker_and_fires_on_three_presses() {
+    for (mode, slot) in [("intlweekly",0), ("intlladder",1), ("intl",2)] {
+        let mut e = r2_engine(mode);
+        let mut hub = r2_hub();
+        hub.focused_hub_slot = Some(slot);
+        for attempt in 1..=3 {
+            assert!(!e.tick(&hub).is_confirm());
+            assert!(!e.tick_with_fragment_reread(&hub, false, &mut |_| None).is_confirm());
+            assert!(!e.tick(&hub).is_confirm());
+            let mut a = e.tick(&hub);
+            // The first scenario visit has its own carousel settle delay.
+            if a == BotAction::Wait(500) { a = e.tick(&hub); }
+            assert!(a.is_confirm(), "{mode} {attempt} {a:?} {:?}", e.last_decision_reason);
+            assert_eq!(e.match_entry.candidate, Some(match_entry::Entry::Hub));
+            e.match_entry.submitted(Instant::now());
+            assert!(matches!(e.tick(&hub), BotAction::Wait(_)));
+            let mut dark = hub.clone();
+            dark.focused_hub_slot = None;
+            dark.probes.corner_loading_verified = true;
+            assert!(matches!(e.tick(&dark), BotAction::Wait(_)));
+            e.match_entry.elapse(4);
+        }
+        assert_eq!(e.tick(&hub), BotAction::Nothing);
+        assert!(e.session.faulted && e.session.failure_dump_requested);
+    }
+}
+
+#[test]
+fn r2_launch_waits_for_pairing_without_back_or_repeated_a() {
+    let mut e = r2_engine("intlweekly");
+    let mut home = words_obs(&["前往比赛","赛程","下一场比赛","赛事等级"]);
+    home.probes.has_pixels = true;
+    home.probes.league_go_match_focused = true;
+    home.words[0].y = 0.22;
+    assert!((0..9).any(|_| e.tick(&home).is_confirm()), "{:?}", e.last_decision_reason);
+    assert_eq!(e.match_entry.candidate, Some(match_entry::Entry::Launch));
+    e.match_entry.submitted(Instant::now());
+    e.match_entry.elapse(4);
+    for _ in 0..8 { assert!(matches!(e.tick(&home), BotAction::Wait(_))); }
+    let mut search = words_obs(&["配对中..","返回"]);
+    search.probes.has_pixels = true;
+    for _ in 0..3 {
+        assert!(matches!(e.tick(&search), BotAction::Wait(_)));
+        assert!(matches!(e.tick(&home), BotAction::Wait(_)));
+        e.match_entry.elapse(30);
+    }
+    assert_eq!(e.tick(&search), BotAction::Nothing);
+    assert!(e.session.faulted);
+}
+
+#[test]
+fn r2_weekly_entry_deadline_survives_lost_focus_and_unknown_page() {
+    let mut e = r2_engine("intlweekly");
+    let mut hub = r2_hub();
+    assert!((0..5).any(|_| e.tick(&hub).is_confirm()));
+    e.match_entry.submitted(Instant::now());
+    e.match_entry.elapse(4);
+    hub.focused_hub_slot = Some(1);
+    let action = e.tick(&hub);
+    assert!(!action.is_confirm() && !action.is_back());
+    let mut unknown = words_obs(&["返回"]);
+    unknown.probes.has_pixels = true;
+    assert!(matches!(e.tick(&unknown), BotAction::Wait(_)));
+    e.match_entry.elapse(17);
+    assert_eq!(e.tick(&hub), BotAction::Nothing);
+    assert!(e.session.faulted);
+}
+
+fn r2_hub() -> Observation {
+    let mut hub = words_obs(&["比赛", "活动", "eFootball联赛", "我的联赛", "自定义锦标赛"]);
+    for (i, x) in [(1, 0.095), (2, 0.458), (3, 0.72)] {
+        hub.words[i].x = x;
+        hub.words[i].y = 0.70;
+    }
+    hub.focused_hub_slot = Some(0);
+    hub.probes.has_pixels = true;
+    hub
+}
+
+#[test]
+fn r2_weekly_hub_rechecks_after_a_real_press_without_advancing() {
+    struct Source;
+    impl Capturer for Source {
+        fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> { Ok(None) }
+        fn backend_name(&self) -> &'static str { "fixture" }
+        fn recycle(&mut self, _: Vec<u8>) {}
+    }
+    let mut e = test_engine();
+    e.register(Box::new(crate::scenarios::weekly::WeeklyScenario::new()));
+    assert!(e.set_active("intlweekly"));
+    let hub = r2_hub();
+    let mut pad = RecordingPad::new();
+    let confirm = (0..5).map(|_| e.tick(&hub)).find(BotAction::is_confirm).expect("first A");
+    let evidence = FrameEvidence::from_observation(&hub, true, false, false);
+    e.execute_on_observation(confirm, &hub, evidence, 0, &mut Source, &mut pad);
+    assert!(e.last_feedback_submitted);
+    e.match_entry.elapse(4);
+    let actions: Vec<_> = (0..5).map(|_| e.tick(&hub)).collect();
+    assert!(actions.iter().any(BotAction::is_confirm), "{actions:?}");
+}
+
+#[test]
 fn borderline_hub_waits_once_for_a_fresh_observation() {
     let mut engine = test_engine();
     let hub = Observation {
@@ -2200,15 +2382,15 @@ fn late_league_evidence_fills_one_visit_without_renewing_loop_budget() {
     e.record_page_history(HasConfirm, None);
     e.record_page_history(LeaguePage, None);
     let original = e.page_history.back().unwrap().at;
-    e.record_page_history(LeaguePage, Some(&table));
+    e.record_page_history(LeaguePage, Some(&crate::scenario::ScenarioFrame::new(&table)));
     assert_eq!(e.page_history.back().unwrap().at, original);
     for _ in 0..2 {
         e.record_page_history(HasConfirm, None);
-        e.record_page_history(LeaguePage, Some(&home));
+        e.record_page_history(LeaguePage, Some(&crate::scenario::ScenarioFrame::new(&home)));
     }
     assert!(e.last_loop_diag_at.is_none(), "late standings evidence lost");
     e.record_page_history(HasConfirm, None);
-    e.record_page_history(LeaguePage, Some(&home));
+    e.record_page_history(LeaguePage, Some(&crate::scenario::ScenarioFrame::new(&home)));
     assert!(e.last_loop_diag_at.is_some());
 }
 
@@ -2296,6 +2478,67 @@ fn cross_page_league_settlement_replay_distinguishes_progress_from_repetition() 
     }
     assert!(warned(&mut looping));
     assert!(looping.last_loop_diag_at.is_some());
+}
+
+#[test]
+fn cross_page_weekly_progress_delays_only_the_first_warning() {
+    use PageKind::{HasConfirm, LeaguePage};
+    let run = |progress: bool, fresh: bool| {
+        let mut e = test_engine();
+        e.register(Box::new(crate::scenarios::weekly::WeeklyScenario::new()));
+        assert!(e.set_active("intlweekly"));
+        let list = words_obs(&["挑战清单", "以1胜为目标", "比赛次数上限:1", "返回"]);
+        let home = words_obs(&["前往比赛", "主要奖励", "完成的条件", "胜场", "0/1"]);
+        let popup = words_obs(&["OK"]);
+        for (page, obs) in [(HasConfirm, &popup), (LeaguePage, &list),
+            (HasConfirm, &popup), (LeaguePage, if progress { &home } else { &list }),
+            (HasConfirm, &popup), (LeaguePage, if progress { &home } else { &list })] {
+            let frame = FramePage::new(obs);
+            frame.known.set(Some((e.match_brain.page_classifier_context(), page)));
+            e.tick_frame(&frame, fresh, &mut |_| None);
+            assert_eq!(e.last_page, page);
+        }
+        e
+    };
+    let mut normal = run(true, true);
+    assert!(normal.last_loop_diag_at.is_none());
+    normal.record_page_history(HasConfirm, None);
+    normal.record_page_history(LeaguePage, None);
+    assert!(normal.last_loop_diag_at.is_some());
+    assert!(run(false, true).last_loop_diag_at.is_some());
+    assert!(run(true, false).last_loop_diag_at.is_some());
+}
+
+#[test]
+fn cross_page_weekly_settings_needs_new_input_and_two_forward_changes() {
+    use PageKind::{HasConfirm, LeaguePage};
+    use crate::scenario::ScenarioFrame;
+    let run = |accepted: bool, reverse: bool| {
+        let mut e = test_engine();
+        e.register(Box::new(crate::scenarios::weekly::WeeklyScenario::new()));
+        assert!(e.set_active("intlweekly"));
+        let list = words_obs(&["挑战清单", "返回", "以1胜为目标"]);
+        let home = words_obs(&["前往比赛", "主要奖励", "胜场"]);
+        let settings = words_obs(&["活动设置", "赛事等级"]);
+        for frame in [&list, &home, &home] {
+            e.record_page_history(HasConfirm, None);
+            e.record_page_history(LeaguePage, Some(&ScenarioFrame::new(frame)));
+        }
+        assert!(e.last_loop_diag_at.is_none());
+        e.input_receipts.record_submission(100, accepted, None, None);
+        e.record_page_history(HasConfirm, None);
+        e.record_page_history(LeaguePage, Some(&ScenarioFrame::new(if reverse { &list } else { &settings })));
+        e
+    };
+    let mut e = run(true, false);
+    assert!(e.last_loop_diag_at.is_none(), "settings opened after navigation");
+    for _ in 0..2 {
+        e.record_page_history(HasConfirm, None);
+        e.record_page_history(LeaguePage, None);
+    }
+    assert!(e.last_loop_diag_at.is_some(), "the grace cannot renew");
+    assert!(run(false, false).last_loop_diag_at.is_some());
+    assert!(run(true, true).last_loop_diag_at.is_some());
 }
 
 #[test]

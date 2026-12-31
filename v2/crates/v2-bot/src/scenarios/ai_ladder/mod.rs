@@ -751,6 +751,14 @@ impl Scenario for AiLadderScenario {
         }
     }
 
+    fn recheck_match_entry(&mut self, hub: bool) -> bool {
+        if hub { return self.prepare_hub_return(); }
+        if self.phase != AlPhase::Home || self.promotion.is_some() { return false; }
+        self.attempts = 0;
+        self.seq.clear();
+        true
+    }
+
     fn prepare_hub_return(&mut self) -> bool {
         if self.phase != AlPhase::Flow {
             return false;
@@ -1096,6 +1104,15 @@ impl Scenario for AiLadderScenario {
                     return BotAction::Wait(100);
                 }
                 if let Some(a) = self.seq.next() {
+                    // A queued scan may have missed a move. Re-plan from the
+                    // visible slot instead of confirming a different tile.
+                    if ml == MenuScreen::MatchHub && obs.probes.has_pixels && a.is_confirm()
+                        && !crate::hub_tiles::plan_c_one_shot_move(obs, obs.focused_hub_slot, HUB_TARGET)
+                            .is_some_and(|p| p.target_visible && p.delta == 0 && p.focused_title == HUB_TARGET)
+                    {
+                        self.prepare_hub_return();
+                        return BotAction::Wait(250);
+                    }
                     return a;
                 }
             }
