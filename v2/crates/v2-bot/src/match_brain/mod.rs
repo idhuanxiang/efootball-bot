@@ -781,16 +781,11 @@ impl MatchBrain {
         if has_main_menu_nav_bar(obs) {
             return PageKind::MainMenu;
         }
-        // 联赛内部页兜底：显式排除其它模块页与主菜单「我的球队 / 横幅设置」等子页。
-        let other_module_page = crate::screen_predicates::is_other_module_btn_back_excluded(obs)
-            || (contains_text("我的球队") && !contains_text("前往比赛"));
-        // 与 classify_menu 一致，返回框叠加纯性能浮层不能证明已进入联赛。
-        if !other_module_page
+        if count(CLASS_BTN_BACK) >= 1
             && !probes.dialog_panel_on_black
             && !probes.unlabelled_popup_button
             && obs.popup_buttons.is_empty()
-            && count(CLASS_BTN_BACK) >= 1
-            && obs.words.iter().any(|w| w.text.chars().any(|c| c >= '\u{2E80}'))
+            && crate::screen_predicates::back_has_league_context(obs)
         {
             return PageKind::LeaguePage;
         }

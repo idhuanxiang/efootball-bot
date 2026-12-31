@@ -53,16 +53,53 @@ impl EntryWatch {
     }
 }
 
+fn pairing_text(obs: &Observation) -> bool {
+    ["配对中", "匹配中", "正在配对", "正在匹配", "寻找对手"]
+        .iter().any(|s| obs.contains_joined(s))
+}
+
+pub(super) fn weak_transition(obs: &Observation) -> bool {
+    if obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button
+        || !obs.popup_buttons.is_empty() || crate::match_brain::has_my_league_home_layout(obs)
+        || crate::match_brain::is_league_season_end(obs)
+    {
+        return false;
+    }
+    pairing_text(obs) || obs.probes.loading_veto(true)
+        || (obs.words.len() <= 4 && !obs.contains_any(&["前往比赛", "下个赛季", "跳过比赛"])
+            && obs.contains_any(&["跳过", "正在加载", "加载中", "正在结算"]))
+}
+
 impl BotEngine {
+    // Only actual submissions advance the counter. OCR polls and rejected
+    // requests must not appear as new retries in the UI or diagnostics.
+    fn entry_reason(&mut self, code: &'static str, detail: &'static str) {
+        let target = if self.match_entry.search.is_some() {
+            "等待开赛"
+        } else if let Some(p) = &self.match_entry.pending {
+            match (p.entry, p.presses) {
+                (Entry::Launch, 1) => "前往比赛 · 已提交",
+                (Entry::Launch, 2) => "前往比赛 · 已重试 1/2",
+                (Entry::Launch, _) => "前往比赛 · 已重试 2/2",
+                (Entry::Hub, 1) => "比赛入口 · 已提交",
+                (Entry::Hub, 2) => "比赛入口 · 已重试 1/2",
+                (Entry::Hub, _) => "比赛入口 · 已重试 2/2",
+            }
+        } else {
+            "比赛入口"
+        };
+        self.last_decision_reason = Some(crate::scenario::DecisionReason::new(code, Some(target), detail));
+    }
+
     fn entry_wait(&mut self, detail: &'static str) -> Option<BotAction> {
         self.wait_watch.force_read = true;
-        self.diagnostic_reason("match_entry_review", detail);
+        self.entry_reason("match_entry_review", detail);
         Some(BotAction::Wait(200))
     }
 
     fn entry_fault(&mut self, message: &'static str) -> Option<BotAction> {
         self.stop_for_fault(message.into());
-        self.diagnostic_reason("match_entry_stalled", message);
+        self.entry_reason("match_entry_stalled", message);
         Some(BotAction::Nothing)
     }
 
@@ -88,8 +125,7 @@ impl BotEngine {
         }
         let modal = !obs.popup_buttons.is_empty() || obs.probes.dialog_panel_on_black
             || obs.probes.unlabelled_popup_button;
-        let pairing = current && !modal && ["配对中", "匹配中", "正在配对", "正在匹配", "寻找对手"]
-            .iter().any(|s| obs.contains_joined(s));
+        let pairing = current && !modal && pairing_text(obs);
         if pairing { self.match_entry.search.get_or_insert(now); }
         if let Some(start) = self.match_entry.search {
             if now.duration_since(start) >= Duration::from_secs(90) {

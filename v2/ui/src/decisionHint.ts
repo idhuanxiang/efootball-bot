@@ -40,6 +40,15 @@ const hints: Record<string, string> = {
   league_debit_focus_review: "正在核对消费弹窗焦点",
   unrequested_item_replace: "无待购物品，返回保留当前效果",
   wrong_submenu: "非目标子菜单，返回重新定位",
+  match_entry_review: "等待比赛入口画面",
+  match_entry_relocate: "重新核对比赛入口焦点",
+  match_entry_stalled: "比赛入口超时，已停止输入",
+  weekly_challenge_failed: "挑战未完成，返回原卡重试",
+  weekly_card_retry: "已核实原卡未完成，重新进入",
+  weekly_challenge_reset: "胜场已重置，核对开赛焦点",
+  weekly_reset_wait: "等待原卡出现或胜场重置",
+  weekly_retreat_wait: "等待活动列表出现，暂不重复返回",
+  weekly_card_focus: "焦点未到目标卡，重新定位",
   weekly_entry_needs_current_ocr: "活动入口等待本帧识别",
   hub_focus_unverified: "比赛页未确认高亮焦点，正在复核",
   hub_confirm_without_focus: "比赛页焦点未核验，已拦截确认",
@@ -87,6 +96,8 @@ const EVIDENCE_INSUFFICIENT_CODES = new Set([
   "stale_evidence",
   "popup_option_unread",
   "weekly_entry_needs_current_ocr",
+  "weekly_card_focus",
+  "match_entry_relocate",
   "hub_focus_unverified",
   "hub_confirm_without_focus",
   "stale_or_black_suppressed",
@@ -108,6 +119,10 @@ const EVIDENCE_INSUFFICIENT_CODES = new Set([
 ]);
 
 const WAITING_GAME_CODES = new Set([
+  "match_entry_review",
+  "match_entry_stalled",
+  "weekly_reset_wait",
+  "weekly_retreat_wait",
   "black_frame",
   "own_window_visible",
   "progress_review_reopen",
@@ -138,7 +153,14 @@ function trustedPage(page: string | null | undefined) {
 export function decisionHint(status: Pick<BotStatus, "decision" | "recent_input" | "navigation">) {
   const { decision, recent_input: input, navigation: nav } = status;
   const code = decision?.code ?? undefined;
-  const hint = code ? hints[code] : undefined;
+  const task = decision?.task === "intlweekly" ? "每周活动" : decision?.task === "intl" ? "我的联赛"
+    : decision?.task === "intlladder" ? "AI 排位" : null;
+  const entry = task && (code === "match_entry_review" || code === "match_entry_stalled");
+  const target = entry && decision?.fresh && decision.notice?.trim()
+    ? [task, decision.notice.trim()].join(" · ") : undefined;
+  const hint = entry && decision?.fresh && decision.detail?.trim()
+    ? decision.detail.trim()
+    : code ? hints[code] : undefined;
   // Input observations can only describe an exact task/session. A later known
   // page must not be used to turn a blocked or stale request into a success.
   const receiptRelevant = Boolean(decision && input
@@ -198,5 +220,5 @@ export function decisionHint(status: Pick<BotStatus, "decision" | "recent_input"
       && trustedPage(input.page_before) && trustedPage(input.delayed_page) && input.delayed_page !== input.page_before
       ? "第 " + input.delayed_frame + " 帧观察到 " + input.delayed_page : null,
   } : null;
-  return { hint, focus, stage, stageLabel: STAGE_LABELS[stage], receipt };
+  return { hint, target, focus, stage, stageLabel: STAGE_LABELS[stage], receipt };
 }

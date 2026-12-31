@@ -183,9 +183,19 @@ pub(crate) fn is_foreground_modal_fallback(obs: &Observation) -> bool {
 }
 
 #[inline]
-pub(crate) fn is_other_module_btn_back_excluded(obs: &Observation) -> bool {
-    obs.contains_any(OTHER_MODULE_BTN_BACK_EXCLUDED)
+pub(crate) fn back_has_league_context(obs: &Observation) -> bool {
+    // 切页时常只剩 B / 返回、跳过或性能浮层。两个分类入口共用同一组正向证据。
+    if obs.contains_any(OTHER_MODULE_BTN_BACK_EXCLUDED)
         || crate::match_brain::has_weekly_evidence(obs)
+        || obs.contains_joined("我的球队")
+    {
+        return false;
+    }
+    looks_like_league_home(obs)
+        || obs.contains_any(&["我的联赛积分", "我的联赛物品", "赛程表", "赛季纪录", "赛季记录"])
+        || (obs.contains_joined("净胜球") && obs.contains_joined("场数") && obs.contains_joined("球队"))
+        // 周活动和组别页沿用共享的内部分类，由场景接管操作与显示，保留跨页循环记录。
+        || obs.contains_any(&["挑战清单", "活动设置", "组别分布", "当前实力评分"])
 }
 
 #[inline]

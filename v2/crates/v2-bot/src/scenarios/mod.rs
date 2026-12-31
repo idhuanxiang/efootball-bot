@@ -524,20 +524,12 @@ pub fn classify_menu(obs: &Observation) -> MenuScreen {
     if !obs.probes.pitch_like && (obs.contains_joined("前往比赛") || obs.contains_joined("下个赛季")) {
         return MenuScreen::LeaguePage;
     }
-    // 兜底：有返回键且不是其它模块页 → 联赛类页面。
-    // 但要求画面至少读到一个中文词：黑屏/加载/过场或只露出性能浮层时，YOLO 仍
-    // 可能检出一个返回键框，旧判据会把这种帧当联赛页，然后一路按 A 乱走
-    //（用户实机日志：整帧只读出「FPS 142 CPU 88C GPU 86℃」一条 ASCII）。
+    // 与 MatchBrain 保持一致，不能凭返回键和通用按钮文案判定联赛。
     if count_detect(obs, 1) >= 1
         && !obs.probes.dialog_panel_on_black
         && !obs.probes.unlabelled_popup_button
         && obs.popup_buttons.is_empty()
-        && !crate::screen_predicates::is_other_module_btn_back_excluded(obs)
-        && !(obs.contains_joined("我的球队") && !obs.contains_joined("前往比赛"))
-        && obs
-            .words
-            .iter()
-            .any(|w| w.text.chars().any(|c| c >= '\u{2E80}'))
+        && crate::screen_predicates::back_has_league_context(obs)
     {
         return MenuScreen::LeaguePage;
     }

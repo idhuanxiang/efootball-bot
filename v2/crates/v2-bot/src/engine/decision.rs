@@ -1094,6 +1094,9 @@ impl BotEngine {
             "intlweekly" if matches!(page, PageKind::LeaguePage | PageKind::HasConfirm) => {
                 use crate::scenarios::weekly::WkScreen;
                 return match frame.weekly_page() {
+                    WkScreen::EventHome if obs.probes.has_pixels
+                        && crate::scenarios::weekly::failed_challenge_home(obs)
+                        && !obs.probes.loading_veto(true) => Some(LoopView::WeeklyFailed),
                     WkScreen::ChallengeList if obs.contains_joined("挑战清单")
                         && obs.contains_joined("返回") => Some(LoopView::WeeklyList),
                     WkScreen::EventHome if obs.contains_joined("前往比赛")
@@ -1166,6 +1169,20 @@ impl BotEngine {
                 // A reversal is not progress.
                 let mut views = (0..6).filter_map(|i| recent(i).view);
                 let fifth_pair = n >= 10 && recent(9).page == p0 && recent(8).page == p1;
+                // The intervening confirmation can be the seventh visit. Only
+                // bridge that one visit after a new submission on the list.
+                if !fourth_pair && n >= 7 && recent(0).view.is_none()
+                    && recent(1).view == Some(LoopView::WeeklyList)
+                    && recent(1).input.zip(input).is_some_and(|((a, x), (b, y))| a == b && x < y)
+                    && (2..7).find_map(|i| recent(i).view) == Some(LoopView::WeeklyFailed)
+                {
+                    return;
+                }
+                if !fifth_pair && fresh.is_some_and(|frame|
+                    self.weekly_retry_progress(frame.observation, fourth_pair))
+                {
+                    return;
+                }
                 if fourth_pair && !fifth_pair && self.weekly_settings_progress() {
                     return;
                 }
@@ -1185,9 +1202,36 @@ impl BotEngine {
         }
     }
 
-    // A second distinct forward change can complete the weekly entry chain.
-    // Only a newly observed settings page after a submission qualifies. Do
-    // not grant this exception for a fifth pair or a return to a prior page.
+    // A failed challenge may return directly to a reset home, or via the list.
+    // Require new submissions and never reset the actual input-loop watchdog.
+    fn weekly_retry_progress(&self, obs: &Observation, fourth_pair: bool) -> bool {
+        use LoopView::{WeeklyFailed, WeeklyHome, WeeklyList};
+        if self.active_scenario_id() != Some("intlweekly") || !obs.probes.has_pixels
+            || obs.probes.loading_veto(true) || obs.probes.unlabelled_popup_button
+            || !obs.popup_buttons.is_empty()
+        {
+            return false;
+        }
+        let mut history = self.page_history.iter().rev().take(8);
+        let Some(last) = history.next() else { return false };
+        let Some((session, seq)) = last.input else { return false };
+        let before = |v: &PageVisit, n| v.input.is_none_or(|(id, s)| id == session && s < n);
+        let mut views = history.filter(|v| v.view.is_some());
+        let Some(prev) = views.next() else { return false };
+        if !before(prev, seq) { return false; }
+        match (prev.view, last.view) {
+            (Some(WeeklyFailed), Some(WeeklyList)) => !fourth_pair,
+            (_, Some(WeeklyHome)) if crate::scenarios::weekly::challenge_wins(obs)
+                .is_some_and(|(wins, _)| wins == 0) => {
+                if prev.view == Some(WeeklyFailed) { return !fourth_pair; }
+                prev.view == Some(WeeklyList) && prev.input.is_some_and(|(_, n)|
+                    views.next().is_some_and(|v| v.view == Some(WeeklyFailed) && before(v, n)))
+            }
+            _ => false,
+        }
+    }
+
+    // Only a newly observed settings page after a submission qualifies.
     fn weekly_settings_progress(&self) -> bool {
         use LoopView::{WeeklyHome, WeeklyList, WeeklySettings};
         let mut recent = self.page_history.iter().rev().take(10);

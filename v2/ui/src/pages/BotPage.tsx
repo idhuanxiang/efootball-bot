@@ -1070,15 +1070,21 @@ export default function BotPage({
                                         />
                                         {stageLabel}
                                       </span>
-                                      <span
-                                        className="min-w-0 truncate text-[13px]"
-                                        style={{ color: "var(--text-primary)" }}
-                                      >
-                                        {summaryText}
-                                      </span>
+                                      {evidence?.target ? (
+                                        <span className="min-w-0 break-words text-xs leading-5">
+                                          <strong className="block tabular-nums" style={{ color: "var(--text-primary)" }}>
+                                            {evidence.target}
+                                          </strong>
+                                          <span style={{ color: "var(--text-secondary)" }}>{summaryText}</span>
+                                        </span>
+                                      ) : (
+                                        <span className="min-w-0 truncate text-[13px]" style={{ color: "var(--text-primary)" }}>
+                                          {summaryText}
+                                        </span>
+                                      )}
                                     </div>
                                     <div className="flex shrink-0 items-center gap-2 text-[11px]">
-                                      {runStepEta ? (
+                                      {runStepEta && !evidence?.target ? (
                                         <span
                                           className="tabular-nums"
                                           style={{ color: "var(--text-secondary)" }}
@@ -1210,6 +1216,12 @@ export default function BotPage({
                                 </details>
                               );
                             })()}
+                            {isIdle && !statusError && !transition && status?.stop_reason &&
+                              status.active_scenario === selectedModule.id && selected !== "stud" && (
+                              <p className="break-words text-xs leading-5" style={{ color: "var(--text-secondary)" }}>
+                                上次停止原因 · {status.stop_reason}
+                              </p>
+                            )}
                             {running && paused && !pausePending && (
                               <Muted>已暂停；是否已归还实体手柄须另行核实。若仍无法手动操作，请停止挂机。</Muted>
                             )}

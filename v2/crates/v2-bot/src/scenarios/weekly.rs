@@ -52,7 +52,7 @@ mod popup;
 mod reward;
 mod settings;
 
-pub(crate) use classify::failed_challenge_home;
+pub(crate) use classify::{challenge_wins, failed_challenge_home};
 pub use reward::is_main_reward_done;
 pub use classify::{WkScreen, is_weekly_only, is_activity_completed, is_team_effort_home, is_player_card_restrict_popup, is_match_plan_invalid_popup, is_squad_lineup_edit, is_auto_config_options_popup, is_challenge_unlock_popup, has_challenge_list_card_numbers, is_advice_panel, is_event_difficulty_page, is_team_confirm_popup, is_region_select_page, is_team_select_page, is_tournament_page, classify_weekly, WkActivitySettings, parse_activity_settings, WkChallengeCard, scan_challenge_cards, is_challenge_card_home, challenge_progress_done, is_intro_detail_panel};
 pub(crate) use classify::{describe_weekly_screen, is_pause_without_skip, verified_footer_notice, is_verified_activity_points_award};
@@ -153,6 +153,7 @@ pub struct WeeklyScenario {
     slot_entry_return_verified: bool,
     entry_log_state: Option<EntryLogState>,
     challenge_pending: Option<i32>,
+    retreat_started: Option<Instant>,
     failed_return: Option<(i32, Instant)>,
     challenge_replay: Option<PlayedChallenge>,
     challenge_active: Option<i32>,
@@ -263,6 +264,7 @@ impl WeeklyScenario {
             slot_entry_return_verified: false,
             entry_log_state: None,
             challenge_pending: None,
+            retreat_started: None,
             failed_return: None,
             challenge_replay: None,
             challenge_active: None,
@@ -344,7 +346,11 @@ impl WeeklyScenario {
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
             .join("|");
-        let focus = obs.focused_hub_slot.map_or_else(|| "未识别".to_owned(), |i| (i + 1).to_string());
+        let focus = if wk == WkScreen::EventsList {
+            format!("{:?} · 边界={:?}", obs.probes.weekly_list_focus, obs.probes.weekly_list_card_edge)
+        } else {
+            obs.focused_hub_slot.map_or_else(|| "未识别".to_owned(), |i| (i + 1).to_string())
+        };
         self.logs.push(format!(
             "[周活动] 界面：{wk:?}/{ml:?} · 阶段={:?} · 槽位={} · 高亮格={} · 绿勾={:?} · OCR {} 词 / YOLO {} 框：{preview}",
             self.phase,
@@ -454,6 +460,7 @@ impl WeeklyScenario {
 
     fn set_phase(&mut self, phase: WkPhase) {
         self.reward = Default::default();
+        self.retreat_started = (phase == WkPhase::ChallengeRetreat).then(Instant::now);
         self.phase = phase;
         self.flow_home_candidate = None;
         self.dropdown_submitted = false;
@@ -530,6 +537,7 @@ impl WeeklyScenario {
         if !obs.probes.has_pixels {
             self.seq.push(BotAction::DpadDown);
         }
+        // Activity artwork rotates weekly. Keep homing independent of card edges.
         self.seq.push_n(BotAction::DpadLeft, 6);
         if self.slot_index > 0 {
             self.seq
@@ -1466,7 +1474,8 @@ impl Scenario for WeeklyScenario {
             || matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. })
             || self.challenge_right_scan_waits.is_some()
             || self.failed_return.is_some()
-            || self.phase == WkPhase::CompletedChallengeReturn
+            || matches!(self.phase, WkPhase::CompletedChallengeReturn | WkPhase::ChallengeRetreat)
+            || self.slot_press_queued
             || self.challenge_pair_focus_moves != 0 || self.challenge_pair_right_probes != 0
             || self.difficulty_submit_deadline.is_some()
             || self.difficulty_modal_polls != 0
@@ -1482,6 +1491,7 @@ impl Scenario for WeeklyScenario {
         else if matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. }) { Some("挑战卡 → 入场") }
         else if self.difficulty_modal_submitted { Some("赛事等级确认 → 下一页") }
         else if self.difficulty_submit_deadline.is_some() { Some("赛事等级选择 → 确认页") }
+        else if self.phase == WkPhase::ChallengeRetreat { Some("挑战清单 → 活动列表") }
         else if self.phase == WkPhase::CompletedChallengeReturn { Some("挑战详情 → 上一级") }
         else { self.intro_pending.map(|_| "每周活动介绍页 → 入场") }
     }
@@ -1619,6 +1629,9 @@ impl Scenario for WeeklyScenario {
         if self.stop_requested { return BotAction::Nothing; }
         if self.reward.pending() && (frame.weekly_page() != WkScreen::EventHome || !is_main_reward_done(obs)) {
             self.reward = Default::default();
+        }
+        if self.phase == WkPhase::ChallengeRetreat {
+            return self.handle_challenge_retreat(frame.weekly_page(), obs);
         }
         if let Some(action) = self.seq.dismiss_startup_overlay(obs) {
             self.flow_home_candidate = None;
@@ -1873,7 +1886,8 @@ impl Scenario for WeeklyScenario {
         }
         if wk == WkScreen::EventHome
             && !matches!(self.phase, WkPhase::Retreating | WkPhase::Handoff)
-            && classify::verified_completed_challenge_home(obs)
+            && (classify::verified_completed_challenge_home(obs)
+                || (is_challenge_card_home(obs) && challenge_progress_done(obs)))
         {
             self.clear_dialog_navigation();
             self.difficulty_moves.clear();
@@ -2046,7 +2060,9 @@ impl Scenario for WeeklyScenario {
             && (self.phase == WkPhase::Flow || self.slot_press_queued
                 || matches!(obs.probes.weekly_list_focus, PlayersTab | PlayersCard))
         {
-            let focus = if obs.evidence_stale || obs.mostly_black {
+            let focus = if obs.evidence_stale || obs.mostly_black || obs.probes.loading_veto(true)
+                || obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button
+                || !classify::list_controls_clear(obs) {
                 Unknown
             } else {
                 obs.probes.weekly_list_focus
@@ -2097,6 +2113,17 @@ impl Scenario for WeeklyScenario {
                 if let Some(a) = self.seq.next() {
                     if a.is_confirm() {
                         if std::mem::take(&mut self.slot_press_queued) {
+                            if obs.probes.has_pixels && obs.probes.weekly_list_card_edge
+                                .is_some_and(|edge| edge != self.slot_index as usize)
+                            {
+                                self.set_phase(WkPhase::Flow);
+                                self.entry_list_returns += 1;
+                                if self.entry_list_returns >= 3 {
+                                    return self.stop_last_card("活动列表焦点连续 3 次未到目标卡，已停止入场");
+                                }
+                                self.note_decision("weekly_card_focus", "活动列表", "焦点仍在其他卡片，重新定位。");
+                                return BotAction::Wait(300);
+                            }
                             self.slot_submitted = Some(Instant::now());
                         } else if self.phase == WkPhase::Flow && self.hub_step > 0 && ml == MenuScreen::MatchHub {
                             self.hub_submitted = Some(Instant::now());
@@ -2174,16 +2201,6 @@ impl Scenario for WeeklyScenario {
                 return a;
             }
         }
-        // 卡片已经完成时，从赛后回主页也能回到挑战清单。
-        if wk == WkScreen::EventHome && is_challenge_card_home(obs) && challenge_progress_done(obs) {
-            if let Some(index) = self.challenge_pending.take().or(self.challenge_active.take()) {
-                self.challenge_checked.insert(index);
-            }
-            self.challenge_entry_tries = 0;
-            self.challenge_entry_waits = 0;
-            self.set_phase(WkPhase::ChallengeList);
-            return BotAction::Back;
-        }
         let handled = match self.phase {
             WkPhase::Flow => self.handle_flow(wk, ml, obs, cfg, home_verified),
             WkPhase::IntroPopups => self.handle_intro_popups(wk, ml, obs),
@@ -2227,7 +2244,7 @@ impl Scenario for WeeklyScenario {
             },
             WkPhase::ChallengeList => self.handle_challenge_list(wk, obs),
             WkPhase::CompletedChallengeReturn => Some(self.handle_completed_challenge_return(wk, obs)),
-            WkPhase::ChallengeRetreat => self.handle_challenge_retreat(wk),
+            WkPhase::ChallengeRetreat => Some(self.handle_challenge_retreat(wk, obs)),
             WkPhase::Handoff => None,
         };
         if let Some(a) = handled {

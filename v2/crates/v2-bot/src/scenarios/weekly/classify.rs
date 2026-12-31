@@ -351,8 +351,16 @@ pub(super) fn activity_points_receipt_title(obs: &Observation) -> Option<crate::
     }).filter(|label| label.right - label.left >= 0.10)
 }
 
-/// 周活动界面分类（C# `WeeklyBrain.Classify` 的 OCR+YOLO 移植；
-/// 判定顺序与原版一致，像素探针分支除外，见模块文档）。
+fn in_card_footer(x: f32, y: f32) -> bool {
+    (0.76..=0.87).contains(&y)
+        && [0.20_f32, 0.50, 0.80].into_iter().any(|c| (x - c).abs() <= 0.10)
+}
+
+pub(super) fn list_controls_clear(obs: &Observation) -> bool {
+    obs.popup_buttons.is_empty() || matches!(obs.popup_buttons.as_slice(), [button]
+        if button.label == "继续" && in_card_footer(button.center_x, button.center_y))
+}
+
 fn checked_list_without_tab_text(obs: &Observation) -> bool {
     if crate::screen_predicates::has_reward_grid_footer(obs) {
         return false;
@@ -430,10 +438,6 @@ pub fn classify_weekly(obs: &Observation) -> WkScreen {
     let list_pixels = obs.probes.has_pixels && !obs.evidence_stale && !obs.mostly_black
         && obs.probes.weekly_list_focus != WeeklyListFocus::Unknown
         && (tab_words || checked_list_without_tab_text(obs));
-    let in_card_footer = |x: f32, y: f32| {
-        (0.76..=0.87).contains(&y)
-            && [0.20_f32, 0.50, 0.80].into_iter().any(|c| (x - c).abs() <= 0.10)
-    };
     let is_card_footer = |x, y| list_pixels && !obs.probes.dialog_panel_on_black
         && !obs.probes.unlabelled_popup_button && in_card_footer(x, y);
     let card_continue = matches!(obs.popup_buttons.as_slice(), [button]
@@ -725,19 +729,45 @@ pub fn is_challenge_card_home(obs: &Observation) -> bool {
     obs.contains_joined("完成的条件")
 }
 
-/// 挑战卡详情页通关判定：右上区 `x > 0.65 && y < 0.35` 出现各位数字全等的 2~4 位非零数字（如 1/1 -> 11）。
+/// Only join adjacent pieces of the top-right counter. The central 1/1
+/// on a failed challenge counts attempts, not wins.
+pub(crate) fn challenge_wins(obs: &Observation) -> Option<(u16, u16)> {
+    if obs.evidence_stale || obs.mostly_black || obs.probes.loading_veto(true)
+        || obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button
+        || !obs.popup_buttons.is_empty() || obs.contains_joined("未能完成")
+        || obs.contains_joined("再试一次")
+    {
+        return None;
+    }
+    let mut parts: Vec<_> = obs.words.iter()
+        .filter(|w| crate::perception::is_finite_word(w) && cx(w) > 0.65
+            && (0.18..0.35).contains(&cy(w)))
+        .filter_map(|w| {
+            let text: String = w.text.chars().map(crate::ocr_norm::normalize_char)
+                .filter(|c| !c.is_whitespace()).collect();
+            let token = text.strip_prefix("胜场").unwrap_or(&text);
+            (!token.is_empty() && token.bytes().all(|b| b.is_ascii_digit() || b == b'/'))
+                .then(|| (w, token.to_owned()))
+        }).collect();
+    parts.sort_by(|a,b| a.0.x.total_cmp(&b.0.x));
+    let y = cy(parts.first()?.0);
+    if parts.iter().any(|(w,_)| (cy(w) - y).abs() > 0.025)
+        || parts.windows(2).any(|pair| {
+            let (left, right) = (pair[0].0, pair[1].0);
+            right.x - (left.x + left.w) > 0.035 || right.x <= left.x
+        })
+    {
+        return None;
+    }
+    let text: String = parts.into_iter().map(|(_, t)| t).collect();
+    let (a, b) = text.split_once('/')?;
+    let (wins, target) = (a.parse().ok()?, b.parse().ok()?);
+    (target > 0 && wins <= target).then_some((wins, target))
+}
+
 #[must_use]
 pub fn challenge_progress_done(obs: &Observation) -> bool {
-    obs.words.iter().any(|w| {
-        if cx(w) <= 0.65 || cy(w) >= 0.35 {
-            return false;
-        }
-        let n = norm(&w.text);
-        let len = n.len();
-        (2..=4).contains(&len)
-            && n.chars().all(|c| c.is_ascii_digit())
-            && n.chars().next().is_some_and(|first| first != '0' && n.chars().all(|c| c == first))
-    })
+    challenge_wins(obs).is_some_and(|(wins, target)| wins == target)
 }
 
 /// 介绍页「详情」说明面板判定（C# `WeeklyBrain.IsIntroDetailPanel`）。

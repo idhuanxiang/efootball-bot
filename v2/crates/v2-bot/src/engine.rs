@@ -210,6 +210,7 @@ struct FramePage<'a> {
     scenario: crate::scenario::ScenarioFrame<'a>,
     known: Cell<Option<(PageClassifierContext, PageKind)>>,
     vetoed_weak_in_match: Cell<bool>,
+    match_mode: bool,
     weekly_pause_without_skip: bool,
     ladder_rating_receipt: bool,
     #[cfg(test)]
@@ -223,6 +224,7 @@ impl<'a> FramePage<'a> {
             scenario: crate::scenario::ScenarioFrame::new(obs),
             known: Cell::new(None),
             vetoed_weak_in_match: Cell::new(false),
+            match_mode: false,
             weekly_pause_without_skip: false,
             ladder_rating_receipt: false,
             #[cfg(test)]
@@ -232,6 +234,7 @@ impl<'a> FramePage<'a> {
 
     fn for_active(obs: &'a Observation, scenario: Option<&dyn Scenario>) -> Self {
         Self {
+            match_mode: matches!(scenario.map(|s| s.id()), Some("intlweekly" | "intlladder" | "intl")),
             weekly_pause_without_skip: scenario.is_some_and(|s| s.is_pause_without_skip(obs)),
             ladder_rating_receipt: scenario.is_some_and(|s| s.is_rating_receipt_override(obs)),
             ..Self::new(obs)
@@ -241,6 +244,7 @@ impl<'a> FramePage<'a> {
     #[cfg(test)]
     fn for_scenario(obs: &'a Observation, scenario: Option<&str>) -> Self {
         Self {
+            match_mode: matches!(scenario, Some("intlweekly" | "intlladder" | "intl")),
             weekly_pause_without_skip: scenario == Some("intlweekly")
                 && crate::scenarios::weekly::is_pause_without_skip(obs),
             ladder_rating_receipt: scenario == Some("intlladder")
@@ -252,6 +256,10 @@ impl<'a> FramePage<'a> {
     fn with_scenario_override(&self, page: PageKind) -> PageKind {
         if self.ladder_rating_receipt {
             return PageKind::HasConfirm;
+        }
+        // A back icon and a short transition label can trigger the league fallback.
+        if self.match_mode && page == PageKind::LeaguePage && match_entry::weak_transition(self.obs) {
+            return PageKind::Unknown;
         }
         if self.weekly_pause_without_skip
             && matches!(page, PageKind::HasConfirm | PageKind::Unknown | PageKind::InMatch)
@@ -306,6 +314,7 @@ impl<'a> FramePage<'a> {
 enum LoopView {
     Standings,
     Home,
+    WeeklyFailed,
     WeeklyList,
     WeeklyHome,
     WeeklySettings,

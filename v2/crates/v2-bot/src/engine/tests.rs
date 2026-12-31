@@ -977,6 +977,130 @@ fn local_failed_challenge() {
     }
 }
 
+#[test]
+fn v509_match_modes_wait_on_live_update_and_do_not_enter_during_pairing() {
+    for mode in ["intlweekly", "intlladder", "intl"] {
+        let mut engine = r2_engine(mode);
+        let mut update = words_obs(&["实时更新正在进行", "应用实时更新", "2%", "按“确认”按钮", "法律及隐私政策"]);
+        update.probes.has_pixels = true;
+        for _ in 0..3 {
+            assert!(matches!(engine.tick(&update), BotAction::Wait(_)), "{mode}");
+        }
+        let mut pairing = words_obs(&["配对中..", "返回"]);
+        pairing.probes.has_pixels = true;
+        pairing.detects.push(crate::Detect { c: 1, s: 0.97, x: 0.07, y: 0.91, w: 0.12, h: 0.05 });
+        let mut engine = r2_engine(mode);
+        assert_eq!(engine.match_brain.classify_with_probes(&pairing, &pairing.probes), PageKind::Unknown);
+        assert_eq!(crate::scenarios::classify_menu(&pairing), crate::scenarios::MenuScreen::Unknown);
+        for _ in 0..3 {
+            assert!(matches!(engine.tick(&pairing), BotAction::Wait(_)));
+            assert_ne!(engine.last_page_kind(), PageKind::LeaguePage);
+        }
+    }
+}
+
+#[test]
+fn league_back_fallback_rejects_transition_frames_in_both_classifiers() {
+    use crate::scenarios::{classify_menu, MenuScreen};
+    for words in [
+        &["B", "返回"][..], &["跳过", "A"], &["C", "跳过A>"], &["跳过 >"],
+        &["FPS", "120", "CPU", "86℃", "GPU", "84℃", "返回"],
+        &["跳过", "返回", "0", "0", "0"], &["下一步", "返回"],
+        &["联赛排名", "最佳射手", "助攻王", "返回"],
+    ] {
+        let mut o = words_obs(words);
+        o.probes.has_pixels = true;
+        o.detects.push(crate::Detect { c: 1, s: 0.97, x: 0.07, y: 0.91, w: 0.12, h: 0.05 });
+        assert_ne!(MatchBrain::new().classify(&o), PageKind::LeaguePage, "{words:?}");
+        assert_ne!(classify_menu(&o), MenuScreen::LeaguePage, "{words:?}");
+    }
+}
+
+#[test]
+fn league_back_fallback_preserves_home_and_does_not_navigate_on_return_alone() {
+    use crate::scenarios::{classify_menu, MenuScreen};
+    for mode in ["intlweekly", "intlladder", "intl", "intlstud"] {
+        let mut e = r2_engine(mode);
+        let mut o = words_obs(&["B", "返回"]);
+        o.probes.has_pixels = true;
+        o.detects.push(crate::Detect { c: 1, s: 0.97, x: 0.07, y: 0.91, w: 0.12, h: 0.05 });
+        for _ in 0..3 {
+            let a = e.tick(&o);
+            assert_ne!(e.last_page_label(), "联赛主页", "{mode}: {a:?}");
+            assert!(matches!(a, BotAction::Wait(_) | BotAction::Nothing), "{mode}: {a:?}");
+        }
+    }
+    for text in [&["赛程表", "赛季记录", "返回"], &["前往比赛", "比赛记录", "赛程表"], &["下个赛季", "赛程表", "赛季纪录"]] {
+        let mut o = words_obs(text);
+        o.detects.push(crate::Detect { c: 1, s: 0.97, x: 0.07, y: 0.91, w: 0.12, h: 0.05 });
+        assert_eq!(MatchBrain::new().classify(&o), PageKind::LeaguePage);
+        assert_eq!(classify_menu(&o), MenuScreen::LeaguePage);
+    }
+}
+
+#[test]
+fn v509_weak_league_does_not_mask_transition() {
+    for mode in ["intlweekly", "intlladder", "intl"] {
+        let league = words_obs(&["赛程表", "赛季记录", "比赛记录", "跳过"]);
+        assert_eq!(FramePage::for_scenario(&league, Some(mode))
+            .with_scenario_override(PageKind::LeaguePage), PageKind::LeaguePage);
+        for text in ["配对中..", "跳过", "正在匹配", "正在结算", "加载中"] {
+            let o = words_obs(&[text]);
+            let page = FramePage::for_scenario(&o, Some(mode));
+            assert_eq!(page.with_scenario_override(PageKind::LeaguePage), PageKind::Unknown);
+            assert_eq!(page.with_scenario_override(PageKind::FullTime), PageKind::FullTime);
+            assert_eq!(FramePage::for_scenario(&o, Some("intlstud"))
+                .with_scenario_override(PageKind::LeaguePage), PageKind::LeaguePage);
+        }
+    }
+}
+
+
+#[test]
+fn v509_weekly_retry_grace_needs_submission_and_ends_by_fifth_pair() {
+    use crate::scenario::ScenarioFrame;
+    use PageKind::{HasConfirm, LeaguePage};
+    let mut failed = words_obs(&["未能完成挑战2", "活动信息", "前往比赛", "主要奖励", "返回", "比赛历史"]);
+    let mut list = words_obs(&["挑战清单", "以1胜为目标", "比赛次数上限:1", "返回"]);
+    let mut reset = words_obs(&["完成的条件", "前往比赛", "主要奖励", "胜场", "0/1"]);
+    reset.words[4].x = 0.8;
+    reset.words[4].y = 0.26;
+    for o in [&mut failed, &mut list, &mut reset] { o.probes.has_pixels = true; }
+    for accepted in [true, false] {
+        let mut e = r2_engine("intlweekly");
+        for o in [&failed, &failed] {
+            e.record_page_history(HasConfirm, None);
+            e.record_page_history(LeaguePage, Some(&ScenarioFrame::new(o)));
+        }
+        e.input_receipts.record_submission(100, accepted, None, None);
+        e.record_page_history(HasConfirm, None);
+        e.record_page_history(LeaguePage, Some(&ScenarioFrame::new(&list)));
+        assert_eq!(e.last_loop_diag_at.is_none(), accepted);
+        if !accepted { continue; }
+        e.input_receipts.record_submission(200, true, None, None);
+        e.record_page_history(HasConfirm, None);
+        e.record_page_history(LeaguePage, Some(&ScenarioFrame::new(&reset)));
+        assert!(e.last_loop_diag_at.is_none());
+        e.record_page_history(HasConfirm, None);
+        e.record_page_history(LeaguePage, Some(&ScenarioFrame::new(&list)));
+        assert!(e.last_loop_diag_at.is_some());
+    }
+}
+
+#[test]
+fn v509_entry_status_counts_publications_only() {
+    let mut e = r2_engine("intlweekly");
+    for expected in ["比赛入口 · 已提交", "比赛入口 · 已重试 1/2", "比赛入口 · 已重试 2/2"] {
+        e.match_entry.candidate = Some(match_entry::Entry::Hub);
+        e.match_entry.submitted(Instant::now());
+        for _ in 0..3 {
+            assert!(matches!(e.tick(&r2_hub()), BotAction::Wait(_)));
+            assert_eq!(e.last_decision_reason.unwrap().page, Some(expected));
+        }
+    }
+}
+
+
 fn r2_engine(mode: &str) -> BotEngine {
     let mut e = test_engine();
     for s in crate::scenarios::all_scenarios() { e.register(s); }

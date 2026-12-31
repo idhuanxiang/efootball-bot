@@ -7,6 +7,25 @@ const source = await readFile(new URL("../src/decisionHint.ts", import.meta.url)
 const { code } = await transformWithOxc(source, "fixture.ts");
 const { decisionHint } = await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
 
+test("match entry shows real retries and waits without implying progression", () => {
+  const decision = { code: "match_entry_review", task: "intlweekly", fresh: true, frame: 14,
+    input_session_id: 7, notice: "比赛入口 · 已重试 1/2", detail: "等待目标页或配对画面。" };
+  const recent_input = { task: decision.task, session_id: 7, frame: 13, submitted: true,
+    accepted: true, game_read: true, page_before: "比赛页", page_after: "联赛主页", observed_frame: 14 };
+  const view = decisionHint({ decision, recent_input });
+  assert.equal(view.target, "每周活动 · 比赛入口 · 已重试 1/2");
+  assert.equal(view.hint, decision.detail);
+  assert.equal(view.stage, "waiting_game");
+  assert.equal(view.receipt.observedPage, null);
+  assert.equal(decisionHint({ decision: { ...decision, fresh: false } }).target, undefined);
+  assert.equal(decisionHint({ decision: { ...decision, task: "intlstud" } }).target, undefined);
+  for (const code of ["weekly_reset_wait", "weekly_retreat_wait"]) {
+    const wait = decisionHint({ decision: { ...decision, code }, recent_input });
+    assert.equal(wait.stage, "waiting_game");
+    assert.ok(wait.hint);
+  }
+});
+
 test("receipt detail never turns stale, cross-task, invalid or unsubmitted observation into verified movement", () => {
   const decision = { code:"post_input_wait", fresh:true, frame:10, task:"intl", input_session_id:5 };
   const recent_input = {frame:8, session_id:5, task:"intl", submitted:true, accepted:true,

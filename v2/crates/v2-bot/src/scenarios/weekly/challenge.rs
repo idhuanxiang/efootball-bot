@@ -246,10 +246,8 @@ impl WeeklyScenario {
                 return self.retry_played_card(obs, &cards);
             }
             if wk == WkScreen::EventHome && !failed && is_challenge_card_home(obs)
-                && obs.contains_joined("前往比赛") && !challenge_progress_done(obs)
-                && !obs.contains_joined("未能完成") && !obs.contains_joined("再试一次")
-                && obs.words.iter().any(|w| cx(w) > 0.65 && cy(w) < 0.35
-                    && w.text.replace(' ', "").starts_with("0/"))
+                && obs.contains_joined("前往比赛")
+                && classify::challenge_wins(obs).is_some_and(|(wins, _)| wins == 0)
             {
                 self.failed_return = None;
                 self.challenge_pending = None;
@@ -260,9 +258,11 @@ impl WeeklyScenario {
                 self.launch_nudge = 0;
                 self.focus_miss_at_advice = false;
                 self.set_phase(WkPhase::LaunchReady);
+                self.note_decision("weekly_challenge_reset", "前往比赛", "胜场已重置，复核开赛焦点。");
                 self.logs.push(format!("[周活动] 挑战 {id:02} 胜场已重置，将复核前往比赛"));
                 return Some(BotAction::Wait(250));
             }
+            self.note_decision("weekly_reset_wait", "原挑战卡", "等待挑战清单或胜场重置。");
             return Some(BotAction::Wait(350));
         }
         let Some(id) = classify::failed_number(obs) else {
@@ -676,25 +676,34 @@ impl WeeklyScenario {
         BotAction::Nothing
     }
 
-    /// ChallengeRetreat 阶段。
-    pub(super) fn handle_challenge_retreat(&mut self, wk: WkScreen) -> Option<BotAction> {
-        match wk {
-            WkScreen::EventsList => {
-                self.clear_challenge_scan();
-                self.challenge_attempts = 0;
-                self.set_phase(WkPhase::Flow);
-                Some(BotAction::Wait(800))
-            }
-            _ => {
-                self.attempts += 1;
-                if self.attempts > 3 {
-                    self.clear_challenge_scan();
-                    self.challenge_attempts = 0;
-                    self.set_phase(WkPhase::Flow);
-                    return Some(BotAction::Wait(600));
-                }
-                Some(BotAction::Back)
-            }
+    /// B was already requested on the list. Never navigate on blank transition frames.
+    pub(super) fn handle_challenge_retreat(&mut self, wk: WkScreen, obs: &Observation) -> BotAction {
+        let p = &obs.probes;
+        let clear = !obs.evidence_stale && !obs.mostly_black && !p.loading_veto(true)
+            && !p.dialog_panel_on_black && !p.unlabelled_popup_button
+            && (obs.popup_buttons.is_empty() || (wk == WkScreen::EventsList && classify::list_controls_clear(obs)))
+            && !has_ocr_ok_button(obs);
+        if clear && wk == WkScreen::EventsList {
+            self.clear_challenge_scan();
+            self.challenge_attempts = 0;
+            self.set_phase(WkPhase::Flow);
+            let ready = p.has_pixels && p.weekly_list_focus == crate::probes::WeeklyListFocus::AiCard
+                && has_match_tab_row(obs);
+            return BotAction::Wait(if ready { 180 } else { 800 });
         }
+        let elapsed = self.retreat_started.get_or_insert_with(Instant::now).elapsed();
+        if elapsed >= Duration::from_secs(15) {
+            return self.stop_challenge_probe("挑战清单返回后 15 秒未核实活动列表，已停止周活动");
+        }
+        if clear && p.has_pixels && self.attempts == 0 && elapsed >= Duration::from_secs(3)
+            && ((wk == WkScreen::ChallengeList && Self::challenge_probe_context(obs))
+                || (wk == WkScreen::EventSettings && obs.contains_joined("活动设置") && obs.contains_joined("返回"))
+                || (wk == WkScreen::EventIntro && obs.contains_joined("返回") && obs.contains_joined("进入")))
+        {
+            self.attempts += 1;
+            return BotAction::Back.with_wait(650);
+        }
+        self.note_decision("weekly_retreat_wait", "活动列表", "等待活动列表出现，暂不重复返回。");
+        BotAction::Wait(300)
     }
 }

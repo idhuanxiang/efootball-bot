@@ -445,6 +445,9 @@ use super::weekly::*;
             let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
             let v = BgraView::from_frame(&frame).unwrap();
             assert_eq!(weekly_list_focus(&v, &frame), expected, "{file}");
+            if expected == WeeklyListFocus::AiCard {
+                assert_eq!(weekly_list_card_edge(&v, &frame), Some(0), "{file}");
+            }
         }
     }
 
