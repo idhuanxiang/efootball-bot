@@ -1203,6 +1203,143 @@ fn assert_entry_submitted(e: &mut BotEngine, o: &Observation, action: BotAction)
     assert!(e.last_feedback_submitted && pad.publish_calls > 0);
 }
 
+fn notice_sample(loan: bool) -> Observation {
+    let mut o = Observation::default();
+    o.probes.has_pixels = true;
+    let (heading, body) = if loan {
+        ("有新的租借球员可供签下", "通过转至[兑换积分]>[租借球员]签下租借球员。")
+    } else {
+        ("联赛信息已更新", "通过转至[兑换积分]查看详情。")
+    };
+    for (text, y, h) in [(heading, 0.565, 0.06), (body, 0.66, 0.03), ("OK", 0.76, 0.03)] {
+        o.words.push(crate::Word { text: text.into(), x: 0.47, y: y - h/2.0, w: 0.06, h, score: 0.99 });
+    }
+    o.popup_buttons.push(crate::popup_brain::PopupButton {
+        label: "ok".into(), is_confirm: true, center_x: 0.5, center_y: 0.76,
+        w: 0.06, h: 0.03, luma: 155, accent: 0.9,
+    });
+    o
+}
+
+#[test]
+fn notice_retry_requires_two_submitted_b_and_only_one_a() {
+    let mut e = r2_engine("intl");
+    let o = notice_sample(false);
+    for _ in 0..2 {
+        // Decisions alone cannot consume an attempt.
+        for _ in 0..3 { assert!(e.tick(&o).is_back(), "{:?}", e.last_decision_reason); }
+        assert_entry_submitted(&mut e, &o, BotAction::Back);
+    }
+    assert!(matches!(e.tick_with_fragment_reread(&o, false, &mut |_| None), BotAction::Wait(_)));
+    let a = e.tick(&o);
+    assert!(a.is_confirm(), "{a:?} {:?}", e.last_decision_reason);
+    assert_eq!(e.last_decision_reason.as_ref().unwrap().code, "popup_back_retry_ok");
+    assert_entry_submitted(&mut e, &o, a);
+    assert!(matches!(e.tick(&o), BotAction::Wait(_)));
+    let later = Instant::now() + Duration::from_secs(7);
+    assert_eq!(e.review_return_retry(&o, PageKind::HasConfirm, true, later), Some(BotAction::Nothing));
+    assert!(e.session.stopped);
+}
+
+#[test]
+fn notice_retry_keeps_sensitive_and_ambiguous_cases_blocked() {
+    for loan in [true, false] {
+        for variant in 0..9 {
+            let mut e = r2_engine("intl");
+            let mut o = notice_sample(loan);
+            match variant {
+                0 => o.popup_buttons.push(crate::popup_brain::PopupButton {
+                    label: "取消".into(), is_confirm: false, center_x: 0.7, ..o.popup_buttons[0].clone()
+                }),
+                1 => o.probes.unlabelled_popup_button = true,
+                2 => o.popup_buttons[0].accent = 0.0,
+                3 => o.words[1].text.push_str("是否消耗积分？"),
+                4 => o.words[1].text.push_str("兑换球员"),
+                5 => o.words[2].score = 0.4,
+                6 => o.words[1].text.push_str("500 GP"),
+                7 => o.probes.weekly_footer_unlabelled_button = true,
+                _ => o.words[1].text.push_str("签约"),
+            }
+            let now = Instant::now();
+            assert!(!e.tick(&o).is_confirm(), "{loan} {variant}");
+            e.last_page = PageKind::HasConfirm;
+            for _ in 0..2 { e.note_popup_press(&o, &BotAction::Back, now); }
+            // Losing the second option or the price on the next frame is not approval.
+            let clean = notice_sample(loan);
+            let action = e.review_return_retry(&clean, PageKind::HasConfirm, true, now);
+            assert_eq!(action, Some(BotAction::Nothing), "{loan} {variant}");
+            assert!(e.session.stopped);
+        }
+    }
+}
+
+#[test]
+fn notice_retry_does_not_transfer_to_changed_body_or_count_rejected_input() {
+    struct Rejected;
+    impl PadSink for Rejected {
+        fn publish(&mut self, _: &PadState) {}
+        fn heartbeat(&mut self, _: u64) {}
+        fn panic_release(&mut self) {}
+        fn submission_evidence(&self) -> Option<(bool, Option<bool>)> { Some((false, None)) }
+    }
+    let mut e = r2_engine("intl");
+    let o = notice_sample(false);
+    assert!(e.tick(&o).is_back());
+    let evidence = FrameEvidence::from_observation(&o, true, false, false);
+    e.execute_on_observation(BotAction::Back, &o, evidence, 0, &mut EntryFixture, &mut Rejected);
+    assert_entry_submitted(&mut e, &o, BotAction::Back);
+    assert!(e.tick(&o).is_back());
+    assert_entry_submitted(&mut e, &o, BotAction::Back);
+    let mut other = notice_sample(false);
+    other.words[1].text = "通过转至[兑换积分]查看记录。".into();
+    assert_eq!(e.tick(&other), BotAction::Nothing);
+    assert!(e.session.stopped);
+}
+
+#[test]
+fn notice_retry_waits_for_departure_and_excludes_other_modes() {
+    let o = notice_sample(true);
+    for mode in ["intlweekly", "intlladder", "intlstud"] {
+        let mut e = r2_engine(mode);
+        assert_eq!(e.review_return_retry(&o, PageKind::HasConfirm, true, Instant::now()), None);
+    }
+    let mut e = r2_engine("intl");
+    let a = e.tick(&o);
+    assert!(a.is_confirm());
+    assert_entry_submitted(&mut e, &o, a);
+    e.observe_popup_departure(&Observation::default(), PageKind::Unknown, true);
+    assert!(matches!(e.tick(&o), BotAction::Wait(_)));
+    e.observe_popup_departure(&Observation::default(), PageKind::LeaguePage, true);
+    assert!(e.tick(&o).is_confirm());
+}
+
+#[test]
+#[ignore = "EFB_LOAN_NOTICE contains the local league notice frames"]
+fn local_loan_notice_confirms_only_once() {
+    use v2_core::config::OcrModelTier;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let dir = std::path::PathBuf::from(std::env::var_os("EFB_LOAN_NOTICE").unwrap());
+    let mut failed = Vec::new();
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"),
+            v2_vision::Ep::Cpu, v2_vision::VisionOptions { tier, ..Default::default() }).unwrap();
+        for name in ["before-1.png", "screenshot.png", "1440p.png"] {
+            let (bgra, w, h) = v2_vision::load_image_bgra(&dir.join(name)).unwrap();
+            let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+            let mut e = r2_engine("intl");
+            e.cfg.ocr_tier = tier;
+            let o = e.observe(&frame, &mut vision).unwrap();
+            let a = e.tick(&o);
+            eprintln!("{tier:?} {name} {a:?} {:?}", e.last_decision_reason);
+            assert_eq!(popup_safety::sensitive_reason(&o), Some("兑换"));
+            if !a.is_confirm() { failed.push((tier, name)); continue; }
+            assert_entry_submitted(&mut e, &o, a);
+            assert!(matches!(e.tick(&o), BotAction::Wait(_)));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
 #[test]
 #[ignore = "EFB_LADDER_FRAMES must contain private promotion.png and hub.png"]
 fn ladder_fix_local_frames() {
@@ -1238,6 +1375,156 @@ fn promo_hub() -> Observation {
     hub.words.push(Word { text: "SIGN 1 RANDOM PLAYER!".into(), x: 0.09, y: 0.55,
         w: 0.21, h: 0.04, score: 0.95 });
     hub
+}
+
+#[test]
+fn v512_activity_copy_tracks_slot_and_rechecks_all_other_words() {
+    for slot in [0, 1, 2] {
+        let mut hub = promo_hub();
+        let left = crate::hub_tiles::HUB_SLOT_RANGES[slot].0;
+        hub.words[slot + 1].text = hub.words[1].text.clone();
+        if slot != 0 { hub.words[1].text = "初出茅庐".into(); }
+        hub.focused_hub_slot = Some(slot);
+        let ad = hub.words.last_mut().unwrap();
+        ad.x = left + 0.02;
+        ad.text = "Sign 3 Random Players!".into();
+        let mut e = r2_engine("intlweekly");
+        assert!(!e.tick(&hub).is_confirm());
+        assert!((0..4).any(|_| e.tick(&hub).is_confirm()), "slot {slot}");
+    }
+    let mut split = promo_hub();
+    let mut ad = split.words.pop().unwrap();
+    ad.text = "SIGN".into();
+    ad.w = 0.06;
+    split.words.push(ad.clone());
+    ad.x = 0.155;
+    ad.w = 0.16;
+    ad.text = "A RANDOM PLAYER!".into();
+    split.words.push(ad);
+    let mut e = r2_engine("intlweekly");
+    assert!((0..5).any(|_| e.tick(&split).is_confirm()));
+    for text in ["SIGN", "SIGN NOW", "SIGN 2 RANDOM PLAYERS FOR 100 GP", "SIGN 2 RANDOM PLAYERS! PAY"] {
+        let mut h = promo_hub();
+        h.words.last_mut().unwrap().text = text.into();
+        let mut e = r2_engine("intlweekly");
+        assert!((0..5).all(|_| !e.tick(&h).is_confirm()), "{text}");
+    }
+}
+
+#[test]
+fn v512_hub_exit_requires_two_matching_clear_reads_and_then_allows_a_new_visit() {
+    for (second, fresh, modal, exited) in [
+        (PageKind::MainMenu, true, false, true),
+        (PageKind::LeaguePage, true, false, false),
+        (PageKind::MainMenu, false, false, false),
+        (PageKind::MainMenu, true, true, false),
+    ] {
+        let mut e = r2_engine("intlladder");
+        let mut hub = r2_hub();
+        hub.focused_hub_slot = None;
+        e.tick(&hub);
+        e.match_entry.elapse(31);
+        let mut other = words_obs(&["比赛", "我的球队", "合约", "任务"]);
+        other.probes.has_pixels = true;
+        e.review_match_entry(&e.frame_page(&other), PageKind::MainMenu, true, None, Instant::now());
+        other.probes.unlabelled_popup_button = modal;
+        e.review_match_entry(&e.frame_page(&other), second, fresh, None, Instant::now());
+        e.tick(&hub);
+        assert_eq!(e.session.faulted, !exited);
+    }
+}
+
+#[test]
+fn v512_single_other_page_cannot_rearm_hub_recovery() {
+    for mode in ["intlweekly", "intlladder", "intl"] {
+        let mut e = r2_engine(mode);
+        let mut hub = r2_hub();
+        hub.focused_hub_slot = None;
+        let mut other = words_obs(&["比赛", "我的球队", "合约", "任务"]);
+        other.probes.has_pixels = true;
+        e.tick(&hub);
+        e.match_entry.elapse(13);
+        e.tick(&hub);
+        for _ in 0..2 {
+            e.review_match_entry(&e.frame_page(&other), PageKind::MainMenu, true, None, Instant::now());
+            e.match_entry.elapse(9);
+            e.tick(&hub);
+        }
+        assert!(e.session.faulted, "{mode}: 31 seconds with no confirmed departure");
+        assert_eq!(e.poll_side_channels().logs.iter().filter(|s| s.contains("重新定位一次")).count(), 1);
+    }
+}
+
+#[test]
+fn v512_hub_recovery_once_without_input_or_new_deadline() {
+    for mode in ["intlweekly", "intlladder", "intl"] {
+        let mut e = r2_engine(mode);
+        let mut hub = r2_hub();
+        hub.focused_hub_slot = None;
+        assert!(matches!(e.tick(&hub), BotAction::Wait(_)));
+        e.match_entry.elapse(13);
+        assert!(matches!(e.tick(&hub), BotAction::Wait(_)));
+        assert!(e.last_decision_reason.as_ref().unwrap().detail.contains("重新定位"), "{mode}");
+        e.match_entry.elapse(13);
+        assert!(matches!(e.tick(&hub), BotAction::Wait(_)));
+        assert!(!e.last_decision_reason.as_ref().unwrap().detail.contains("重新定位"));
+        e.match_entry.elapse(5);
+        assert_eq!(e.tick(&hub), BotAction::Nothing);
+        assert!(e.session.faulted);
+        let log = e.poll_side_channels().logs.join(" ");
+        assert!(log.contains("焦点") && log.contains("按键") && log.contains("目标"), "{log}");
+    }
+}
+
+#[test]
+fn v512_hub_recovery_cannot_rearm_a_sensitive_page() {
+    let mut e = r2_engine("intlladder");
+    let mut hub = r2_hub();
+    hub.focused_hub_slot = None;
+    e.tick(&hub);
+    e.match_entry.elapse(14);
+    let mut pay = hub.clone();
+    let mut words = pay.words.clone();
+    words.push(Word { text: "Pay 100 GP".into(), x: 0.42, y: 0.5, w: 0.1, h: 0.04, score: 0.99 });
+    pay.replace_words(words);
+    for frame in [&pay, &hub] {
+        assert!(matches!(e.tick(frame), BotAction::Wait(_)));
+        assert_eq!(e.last_decision_reason.as_ref().unwrap().detail.contains("重新定位"), std::ptr::eq(frame, &hub));
+    }
+    hub.focused_hub_slot = Some(1);
+    assert!(!e.tick(&hub).is_confirm());
+    assert!((0..4).any(|_| e.tick(&hub).is_confirm()));
+}
+
+#[test]
+fn v512_clearing_a_loop_on_match_progress_does_not_collect_a_new_incident() {
+    let mut e = r2_engine("intlladder");
+    e.cfg.dry_run = false;
+    e.cfg.learning.collect_suspicious = true;
+    e.session.paused = false;
+    e.last_loop_diag_at = Some(Instant::now());
+    e.matches_done += 1;
+    e.tick(&r2_hub());
+    assert!(e.last_loop_diag_at.is_none());
+    assert_eq!(e.take_hard_case(), None);
+}
+
+#[test]
+fn v512_new_match_separates_loop_history_but_same_count_never_renews_it() {
+    use PageKind::*;
+    let mut e = r2_engine("intlladder");
+    let now = Instant::now();
+    let o = r2_hub();
+    for round in 0..3 {
+        if round == 1 { e.matches_done += 1; }
+        e.record_page_history(MainMenu, None);
+        for _ in 0..3 {
+            e.loop_watch.pressed(MainMenu, &o, &BotAction::Confirm, now);
+            e.loop_watch.pressed(MatchHub, &o, &BotAction::Back, now);
+        }
+        let action = e.review_loop(MainMenu, &o, true, now);
+        assert_eq!(action, Some(if round == 2 { BotAction::Nothing } else { BotAction::Wait(120) }));
+    }
 }
 
 #[test]
@@ -4007,6 +4294,59 @@ impl Scenario for RestartProbeScenario {
     fn on_restart_cancelled(&mut self) { self.cancelled.fetch_add(1, Ordering::SeqCst); }
     fn on_restarted(&mut self, success: bool) {
         if !success { self.failures.fetch_add(1, Ordering::SeqCst); }
+    }
+}
+
+#[test]
+fn v512_run_step_ladder_commits_only_accepted_key_down() {
+    struct Approval(Option<bool>);
+    impl Scenario for Approval {
+        fn id(&self) -> &'static str { "intlladder" }
+        fn reset(&mut self) { self.0 = None; }
+        fn step(&mut self, _: &Observation, _: &AppConfig) -> BotAction { BotAction::Nothing }
+        fn priority_control(&mut self, _: &Observation, _: &AppConfig) -> Option<BotAction> {
+            Some(BotAction::Confirm.with_wait(350))
+        }
+        fn ladder_approval_pending(&self) -> bool { true }
+        fn finish_ladder_approval(&mut self, accepted: bool) { assert!(self.0.replace(accepted).is_none()); }
+        fn priority_control_detail(&self) -> &'static str {
+            match self.0 { Some(true) => "sent", Some(false) => "blocked", None => "pending" }
+        }
+    }
+    struct Source(bool);
+    impl Capturer for Source {
+        fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> {
+            Ok(Some(Frame { w: 1280, h: 720, stride: 5120,
+                bgra: vec![124; 1280 * 720 * 4], dbg: String::new() }))
+        }
+        fn input_target_valid(&self) -> bool { self.0 }
+        fn backend_name(&self) -> &'static str { "test" }
+        fn recycle(&mut self, _: Vec<u8>) {}
+    }
+    struct Pad { down: bool, accept: bool, presses: usize }
+    impl PadSink for Pad {
+        fn publish(&mut self, state: &PadState) {
+            self.down = *state != PadState::neutral();
+            self.presses += usize::from(self.down);
+        }
+        fn submission_evidence(&self) -> Option<(bool, Option<bool>)> {
+            Some((if self.down { self.accept } else { !self.accept }, Some(false)))
+        }
+        fn heartbeat(&mut self, _: u64) {}
+        fn panic_release(&mut self) {}
+    }
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut vision = Vision::from_models_dir(repo.join("src/EfootballBot/models"),
+        v2_vision::Ep::Cpu, v2_vision::VisionOptions {
+            tier: v2_core::config::OcrModelTier::Tiny, ..Default::default()
+        }).unwrap();
+    for (valid, accept, expected) in [(false, true, "blocked"), (true, false, "blocked"), (true, true, "sent")] {
+        let mut engine = BotEngine::new(AppConfig { dry_run: false, ..Default::default() });
+        engine.register(Box::new(Approval(None)));
+        let mut pad = Pad { down: false, accept, presses: 0 };
+        engine.run_step(&mut Source(valid), &mut vision, &mut pad).unwrap();
+        assert_eq!(engine.scenarios[0].priority_control_detail(), expected);
+        assert_eq!(pad.presses, usize::from(valid));
     }
 }
 

@@ -1543,6 +1543,7 @@ impl BotEngine {
         self.defer_queue_handoff_commit = true;
         let action = self.reviewed_decision(&frame_page, fresh_ocr, &mut reread);
         self.defer_queue_handoff_commit = false;
+        let approval = self.active.filter(|&i| self.scenarios[i].ladder_approval_pending());
         let reserved_stud = self.active.filter(|&i| !self.cfg.dry_run && self.scenarios[i].stud_debit_requested());
         let reserved_weekly_track = self.active.filter(|&i| !self.cfg.dry_run && self.scenarios[i].reward_track_confirm_pending());
         let reserved_notice = self.foreground_notice_confirm_this_tick;
@@ -1579,6 +1580,7 @@ impl BotEngine {
         let frame_expired = frame_health::input_evidence_expired(input_evidence_at, Instant::now());
         let target_changed = !captured.source.input_target_valid();
         if self.step_interrupted() || frame_expired || target_changed {
+            if let Some(i) = approval { self.scenarios[i].finish_ladder_approval(false); }
             self.cancel_pending_restart_request();
             if let Some(i) = reserved_stud {
                 self.scenarios[i].finish_stud_debit(crate::scenario::StudDelivery::BlockedBeforePress);
@@ -1614,6 +1616,7 @@ impl BotEngine {
             return Ok(BotAction::Nothing);
         }
         if !self.commit_pending_queue_handoff() {
+            if let Some(i) = approval { self.scenarios[i].finish_ladder_approval(false); }
             return Ok(BotAction::Nothing);
         }
         self.phase_probe.mark(EnginePhase::Input);
@@ -1643,6 +1646,16 @@ impl BotEngine {
         }
         let accepted = self.last_feedback_submitted && delivery.is_none_or(|(sent, _)| sent);
         let press = self.last_feedback_press;
+        if let Some(i) = approval {
+            // MeasuredPad records acceptance at key-down. A rejected release
+            // or missing proxy read must not arm another approval.
+            let submitted = press.is_some() && action.is_confirm();
+            self.scenarios[i].finish_ladder_approval(submitted);
+            if !submitted && !self.cfg.dry_run {
+                self.wait_watch.force_read = true;
+                self.diagnostic_reason("ladder_not_submitted", "晋级确认未提交，重新核实当前画面和焦点。");
+            }
+        }
         if press.is_some() || (requested_input && !self.cfg.dry_run) {
             let proxy_read = delivery.filter(|_| press.is_some()).and_then(|(_, read)| read);
             let receipt = self.input_receipts.record_request(

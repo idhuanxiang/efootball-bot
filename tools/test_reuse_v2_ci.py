@@ -111,6 +111,49 @@ class ReuseTest(unittest.TestCase):
         self.assertEqual(run_id, 123)
         self.assertEqual(slept, [15])
 
+    def test_grace_only_for_same_running_gate(self):
+        for stage, expected in [("Run shared release regression gate", 123),
+                                ("Additional CI-only regressions previously excluded from release", 123),
+                                ("Cache cargo", None)]:
+            with self.subTest(stage=stage):
+                elapsed = []
+                def api(path):
+                    if "workflows/v2-ci.yml/runs?" in path:
+                        if sum(elapsed) >= 990:
+                            return {"workflow_runs": [self.run]}
+                        return {"workflow_runs": [dict(self.run, status="in_progress", conclusion=None)]}
+                    if sum(elapsed) >= 990:
+                        return {"jobs": self.jobs}
+                    steps = [dict(name=stage, status="in_progress", conclusion=None)]
+                    return {"jobs": [dict(self.job, status="in_progress", conclusion=None, steps=steps)]}
+                actual = wait_for_verified_run(REPO, SHA, api, lambda: NOW, elapsed.append)
+                self.assertEqual(actual, expected)
+                self.assertEqual(sum(elapsed), 990 if expected else 900)
+
+    def test_grace_is_bounded_and_never_authorizes_incomplete_evidence(self):
+        for case in ["stalled", "different_sha", "failed", "skipped", "replacement"]:
+            slept = []
+            def api(path):
+                if "workflows/" in path:
+                    if sum(slept) > 20:
+                        if case == "replacement":
+                            return {"workflow_runs": [dict(self.run, id=456)]}
+                        if case in ("failed", "skipped"):
+                            return {"workflow_runs": [dict(self.run, conclusion="failure" if case == "failed" else "success")]}
+                    return {"workflow_runs": [dict(self.run, status="in_progress", conclusion=None)]}
+                job = copy.deepcopy(self.job)
+                if case == "skipped" and sum(slept) > 20:
+                    job["steps"][-1]["conclusion"] = "skipped"
+                else:
+                    job["status"] = "in_progress"
+                    job["steps"][-1]["status"] = "in_progress"
+                if case == "different_sha":
+                    job["head_sha"] = "b" * 40
+                return {"jobs": [job]}
+            self.assertIsNone(wait_for_verified_run(REPO, SHA, api, lambda: NOW, slept.append,
+                                                    max_wait_secs=20, grace_secs=20, poll_secs=10))
+            self.assertEqual(sum(slept), {"stalled": 40, "different_sha": 20}.get(case, 30))
+
     def test_wait_returns_none_on_failure_timeout_or_missing(self):
         slept = []
         failed = dict(self.run, status="completed", conclusion="failure")

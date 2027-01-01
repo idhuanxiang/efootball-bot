@@ -1303,6 +1303,8 @@ impl Scenario for WeeklyScenario {
         }
     }
 
+    fn completed_menu_objectives(&self) -> usize { self.done_slots.len() }
+
     fn recheck_match_entry(&mut self, hub: bool) -> bool {
         if hub && self.phase == WkPhase::Flow {
             self.hub_step = 0;

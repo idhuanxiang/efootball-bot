@@ -51,11 +51,27 @@ enum Key {
 
 #[derive(Default)]
 pub(super) struct LoopWatch {
+    completed: (u32, usize),
     moves: VecDeque<(Position, Key, Instant)>,
     previous: Option<(Vec<(Position, Key)>, Instant)>,
 }
 
 impl LoopWatch {
+    pub(super) fn advance(&mut self, completed: (u32, usize)) -> bool {
+        if completed.0 <= self.completed.0 && completed.1 <= self.completed.1 {
+            return false;
+        }
+        self.completed.0 = self.completed.0.max(completed.0);
+        self.completed.1 = self.completed.1.max(completed.1);
+        self.clear_routes();
+        true
+    }
+
+    pub(super) fn clear_routes(&mut self) {
+        self.moves.clear();
+        self.previous = None;
+    }
+
     pub(super) fn pressed(
         &mut self,
         page: PageKind,
@@ -167,7 +183,7 @@ impl BotEngine {
                     | PageKind::PaymentConfirmDialog
             )
         {
-            self.loop_watch = LoopWatch::default();
+            self.loop_watch.clear_routes();
             return None;
         }
         if !fresh {

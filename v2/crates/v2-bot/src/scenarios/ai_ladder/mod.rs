@@ -203,13 +203,20 @@ fn has_promotion_banner(obs: &Observation) -> bool {
         && !obs.probes.loading_veto(true)
         && !obs.contains_any(&["付款", "签约", "兑换", "使用GP", "使用金币", "是否"])
         && crate::engine::popup_safety::has_sensitive_english(obs).is_none()
-        && obs.words.iter().any(|w| {
-            if !(0.49..0.62).contains(&w.x) || !(0.25..0.34).contains(&cy(w)) {
-                return false;
-            }
-            let text = norm(&w.text);
-            text.contains("已成功升级") && text.contains("跳过剩余的比赛") && text.contains("下一轮")
-        })
+        && promotion_line(obs)
+}
+
+fn promotion_line(obs: &Observation) -> bool {
+    let words: Vec<_> = obs.words.iter().filter(|w| {
+        w.x >= 0.49 && w.x + w.w <= 0.99 && (0.25..0.34).contains(&cy(w))
+    }).cloned().collect();
+    let matches = |w: &crate::Word| {
+        let text = norm(&w.text);
+        w.x < 0.62 && text.split_once("已成功升级")
+            .and_then(|(_, rest)| rest.split_once("跳过剩余的比赛"))
+            .is_some_and(|(_, rest)| rest.contains("下一轮"))
+    };
+    words.iter().any(matches) || crate::perception::merge_line_words(&words).iter().any(matches)
 }
 
 /// 组别主页上的盖层弹窗探测（C# `AiLadderScenario.PopupOnTop`）。
@@ -265,8 +272,12 @@ pub struct AiLadderScenario {
     hub_next_slot: Option<i32>,
     home_round: i32,
     promotion: Option<(i32, crate::probes::LadderSkipFocus, Instant)>,
+    approval_candidate: Option<i32>,
+    promotion_exit: Option<(AlScreen, MenuScreen)>,
     promotion_since: Option<Instant>,
     promotion_notice: Option<(bool, Instant)>,
+    promoted_from: u16,
+    promotion_detail: &'static str,
     division_logged: i32,
     last_division: Option<i32>,
     last_rating: Option<i32>,
@@ -295,6 +306,13 @@ pub struct AiLadderScenario {
 }
 
 impl AiLadderScenario {
+    fn stop_promotion_review(&mut self) -> BotAction {
+        self.promotion_detail = "晋级复核超过 15 秒，已停止输入。";
+        self.stop_requested = true;
+        self.stop_reason = Some("提前晋级未能核实组别、焦点或下一页，已保留当前画面".into());
+        BotAction::Nothing
+    }
+
     /// 新建。
     #[must_use]
     pub fn new() -> Self {
@@ -311,8 +329,12 @@ impl AiLadderScenario {
             hub_next_slot: None,
             home_round: 0,
             promotion: None,
+            approval_candidate: None,
+            promotion_exit: None,
             promotion_since: None,
             promotion_notice: None,
+            promoted_from: 0,
+            promotion_detail: "",
             division_logged: 0,
             last_division: None,
             last_rating: None,
@@ -641,28 +663,58 @@ impl Default for AiLadderScenario {
 }
 
 impl Scenario for AiLadderScenario {
+    fn completed_menu_objectives(&self) -> usize { self.promoted_from.count_ones() as usize }
+
+    fn priority_control_detail(&self) -> &'static str { self.promotion_detail }
+
+    fn ladder_approval_pending(&self) -> bool { self.approval_candidate.is_some() }
+
+    fn finish_ladder_approval(&mut self, submitted: bool) {
+        let Some(div) = self.approval_candidate.take() else { return };
+        if submitted {
+            self.promotion = Some((div, crate::probes::LadderSkipFocus::Approve, Instant::now()));
+            self.logs.push(format!("[AI排位] 组别 {div} 晋级确认已提交，等待回执"));
+        } else {
+            self.promotion_detail = "晋级确认尚未提交，等待复核。";
+        }
+    }
+
     fn priority_control(&mut self, obs: &Observation, cfg: &AppConfig) -> Option<BotAction> {
         use crate::probes::LadderSkipFocus::*;
+        self.promotion_detail = "";
         let settings = &cfg.ai_ladder;
         if !settings.auto_skip_division || self.stop_requested {
+            self.approval_candidate = None;
+            self.promotion_exit = None;
             self.promotion_since = None;
             self.promotion_notice = None;
             self.promotion = None;
             return None;
         }
         let wait = Some(BotAction::Wait(220));
+        if self.approval_candidate.is_some() {
+            self.promotion_detail = "等待晋级按键提交结果。";
+            return wait;
+        }
         if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels {
+            self.promotion_exit = None;
+            self.promotion_detail = "晋级画面过期、黑屏或缺少像素，等待新帧。";
             if self.promotion.is_some_and(|(_, focus, sent)| focus == Approve
                 && sent.elapsed() >= Duration::from_secs(15)) {
                 self.stop_requested = true;
                 self.stop_reason = Some("提前晋级已提交但未核实结果，已保留当前画面".into());
                 return Some(BotAction::Nothing);
             }
-            return self.promotion.and(wait);
+            if !self.promotion.is_some_and(|(_, focus, _)| focus == Approve)
+                && self.promotion_since.is_some_and(|at| at.elapsed() >= Duration::from_secs(15)) {
+                return Some(self.stop_promotion_review());
+            }
+            return if self.promotion_since.is_some() || self.promotion.is_some() { wait } else { None };
         }
         // Two different receipts may appear back-to-back. Only handle them
         // after this scenario submitted the skip, never from a background title.
         if let Some((approved_division, Approve, sent)) = self.promotion {
+            self.promotion_detail = "已请求确认晋级，等待升级回执或新组别，暂不重复确认。";
             let new_round = obs.contains_joined("新的一轮开始了");
             if sent.elapsed() < Duration::from_secs(15)
                 && (new_round || obs.contains_joined("已升级至组别"))
@@ -676,16 +728,24 @@ impl Scenario for AiLadderScenario {
                     return wait;
                 }
                 self.promotion_notice = Some((new_round, Instant::now()));
+                self.promotion_detail = "已核实晋级回执，确认唯一的 OK 按钮。";
                 return Some(BotAction::Confirm.with_wait(350));
             }
             // Approval is a one-shot submission. Wait through unchanged or
             // partially-read dialogs; a fresh home with a new division (or an
             // observed promotion receipt) is required before navigating again.
+            let current_division = parse_division(obs);
             if classify_ai_ladder(obs) == AlScreen::DivisionHome && Seq::current_menu(obs)
                 && !popup_on_top(obs) && !obs.contains_joined("跳过剩余比赛")
                 && !obs.contains_joined("结束本轮前往下一轮")
-                && parse_division(obs).is_some_and(|div| div < approved_division
+                && current_division.is_some_and(|div| div < approved_division
                     || self.promotion_notice.is_some()) {
+                // Only a lower division number after approval earns credit,
+                // once per source division even if the same receipt returns.
+                if current_division.is_some_and(|div| div < approved_division) {
+                    self.promoted_from |= 1 << approved_division;
+                }
+                self.promotion_detail = "";
                 self.promotion = None;
                 self.promotion_since = None;
                 self.promotion_notice = None;
@@ -699,30 +759,55 @@ impl Scenario for AiLadderScenario {
             return wait;
         }
         let dialog = obs.contains_joined("跳过剩余比赛") || obs.contains_joined("结束本轮前往下一轮");
-        let home = classify_ai_ladder(obs) == AlScreen::DivisionHome;
+        let screen = classify_ai_ladder(obs);
+        let home = screen == AlScreen::DivisionHome;
         let button = obs.words.iter().any(|w| w.text.trim() == "跳过"
             && (0.39..0.48).contains(&cx(w)) && (0.19..0.31).contains(&cy(w)));
-        if !dialog && (!home || !button || popup_on_top(obs)) {
-            self.promotion_since = None;
-            self.promotion = None;
-            return None;
+        let missing = !dialog && (!home || !button);
+        if missing {
+            self.promotion_since?;
+            let changed = self.promotion.is_some_and(|(from, _, _)| {
+                home && parse_division(obs).is_some_and(|div| div != from)
+            });
+            let menu = classify_menu(obs);
+            let exit = (!home && !obs.probes.loading_veto(true) && !obs.yolo_timed_out
+                && obs.popup_buttons.is_empty() && !obs.probes.unlabelled_popup_button
+                && (screen == AlScreen::CategorySelect || matches!(menu, MenuScreen::MainMenu
+                    | MenuScreen::MatchHub | MenuScreen::InMatch | MenuScreen::MatchStartPage
+                    | MenuScreen::FullTime | MenuScreen::TitleScreen))).then_some((screen, menu));
+            if changed || (exit.is_some() && exit == self.promotion_exit) {
+                self.promotion_since = None;
+                self.promotion = None;
+                self.promotion_exit = None;
+                return None;
+            }
+            self.promotion_exit = exit;
+        } else {
+            self.promotion_exit = None;
         }
         if self.promotion_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(15) {
-            self.stop_requested = true;
-            self.stop_reason = Some("提前晋级未能核实组别、焦点或下一页，已保留当前画面".into());
-            return Some(BotAction::Nothing);
+            return Some(self.stop_promotion_review());
+        }
+        if missing {
+            self.promotion_detail = "暂未识别跳过按钮或晋级弹窗，保留原时限并重读。";
+            return wait;
         }
         let Some(div) = parse_division(obs) else {
+            self.promotion_detail = "等待识别晋级所在组别。";
             return if dialog || self.promotion.is_some() { wait } else { None };
         };
         if !(4..=10).contains(&div) || (1..=10).contains(&settings.stop_at_division) && div <= settings.stop_at_division {
+            self.promotion_detail = "当前组别不允许继续跳过，等待核实弹窗。";
+            if !dialog { self.promotion_since = None; }
             self.promotion = None;
             return if dialog { wait } else { None };
         }
         if obs.contains_any(&["购买", "支付", "消耗", "覆盖", "放弃", "退出比赛"]) {
+            self.promotion_detail = "晋级画面出现敏感操作，等待安全画面。";
             return wait;
         }
         let Some(focus) = obs.probes.ladder_skip_focus else {
+            self.promotion_detail = "未识别到晋级按钮焦点，等待重新定位。";
             // An unrelated focus (e.g. history) needs normal home alignment.
             return if dialog || self.promotion.is_some() { wait } else { None };
         };
@@ -730,14 +815,21 @@ impl Scenario for AiLadderScenario {
             Cancel | Approve if dialog && obs.contains_joined("取消") => {
                 if focus == Cancel { BotAction::DpadUp } else { BotAction::Confirm }
             }
-            Match | Info | Skip if !dialog && !obs.contains_joined("取消")
-                && Seq::current_menu(obs) && (obs.contains_joined("当前积分") || has_promotion_banner(obs)) => {
+            Match | Info | Skip if !dialog && !obs.contains_joined("取消") && Seq::current_menu(obs) => {
+                if !obs.contains_joined("当前积分") && !has_promotion_banner(obs) {
+                    self.promotion_detail = "未核实当前积分或完整晋级提示，等待重读。";
+                    return wait;
+                }
                 if focus == Skip { BotAction::Confirm } else { BotAction::DpadRight }
             }
-            _ => return wait,
+            _ => {
+                self.promotion_detail = "晋级页面与按钮焦点不一致，等待复核。";
+                return wait;
+            }
         };
         if let Some((previous, last, at)) = self.promotion {
             if previous == div && last == focus && at.elapsed() < Duration::from_millis(1300) {
+                self.promotion_detail = "晋级按键后焦点尚未变化，等待游戏响应。";
                 return wait;
             }
         }
@@ -747,13 +839,18 @@ impl Scenario for AiLadderScenario {
         self.division_logged = div;
         self.last_rating = None;
         self.promotion_notice = None;
-        self.promotion = Some((div, focus, Instant::now()));
+        if focus == Approve {
+            self.approval_candidate = Some(div);
+        } else {
+            self.promotion = Some((div, focus, Instant::now()));
+        }
         let message = match focus {
             Match | Info => "向右定位跳过按钮",
             Skip => "打开跳过剩余比赛提示",
             Cancel => "向上选择跳过",
-            Approve => "确认跳过剩余比赛",
+            Approve => "准备确认跳过剩余比赛",
         };
+        self.promotion_detail = message;
         self.logs.push(format!("[AI排位] 组别 {div} 提前晋级 · {message}"));
         Some(action.with_wait(350))
     }
@@ -830,7 +927,7 @@ impl Scenario for AiLadderScenario {
     // 单键确认弹窗一路静默按 A（用户实机 2026-12-05：停在周活动页启动天梯，20 秒
     // 一步没动，日志只有一条 WaitAfter(Confirm, 2000)），启动引导的 B 永远轮不到。
     fn wants_fresh_ocr(&self) -> bool {
-        self.promotion.is_some() || self.seq.wants_launch_ocr() || self.seq.wants_main_menu_ocr()
+        self.promotion_since.is_some() || self.promotion.is_some() || self.seq.wants_launch_ocr() || self.seq.wants_main_menu_ocr()
     }
 
     fn permits_unrelated_submenu_exit(&self) -> bool {

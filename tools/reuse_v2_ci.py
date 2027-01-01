@@ -68,6 +68,19 @@ def verified_run(repo: str, sha: str, api: Callable, now: datetime) -> int | Non
     return run_id
 
 
+def finishing_gate(base: str, run_id: int, sha: str, api: Callable) -> bool:
+    """Late progress may extend polling once. It never authorizes reuse."""
+    jobs = api(f"{base}/runs/{run_id}/attempts/1/jobs?per_page=100").get("jobs", [])
+    checks = [job for job in jobs if job["name"] == "check"]
+    if len(checks) != 1:
+        return False
+    check = checks[0]
+    if check["head_sha"] != sha or check["run_id"] != run_id or check["status"] != "in_progress":
+        return False
+    return any(step["name"] in REQUIRED_STEPS[-2:] and step["status"] == "in_progress"
+               for step in check["steps"])
+
+
 def wait_for_verified_run(
     repo: str,
     sha: str,
@@ -77,11 +90,18 @@ def wait_for_verified_run(
     *,
     max_wait_secs: int = 900,
     poll_secs: int = 15,
+    grace_secs: int = 300,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> int | None:
     if not re.fullmatch(r"[a-f0-9]{40}", sha) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         return None
     base = f"repos/{repo}/actions"
     waited = 0
+    started = monotonic()
+    limit = max_wait_secs
+    selected = None
+    if poll_secs <= 0 or max_wait_secs < 0 or grace_secs < 0:
+        return None
     while True:
         runs = api(f"{base}/workflows/v2-ci.yml/runs?branch=main&event=push&head_sha={sha}&per_page=1")["workflow_runs"]
         if not runs:
@@ -97,16 +117,28 @@ def wait_for_verified_run(
             or run["run_attempt"] != 1
         ):
             return None
+        run_id = run["id"]
+        if type(run_id) is not int or run_id <= 0 or (selected is not None and run_id != selected):
+            return None
+        selected = run_id
         status = run["status"]
         if status == "completed":
-            return verified_run(repo, sha, api, now_fn())
-        if status in ACTIVE_STATUSES and waited < max_wait_secs:
-            step = min(poll_secs, max_wait_secs - waited)
-            print(f"Main CI run {run.get('id')} is {status}; waiting {step}s ({waited}/{max_wait_secs}s)...", flush=True)
-            sleep_fn(step)
-            waited += step
-            continue
-        return None
+            return run_id if verified_run(repo, sha, api, now_fn()) == run_id else None
+        if status not in ACTIVE_STATUSES:
+            return None
+        # Include REST latency as well as sleep. A queued or stuck early job
+        # gets no extra time. An extended wait cannot follow a replacement run.
+        waited = max(waited, int(monotonic() - started))
+        if waited >= limit:
+            if (limit != max_wait_secs or status != "in_progress" or not grace_secs
+                    or waited >= limit + grace_secs or not finishing_gate(base, run_id, sha, api)):
+                return None
+            limit += grace_secs
+            print(f"Main CI run {run_id} reached the final checks, extending once to {limit}s.", flush=True)
+        step = min(poll_secs, limit - waited)
+        print(f"Main CI run {run_id} is {status}, waiting {step}s ({waited}/{limit}s)...", flush=True)
+        sleep_fn(step)
+        waited += step
 
 
 def gh_api(path: str) -> dict:

@@ -7,6 +7,7 @@ use crate::popup_brain::PopupButton;
 mod campaign;
 mod league_debit;
 mod notice;
+mod return_retry;
 mod submenu;
 mod stud_exit;
 mod unknown;
@@ -29,6 +30,7 @@ pub(super) enum ReservedConfirm {
 }
 
 pub(in crate::engine) struct DialogReview {
+    retry: Option<return_retry::Retry>,
     pub(in crate::engine::dialog_review) recoverable_stop: bool,
     pub(in crate::engine::dialog_review) current: Option<Notice>,
     pub(in crate::engine::dialog_review) submenu: SubmenuRecovery,
@@ -46,6 +48,7 @@ impl Default for DialogReview {
     fn default() -> Self {
         Self {
             recoverable_stop: false,
+            retry: None,
             current: None,
             submenu: SubmenuRecovery::default(),
             unknown: None,
@@ -144,6 +147,7 @@ impl DialogReview {
     }
 
     pub(in crate::engine) fn needs_read(&self) -> bool {
+        if self.retry.is_some() { return true; }
         self.league_debit.is_some() || self.inbox_pending.is_some() || self.submenu.needs_read() || self.current.is_some() || self.track.pending_within(Duration::from_secs(3))
             || (self.campaign_kind.is_some() && self.campaign_gate.last_press().is_some_and(|at| at.elapsed() < Duration::from_secs(3)))
     }

@@ -333,6 +333,9 @@ impl BotEngine {
             }
         }
         if let Some(pressed) = measured.pressed_at {
+            if measured.submitted.is_some() && !self.cfg.dry_run && evidence.ocr == EvidenceOrigin::CurrentFrame {
+                self.note_popup_press(obs, &action, pressed);
+            }
             if action.is_confirm() && evidence.ocr == EvidenceOrigin::CurrentFrame
                 && !foreground_notice_confirm && !ladder_promotion_confirm && !reserved_dialog_confirm
             {

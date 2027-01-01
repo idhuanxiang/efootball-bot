@@ -21,7 +21,14 @@ pub(super) struct EntryWatch {
     pub(super) candidate: Option<Entry>,
     pending: Option<Pending>,
     search: Option<Instant>,
-    locating: Option<Instant>,
+    locating: Option<Locating>,
+}
+
+struct Locating {
+    since: Instant,
+    recovered: bool,
+    last_wait: Option<&'static str>,
+    exit_candidate: Option<PageKind>,
 }
 
 impl EntryWatch {
@@ -50,31 +57,70 @@ impl EntryWatch {
             p.last -= elapsed;
         }
         if let Some(start) = &mut self.search { *start -= elapsed; }
+        if let Some(scan) = &mut self.locating { scan.since -= elapsed; }
     }
 }
 
-// 仅在已核实的比赛页排除活动卡图内的整句宣传语。保留原帧供弹窗、
-// 焦点和输入复核使用，其他词（包括第二处 Sign）仍走完整保护。
-fn hub_protected(obs: &Observation) -> bool {
+fn hub_header(obs: &Observation) -> bool {
+    obs.words.iter().any(|w| w.text.trim() == "比赛" && w.x < 0.20 && w.y < 0.15)
+}
+
+// Only the promotional sentence is eligible. A bare SIGN, price, button
+// caption or additional instruction must still reach the ordinary guard.
+fn random_player_offer(text: &str) -> bool {
+    let copy = text.trim().trim_end_matches(['!', '！']).to_ascii_uppercase();
+    let mut tokens = copy.split_ascii_whitespace();
+    let (Some("SIGN"), Some(count), Some("RANDOM"), Some(noun), None) =
+        (tokens.next(), tokens.next(), tokens.next(), tokens.next(), tokens.next())
+    else { return false };
+    match count {
+        "A" | "1" => noun == "PLAYER",
+        _ => noun == "PLAYERS" && matches!(count.parse::<u8>(), Ok(2..=99)),
+    }
+}
+
+fn activity_art(obs: &Observation) -> Option<Vec<usize>> {
     use crate::hub_tiles::HUB_SLOT_RANGES;
+    let slot = crate::hub_tiles::visible_tile_slot(obs, "活动")?;
+    if input_review::unique_title(obs, slot).as_deref() != Some("活动") { return None; }
+    let (left, right) = HUB_SLOT_RANGES[slot];
+    let mut pieces: Vec<_> = obs.words.iter().enumerate().filter(|(_, w)| {
+        w.x >= left && w.x + w.w <= right && w.y >= 0.46 && w.y + w.h <= 0.64
+    }).collect();
+    pieces.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    for (i, &(index, first)) in pieces.iter().enumerate() {
+        if !first.text.split_ascii_whitespace().next().is_some_and(|s| s.eq_ignore_ascii_case("sign")) {
+            continue;
+        }
+        let mut line = first.text.clone();
+        let mut indices = vec![index];
+        let mut end = first.x + first.w;
+        for &(j, next) in pieces.iter().skip(i + 1).take(3) {
+            if next.x - end > 0.025 { break; }
+            if (crate::scenarios::cy(first) - crate::scenarios::cy(next)).abs() > 0.015 { continue; }
+            line.push(' ');
+            line.push_str(&next.text);
+            indices.push(j);
+            end = next.x + next.w;
+        }
+        if random_player_offer(&line) { return Some(indices); }
+    }
+    None
+}
+
+fn hub_protected(obs: &Observation) -> bool {
     if !dialog_review::protected(obs) { return false; }
-    if !obs.probes.has_pixels || obs.contains_any(&["确认", "确定", "取消", "是否", "签约", "GP"])
+    if !obs.probes.has_pixels || obs.yolo_timed_out
+        || obs.contains_any(&["确认", "确定", "取消", "是否", "签约", "GP", "金币", "Confirm", "Proceed"])
         || popup_safety::navigation_spend_prompt(obs)
-        || !obs.words.iter().any(|w| w.text.trim() == "比赛" && w.x < 0.20 && w.y < 0.15)
+        || !hub_header(obs)
     {
         return true;
     }
-    let Some(index) = obs.words.iter().position(|w| {
-        w.text.trim().eq_ignore_ascii_case("SIGN 1 RANDOM PLAYER!")
-            && w.y >= 0.46 && w.y + w.h <= 0.64
-            && HUB_SLOT_RANGES.iter().enumerate().any(|(slot, &(left, right))| {
-                w.x >= left && w.x + w.w <= right
-                    && input_review::unique_title(obs, slot).as_deref() == Some("活动")
-            })
-    }) else { return true };
+    let Some(indices) = activity_art(obs) else { return true };
     let mut review = obs.clone();
-    let mut words = std::mem::take(&mut review.words);
-    words.remove(index);
+    let words = std::mem::take(&mut review.words).into_iter().enumerate()
+        .filter_map(|(i, w)| (!indices.contains(&i)).then_some(w)).collect();
     review.replace_words(words);
     dialog_review::protected(&review)
 }
@@ -118,6 +164,7 @@ impl BotEngine {
     }
 
     fn entry_wait(&mut self, detail: &'static str) -> Option<BotAction> {
+        if let Some(scan) = &mut self.match_entry.locating { scan.last_wait = Some(detail); }
         self.wait_watch.force_read = true;
         self.entry_reason("match_entry_review", detail);
         Some(BotAction::Wait(200))
@@ -166,14 +213,24 @@ impl BotEngine {
         let pending = self.match_entry.pending.as_ref().map(|p| p.entry);
         let hub = page == PageKind::MatchHub
             || crate::scenarios::classify_menu(obs) == crate::scenarios::MenuScreen::MatchHub;
+        let loading = obs.probes.loading_veto(true);
+        // A transient non-hub classification must not renew either the
+        // one-shot recovery or the deadline. Keep destination actions independent.
+        if let Some(scan) = &mut self.match_entry.locating {
+            let exit = (current && obs.probes.has_pixels && !obs.yolo_timed_out && !hub && !modal && !loading
+                && !matches!(page, PageKind::Black | PageKind::Unknown | PageKind::HasConfirm
+                    | PageKind::PurchaseDialog | PageKind::KeyMatchDialog)).then_some(page);
+            if exit.is_some() && scan.exit_candidate == exit {
+                self.match_entry.locating = None;
+            } else {
+                scan.exit_candidate = exit;
+            }
+        }
         // 纯文字回放沿用场景导航，但不能借此绕过比赛页的敏感操作保护。
         if !obs.probes.has_pixels && pending.is_none() && !(hub && dialog_review::protected(obs)) {
             return None;
         }
         if !hub && pending.is_none() && !obs.contains_joined("前往比赛") {
-            if current && !matches!(page, PageKind::Unknown | PageKind::Black) {
-                self.match_entry.locating = None;
-            }
             return None;
         }
         let weekly = mode == "intlweekly" && frame.scenario.weekly_page() != WkScreen::None;
@@ -187,14 +244,12 @@ impl BotEngine {
         let home = obs.contains_joined("前往比赛") && (league
             || (weekly && matches!(frame.scenario.weekly_page(), WkScreen::EventHome | WkScreen::TeamEffortHome))
             || (ladder && classify_ai_ladder(obs) == AlScreen::DivisionHome));
-        let loading = obs.probes.loading_veto(true);
         let destination = !hub && (modal || !matches!(page, PageKind::Unknown | PageKind::LeaguePage | PageKind::Black)
             || (pending == Some(Entry::Hub) && (weekly || ladder || league))
             || (weekly && !matches!(frame.scenario.weekly_page(), WkScreen::EventHome | WkScreen::TeamEffortHome))
             || (ladder && classify_ai_ladder(obs) == AlScreen::CategorySelect)
             || crate::match_brain::is_league_season_end(obs));
         if current && !loading && !hub && (destination || home) {
-            self.match_entry.locating = None;
             if modal || !home || pending == Some(Entry::Hub) {
                 self.match_entry.pending = None;
             }
@@ -219,8 +274,22 @@ impl BotEngine {
         }
         if !hub && !home { return None; }
         if hub && pending.is_none() {
-            let start = *self.match_entry.locating.get_or_insert(now);
-            if now.duration_since(start) >= Duration::from_secs(30) {
+            let scan = self.match_entry.locating.get_or_insert(Locating {
+                since: now, recovered: false, last_wait: None, exit_candidate: None,
+            });
+            if now.duration_since(scan.since) >= Duration::from_secs(30) {
+                let reason = scan.last_wait.unwrap_or("未进入目标页");
+                let recovered = scan.recovered;
+                let feedback = self.last_input_receipt().map_or_else(|| "无记录".to_owned(), |r| {
+                    let state = |flag| match flag { Some(true) => "是", Some(false) => "否", None => "未知" };
+                    format!("序号 {}，已提交={}，代理读取={}，画面变化={}",
+                        r.sequence, state(Some(r.submitted)), state(r.proxy_read), state(r.game_changed))
+                });
+                let focus = obs.focused_hub_slot.map_or_else(|| "未识别".to_owned(), |slot| format!("第 {} 项", slot + 1));
+                self.diag_logs.push(format!(
+                    "[比赛入口] 目标={target} 焦点={focus} 已重新定位={} 最近等待={reason} 最近按键={feedback}",
+                    if recovered { "是" } else { "否" }
+                ));
                 return self.entry_fault("比赛页 30 秒未能稳定定位目标卡片，已停止输入");
             }
         }
@@ -233,7 +302,10 @@ impl BotEngine {
             return None;
         }
         if !current || loading || modal || (hub && obs.probes.pitch_like) {
-            return self.entry_wait("等待比赛入口的当前画面。");
+            return self.entry_wait(if !current { "比赛入口画面已过期或黑屏，等待新帧。" }
+                else if loading { "比赛入口正在加载，等待加载完成。" }
+                else if modal { "比赛入口有弹窗遮挡，等待弹窗处理。" }
+                else { "比赛入口与球场画面冲突，等待复核。" });
         }
         if !hub && obs.contains_any(&["付款", "支付", "购买", "消耗", "确认兑换", "使用金币", "使用GP", "退出比赛"]) {
             if self.match_entry.pending.is_some() { return self.entry_wait("比赛入口出现其他操作，暂不重试。"); }
@@ -241,11 +313,32 @@ impl BotEngine {
         }
         let entry = if hub { Entry::Hub } else { Entry::Launch };
         let focus = if hub {
-            if obs.hub_focus_needs_retry || !crate::hub_tiles::is_real_match_hub(obs, hub) {
-                return self.entry_wait("比赛页焦点或标题有冲突，等待复核。");
+            if obs.hub_focus_needs_retry {
+                return self.entry_wait("比赛页高亮边框与卡片位置有冲突，等待复核。");
+            }
+            if !crate::hub_tiles::is_real_match_hub(obs, hub) {
+                return self.entry_wait("比赛页卡片标题不足，等待复核。");
             }
             if hub_protected(obs) {
                 return self.entry_wait("比赛页检测到敏感操作或其他弹窗，等待复核。");
+            }
+            // One non-input recovery during the existing 30s window. Never
+            // reset a submitted entry, card-confirmation counter or timer.
+            if let Some(scan) = &mut self.match_entry.locating {
+                if !scan.recovered && now.duration_since(scan.since) >= Duration::from_secs(12)
+                    && obs.focused_hub_slot.is_none() && obs.probes.has_pixels && !obs.yolo_timed_out && hub_header(obs)
+                    && !obs.contains_any(&["确认", "取消", "是否", "签约", "付款"])
+                    && !popup_safety::navigation_spend_prompt(obs)
+                    && crate::hub_tiles::visible_tile_slot(obs, target)
+                        .is_some_and(|s| input_review::unique_title(obs, s).as_deref() == Some(target))
+                    && self.scenarios[i].prepare_hub_return()
+                {
+                    scan.recovered = true;
+                    self.static_ocr_pixels = None;
+                    self.pending_ui_refresh = true;
+                    self.diag_logs.push(format!("[比赛入口] 目标={target}，焦点缺失，重新定位一次，未发送按键"));
+                    return self.entry_wait("已清理入口导航，正在重新定位焦点。");
+                }
             }
             let Some(slot) = obs.focused_hub_slot else {
                 return self.entry_wait("等待比赛页高亮卡片。");

@@ -62,6 +62,127 @@ fn ladder_home_needs_verified_focus_on_the_upper_left_card() {
 }
 
 #[test]
+fn v512_promotion_progress_requires_a_new_division_after_approval() {
+    use crate::probes::LadderSkipFocus::Approve;
+    let mut cfg = AppConfig::default();
+    cfg.ai_ladder.auto_skip_division = true;
+    cfg.ai_ladder.stop_at_division = 3;
+    let mut s = AiLadderScenario::new();
+    let mut o = obs(vec![w("组别5",0.1,0.04), w("前往比赛",0.09,0.23)], vec![]);
+    o.probes.has_pixels = true;
+    s.promotion = Some((5, Approve, Instant::now()));
+    assert_eq!(s.priority_control(&o, &cfg), Some(BotAction::Wait(220)));
+    assert!(s.priority_control_detail().contains("回执"));
+    assert_eq!(s.completed_menu_objectives(), 0);
+    o.replace_words(vec![w("组别4",0.1,0.04), w("前往比赛",0.09,0.23)]);
+    o.evidence_stale = true;
+    assert_eq!(s.priority_control(&o, &cfg), Some(BotAction::Wait(220)));
+    assert_eq!(s.completed_menu_objectives(), 0);
+    o.evidence_stale = false;
+    for _ in 0..2 {
+        s.promotion = Some((5, Approve, Instant::now()));
+        assert_eq!(s.priority_control(&o, &cfg), None);
+        assert_eq!(s.completed_menu_objectives(), 1);
+    }
+}
+
+#[test]
+fn v512_promotion_joins_only_adjacent_same_row_words() {
+    let mut cfg = AppConfig::default();
+    cfg.ai_ladder.auto_skip_division = true;
+    cfg.ai_ladder.stop_at_division = 3;
+    for (x,y,ok) in [(0.735,0.273,true), (0.86,0.273,false), (0.735,0.31,false)] {
+        let mut o = obs(vec![w("组别4",0.1,0.04), w("前往比赛",0.09,0.23),
+            w("跳过",0.4,0.23), w("组别分布",0.35,0.34),
+            w("你已成功升级！",0.53,0.27), w("可以跳过剩余的比赛",0.632,0.27),
+            w("并进入下一轮",x,y)], vec![]);
+        o.probes.has_pixels = true;
+        o.probes.ladder_skip_focus = Some(crate::probes::LadderSkipFocus::Match);
+        let result = AiLadderScenario::new().priority_control(&o, &cfg);
+        assert_eq!(result, Some(if ok { BotAction::DpadRight.with_wait(350) } else { BotAction::Wait(220) }));
+    }
+}
+
+#[test]
+fn v512_approval_requires_delivery_before_waiting_for_receipt() {
+    let mut cfg = AppConfig::default();
+    cfg.ai_ladder.auto_skip_division = true;
+    cfg.ai_ladder.stop_at_division = 3;
+    let mut s = AiLadderScenario::new();
+    let mut o = obs(vec![w("组别7",0.1,0.1),w("跳过剩余比赛",0.4,0.3),w("取消",0.45,0.62)], vec![]);
+    o.probes.has_pixels = true;
+    o.probes.ladder_skip_focus = Some(crate::probes::LadderSkipFocus::Approve);
+    assert_eq!(s.priority_control(&o, &cfg), Some(BotAction::Confirm.with_wait(350)));
+    assert!(s.promotion.is_none(), "a decision alone is not a submitted approval");
+    let start = s.promotion_since;
+    assert!(s.ladder_approval_pending());
+    s.finish_ladder_approval(false);
+    assert!(!s.ladder_approval_pending());
+    assert!(s.promotion.is_none());
+    o.probes.ladder_skip_focus = None;
+    assert_eq!(s.priority_control(&o, &cfg), Some(BotAction::Wait(220)));
+    o.probes.ladder_skip_focus = Some(crate::probes::LadderSkipFocus::Approve);
+    assert_eq!(s.priority_control(&o, &cfg), Some(BotAction::Confirm.with_wait(350)));
+    assert_eq!(s.promotion_since, start);
+    s.finish_ladder_approval(true);
+    assert!(matches!(s.promotion, Some((7, crate::probes::LadderSkipFocus::Approve, _))));
+    assert_eq!(s.priority_control(&o, &cfg), Some(BotAction::Wait(220)));
+    assert!(!s.ladder_approval_pending());
+}
+
+#[test]
+fn v512_promotion_only_yields_on_verified_departure_and_stale_never_renews() {
+    let mut cfg = AppConfig::default();
+    cfg.ai_ladder.auto_skip_division = true;
+    cfg.ai_ladder.stop_at_division = 3;
+    let mut s = AiLadderScenario::new();
+    let mut visible = obs(vec![w("组别7",0.1,0.1),w("前往比赛",0.1,0.2),
+        w("当前积分",0.6,0.2),w("跳过",0.38,0.24)], vec![]);
+    visible.probes.has_pixels = true;
+    visible.probes.ladder_skip_focus = Some(crate::probes::LadderSkipFocus::Match);
+    let mut other = obs(vec![w("对阵AI类别",0.1,0.3), w("对阵玩家类别",0.5,0.3)], vec![]);
+    other.probes.has_pixels = true;
+    assert_eq!(s.priority_control(&visible,&cfg), Some(BotAction::DpadRight.with_wait(350)));
+    let start = s.promotion_since;
+    assert_eq!(s.priority_control(&other,&cfg), Some(BotAction::Wait(220)));
+    assert_eq!(s.priority_control(&visible,&cfg), Some(BotAction::Wait(220)));
+    assert_eq!(s.promotion_since, start);
+    assert_eq!(s.priority_control(&other,&cfg), Some(BotAction::Wait(220)));
+    assert_eq!(s.priority_control(&other,&cfg), None);
+    assert!(s.promotion_since.is_none() && s.promotion.is_none());
+    assert_eq!(s.priority_control(&visible,&cfg), Some(BotAction::DpadRight.with_wait(350)));
+    s.promotion_since = Some(Instant::now() - Duration::from_secs(16));
+    visible.evidence_stale = true;
+    assert_eq!(s.priority_control(&visible,&cfg), Some(BotAction::Nothing));
+    assert!(s.should_stop() && !s.goal_completed());
+}
+
+#[test]
+fn v512_missing_skip_cannot_restart_promotion_deadline() {
+    let mut cfg = AppConfig::default();
+    cfg.ai_ladder.auto_skip_division = true;
+    cfg.ai_ladder.stop_at_division = 3;
+    let mut s = AiLadderScenario::new();
+    let mut o = obs(vec![w("组别7",0.1,0.1),w("前往比赛",0.1,0.2),w("当前积分",0.6,0.2)], vec![]);
+    o.probes.has_pixels = true;
+    o.probes.ladder_skip_focus = Some(crate::probes::LadderSkipFocus::Match);
+    let mut visible = o.clone();
+    let mut words = visible.words.clone();
+    words.push(w("跳过",0.38,0.24));
+    visible.replace_words(words);
+    assert_eq!(s.priority_control(&visible,&cfg), Some(BotAction::DpadRight.with_wait(350)));
+    let start = s.promotion_since.unwrap();
+    for _ in 0..4 {
+        assert_eq!(s.priority_control(&o,&cfg), Some(BotAction::Wait(220)));
+        assert_eq!(s.priority_control(&visible,&cfg), Some(BotAction::Wait(220)));
+        assert_eq!(s.promotion_since, Some(start));
+    }
+    s.promotion_since = Some(Instant::now() - Duration::from_secs(16));
+    assert_eq!(s.priority_control(&o,&cfg), Some(BotAction::Nothing));
+    assert!(s.should_stop() && !s.goal_completed());
+}
+
+#[test]
 fn ladder_fix_success_banner_can_replace_missing_points_on_verified_home() {
     use crate::probes::LadderSkipFocus::*;
     let mut cfg = AppConfig::default();
@@ -160,6 +281,8 @@ fn release_replay_ladder_promotion_failure_is_not_a_goal_or_repeated_approval() 
     o.probes.has_pixels = true;
     o.probes.ladder_skip_focus = Some(Approve);
     assert_eq!(s.priority_control(&o,&cfg),Some(BotAction::Confirm.with_wait(350)));
+    s.finish_ladder_approval(true);
+    assert!(matches!(s.promotion, Some((7, Approve, _))));
     s.promotion = Some((7, Approve, Instant::now() - Duration::from_secs(2)));
     assert_eq!(s.priority_control(&o,&cfg),Some(BotAction::Wait(220)));
     let mut unknown = obs(vec![], vec![]);

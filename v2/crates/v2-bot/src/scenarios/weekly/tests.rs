@@ -1,4 +1,17 @@
     #[test]
+    fn v512_only_first_completion_of_each_slot_counts_as_progress() {
+        let mut s = WeeklyScenario::new();
+        s.slot_index = 1;
+        assert_eq!(s.completed_menu_objectives(), 0);
+        s.retire_completed_event();
+        s.retire_completed_event();
+        s.slot_index = 0;
+        assert_eq!(s.completed_menu_objectives(), 1);
+        s.retire_completed_event();
+        assert_eq!(s.completed_menu_objectives(), 2);
+    }
+
+    #[test]
     fn release_replay_team_notice_single_ok_is_not_team_choice() {
         let notice = |title: &str, extra: &str| {
             let mut o = obs(vec![w(title, 0.45, 0.40), w("活动期间可更改选择的球队。", 0.42, 0.50),

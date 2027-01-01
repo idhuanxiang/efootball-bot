@@ -322,6 +322,7 @@ impl BotEngine {
                 page = PageKind::Unknown;
             }
         }
+        self.observe_popup_departure(obs, page, fresh_ocr);
         // The training inventory notice is stop-only. Resolve its explicit
         // evidence before the geometry-only reconnect watcher can wait or
         // confirm the wrong modal. This cannot send input or touch other tasks.
@@ -448,7 +449,8 @@ impl BotEngine {
         // 冲突帧不给开赛或切页提供证据，但必须继续推进结算停机时限。
         let session_page = if ambiguous_start { PageKind::Unknown } else { page };
         self.record_page_history(session_page, fresh_ocr.then_some(&frame_page.scenario));
-        self.note_hard_case(obs, page, prior_loop != self.last_loop_diag_at);
+        let new_loop = self.last_loop_diag_at.is_some() && self.last_loop_diag_at != prior_loop;
+        self.note_hard_case(obs, page, new_loop);
         self.match_brain.observe_page(page, obs);
         self.observe_match_session(session_page, obs);
 
@@ -626,7 +628,7 @@ impl BotEngine {
         // first. Do not let the former page leak into input tracking.
         if let Some(expected_price) = league_debit_price.filter(|_| league_debit_owned) {
             // Purchase dialogs are excluded from ordinary menu-loop recovery.
-            self.loop_watch = Default::default();
+            self.loop_watch.clear_routes();
             self.match_brain.clear_sequence();
             self.popup.clear_regular_dialog();
             self.wait_watch.force_read = true;
@@ -684,7 +686,8 @@ impl BotEngine {
         if let Some(i) = self.active {
             if let Some(action) = self.scenarios[i].priority_control(obs, &self.cfg) {
                 self.match_brain.clear_sequence();
-                self.diagnostic_reason("ladder_promotion", "AI 排位提前晋级，按当前画面焦点逐步操作。");
+                let detail = self.scenarios[i].priority_control_detail();
+                self.diagnostic_reason("ladder_promotion", detail);
                 return action;
             }
         }
@@ -709,6 +712,9 @@ impl BotEngine {
         {
             self.diagnostic_reason("post_match_replay_footer", "赛后回放或统计页检测到下一步底栏，按 A 推进。");
             return BotAction::Confirm.with_wait(800);
+        }
+        if let Some(action) = self.review_return_retry(obs, page, fresh_ocr, now) {
+            return action;
         }
         // These exact foreground league receipts own the input even before
         // background menu/submenu classification catches up.
@@ -1120,6 +1126,15 @@ impl BotEngine {
 
     /// 60 秒内连续三轮交替告警。每次经核实的向前推进最多多观察一轮。
     pub(super) fn record_page_history(&mut self, page: PageKind, fresh: Option<&crate::scenario::ScenarioFrame<'_>>) {
+        // Only committed task outcomes separate two menu routes. Neither
+        // repeated reads nor moving between cards can replenish a budget.
+        if let Some(i) = self.active.filter(|&i| matches!(self.scenarios[i].id(), "intl" | "intlweekly" | "intlladder")) {
+            let progress = (self.matches_done, self.scenarios[i].completed_menu_objectives());
+            if self.loop_watch.advance(progress) {
+                self.page_history.clear();
+                self.last_loop_diag_at = None;
+            }
+        }
         // Starting play breaks a menu loop. A missing read alone does not.
         if page == PageKind::InMatch {
             self.page_history.clear();

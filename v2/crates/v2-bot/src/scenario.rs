@@ -75,6 +75,12 @@ pub trait Scenario: Send {
     /// A scenario may own a specific control before generic popup handling.
     fn priority_control(&mut self, _obs: &Observation, _cfg: &AppConfig) -> Option<BotAction> { None }
 
+    fn priority_control_detail(&self) -> &'static str { "" }
+
+    /// Only an accepted key-down starts the ladder approval receipt window.
+    fn ladder_approval_pending(&self) -> bool { false }
+    fn finish_ladder_approval(&mut self, _submitted: bool) {}
+
     /// The task may abandon a verified unrelated menu only while navigation is idle.
     fn permits_unrelated_submenu_exit(&self) -> bool { false }
 
@@ -84,6 +90,10 @@ pub trait Scenario: Send {
     /// Only an idle navigation flow may discard its outstanding moves and
     /// return from a positively identified match hub. Other tasks opt out.
     fn prepare_hub_return(&mut self) -> bool { false }
+
+    /// Monotonic count of completed objectives in this task, never a retry
+    /// counter, an OCR reading, or the currently selected slot.
+    fn completed_menu_objectives(&self) -> usize { 0 }
 
     /// Only re-arm navigation. The scenario must still decide whether to submit.
     fn recheck_match_entry(&mut self, _hub: bool) -> bool { false }

@@ -10,6 +10,8 @@ $cases = [ordered]@{
     local_next_footer = @{WEEKLY_FRAMES='track.png'}
     local_plan_notice = @{PLAN_NOTICE='plan.png'}
     local_ladder_rating_receipt = @{EFB_RATING_SAMPLE='rating.jpeg'}
+    ladder_fix_local_frames = @{EFB_LADDER_FRAMES=@('ladder/promotion.png','ladder/hub.png')}
+    local_loan_notice_confirms_only_once = @{EFB_LOAN_NOTICE=@('loan-notice/before-1.png','loan-notice/screenshot.png','loan-notice/1440p.png')}
     local_ladder_rating_history = @{EFB_RATING_HISTORY=@('rating-history/01.jpg','rating-history/02.jpg','rating-history/03.jpg','rating-history/04.jpg','rating-history/05.jpg','rating-history/06.jpg','rating-history/07.jpg','rating-history/08.jpg','rating-history/09.jpg','rating-history/10.jpg','rating-history/11.jpg','rating-history/12.jpg','rating-history/13.jpg','rating-history/14.jpg','rating-history/15.jpg','rating-history/16.jpg','rating-history/17.jpg','rating-history/18.jpg','rating-history/19.jpg','rating-history/20.jpg','rating-history/21.jpg','rating-history/22.png')}
     local_league_postmatch_history = @{EFB_LEAGUE_POSTMATCH_HISTORY=@('league-postmatch-history/standings.jpg','league-postmatch-history/matchday-01.jpg','league-postmatch-history/matchday-02.jpg','league-postmatch-history/overview-01.jpg','league-postmatch-history/overview-02.jpg','league-postmatch-history/overview-03.jpg')}
     local_inbox_fullscreen = @{WEEKLY_INBOX='inbox.png'}
@@ -32,7 +34,12 @@ foreach ($test in $cases.Keys) {
                 $path
             }
             $saved[$key] = [Environment]::GetEnvironmentVariable($key)
-            $value = if ($key -eq 'ITEM_FRAMES') { $rootPath } else { $paths -join [IO.Path]::PathSeparator }
+            $value = switch ($key) {
+                'ITEM_FRAMES' { $rootPath }
+                'EFB_LADDER_FRAMES' { Join-Path $rootPath 'ladder' }
+                'EFB_LOAN_NOTICE' { Join-Path $rootPath 'loan-notice' }
+                default { $paths -join [IO.Path]::PathSeparator }
+            }
             [Environment]::SetEnvironmentVariable($key, $value)
         }
         if ($absent.Count) {
