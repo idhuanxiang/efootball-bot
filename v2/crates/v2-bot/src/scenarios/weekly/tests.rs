@@ -1695,14 +1695,14 @@
         let mut card = w("01", 0.2, 0.2);
         card.h = 0.10;
         let list = obs(vec![card]);
-        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &list), Some(BotAction::DpadLeft));
+        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, MenuScreen::Unknown, &list), Some(BotAction::DpadLeft));
         for _ in 0..2 {
-            assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &list), Some(BotAction::Wait(800)));
+            assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, MenuScreen::Unknown, &list), Some(BotAction::Wait(800)));
         }
-        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &list), Some(BotAction::DpadLeft));
+        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, MenuScreen::Unknown, &list), Some(BotAction::DpadLeft));
         assert!(scenario.challenge_tried.is_empty());
         assert!(scenario.done_slots.is_empty());
-        scenario.handle_challenge_list(WkScreen::EventHome, &list);
+        scenario.handle_challenge_list(WkScreen::EventHome, MenuScreen::Unknown, &list);
         assert!(scenario.challenge_pending.is_none());
         assert!(scenario.challenge_tried.contains(&1));
     }
@@ -1717,12 +1717,12 @@
             card
         };
         let first = obs(vec![card("01", 0.2), card("02", 0.45)]);
-        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &first), Some(BotAction::DpadLeft));
+        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, MenuScreen::Unknown, &first), Some(BotAction::DpadLeft));
         assert!(scenario.done_slots.is_empty());
         while scenario.seq.next().is_some() {}
 
         let next = obs(vec![card("02", 0.2), card("03", 0.45)]);
-        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, &next), Some(BotAction::DpadLeft));
+        assert_eq!(scenario.handle_challenge_list(WkScreen::ChallengeList, MenuScreen::Unknown, &next), Some(BotAction::DpadLeft));
         assert_eq!(scenario.challenge_pending, Some(3));
         let actions: Vec<_> = std::iter::from_fn(|| scenario.seq.next()).collect();
         assert!(actions.ends_with(&[BotAction::DpadRight, BotAction::DpadRight, BotAction::Confirm]));
@@ -1739,7 +1739,7 @@
         scenario.challenge_highest = 1;
         scenario.challenge_tail_probes = 2;
         assert_eq!(
-            scenario.handle_challenge_list(WkScreen::ChallengeList, &obs(vec![card])),
+            scenario.handle_challenge_list(WkScreen::ChallengeList, MenuScreen::Unknown, &obs(vec![card])),
             Some(BotAction::Back)
         );
         let mut settings = obs(vec![w("活动设置",0.3,0.1), w("赛事等级",0.3,0.4), w("返回",0.1,0.94)]);
@@ -2372,7 +2372,7 @@
         let third = challenge_pair_list(Some("02"), Some("03"), [true, false], true);
         assert_eq!(s.handle_completed_pair(&third), None);
         assert!(s.done_slots().is_empty());
-        assert_eq!(s.handle_challenge_list(WkScreen::ChallengeList, &third), Some(BotAction::Confirm));
+        assert_eq!(s.handle_challenge_list(WkScreen::ChallengeList, MenuScreen::Unknown, &third), Some(BotAction::Confirm));
         assert_eq!(s.challenge_pending, Some(3));
 
         for case in 0..6 {
@@ -2614,4 +2614,103 @@ fn release_replay_weekly_workshop_exit_is_only_entry_navigation() {
         s.set_phase(phase);
         assert!(!s.permits_unrelated_submenu_exit(),"{phase:?}");
     }
+}
+
+fn clipped_weekly_stadium_preview() -> Observation {
+    let word = |text: &str, x, y, w| crate::Word {
+        text: text.into(), x, y, w, h: 0.025, score: 0.9,
+    };
+    let mut obs = Observation { words: vec![
+        word("Club A", 0.25, 0.08, 0.18),
+        word("Club B", 0.25, 0.15, 0.25),
+        word("Stadium", 0.25, 0.22, 0.08),
+        word("球场", 0.55, 0.92, 0.04),
+        word("步", 0.89, 0.92, 0.02),
+    ], ..Default::default() };
+    obs.probes.has_pixels = true;
+    obs.probes.blue_advance_button = true;
+    obs.probes.pre_match_stadium_footer_layout = true;
+    obs.probes.pitch_share = 0.11333;
+    obs.detects.push(crate::Detect { c: 2, s: 0.796875, x: 0.7779297, y: 0.8996528,
+        w: 0.1894531, h: 0.0673611 });
+    assert_eq!(classify_weekly(&obs), WkScreen::None);
+    assert!(matches!(classify_menu(&obs), MenuScreen::HasConfirm | MenuScreen::Unknown));
+    obs
+}
+
+fn expired_weekly_difficulty(modal: bool, phase: WkPhase) -> WeeklyScenario {
+    let mut scenario = WeeklyScenario::new();
+    scenario.set_phase(phase);
+    scenario.difficulty_active = true;
+    if modal {
+        scenario.difficulty_modal_submitted = true;
+        scenario.difficulty_modal_deadline = Some(Instant::now());
+    } else {
+        scenario.difficulty_submit_deadline = Some(Instant::now());
+    }
+    scenario
+}
+
+#[test]
+fn release_replay_weekly_difficulty_accepts_verified_stadium_after_deadline() {
+    let cfg = AppConfig::default();
+    let obs = clipped_weekly_stadium_preview();
+    for phase in [WkPhase::Flow, WkPhase::ChallengeList, WkPhase::IntroPopups, WkPhase::LaunchReady] {
+        for modal in [false, true] {
+            let mut s = expired_weekly_difficulty(modal, phase);
+            if phase == WkPhase::ChallengeList {
+                s.challenge_pending = Some(2);
+            }
+            let reached = s.ui_transition_reached(&obs);
+            let action = s.step(&obs, &cfg);
+            assert_eq!(action, BotAction::Confirm, "{phase:?}/{modal}: {:?}", s.stop_reason());
+            assert!(reached, "input review must recognize the same verified destination");
+            assert!(!s.should_stop());
+            assert!(s.difficulty_submit_deadline.is_none());
+            assert!(!s.difficulty_modal_submitted && !s.difficulty_active);
+            if phase == WkPhase::ChallengeList {
+                assert_eq!(s.challenge_active, Some(2));
+                assert!(s.challenge_tried.contains(&2));
+                assert_eq!(s.phase, WkPhase::Flow);
+            }
+        }
+    }
+}
+
+#[test]
+fn release_replay_weekly_difficulty_stadium_rejects_unsafe_or_unowned_frames() {
+    let cfg = AppConfig::default();
+    let obs = clipped_weekly_stadium_preview();
+    for modal in [false, true] {
+        for variant in 0..9 {
+            let mut bad = obs.clone();
+            match variant {
+                0 => bad.evidence_stale = true,
+                1 => bad.probes.corner_loading_verified = true,
+                2 => bad.probes.dialog_panel_on_black = true,
+                3 => bad.probes.unlabelled_popup_button = true,
+                4 => bad.probes.pre_match_stadium_footer_layout = false,
+                5 => bad.replace_words(bad.words[..1].to_vec()),
+                6 => bad = bad.with_additional_words([w("购买", 0.45, 0.48)]),
+                7 => bad.popup_buttons.push(crate::popup_brain::PopupButton {
+                    label: "unknown".into(), is_confirm: false, center_x: 0.5,
+                    center_y: 0.6, w: 0.05, h: 0.03, luma: 180, accent: 0.9,
+                }),
+                _ => bad.probes.blue_advance_button = false,
+            }
+            let mut s = expired_weekly_difficulty(modal, WkPhase::Flow);
+            assert!(!s.ui_transition_reached(&bad), "unsafe {variant}/{modal}");
+            assert!(!s.step(&bad, &cfg).is_confirm(), "unsafe {variant}/{modal}");
+        }
+    }
+    // A weak corner hint alone must not defeat independently verified layout.
+    let mut weak_spinner = obs.clone();
+    weak_spinner.probes.corner_loading_spinner = true;
+    let mut pending = expired_weekly_difficulty(true, WkPhase::Flow);
+    assert!(pending.ui_transition_reached(&weak_spinner));
+    assert_eq!(pending.step(&weak_spinner, &cfg), BotAction::Confirm);
+
+    let mut unowned = WeeklyScenario::new();
+    assert!(!unowned.ui_transition_reached(&obs));
+    assert!(!unowned.step(&obs, &cfg).is_confirm());
 }

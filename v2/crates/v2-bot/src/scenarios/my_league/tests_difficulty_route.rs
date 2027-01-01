@@ -125,6 +125,70 @@
     }
 
     #[test]
+    fn release_replay_stadium_after_difficulty_accepts_small_pitch_with_verified_titles_and_footer() {
+        // Stadium preview can show more stands than grass. The 12% pitch
+        // threshold must remain unchanged for all other consumers.
+        use v2_vision::Frame;
+        let (w, h) = (1280u32, 720u32);
+        let mut frame = Frame { bgra: vec![90; (w*h*4) as usize], w, h, stride: w*4, dbg: String::new() };
+        let paint = |frame: &mut Frame, x0: usize, x1: usize, y0: usize, y1: usize, color: [u8;4]| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = y*(w as usize)*4+x*4;
+                    frame.bgra[i..i+4].copy_from_slice(&color);
+                }
+            }
+        };
+        paint(&mut frame, 490, 790, 290, 400, [30,120,60,255]); // below 12% central green
+        paint(&mut frame, 312, 624, 648, 696, [0,0,0,255]);
+        paint(&mut frame, 656, 967, 648, 696, [0,0,0,255]);
+        paint(&mut frame, 1000, 1240, 648, 696, [152,0,0,255]);
+        let word = |text: &str, x, y, w| crate::Word {
+            text: text.into(), x, y, w, h: 0.025, score: 0.9,
+        };
+        let words = vec![
+            word("Santander VB",0.25,0.08,0.18),
+            word("Madrid Chamartin B",0.25,0.15,0.25),
+            word("Burg Stadion",0.25,0.22,0.08),
+            word("球场",0.55,0.92,0.04),
+            word("步",0.89,0.92,0.02),
+        ];
+        let mut obs = Observation { probes: crate::probes::compute_screen_probes(&frame,&words),
+            words, width:w, height:h, ..Default::default() };
+        assert!(obs.probes.blue_advance_button);
+        assert!(obs.probes.pitch_share < 0.12 && !obs.probes.pre_match_stadium_layout);
+        assert!(league_stadium_after_difficulty(&obs,MenuScreen::HasConfirm),
+            "complete footer + titles must bridge the low-pitch preview");
+
+        let mut scenario=MyLeagueScenario::new();
+        scenario.difficulty_launch_deadline=Some(Instant::now());
+        assert_eq!(scenario.step(&obs,&AppConfig::default()),BotAction::Confirm);
+        assert!(scenario.difficulty_launch_deadline.is_none() && !scenario.stop_requested);
+
+        for variant in 0..7 {
+            let mut bad=obs.clone();
+            match variant {
+                0 => bad.evidence_stale=true,
+                1 => bad.probes.corner_loading_verified=true,
+                2 => bad.probes.dialog_panel_on_black=true,
+                3 => bad.probes.unlabelled_popup_button=true,
+                4 => bad.replace_words(vec![word("步",0.89,0.92,0.02)]),
+                5 => {
+                    let mut words=bad.words.clone();
+                    words.push(word("购买",0.45,0.5,0.07)); bad.replace_words(words);
+                },
+                _ => bad.probes.blue_advance_button=false,
+            }
+            assert!(!league_stadium_after_difficulty(&bad,MenuScreen::HasConfirm),"unsafe variant {variant}");
+        }
+        // One blue right footer, no pair of dark footer controls.
+        paint(&mut frame, 312, 624, 648, 696, [100,100,100,255]);
+        obs.probes=crate::probes::compute_screen_probes(&frame,&obs.words);
+        assert!(!league_stadium_after_difficulty(&obs,MenuScreen::HasConfirm));
+    }
+
+
+    #[test]
     fn adjacent_target_needs_one_move_and_two_separate_proofs() {
         let mut scenario = MyLeagueScenario::new();
         let mut config = AppConfig::default();

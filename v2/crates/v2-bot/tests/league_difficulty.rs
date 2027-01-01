@@ -91,3 +91,67 @@ fn league_missing_target_row_moves_once_and_still_requires_fresh_evidence() {
     assert_eq!(scenario.step(&obs, &cfg), BotAction::Confirm.with_wait(1200));
     assert_eq!(scenario.step(&obs, &cfg), BotAction::Wait(650));
 }
+
+
+/// Original R5 diagnostic: confirmed Legend -> undersized green stadium
+/// preview. Real private pixels stay outside Git; no physical input.
+#[test]
+#[ignore = "EFB_LEAGUE_STADIUM: local before/after difficulty screenshots"]
+fn local_league_stadium_after_difficulty() {
+    use v2_bot::engine::BotEngine;
+    let paths: Vec<_> = std::env::split_paths(
+        &std::env::var_os("EFB_LEAGUE_STADIUM").expect("before/after local paths")).collect();
+    assert_eq!(paths.len(), 2);
+    common::ensure_ort_dylib();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut cfg = v2_core::AppConfig { ocr_tier: tier, ..Default::default() };
+        cfg.my_league.difficulty = "传奇".into();
+        cfg.my_league.key_match_difficulty = "传奇".into();
+        let mut vision = Vision::from_models_dir(root.join("src/EfootballBot/models"), Ep::Cpu,
+            VisionOptions { tier, ..Default::default() }).unwrap();
+        let load = |p: &Path| {
+            let (bgra,w,h)=load_image_bgra(p).unwrap();
+            Frame { bgra,w,h,stride:w*4,dbg:String::new() }
+        };
+        let engine=|| {
+            let mut e=BotEngine::new(cfg.clone());
+            for scenario in v2_bot::scenarios::all_scenarios() { e.register(scenario); }
+            assert!(e.set_active("intl"));
+            e
+        };
+        let before=engine().observe(&load(&paths[0]),&mut vision).unwrap();
+        let after_frame=load(&paths[1]);
+        let after=engine().observe(&after_frame,&mut vision).unwrap();
+        assert!(after.probes.pitch_share < 0.12 && after.probes.blue_advance_button);
+        for degraded in [false,true] {
+            let mut next=after.clone();
+            if degraded {
+                // Preserve real OCR coordinates/top titles and pixels while
+                // reproducing the recorded Tiny footer omissions on both tiers.
+                let mut words=next.words.clone();
+                words.retain(|w| !(w.y+w.h*0.5>0.84 && (0.23..=0.50).contains(&(w.x+w.w*0.5))));
+                for w in &mut words {
+                    if w.y+w.h*0.5>0.84 && w.x+w.w*0.5>=0.78 && w.text.contains("下") {
+                        w.text="步".into();
+                    }
+                }
+                let probes=compute_screen_probes(&after_frame,&words);
+                next=Observation {
+                    words, probes, detects: after.detects.clone(), width:after.width, height:after.height,
+                    mostly_black:after.mostly_black, footer_caption:after.footer_caption,
+                    ..Default::default()
+                };
+                next.popup_buttons=v2_bot::popup_brain::PopupBrain::find_buttons_with_frame(&next,&after_frame);
+            }
+            let mut s=MyLeagueScenario::new();
+            let a=s.step(&before,&cfg);
+            assert!(a.is_confirm(),"{tier:?}: verified difficulty: {a:?}; {:?}",before.probes.league_difficulty);
+            let b=s.step(&next,&cfg);
+            eprintln!("{tier:?},degraded={degraded},green={:.5},class={:?},action={b:?},words={:?}",
+                next.probes.pitch_share, v2_bot::scenarios::classify_menu(&next),
+                next.words.iter().map(|w|w.text.as_str()).collect::<Vec<_>>());
+            assert!(b.is_confirm(),"{tier:?}: stadium preview failed {b:?} (degraded={degraded})");
+        }
+    }
+}

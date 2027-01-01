@@ -389,7 +389,7 @@ impl WeeklyScenario {
     }
 
     /// ChallengeList 阶段：逐卡进卡，确认右侧没有更多卡后再退出。
-    pub(super) fn handle_challenge_list(&mut self, wk: WkScreen, obs: &Observation) -> Option<BotAction> {
+    pub(super) fn handle_challenge_list(&mut self, wk: WkScreen, ml: MenuScreen, obs: &Observation) -> Option<BotAction> {
         if matches!(
             wk,
             WkScreen::EventHome
@@ -443,8 +443,11 @@ impl WeeklyScenario {
             }
             WkScreen::ChallengeList => {}
             _ => {
+                // Use the parent classification for the recovered shared
+                // game route; preserve prior behavior on weekly-classified pages.
+                let menu = if wk == WkScreen::None { ml } else { classify_menu(obs) };
                 if matches!(
-                    classify_menu(obs),
+                    menu,
                     MenuScreen::MatchStartPage | MenuScreen::InMatch | MenuScreen::FullTime
                 ) {
                     if let Some(index) = self.challenge_pending.take() {

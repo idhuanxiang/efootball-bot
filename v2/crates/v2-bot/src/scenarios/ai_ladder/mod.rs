@@ -276,6 +276,10 @@ pub struct AiLadderScenario {
     promotion_exit: Option<(AlScreen, MenuScreen)>,
     promotion_since: Option<Instant>,
     promotion_notice: Option<(bool, Instant)>,
+    /// Receipt types observed for this one-shot approval, even if the last type changed.
+    promotion_receipts_seen: u8,
+    /// One bounded grace starts only on an unseen, verified late receipt.
+    promotion_late_receipt_at: Option<Instant>,
     promoted_from: u16,
     promotion_detail: &'static str,
     division_logged: i32,
@@ -306,6 +310,28 @@ pub struct AiLadderScenario {
 }
 
 impl AiLadderScenario {
+    const APPROVAL_TIMEOUT: Duration = Duration::from_secs(15);
+    const LATE_RECEIPT_GRACE: Duration = Duration::from_secs(3);
+    const LATE_RECEIPT_HARD_CAP: Duration = Duration::from_secs(20);
+
+    fn clear_promotion_receipts(&mut self) {
+        self.promotion_notice = None;
+        self.promotion_receipts_seen = 0;
+        self.promotion_late_receipt_at = None;
+    }
+
+    fn late_receipt_window_open(&self, sent: Instant) -> bool {
+        sent.elapsed() < Self::LATE_RECEIPT_HARD_CAP
+            && self.promotion_late_receipt_at
+                .map(|at| at.elapsed() < Self::LATE_RECEIPT_GRACE)
+                .unwrap_or(true)
+    }
+
+    fn approval_expired(&self, sent: Instant) -> bool {
+        sent.elapsed() >= Self::APPROVAL_TIMEOUT
+            && (self.promotion_late_receipt_at.is_none() || !self.late_receipt_window_open(sent))
+    }
+
     fn stop_promotion_review(&mut self) -> BotAction {
         self.promotion_detail = "晋级复核超过 15 秒，已停止输入。";
         self.stop_requested = true;
@@ -333,6 +359,8 @@ impl AiLadderScenario {
             promotion_exit: None,
             promotion_since: None,
             promotion_notice: None,
+            promotion_receipts_seen: 0,
+            promotion_late_receipt_at: None,
             promoted_from: 0,
             promotion_detail: "",
             division_logged: 0,
@@ -672,6 +700,7 @@ impl Scenario for AiLadderScenario {
     fn finish_ladder_approval(&mut self, submitted: bool) {
         let Some(div) = self.approval_candidate.take() else { return };
         if submitted {
+            self.clear_promotion_receipts();
             self.promotion = Some((div, crate::probes::LadderSkipFocus::Approve, Instant::now()));
             self.logs.push(format!("[AI排位] 组别 {div} 晋级确认已提交，等待回执"));
         } else {
@@ -687,7 +716,7 @@ impl Scenario for AiLadderScenario {
             self.approval_candidate = None;
             self.promotion_exit = None;
             self.promotion_since = None;
-            self.promotion_notice = None;
+            self.clear_promotion_receipts();
             self.promotion = None;
             return None;
         }
@@ -696,11 +725,13 @@ impl Scenario for AiLadderScenario {
             self.promotion_detail = "等待晋级按键提交结果。";
             return wait;
         }
-        if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels {
+        let approval_loading = self.promotion.is_some_and(|(_, focus, _)| focus == Approve)
+            && obs.probes.loading_veto(true);
+        if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels || approval_loading {
             self.promotion_exit = None;
-            self.promotion_detail = "晋级画面过期、黑屏或缺少像素，等待新帧。";
+            self.promotion_detail = "晋级画面过期、黑屏、加载或缺少像素，等待新帧。";
             if self.promotion.is_some_and(|(_, focus, sent)| focus == Approve
-                && sent.elapsed() >= Duration::from_secs(15)) {
+                && self.approval_expired(sent)) {
                 self.stop_requested = true;
                 self.stop_reason = Some("提前晋级已提交但未核实结果，已保留当前画面".into());
                 return Some(BotAction::Nothing);
@@ -716,7 +747,14 @@ impl Scenario for AiLadderScenario {
         if let Some((approved_division, Approve, sent)) = self.promotion {
             self.promotion_detail = "已请求确认晋级，等待升级回执或新组别，暂不重复确认。";
             let new_round = obs.contains_joined("新的一轮开始了");
-            if sent.elapsed() < Duration::from_secs(15)
+            let receipt_bit = if new_round { 2 } else { 1 };
+            let in_time = sent.elapsed() < Self::APPROVAL_TIMEOUT;
+            // At the normal deadline, only a new, positively verified receipt
+            // can open a single grace. Seeing the same receipt or alternating
+            // receipt types cannot renew it, and the approval timestamp never moves.
+            let new_late_receipt = !in_time && self.late_receipt_window_open(sent)
+                && self.promotion_receipts_seen & receipt_bit == 0;
+            if (in_time || new_late_receipt)
                 && (new_round || obs.contains_joined("已升级至组别"))
                 && !obs.contains_any(&["取消", "支付", "购买", "覆盖", "消耗", "放弃", "删除"])
                 && obs.words.iter().filter(|w| w.text.trim().eq_ignore_ascii_case("ok")
@@ -727,7 +765,12 @@ impl Scenario for AiLadderScenario {
                     && at.elapsed() < Duration::from_millis(1500)) {
                     return wait;
                 }
-                self.promotion_notice = Some((new_round, Instant::now()));
+                let now = Instant::now();
+                if new_late_receipt {
+                    self.promotion_late_receipt_at.get_or_insert(now);
+                }
+                self.promotion_receipts_seen |= receipt_bit;
+                self.promotion_notice = Some((new_round, now));
                 self.promotion_detail = "已核实晋级回执，确认唯一的 OK 按钮。";
                 return Some(BotAction::Confirm.with_wait(350));
             }
@@ -748,10 +791,10 @@ impl Scenario for AiLadderScenario {
                 self.promotion_detail = "";
                 self.promotion = None;
                 self.promotion_since = None;
-                self.promotion_notice = None;
+                self.clear_promotion_receipts();
                 return None;
             }
-            if sent.elapsed() >= Duration::from_secs(15) {
+            if self.approval_expired(sent) {
                 self.stop_requested = true;
                 self.stop_reason = Some("提前晋级已提交但未核实结果，已保留当前画面".into());
                 return Some(BotAction::Nothing);
@@ -838,7 +881,7 @@ impl Scenario for AiLadderScenario {
         self.last_division = Some(div);
         self.division_logged = div;
         self.last_rating = None;
-        self.promotion_notice = None;
+        self.clear_promotion_receipts();
         if focus == Approve {
             self.approval_candidate = Some(div);
         } else {

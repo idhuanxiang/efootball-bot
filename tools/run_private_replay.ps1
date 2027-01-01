@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 $rootPath = (Resolve-Path -LiteralPath $Root).Path
 $cases = [ordered]@{
     restricted_five_row_key_match = @{KEY_DIFFICULTY_FRAME='key.png'}
+    local_league_stadium_after_difficulty = @{EFB_LEAGUE_STADIUM=@('stadium-preview/before-1.png','stadium-preview/screenshot.png')}
     local_weekly_reward_chain = @{WEEKLY_POINTS='points.png'; WEEKLY_REWARD='reward.png'; WEEKLY_TRACK='track.png'}
     local_weekly_settings = @{WEEKLY_FRAMES=@('difficulty.png','expanded.png','auto.png','flexible.png')}
     local_weekly_routes = @{WEEKLY_FRAMES=@('intro.png','team.png','contract.png','missions.png')}

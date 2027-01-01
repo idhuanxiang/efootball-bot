@@ -40,47 +40,10 @@ use crate::scenarios::{
 use crate::swap_controller::SwapController;
 use crate::{BotAction, Observation, Scenario};
 
-/// Layout is a fallback for ordinary pre-match navigation, not a popup decision.
-fn can_use_pre_match_layout(obs: &Observation, screen: MenuScreen) -> bool {
-    matches!(screen, MenuScreen::Unknown | MenuScreen::HasConfirm)
-        && !obs.evidence_stale
-        && !obs.mostly_black
-        && !obs.probes.dialog_panel_on_black
-        && !obs.probes.unlabelled_popup_button
-        && !crate::match_brain::has_live_match_hud(obs)
-        && !crate::match_brain::has_ok_button(obs)
-        && !obs.contains_any(&["取消", "关闭", "付款"])
-}
+use super::pre_match::can_use_pre_match_layout;
 
-/// Only used in the transition immediately after a confirmed difficulty.
 fn league_stadium_after_difficulty(obs: &Observation, screen: MenuScreen) -> bool {
-    can_use_pre_match_layout(obs, screen)
-        && obs.probes.has_pixels
-        && obs.probes.blue_advance_button
-        && !crate::match_brain::is_game_settings_dialog(obs)
-        && !obs.contains_any(&["选择赛事等级", "比赛回放", "比赛数据", "本场最佳"])
-        && {
-            let settings = obs.words.iter().any(|w| cy(w) > 0.84 && (0.23..=0.50).contains(&cx(w))
-                && word_contains(w, "设置"));
-            let partial_next = obs.words.iter().any(|w| cy(w) > 0.84 && cx(w) >= 0.78
-                && (norm(&w.text).starts_with('下') || norm(&w.text) == "步"));
-            // When both small labels disappear, require the three aligned
-            // team/team/venue rows as well as the complete footer layout.
-            let mut title_rows = [false; 3];
-            for w in &obs.words {
-                if !(0.20..0.33).contains(&w.x) || w.w < 0.065
-                    || w.text.chars().filter(|c| c.is_alphabetic()).count() < 4
-                {
-                    continue;
-                }
-                for (i, (top, bottom)) in [(0.065, 0.123), (0.135, 0.194), (0.207, 0.260)].into_iter().enumerate() {
-                    title_rows[i] |= (top..bottom).contains(&cy(w));
-                }
-            }
-            (settings && partial_next)
-                || (obs.probes.pre_match_stadium_layout
-                    && (settings || partial_next || title_rows.into_iter().all(|seen| seen)))
-        }
+    super::pre_match::stadium_after_difficulty(obs, screen, true)
 }
 
 /// Backup for the pre-match starting XI, not the separate formation editor.

@@ -1250,6 +1250,7 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
     let weekly_focus = weekly_list_focus(&v, frame);
     let (activity_inbox_overlay,activity_inbox_dim_points)=activity_inbox_overlay(&v,words);
     let blue_advance = blue >= 0.12;
+    let stadium_footer_layout = blue_advance && pre_match_stadium_layout(&v);
     let back_only = back_only_footer(&v);
     let (loading_hint,loading_verified)=corner_loading_evidence(frame,blue_advance,back_only);
     ScreenProbes {
@@ -1262,7 +1263,8 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         mostly_light_page: light >= 0.60,
         blue_advance_button: blue_advance,
         pre_match_roster_layout: blue_advance && pre_match_roster_layout(&v, words),
-        pre_match_stadium_layout: blue_advance && pitch >= 0.12 && pre_match_stadium_layout(&v),
+        pre_match_stadium_layout: pitch >= 0.12 && stadium_footer_layout,
+        pre_match_stadium_footer_layout: stadium_footer_layout,
         skip_banner_green: skip_banner_has_check(frame, words),
         dialog_panel_on_black: is_dialog_panel_on_black(frame),
         unlabelled_popup_button: false,

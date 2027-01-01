@@ -464,6 +464,26 @@ impl WeeklyScenario {
         self.stop_reason.clone()
     }
 
+    /// Only a verified destination on the difficulty submission path can
+    /// override a clipped generic page classification. No broad page changes.
+    fn difficulty_transition_menu(&self, wk: WkScreen, obs: &Observation) -> MenuScreen {
+        if wk != WkScreen::None {
+            return MenuScreen::Unknown;
+        }
+        let menu = classify_menu(obs);
+        if (self.difficulty_modal_submitted || self.difficulty_submit_deadline.is_some())
+            && self.popup_submitted.is_none()
+            && self.slot_submitted.is_none()
+            && self.hub_submitted.is_none()
+            && !matches!(self.challenge_probe, ChallengeProbe::Awaiting { .. } | ChallengeProbe::BackSent)
+            && super::pre_match::stadium_after_difficulty(obs, menu, false)
+        {
+            MenuScreen::MatchStartPage
+        } else {
+            menu
+        }
+    }
+
     fn note_decision(&mut self, code: &'static str, page: &'static str, detail: &'static str) {
         self.decision_reason = Some(crate::scenario::DecisionReason::new(code, Some(page), detail));
     }
@@ -1544,7 +1564,7 @@ impl Scenario for WeeklyScenario {
     fn transition_reached_on_frame(&self, frame: &crate::scenario::ScenarioFrame<'_>) -> bool {
         let obs = frame.observation;
         let wk = frame.weekly_page();
-        let ml = if wk == WkScreen::None { classify_menu(obs) } else { MenuScreen::Unknown };
+        let ml = self.difficulty_transition_menu(wk, obs);
         if let Some(previous) = self.popup_submitted {
             Self::pending_popup_destination(previous, wk, ml, obs)
         } else if self.slot_submitted.is_some() {
@@ -1712,11 +1732,7 @@ impl Scenario for WeeklyScenario {
             self.entry_list_returns = 0;
             self.slot_entry_return_verified = false;
         }
-        let ml = if wk == WkScreen::None {
-            classify_menu(obs)
-        } else {
-            MenuScreen::Unknown
-        };
+        let ml = self.difficulty_transition_menu(wk, obs);
         if let Some(action) = self.verify_popup_submission(wk, ml, obs) {
             if matches!(action, BotAction::Wait(_)) {
                 self.note_decision("weekly_popup_destination_unverified", "周活动结算或确认",
@@ -2285,7 +2301,7 @@ impl Scenario for WeeklyScenario {
                     }
                 }
             },
-            WkPhase::ChallengeList => self.handle_challenge_list(wk, obs),
+            WkPhase::ChallengeList => self.handle_challenge_list(wk, ml, obs),
             WkPhase::CompletedChallengeReturn => Some(self.handle_completed_challenge_return(wk, obs)),
             WkPhase::ChallengeRetreat => Some(self.handle_challenge_retreat(wk, obs)),
             WkPhase::Handoff => None,

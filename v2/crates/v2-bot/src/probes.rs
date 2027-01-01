@@ -126,6 +126,9 @@ pub struct ScreenProbes {
     pub pre_match_roster_layout: bool,
     /// Stadium overview: grass, two dark footer tiles and one blue right tile.
     pub pre_match_stadium_layout: bool,
+    /// The three stadium footer tiles independently of the grass share.
+    /// Only the verified after-difficulty path may use this weaker evidence.
+    pub pre_match_stadium_footer_layout: bool,
     /// 「跳过比赛」横幅绿勾核验通过（`SkipBannerHasCheck`）。
     pub skip_banner_green: bool,
     /// 黑底居中浅色面板（掉线重连版式兜底 `IsDialogPanelOnBlack`）。

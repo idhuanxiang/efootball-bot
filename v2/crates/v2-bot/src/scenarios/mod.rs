@@ -37,6 +37,7 @@ pub use stud::StudScenario;
 pub use weekly::WeeklyScenario;
 
 mod navigation;
+mod pre_match;
 use navigation::Seq;
 
 use crate::{Detect, Observation, Scenario};

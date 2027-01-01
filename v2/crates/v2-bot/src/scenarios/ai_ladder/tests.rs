@@ -506,3 +506,96 @@ fn release_replay_ladder_opponent_preview_does_not_reenter_the_residual_guide() 
     assert!(!scenario.suppress_popup_brain(&pairing));
     assert!(!scenario.step(&pairing, &cfg).is_back());
 }
+
+#[test]
+fn release_replay_ladder_late_promotion_receipt_is_bounded() {
+    use crate::probes::LadderSkipFocus::Approve;
+    let mut cfg = AppConfig::default();
+    cfg.ai_ladder.auto_skip_division = true;
+    cfg.ai_ladder.stop_at_division = 3;
+    let receipt = |label| {
+        let mut o = obs(vec![w(label, 0.4, 0.3), w("OK", 0.45, 0.65)], vec![]);
+        o.probes.has_pixels = true;
+        o
+    };
+    let approval = receipt("已升级至组别4");
+    let next_round = receipt("新的一轮开始了");
+    let mut s = AiLadderScenario::new();
+    s.promotion = Some((5, Approve, Instant::now() - Duration::from_secs(14)));
+    assert_eq!(s.priority_control(&approval, &cfg), Some(BotAction::Confirm.with_wait(350)));
+    assert_eq!(s.priority_control(&approval, &cfg), Some(BotAction::Wait(220)));
+    // At expiry, a receipt that was already accepted must not trigger a new grace.
+    s.promotion = Some((5, Approve, Instant::now() - Duration::from_secs(16)));
+    assert_eq!(s.priority_control(&approval, &cfg), Some(BotAction::Nothing));
+    assert!(s.should_stop() && !s.goal_completed());
+
+    s.reset();
+    s.promotion = Some((5, Approve, Instant::now() - Duration::from_secs(16)));
+    assert_eq!(s.priority_control(&approval, &cfg), Some(BotAction::Confirm.with_wait(350)));
+    assert!(!s.should_stop());
+    assert_eq!(s.completed_menu_objectives(), 0);
+    assert_eq!(s.priority_control(&approval, &cfg), Some(BotAction::Wait(220)));
+    let grace_start = s.promotion_late_receipt_at;
+    let original_approval = s.promotion;
+    assert!(grace_start.is_some());
+    assert_eq!(s.priority_control(&next_round, &cfg), Some(BotAction::Confirm.with_wait(350)));
+    assert_eq!(s.promotion_late_receipt_at, grace_start);
+    assert_eq!(s.promotion, original_approval);
+    assert_eq!(s.priority_control(&approval, &cfg), Some(BotAction::Wait(220)));
+    assert_eq!(s.priority_control(&next_round, &cfg), Some(BotAction::Wait(220)));
+    assert_eq!(s.completed_menu_objectives(), 0);
+    let mut home = obs(vec![w("组别4", 0.1, 0.04), w("前往比赛", 0.09, 0.23)], vec![]);
+    home.probes.has_pixels = true;
+    assert_eq!(s.priority_control(&home, &cfg), None);
+    assert_eq!(s.completed_menu_objectives(), 1);
+    assert!(s.promotion.is_none());
+
+    s.reset();
+    s.promotion = Some((5, Approve, Instant::now() - Duration::from_secs(16)));
+    assert_eq!(s.priority_control(&approval, &cfg), Some(BotAction::Confirm.with_wait(350)));
+    s.promotion = Some((5, Approve, Instant::now() - Duration::from_secs(21)));
+    assert_eq!(s.priority_control(&next_round, &cfg), Some(BotAction::Nothing));
+    assert!(s.should_stop() && !s.goal_completed());
+    assert_eq!(s.completed_menu_objectives(), 0);
+
+    // The shorter grace is also terminal even before the absolute cap.
+    s.reset();
+    s.promotion = Some((5, Approve, Instant::now() - Duration::from_secs(16)));
+    assert_eq!(s.priority_control(&approval, &cfg), Some(BotAction::Confirm.with_wait(350)));
+    let mut stale = approval.clone();
+    stale.evidence_stale = true;
+    assert_eq!(s.priority_control(&stale, &cfg), Some(BotAction::Wait(220)));
+    assert_eq!(s.promotion_receipts_seen, 1);
+    s.promotion_late_receipt_at = Some(Instant::now() - Duration::from_secs(4));
+    assert_eq!(s.priority_control(&stale, &cfg), Some(BotAction::Nothing));
+    assert!(s.should_stop() && !s.goal_completed());
+}
+
+#[test]
+fn release_replay_ladder_late_promotion_rejects_unverified_receipts() {
+    use crate::probes::LadderSkipFocus::Approve;
+    let mut cfg = AppConfig::default();
+    cfg.ai_ladder.auto_skip_division = true;
+    cfg.ai_ladder.stop_at_division = 3;
+    let mut receipt = obs(vec![w("已升级至组别4", 0.4, 0.3), w("OK", 0.45, 0.65)], vec![]);
+    receipt.probes.has_pixels = true;
+    let mut loading = receipt.clone();
+    loading.probes.corner_loading_verified = true;
+    let mut stale = receipt.clone();
+    stale.evidence_stale = true;
+    let mut sensitive = receipt.clone();
+    sensitive.words.push(w("购买", 0.6, 0.6));
+    sensitive.replace_words(sensitive.words.clone());
+    let mut ambiguous = receipt.clone();
+    ambiguous.words.push(w("OK", 0.45, 0.72));
+    ambiguous.replace_words(ambiguous.words.clone());
+    let mut unlabelled = receipt.clone();
+    unlabelled.probes.unlabelled_popup_button = true;
+    for frame in [&loading, &stale, &sensitive, &ambiguous, &unlabelled] {
+        let mut s = AiLadderScenario::new();
+        s.promotion = Some((5, Approve, Instant::now() - Duration::from_secs(16)));
+        assert_eq!(s.priority_control(frame, &cfg), Some(BotAction::Nothing));
+        assert!(s.should_stop() && !s.goal_completed());
+        assert_eq!(s.completed_menu_objectives(), 0);
+    }
+}
