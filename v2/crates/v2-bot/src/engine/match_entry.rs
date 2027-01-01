@@ -246,9 +246,24 @@ impl BotEngine {
         let obs = frame.obs;
         let current = fresh && !obs.evidence_stale && !obs.mostly_black;
         let loading = obs.probes.loading_veto(true);
-        // A loading overlay may leave the previous home or the next page visible.
-        // Keep the submitted action locked until the new page is actually usable.
-        if loading && self.match_entry.search.is_none() && !self.match_active() {
+        let modal = !obs.popup_buttons.is_empty() || obs.probes.dialog_panel_on_black
+            || obs.probes.unlabelled_popup_button;
+        let pairing = current && !modal && pairing_text(obs);
+        // Pairing is a verified destination even when its loading ring is visible.
+        // Retain the original search clock through a transient OCR miss; the
+        // loader still vetoes input, including an old page visible underneath.
+        if loading && !self.match_active() {
+            if pairing && self.match_entry.pending.is_some() {
+                self.match_entry.search.get_or_insert(now);
+            }
+            if let Some(start) = self.match_entry.search {
+                if now.duration_since(start) >= Duration::from_secs(90) {
+                    return self.entry_fault("配对超过 90 秒仍未核实开赛，已停止输入");
+                }
+                return self.entry_wait("正在配对，等待开赛画面。");
+            }
+            // Otherwise an ordinary loading overlay retains the submitted entry
+            // until its existing 20/35-second deadline or verified destination.
             if let Some(p) = &mut self.match_entry.pending {
                 let age = now.saturating_duration_since(p.first);
                 if current && obs.probes.has_pixels && !obs.yolo_timed_out {
@@ -266,9 +281,6 @@ impl BotEngine {
             self.match_entry = Default::default();
             return None;
         }
-        let modal = !obs.popup_buttons.is_empty() || obs.probes.dialog_panel_on_black
-            || obs.probes.unlabelled_popup_button;
-        let pairing = current && !modal && pairing_text(obs);
         if pairing { self.match_entry.search.get_or_insert(now); }
         if let Some(start) = self.match_entry.search {
             if now.duration_since(start) >= Duration::from_secs(90) {

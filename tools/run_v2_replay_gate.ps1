@@ -445,6 +445,7 @@ $expectedV515Navigation = @(
     'engine::tests::v516_loading_preserves_entry_until_destination_or_fixed_limit',
     'engine::tests::v516_missing_title_recovers_once_on_a_real_hub',
     'engine::tests::v516_pairing_backoff_ends_on_new_page_and_keeps_timeout',
+    'engine::tests::v516_pairing_with_verified_loading_keeps_original_timeout',
     'engine::tests::v516_rebound_requires_new_focus_without_resetting_navigation',
     'scenarios::weekly::tests::v516_late_activity_motion_cannot_use_stale_frames_or_renew_forever',
     'scenarios::weekly::tests::v516_weekly_four_to_six_cards_reanchor_on_missing_position_once',

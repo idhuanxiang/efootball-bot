@@ -4696,6 +4696,36 @@ fn v516_pairing_backoff_ends_on_new_page_and_keeps_timeout() {
 }
 
 #[test]
+fn v516_pairing_with_verified_loading_keeps_original_timeout() {
+    for (mode, slot) in [("intlweekly", 0), ("intlladder", 1), ("intl", 2)] {
+        let mut e = r2_engine(mode);
+        let mut hub = r2_hub();
+        hub.focused_hub_slot = Some(slot);
+        assert!((0..6).any(|_| e.tick(&hub).is_confirm()));
+        e.match_entry.submitted(Instant::now());
+
+        let mut pairing = words_obs(&["配对中", "返回"]);
+        pairing.probes.has_pixels = true;
+        pairing.probes.corner_loading_verified = true;
+        assert!(matches!(e.tick(&pairing), BotAction::Wait(_)));
+        e.match_entry.elapse(36);
+        assert!(matches!(e.tick(&pairing), BotAction::Wait(_)), "{mode} real pairing must not stop at entry timeout");
+        assert!(!e.is_stopped());
+
+        // A temporary missed OCR word must neither clear nor renew the search timer.
+        let mut loader = words_obs(&["加载中"]);
+        loader.probes.has_pixels = true;
+        loader.probes.corner_loading_verified = true;
+        e.match_entry.elapse(52);
+        assert!(matches!(e.tick(&loader), BotAction::Wait(_)));
+        assert!(!e.is_stopped());
+        e.match_entry.elapse(3);
+        assert_eq!(e.tick(&pairing), BotAction::Nothing);
+        assert!(e.session.faulted);
+    }
+}
+
+#[test]
 fn v516_missing_title_recovers_once_on_a_real_hub() {
     let mut e = r2_engine("intlweekly");
     let mut hub = r2_hub();
