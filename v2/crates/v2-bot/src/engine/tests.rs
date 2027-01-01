@@ -928,6 +928,37 @@ fn local_failed_challenge() {
                 p.league_go_match_focused);
             o
         }).collect();
+        // Feed the real failed-home → challenge-list transition to the
+        // post-input scheduler, including the original 650 ms Back budget.
+        let now = Instant::now();
+        let mut pending = input_review::MenuSettleReview::begin(Some("intlweekly"), PageKind::Unknown,
+            &frames[0], &BotAction::Back.with_wait(650), None, false, now);
+        assert!(pending.is_some(), "{tier:?}");
+        let poll = now + Duration::from_millis(150);
+        assert_eq!(input_review::MenuSettleReview::check(&mut pending, Some("intlweekly"),
+            PageKind::Unknown, &frames[0], true, false, poll), input_review::Outcome::Wait);
+        assert_eq!(input_review::MenuSettleReview::check(&mut pending, Some("intlweekly"),
+            PageKind::Unknown, &frames[1], true, false, poll), input_review::Outcome::Proceed);
+        let mut path = r2_engine("intlweekly");
+        assert!((0..2).any(|_| path.tick(&frames[0]).is_back()));
+        let submit = (0..4).find_map(|_| {
+            let a = path.tick(&frames[1]);
+            assert!(a.is_confirm() || matches!(a, BotAction::Wait(_)));
+            a.is_confirm().then_some(a)
+        }).expect("未重进原挑战");
+        assert_entry_submitted(&mut path, &frames[1], submit);
+        let transition = &mut path.page_transition.menu_settle;
+        assert!(transition.is_some(), "{tier:?} re-entry must watch the submitted card");
+        let poll = Instant::now() + Duration::from_millis(250);
+        let check = |pending: &mut Option<input_review::MenuSettleReview>, o: &Observation| {
+            input_review::MenuSettleReview::check(pending, Some("intlweekly"),
+                PageKind::Unknown, o, true, false, poll)
+        };
+        assert_eq!(check(transition, &frames[1]), input_review::Outcome::Wait);
+        let mut blocked = frames[2].clone();
+        blocked.probes.corner_loading_verified = true;
+        assert_eq!(check(transition, &blocked), input_review::Outcome::Wait);
+        assert_eq!(check(transition, &frames[2]), input_review::Outcome::Proceed);
         // The actual screenshot has no right check. Keep OCR, focus and
         // geometry unchanged and simulate only the post-win check.
         let mut won = frames[1].clone();
@@ -4590,5 +4621,178 @@ fn navigation_recovers_conflicting_focus_once_without_pressing_or_renewing() {
         e.match_entry.elapse(5);
         e.tick(&hub);
         assert!(e.is_stopped());
+    }
+}
+
+#[test]
+fn v516_rebound_requires_new_focus_without_resetting_navigation() {
+    for (mode, slot) in [("intlweekly", 0), ("intlladder", 1), ("intl", 2)] {
+        let mut e = r2_engine(mode);
+        let mut hub = r2_hub();
+        hub.focused_hub_slot = Some(slot);
+        assert!(matches!(e.tick(&hub), BotAction::Wait(_)));
+        assert!(e.match_entry.focus.is_some());
+        e.match_entry.elapse(19);
+        e.capture_rebound();
+        assert!(e.match_entry.focus.is_none());
+        assert!(matches!(e.tick(&hub), BotAction::Wait(_)));
+        assert!(e.last_decision_reason.as_ref().unwrap().detail.contains("连续两帧"));
+        e.match_entry.elapse(12);
+        assert_eq!(e.tick(&hub), BotAction::Nothing);
+        assert!(e.session.faulted);
+    }
+}
+
+#[test]
+fn v516_loading_preserves_entry_until_destination_or_fixed_limit() {
+    for (mode, slot) in [("intlweekly", 0), ("intlladder", 1), ("intl", 2)] {
+        for real in [false, true] {
+            let mut e = r2_engine(mode);
+            let mut hub = r2_hub();
+            hub.focused_hub_slot = Some(slot);
+            assert!((0..6).any(|_| e.tick(&hub).is_confirm()));
+            e.match_entry.submitted(Instant::now());
+            e.match_entry.elapse(19);
+            let mut loader = words_obs(&["加载中"]);
+            loader.probes.has_pixels = true;
+            loader.probes.corner_loading_spinner = true;
+            loader.probes.corner_loading_verified = real;
+            assert!(matches!(e.tick(&loader), BotAction::Wait(_)));
+            e.match_entry.elapse(2);
+            let a = e.tick(&hub);
+            if !real {
+                assert_eq!(a, BotAction::Nothing);
+                assert!(e.session.faulted);
+                continue;
+            }
+            assert!(matches!(a, BotAction::Wait(_)), "{mode}: {a:?}");
+            assert!(!e.session.faulted);
+            e.capture_rebound();
+            e.match_entry.elapse(11);
+            assert!(matches!(e.tick(&loader), BotAction::Wait(_)));
+            e.match_entry.elapse(4);
+            assert_eq!(e.tick(&loader), BotAction::Nothing);
+            assert!(e.session.faulted);
+        }
+    }
+}
+
+#[test]
+fn v516_pairing_backoff_ends_on_new_page_and_keeps_timeout() {
+    let mut e = r2_engine("intlladder");
+    let mut search = words_obs(&["配对中", "返回"]);
+    search.probes.has_pixels = true;
+    assert_eq!(e.tick(&search), BotAction::Wait(200));
+    e.match_entry.elapse(4);
+    for _ in 0..3 { assert_eq!(e.tick(&search), BotAction::Wait(400)); }
+    e.match_entry.elapse(87);
+    assert_eq!(e.tick(&search), BotAction::Nothing);
+    assert!(e.session.faulted);
+    let mut e = r2_engine("intlweekly");
+    e.tick(&search);
+    e.match_entry.elapse(5);
+    assert_eq!(e.tick(&search), BotAction::Wait(400));
+    assert!((0..5).any(|_| e.tick(&r2_hub()).is_confirm()));
+}
+
+#[test]
+fn v516_missing_title_recovers_once_on_a_real_hub() {
+    let mut e = r2_engine("intlweekly");
+    let mut hub = r2_hub();
+    hub.focused_hub_slot = Some(1);
+    hub.words[2].text = String::new();
+    assert!(matches!(e.tick(&hub), BotAction::Wait(_)));
+    e.match_entry.elapse(13);
+    for _ in 0..3 { assert!(matches!(e.tick(&hub), BotAction::Wait(_))); }
+    assert_eq!(e.poll_side_channels().logs.iter().filter(|s| s.contains("重新定位一次")).count(), 1);
+    assert!((0..6).any(|_| e.tick(&r2_hub()).is_confirm()));
+}
+
+#[test]
+fn v516_late_destination_after_verified_loading_can_still_advance() {
+    for age in [25, 34] {
+        for (mode, slot) in [("intlweekly", 0), ("intlladder", 1), ("intl", 2)] {
+            let mut e = r2_engine(mode);
+            let mut hub = r2_hub();
+            hub.focused_hub_slot = Some(slot);
+            assert!((0..6).any(|_| e.tick(&hub).is_confirm()));
+            e.match_entry.submitted(Instant::now());
+            let mut loading = hub.clone();
+            loading.probes.corner_loading_verified = true;
+            e.match_entry.elapse(18);
+            assert!(matches!(e.tick(&loading), BotAction::Wait(_)));
+            e.capture_rebound();
+            e.match_entry.elapse(age - 18);
+            assert!(matches!(e.tick(&hub), BotAction::Wait(_)));
+            let mut pairing = words_obs(&["配对中", "返回"]);
+            pairing.probes.has_pixels = true;
+            assert_eq!(e.tick(&pairing), BotAction::Wait(200));
+            e.match_entry.elapse(4);
+            assert_eq!(e.tick(&pairing), BotAction::Wait(400));
+            assert!(!e.is_stopped(), "{mode} {age}");
+        }
+    }
+}
+
+#[test]
+fn v516_reconnected_matches_retire_pairing_at_each_confirmed_start() {
+    for mode in ["intlweekly", "intlladder", "intl"] {
+        let mut e = r2_engine(mode);
+        let mut pairing = words_obs(&["配对中", "返回"]);
+        pairing.probes.has_pixels = true;
+        let mut previous = None;
+        for game in 1..=6 {
+            assert_eq!(e.tick(&pairing), BotAction::Wait(200));
+            e.match_entry.elapse(85);
+            e.capture_rebound();
+            assert_eq!(e.tick(&pairing), BotAction::Wait(400));
+            // Match accounting runs before navigation and can short-circuit it.
+            e.observe_match_session(PageKind::InMatch, &Observation::default());
+            assert!(e.match_active());
+            let id = e.current_match_id().unwrap().to_owned();
+            assert_ne!(previous.as_ref(), Some(&id));
+            e.capture_rebound();
+            e.match_entry.elapse(100);
+            e.observe_match_session(PageKind::FullTime, &words_obs(&["全场比赛结束"]));
+            e.observe_match_session(PageKind::FullTime, &words_obs(&["全场比赛结束"]));
+            assert_eq!(e.matches_done(), game);
+            assert_eq!(e.take_finished_match().unwrap().match_id, id);
+            assert!(e.take_finished_match().is_none());
+            previous = Some(id);
+            e.observe_match_session(PageKind::MainMenu, &Observation::default());
+            e.observe_match_session(PageKind::InMatch, &Observation::default());
+            assert!(!e.match_active(), "cooldown must reject a leftover pitch frame");
+            e.match_last_end_at = Some(Instant::now() - MATCH_RESTART_COOLDOWN);
+            assert!(!e.is_stopped(), "{mode} {game}");
+        }
+    }
+}
+
+#[test]
+fn v516_late_hub_receipt_releases_original_input_after_reconnect() {
+    for (mode, slot, target) in [
+        ("intlweekly", 0, vec!["对阵AI", "对阵玩家", "活动列表"]),
+        ("intlladder", 1, vec!["前往比赛", "组别分布"]),
+        ("intl", 2, vec!["前往比赛", "比赛记录", "赛程表", "赛季纪录"]),
+    ] {
+        let mut e = r2_engine(mode);
+        let mut hub = r2_hub();
+        hub.focused_hub_slot = Some(slot);
+        assert!((0..6).any(|_| e.tick(&hub).is_confirm()));
+        e.match_entry.submitted(Instant::now());
+        let mut receipt = words_obs(&target);
+        receipt.probes.has_pixels = true;
+        receipt.probes.corner_loading_verified = true;
+        e.match_entry.elapse(16);
+        assert!(matches!(e.tick(&receipt), BotAction::Wait(_)));
+        e.capture_rebound();
+        e.match_entry.elapse(17);
+        assert!(matches!(e.tick(&receipt), BotAction::Wait(_)));
+        assert!(e.match_entry.blocks_retry(&BotAction::Back));
+        receipt.probes.corner_loading_verified = false;
+        e.match_entry.elapse(1);
+        e.tick(&receipt);
+        assert!(!e.match_entry.blocks_retry(&BotAction::Back), "{mode} {:?}", e.last_decision_reason);
+        assert!(!e.is_stopped(), "{mode}");
     }
 }

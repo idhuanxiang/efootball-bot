@@ -437,6 +437,17 @@ Invoke-ReplaySuite -CargoArgs (@(
 
 # Navigation recovery from v5.1.4: exact cases must all run, never silently skip.
 $expectedV515Navigation = @(
+    'engine::input_review::v516_challenge_return_ends_sleep_only_on_a_clean_new_page',
+    'engine::tests::v516_late_destination_after_verified_loading_can_still_advance',
+    'engine::tests::v516_late_hub_receipt_releases_original_input_after_reconnect',
+    'engine::tests::v516_reconnected_matches_retire_pairing_at_each_confirmed_start',
+    'scenarios::weekly::tests::r2_failed_challenge_never_repeats_back_or_confirms_a_locked_card',
+    'engine::tests::v516_loading_preserves_entry_until_destination_or_fixed_limit',
+    'engine::tests::v516_missing_title_recovers_once_on_a_real_hub',
+    'engine::tests::v516_pairing_backoff_ends_on_new_page_and_keeps_timeout',
+    'engine::tests::v516_rebound_requires_new_focus_without_resetting_navigation',
+    'scenarios::weekly::tests::v516_late_activity_motion_cannot_use_stale_frames_or_renew_forever',
+    'scenarios::weekly::tests::v516_weekly_four_to_six_cards_reanchor_on_missing_position_once',
     'engine::tests::navigation_recovers_gpu_overlay_without_discarding_prices',
     'engine::tests::navigation_recovers_conflicting_focus_once_without_pressing_or_renewing',
     'scenarios::ai_ladder::tests::navigation_recovers_loading_then_ignores_old_division_flashback',

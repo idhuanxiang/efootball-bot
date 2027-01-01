@@ -211,6 +211,11 @@ impl BotEngine {
                         return;
                     }
                 }
+                // The in-match path can finish this tick before menu navigation runs.
+                // Retire the previous entry exactly when we accept a new match.
+                if matches!(self.active_scenario_id(), Some("intl" | "intlweekly" | "intlladder")) {
+                    self.match_entry = Default::default();
+                }
                 self.match_active = true;
                 self.match_started_at = Some(now);
                 // G-match_id：确认开赛即生成对局 id（贯穿本场日志/统计/

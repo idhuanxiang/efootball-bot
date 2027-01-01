@@ -84,6 +84,7 @@ impl BotEngine {
         self.input_receipts.begin_session();
         // A new capture stream has no comparable motion or page history.
         // Keep task counters, input budgets and the original handoff deadline.
+        self.match_entry.discard_frame();
         self.last_luma_grid = None;
         self.page_stabilizer.reset();
         self.invalidate_handoff_frame();

@@ -689,6 +689,10 @@ impl MenuSettleReview {
             (MenuKey::Back, Weekly(W::EventHome | W::TeamEffortHome | W::EventIntro | W::ChallengeList), Weekly(W::EventsList)) => true,
             (MenuKey::Back, Weekly(W::EventSettings | W::MatchHistory | W::AdvicePanel), Weekly(W::EventHome | W::TeamEffortHome)) => true,
             (MenuKey::Back, Weekly(W::EventsList), Hub) => true,
+            // Failed challenges return to the list. The scenario still owns
+            // the original card number, lock and green-check verification.
+            (MenuKey::Back, Weekly(W::EventHome), Weekly(W::ChallengeList))
+            | (MenuKey::Confirm, Weekly(W::ChallengeList), Weekly(W::EventHome)) => self.mode == "intlweekly",
             (MenuKey::Back, Stud(S::ContractPlayerList), Stud(S::ContractHome)) | (MenuKey::Back, Stud(S::SquadList), Stud(S::MyTeamHome)) => true,
             (MenuKey::Back, Stud(S::ContractHome | S::MyTeamHome), Main) => true,
             (MenuKey::Back, Stud(S::ActionMenu), Stud(S::SquadList)) => true,
@@ -759,6 +763,14 @@ impl MenuSettleReview {
         if mode != Some(review.mode) {
             *pending = None;
             return Outcome::Unchanged;
+        }
+        if review.mode == "intlweekly" && obs.probes.loading_veto(true)
+            && matches!(review.from, Some(MenuIdentity::Weekly(crate::scenarios::weekly::WkScreen::EventHome
+                | crate::scenarios::weekly::WkScreen::ChallengeList)))
+        {
+            if now < review.until { return Outcome::Wait; }
+            *pending = None;
+            return Outcome::Unexpected;
         }
         if fresh_dialog(page, obs, fresh) {
             *pending = None;
@@ -952,4 +964,27 @@ fn release_replay_480_cadence_is_route_local_and_backs_off() {
     r.mode = "intlstudbuy";
     assert!(r.route().is_none());
     assert_eq!(r.next_poll(now,cost,true,&history),120);
+}
+
+#[test]
+fn v516_challenge_return_ends_sleep_only_on_a_clean_new_page() {
+    use crate::scenarios::weekly::WkScreen as W;
+    let now = Instant::now();
+    let mut pending = Some(MenuSettleReview {
+        mode: "intlweekly", from: Some(MenuIdentity::Weekly(W::EventHome)), key: MenuKey::Back,
+        label: None, started: now, budget_ms: 650, until: now + Duration::from_millis(650),
+    });
+    let mut list = Observation::default();
+    list.probes.has_pixels = true;
+    list.replace_words(["挑战清单", "01", "02", "以1胜为目标", "比赛次数上限", "返回"].iter()
+        .map(|text| crate::Word { text: text.to_string(), x: 0.1, y: 0.1, w: 0.1, h: 0.03, score: 0.99 }).collect());
+    let check = |r: &mut Option<MenuSettleReview>, frame: &Observation, fresh| {
+        MenuSettleReview::check(r, Some("intlweekly"), PageKind::Unknown, frame, fresh, false,
+            now + Duration::from_millis(150))
+    };
+    assert_eq!(check(&mut pending, &list, false), Outcome::Wait);
+    list.probes.corner_loading_verified = true;
+    assert_eq!(check(&mut pending, &list, true), Outcome::Wait);
+    list.probes.corner_loading_verified = false;
+    assert_eq!(check(&mut pending, &list, true), Outcome::Proceed);
 }

@@ -13,6 +13,8 @@ struct Pending {
     last: Instant,
     presses: u8,
     rearmed: bool,
+    // Never move first when the ring flickers or a capture session changes.
+    last_loading: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -32,6 +34,13 @@ struct Locating {
 }
 
 impl EntryWatch {
+    // Discard image evidence, not the original attempt count or timeout.
+    pub(super) fn discard_frame(&mut self) {
+        self.focus = None;
+        self.candidate = None;
+        if let Some(scan) = &mut self.locating { scan.exit_candidate = None; }
+    }
+
     pub(super) fn blocks_retry(&self, action: &BotAction) -> bool {
         self.pending.is_some() && (action.is_back() || (action.is_confirm() && self.candidate.is_none()))
     }
@@ -42,7 +51,7 @@ impl EntryWatch {
         self.focus = None;
         self.locating = None;
         let p = self.pending.get_or_insert(Pending {
-            entry, first: now, last: now, presses: 0, rearmed: false,
+            entry, first: now, last: now, presses: 0, rearmed: false, last_loading: None,
         });
         p.last = now;
         p.presses += 1;
@@ -55,6 +64,7 @@ impl EntryWatch {
         if let Some(p) = &mut self.pending {
             p.first -= elapsed;
             p.last -= elapsed;
+            if let Some(at) = &mut p.last_loading { *at -= elapsed; }
         }
         if let Some(start) = &mut self.search { *start -= elapsed; }
         if let Some(scan) = &mut self.locating { scan.since -= elapsed; }
@@ -235,6 +245,21 @@ impl BotEngine {
         };
         let obs = frame.obs;
         let current = fresh && !obs.evidence_stale && !obs.mostly_black;
+        let loading = obs.probes.loading_veto(true);
+        // A loading overlay may leave the previous home or the next page visible.
+        // Keep the submitted action locked until the new page is actually usable.
+        if loading && self.match_entry.search.is_none() && !self.match_active() {
+            if let Some(p) = &mut self.match_entry.pending {
+                let age = now.saturating_duration_since(p.first);
+                if current && obs.probes.has_pixels && !obs.yolo_timed_out {
+                    p.last_loading = Some(now);
+                }
+                if age >= Duration::from_secs(if p.last_loading.is_some() { 35 } else { 20 }) {
+                    return self.entry_fault("比赛入口加载超时，未重复提交，已停止输入");
+                }
+                return self.entry_wait("比赛入口正在加载，等待加载完成。");
+            }
+        }
         if self.match_active() || (current && matches!(page, PageKind::MatchStartPage | PageKind::FullTime))
             || Self::confirmed_match_destination(page, obs, fresh)
         {
@@ -250,6 +275,16 @@ impl BotEngine {
                 return self.entry_fault("配对超过 90 秒仍未核实开赛，已停止输入");
             }
             if !current || pairing || (!modal && matches!(page, PageKind::Unknown | PageKind::LeaguePage | PageKind::Black)) {
+                // Only slow repeated, unambiguous pairing polls. Every poll
+                // still takes fresh OCR, and the original 90s timeout stands.
+                let elapsed = now.saturating_duration_since(start);
+                if pairing && obs.probes.has_pixels && !obs.yolo_timed_out
+                    && elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(89)
+                {
+                    self.wait_watch.force_read = true;
+                    self.entry_reason("match_entry_review", "正在配对，等待开赛画面。");
+                    return Some(BotAction::Wait(400));
+                }
                 return self.entry_wait("正在配对，等待开赛画面。");
             }
             self.match_entry = Default::default();
@@ -258,7 +293,6 @@ impl BotEngine {
         let pending = self.match_entry.pending.as_ref().map(|p| p.entry);
         let hub = page == PageKind::MatchHub
             || crate::scenarios::classify_menu(obs) == crate::scenarios::MenuScreen::MatchHub;
-        let loading = obs.probes.loading_veto(true);
         // A transient non-hub classification must not renew either the
         // one-shot recovery or the deadline. Keep destination actions independent.
         if let Some(scan) = &mut self.match_entry.locating {
@@ -284,15 +318,16 @@ impl BotEngine {
             self.match_entry = Default::default();
             return None;
         }
-        let ladder = mode == "intlladder" && classify_ai_ladder(obs) != AlScreen::None;
+        let ladder_page = if mode == "intlladder" { classify_ai_ladder(obs) } else { AlScreen::None };
+        let ladder = ladder_page != AlScreen::None;
         let league = mode == "intl" && crate::match_brain::has_my_league_home_layout(obs);
         let home = obs.contains_joined("前往比赛") && (league
             || (weekly && matches!(frame.scenario.weekly_page(), WkScreen::EventHome | WkScreen::TeamEffortHome))
-            || (ladder && classify_ai_ladder(obs) == AlScreen::DivisionHome));
+            || ladder_page == AlScreen::DivisionHome);
         let destination = !hub && (modal || !matches!(page, PageKind::Unknown | PageKind::LeaguePage | PageKind::Black)
             || (pending == Some(Entry::Hub) && (weekly || ladder || league))
             || (weekly && !matches!(frame.scenario.weekly_page(), WkScreen::EventHome | WkScreen::TeamEffortHome))
-            || (ladder && classify_ai_ladder(obs) == AlScreen::CategorySelect)
+            || ladder_page == AlScreen::CategorySelect
             || crate::match_brain::is_league_season_end(obs));
         if current && !loading && !hub && (destination || home) {
             if modal || !home || pending == Some(Entry::Hub) {
@@ -302,7 +337,15 @@ impl BotEngine {
         }
         if let Some(p) = &self.match_entry.pending {
             let delay = match p.entry { Entry::Hub => 3500, Entry::Launch => 5000 };
-            if now.duration_since(p.first) >= Duration::from_secs(20)
+            let age = now.saturating_duration_since(p.first);
+            // During the extra window accept only a destination. An old home
+            // flashing back must not get another press or a new deadline.
+            if p.last_loading.is_some_and(|at| age < Duration::from_secs(35)
+                && (age >= Duration::from_secs(20) || now.saturating_duration_since(at) < Duration::from_secs(1)))
+            {
+                return self.entry_wait("入口已提交，等待加载后的目标页。");
+            }
+            if age >= Duration::from_secs(20)
                 || (p.presses >= 3 && now.duration_since(p.last) >= Duration::from_millis(delay))
             {
                 return self.entry_fault(match p.entry {
@@ -364,11 +407,12 @@ impl BotEngine {
             if hub_protected(obs) {
                 return self.entry_wait("比赛页检测到敏感操作或其他弹窗，等待复核。");
             }
+            let title = obs.focused_hub_slot.and_then(|slot| input_review::unique_title(obs, slot));
             // One non-input recovery during the existing 30s window. Never
             // reset a submitted entry, card-confirmation counter or timer.
             if let Some(scan) = &mut self.match_entry.locating {
                 if !scan.recovered && now.duration_since(scan.since) >= Duration::from_secs(12)
-                    && (obs.focused_hub_slot.is_none() || obs.hub_focus_needs_retry)
+                    && (title.is_none() || obs.hub_focus_needs_retry)
                     && obs.probes.has_pixels && !obs.yolo_timed_out && hub_header(obs)
                     && !obs.contains_any(&["确认", "取消", "是否", "签约", "付款"])
                     && !popup_safety::navigation_spend_prompt(obs)
@@ -379,7 +423,7 @@ impl BotEngine {
                     scan.recovered = true;
                     self.static_ocr_pixels = None;
                     self.pending_ui_refresh = true;
-                    self.diag_logs.push(format!("[比赛入口] 目标={target}，焦点缺失或冲突，重新定位一次，未发送按键"));
+                    self.diag_logs.push(format!("[比赛入口] 目标={target}，焦点或标题未核实，重新定位一次，未发送按键"));
                     return self.entry_wait("已清理入口导航，正在重新定位焦点。");
                 }
             }
@@ -389,7 +433,7 @@ impl BotEngine {
             let Some(slot) = obs.focused_hub_slot else {
                 return self.entry_wait("等待比赛页高亮卡片。");
             };
-            let Some(title) = input_review::unique_title(obs, slot) else {
+            let Some(title) = title else {
                 return self.entry_wait("等待确认当前高亮卡片标题。");
             };
             (title == target).then_some((entry, slot))

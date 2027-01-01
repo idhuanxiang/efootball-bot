@@ -2093,8 +2093,13 @@
             list.probes.weekly_challenge_locks[1] = true;
             assert!(matches!(s.step(&list,&cfg), BotAction::Wait(_)));
             list.probes.weekly_challenge_locks[1] = false;
-            assert!(s.step(&list,&cfg).is_confirm());
+            assert_eq!(s.step(&list,&cfg), BotAction::Confirm.with_wait(650));
+            s.discard_frame_review();
             assert!(matches!(s.step(&list,&cfg), BotAction::Wait(_)));
+            let mut loading = loss_home();
+            loading.probes.corner_loading_verified = true;
+            assert!(matches!(s.step(&loading,&cfg), BotAction::Wait(_)));
+            assert!(s.failed_return.is_some());
             assert!(matches!(s.step(&loss_home(),&cfg), BotAction::Wait(_)));
             assert!(s.step(&loss_home(),&cfg).is_confirm());
             assert!(s.challenge_checked.contains(&1) && !s.challenge_checked.contains(&2));
@@ -2771,5 +2776,57 @@ fn navigation_recovers_delayed_right_by_relocating_the_same_card() {
     }
     assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
     assert_eq!(s.slot_index(), 3);
+    assert_eq!(s.done_slots().len(), 3);
+}
+
+#[test]
+fn v516_weekly_four_to_six_cards_reanchor_on_missing_position_once() {
+    for total in 4..=6 {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+        list.probes.has_pixels = true;
+        list.probes.weekly_list_focus = crate::probes::WeeklyListFocus::AiCard;
+        s.done_slots.extend(0..total as i32 - 1);
+        set_list_position(&mut list, 0, total);
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+        list.probes.weekly_list_position = None;
+        for _ in 0..11 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+        for index in 0..total {
+            set_list_position(&mut list, index, total);
+            if index > 0 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
+            if index + 1 == total { break; }
+            assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+        }
+        assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
+        assert_eq!(s.final_card_submitted, Some(total as i32 - 1));
+        assert_eq!(s.done_slots().len(), total - 1);
+    }
+}
+
+#[test]
+fn v516_late_activity_motion_cannot_use_stale_frames_or_renew_forever() {
+    let cfg = AppConfig::default();
+    let mut s = WeeklyScenario::new();
+    let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+    list.probes.has_pixels = true;
+    list.probes.weekly_list_focus = crate::probes::WeeklyListFocus::AiCard;
+    s.done_slots.extend(0..3);
+    set_list_position(&mut list, 0, 5);
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    for _ in 0..11 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
+    set_list_position(&mut list, 1, 5);
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    list.evidence_stale = true;
+    assert!(matches!(s.step(&list, &cfg), BotAction::Wait(_)));
+    list.evidence_stale = false;
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+    set_list_position(&mut list, 0, 5);
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    list.probes.weekly_list_position = None;
+    for _ in 0..11 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
+    assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
+    assert!(s.should_stop());
     assert_eq!(s.done_slots().len(), 3);
 }

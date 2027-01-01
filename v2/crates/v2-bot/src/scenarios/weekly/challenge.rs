@@ -370,7 +370,13 @@ impl WeeklyScenario {
             }
         }
         self.note_decision("weekly_card_retry", "挑战清单", "上场挑战未完成，已核实原卡焦点，重新进入。");
-        Some(BotAction::Confirm)
+        // Arm the adaptive page check on the single retry after a failed challenge.
+        // A clean home releases it early. A lingering list never triggers a second A.
+        Some(if self.failed_return.is_some() {
+            BotAction::Confirm.with_wait(650)
+        } else {
+            BotAction::Confirm
+        })
     }
 
     fn wait_for_played_card(&mut self, played: PlayedChallenge) -> BotAction {

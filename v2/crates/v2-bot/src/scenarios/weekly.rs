@@ -604,25 +604,34 @@ impl WeeklyScenario {
         BotAction::Wait(220)
     }
 
+    // Only the verified AI card row can request a left move. A missing
+    // position and a swallowed Right share one retry for the same target.
+    fn retry_tail_or_wait(&mut self, obs: &Observation) -> BotAction {
+        self.tail.settling = None;
+        if self.final_card_waits >= 11 && self.tail.from.is_some() && !self.tail.retried
+            && obs.probes.weekly_list_focus == crate::probes::WeeklyListFocus::AiCard
+            && !obs.evidence_stale && !obs.mostly_black && !obs.probes.loading_veto(true)
+            && obs.probes.has_pixels && !obs.probes.dialog_panel_on_black
+            && !obs.probes.unlabelled_popup_button && classify::list_controls_clear(obs)
+        {
+            self.tail = TailScan { retried: true, left_moves: 1, ..Default::default() };
+            self.final_card_waits = 0;
+            self.logs.push(format!("[周活动] 未核实右移，返回首卡后重新定位第 {} 张活动卡一次", self.slot_index + 1));
+            return BotAction::DpadLeft.with_wait(180);
+        }
+        self.wait_for_tail()
+    }
+
     // The end marker means rightmost, not slot four. Start from the verified
     // first card and advance only after each Right has a settled visual receipt.
     fn verify_tail_card(&mut self, obs: &Observation) -> BotAction {
-        let Some(pos) = obs.probes.weekly_list_position else { return self.wait_for_tail() };
+        let Some(pos) = obs.probes.weekly_list_position else { return self.retry_tail_or_wait(obs) };
         let last = obs.probes.weekly_list_card_edge == Some(3);
         if let Some(from) = self.tail.from {
             let moved = pos.column == from.column + 1
                 || (pos.column == from.column && pos.column > 0 && pos.distance(from) >= 14);
             if !moved {
-                self.tail.settling = None;
-                // The first Right may have been dropped or delayed. Re-anchor
-                // before walking to the same target; never count an unverified move.
-                if self.final_card_waits >= 11 && !self.tail.retried {
-                    self.tail = TailScan { retried: true, left_moves: 1, ..Default::default() };
-                    self.final_card_waits = 0;
-                    self.logs.push(format!("[周活动] 未核实右移，返回首卡后重新定位第 {} 张活动卡一次", self.slot_index + 1));
-                    return BotAction::DpadLeft.with_wait(180);
-                }
-                return self.wait_for_tail();
+                return self.retry_tail_or_wait(obs);
             }
             if !self.tail.settling.is_some_and(|(prev, edge)| {
                 edge == last && prev.column == pos.column && prev.distance(pos) <= 5
@@ -632,8 +641,12 @@ impl WeeklyScenario {
                 // A verified movement on the last observation deserves its
                 // normal second frame; a fluctuating receipt cannot renew the budget.
                 if first_receipt && self.final_card_waits == 11 {
+                    // An intervening unknown focus clears settling, but must
+                    // not renew the last sample allowance on each flicker.
+                    self.final_card_waits += 1;
                     return BotAction::Wait(220);
                 }
+                if self.final_card_waits >= 11 { return self.retry_tail_or_wait(obs); }
                 return self.wait_for_tail();
             }
             self.tail.index += 1;
@@ -1410,7 +1423,10 @@ impl Scenario for WeeklyScenario {
         true
     }
 
-    fn discard_frame_review(&mut self) { self.reward = Default::default(); }
+    fn discard_frame_review(&mut self) {
+        self.reward = Default::default();
+        self.tail.settling = None;
+    }
     fn needs_frame_review(&self) -> bool { self.reward.pending() }
 
     fn review_frame(&mut self, obs: &Observation, fresh: bool,
@@ -2160,6 +2176,7 @@ impl Scenario for WeeklyScenario {
             if focus == AiCard {
                 self.list_focus_waits = 0;
             } else {
+                self.tail.settling = None;
                 if focus != Unknown {
                     self.tail = TailScan { retried: self.tail.retried, ..Default::default() };
                     self.seq.clear();
