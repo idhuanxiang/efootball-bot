@@ -970,6 +970,10 @@
         set_list_position(&mut list, 0, 5);
         assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
         for _ in 0..11 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+        assert_eq!(s.slot_index(), 3);
+        for _ in 0..11 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
         assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
         assert!(s.should_stop());
         assert_ne!(s.stop_reason.as_deref(), Some(WEEKLY_COMPLETED_STOP_REASON));
@@ -2713,4 +2717,59 @@ fn release_replay_weekly_difficulty_stadium_rejects_unsafe_or_unowned_frames() {
     let mut unowned = WeeklyScenario::new();
     assert!(!unowned.ui_transition_reached(&obs));
     assert!(!unowned.step(&obs, &cfg).is_confirm());
+}
+
+#[test]
+fn navigation_recovers_weekly_loading_without_duplicate_input() {
+    let cfg = AppConfig::default();
+    for modal in [false, true] {
+        let mut s = expired_weekly_difficulty(modal, WkPhase::Flow);
+        let mut page = clipped_weekly_stadium_preview();
+        page.probes.corner_loading_verified = true;
+        for _ in 0..3 {
+            assert_eq!(s.step(&page, &cfg), BotAction::Wait(300));
+            assert!(!s.should_stop());
+        }
+        let mut unknown = Observation::default();
+        unknown.probes.has_pixels = true;
+        assert!(matches!(s.step(&unknown, &cfg), BotAction::Wait(_)));
+        assert!(!s.should_stop());
+        page.probes.corner_loading_verified = false;
+        assert!(s.step(&page, &cfg).is_confirm());
+    }
+}
+
+#[test]
+fn navigation_recovers_delayed_right_by_relocating_the_same_card() {
+    let cfg = AppConfig::default();
+    let mut s = WeeklyScenario::new();
+    let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+    list.probes.has_pixels = true;
+    list.probes.weekly_list_focus = crate::probes::WeeklyListFocus::AiCard;
+    list.probes.weekly_card_green_checks = [true; 4];
+    set_list_position(&mut list, 0, 5);
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    for _ in 0..11 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
+    // A real receipt may arrive on the last allowed observation; give it the
+    // normal second frame for settling, not an immediate stop or extra Right.
+    let mut late = WeeklyScenario::new();
+    let mut late_list = list.clone();
+    assert_eq!(late.step(&late_list, &cfg), BotAction::DpadRight.with_wait(180));
+    for _ in 0..11 { assert_eq!(late.step(&late_list, &cfg), BotAction::Wait(220)); }
+    set_list_position(&mut late_list, 1, 5);
+    assert_eq!(late.step(&late_list, &cfg), BotAction::Wait(220));
+    assert_eq!(late.step(&late_list, &cfg), BotAction::DpadRight.with_wait(180));
+    assert!(!late.should_stop());
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+    set_list_position(&mut list, 1, 5);
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+    set_list_position(&mut list, 0, 5);
+    for index in 1..=3 {
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+        set_list_position(&mut list, index, 5);
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    }
+    assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
+    assert_eq!(s.slot_index(), 3);
+    assert_eq!(s.done_slots().len(), 3);
 }

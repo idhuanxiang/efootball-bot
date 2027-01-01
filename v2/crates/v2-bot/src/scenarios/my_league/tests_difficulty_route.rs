@@ -328,3 +328,27 @@
         cutscene.mostly_black = true;
         assert_eq!(s.step(&cutscene, &cfg), BotAction::Wait(600));
     }
+
+    #[test]
+    fn navigation_recovers_league_loading_without_repeating_difficulty() {
+        let mut s = MyLeagueScenario::new();
+        let cfg = AppConfig::default();
+        let mut page = clipped_stadium_footer();
+        page.probes.corner_loading_verified = true;
+        s.difficulty_launch_deadline = Some(Instant::now());
+        for _ in 0..3 {
+            assert_eq!(s.step(&page, &cfg), BotAction::Wait(300));
+            assert!(!s.should_stop() && s.difficulty_launch_deadline.is_some());
+        }
+        // A single fresh OCR miss between loading and the verified destination must not stop.
+        let mut unknown = Observation::default();
+        unknown.probes.has_pixels = true;
+        assert!(matches!(s.step(&unknown, &cfg), BotAction::Wait(_)));
+        assert!(!s.should_stop());
+        page.probes.corner_loading_verified = false;
+        assert_eq!(s.step(&page, &cfg), BotAction::Confirm);
+        s.difficulty_launch_deadline = Some(Instant::now() - Duration::from_secs(31));
+        page.probes.corner_loading_verified = true;
+        assert_eq!(s.step(&page, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+    }

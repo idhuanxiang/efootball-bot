@@ -435,6 +435,21 @@ Invoke-ReplaySuite -CargoArgs (@(
     '--', '--exact', '--test-threads=1', '--format', 'pretty', '--color', 'never'
 ) + $expectedV502Engine) -ExpectedTests $expectedV502Engine
 
+# Navigation recovery from v5.1.4: exact cases must all run, never silently skip.
+$expectedV515Navigation = @(
+    'engine::tests::navigation_recovers_gpu_overlay_without_discarding_prices',
+    'engine::tests::navigation_recovers_conflicting_focus_once_without_pressing_or_renewing',
+    'scenarios::ai_ladder::tests::navigation_recovers_loading_then_ignores_old_division_flashback',
+    'scenarios::my_league::league_difficulty_route_tests::navigation_recovers_league_loading_without_repeating_difficulty',
+    'scenarios::pre_match::navigation_recovers_difficulty_grace_only_for_its_verified_loading',
+    'scenarios::weekly::tests::navigation_recovers_weekly_loading_without_duplicate_input',
+    'scenarios::weekly::tests::navigation_recovers_delayed_right_by_relocating_the_same_card'
+)
+Invoke-ReplaySuite -CargoArgs (@(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--lib',
+    '--', '--exact', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) + $expectedV515Navigation) -ExpectedTests $expectedV515Navigation
+
 $expectedV502Host = @(
     'bot_host::worker::render_tests::recovery_accepts_complete_weak_decoration_in_two_frames',
     'bot_host::worker::render_tests::recovery_waits_for_real_ring_to_clear_and_two_new_frames',

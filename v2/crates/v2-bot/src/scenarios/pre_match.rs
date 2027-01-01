@@ -1,7 +1,38 @@
 //! Contextual pre-match evidence shared by pending difficulty transitions.
 
 use super::{cx, cy, norm, word_contains, MenuScreen};
-use crate::Observation;
+use crate::{BotAction, Observation};
+use std::time::{Duration, Instant};
+
+/// Remember only a fresh, independently verified loader for the exact pending submission.
+pub(super) fn remember_difficulty_loading(obs: &Observation, deadline: Option<Instant>, anchor: &mut Option<Instant>) {
+    if *anchor != deadline {
+        *anchor = None;
+    }
+    if deadline.is_some() && !obs.evidence_stale && obs.probes.has_pixels
+        && obs.probes.corner_loading_verified
+    {
+        *anchor = deadline;
+    }
+}
+
+/// The original deadline remains the anchor: a missing ring cannot renew the grace.
+pub(super) fn effective_difficulty_deadline(deadline: Instant, anchor: Option<Instant>) -> Instant {
+    if anchor == Some(deadline) { deadline + Duration::from_secs(15) } else { deadline }
+}
+
+/// A confirmed transition can outlive the ordinary OCR timeout. Keep the
+/// original deadline as the anchor even when loading and black frames alternate.
+pub(super) fn difficulty_transition_wait(obs: &Observation, deadline: Instant) -> Option<BotAction> {
+    if !obs.evidence_stale && !obs.mostly_black && !obs.probes.corner_loading_verified {
+        return None;
+    }
+    Some(if deadline.elapsed() < Duration::from_secs(15) {
+        BotAction::Wait(300)
+    } else {
+        BotAction::Nothing
+    })
+}
 
 /// Layout is a fallback for ordinary pre-match navigation, not a popup decision.
 pub(super) fn can_use_pre_match_layout(obs: &Observation, screen: MenuScreen) -> bool {
@@ -63,4 +94,31 @@ pub(super) fn stadium_after_difficulty(
                 || (obs.probes.pre_match_stadium_layout
                     && (settings || partial_next || title_rows.into_iter().all(|seen| seen)))))
         }
+}
+
+#[cfg(test)]
+#[test]
+fn navigation_recovers_difficulty_grace_only_for_its_verified_loading() {
+    let first = Instant::now() - Duration::from_secs(16);
+    let second = first + Duration::from_secs(1);
+    let mut anchor = None;
+    let mut o = Observation::default();
+    o.probes.has_pixels = true;
+    o.probes.corner_loading_spinner = true;
+    remember_difficulty_loading(&o, Some(first), &mut anchor);
+    assert_eq!(effective_difficulty_deadline(first, anchor), first);
+    o.probes.corner_loading_verified = true;
+    o.evidence_stale = true;
+    remember_difficulty_loading(&o, Some(first), &mut anchor);
+    assert_eq!(anchor, None);
+    o.evidence_stale = false;
+    remember_difficulty_loading(&o, Some(first), &mut anchor);
+    assert_eq!(effective_difficulty_deadline(first, anchor), first + Duration::from_secs(15));
+    assert!(Instant::now() > effective_difficulty_deadline(first, anchor));
+    o.probes.corner_loading_verified = false;
+    remember_difficulty_loading(&o, Some(first), &mut anchor);
+    assert_eq!(anchor, Some(first));
+    remember_difficulty_loading(&o, Some(second), &mut anchor);
+    assert_eq!(effective_difficulty_deadline(second, anchor), second);
+    assert_eq!(anchor, None);
 }

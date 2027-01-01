@@ -1361,6 +1361,27 @@ fn ladder_fix_local_frames() {
             if name == "hub.png" { e.cfg.ai_ladder.stop_at_rating = 2300; }
             let o = e.observe(&frame, &mut vision).unwrap();
             if name == "hub.png" {
+                for mode in ["intl", "intlweekly", "intlladder", "intlstud"] {
+                    for label in ["GPU", "GPU 86°C", "100 GP"] {
+                        let price = label == "100 GP";
+                        let page = o.with_additional_words([Word {
+                            text: label.into(), x: 0.52, y: if price { 0.4 } else { 0.005 },
+                            w: 0.085, h: 0.02, score: 0.99,
+                        }]);
+                        let mut bot = r2_engine(mode);
+                        bot.cfg.ocr_tier = tier;
+                        let first = (0..5).map(|_| bot.tick(&page)).find(|a| !matches!(a, BotAction::Wait(_)));
+                        match first {
+                            None if price => {}
+                            Some(a) if !price && match mode {
+                                "intlstud" => a.is_back(),
+                                "intlweekly" => a.is_confirm(),
+                                _ => matches!(a.inner(), BotAction::DpadRight),
+                            } => assert_entry_submitted(&mut bot, &page, a),
+                            a => failures.push(format!("{tier:?} {mode} {label} {a:?}")),
+                        }
+                    }
+                }
                 for mode in ["intlstud", "intlstudbuy", "intlstudtrain"] {
                     let mut workshop = r2_engine(mode);
                     workshop.cfg.ocr_tier = tier;
@@ -4524,4 +4545,50 @@ fn stale_restart_evidence_is_cancelled_and_fresh_evidence_is_one_shot() {
     assert!(!engine.poll_side_channels().restart_requested);
     assert_eq!(cancelled.load(Ordering::SeqCst), 5);
     assert_eq!(failures.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn navigation_recovers_gpu_overlay_without_discarding_prices() {
+    for mode in ["intl", "intlweekly", "intlladder", "intlstud"] {
+        for (label, y, titled, allowed) in [
+            ("GPU", 0.005, false, true), ("GPU 86°C", 0.005, false, true), ("GPU 86℃", 0.005, false, true),
+            ("GPU 100 GP", 0.005, false, false), ("100 GP", 0.4, false, false), ("GPU", 0.4, false, false),
+            ("GPU", 0.055, true, true), ("GPU 86°C", 0.055, true, true),
+            ("GPU 100 GP", 0.055, true, false), ("100 GP", 0.4, true, false), ("GPU", 0.4, true, false),
+        ] {
+            let mut hub = promo_hub();
+            hub.words.push(Word { text: "返回".into(), x: 0.06, y: 0.92, w: 0.06, h: 0.03, score: 0.99 });
+            hub.probes.back_only_footer = true;
+            if titled {
+                hub.probes.client_y_offset = 39.0 / 759.0;
+                hub.probes.client_y_scale = 720.0 / 759.0;
+            }
+            hub.words.push(Word { text: label.into(), x: 0.52, y, w: 0.085, h: 0.02, score: 0.99 });
+            let mut e = r2_engine(mode);
+            let first = (0..5).map(|_| e.tick(&hub)).find(|a| a.is_back() || a.is_confirm()
+                || matches!(a.inner(), BotAction::DpadRight | BotAction::DpadLeft));
+            assert_eq!(first.is_some(), allowed, "{mode} {label} {y}: {first:?}");
+            if let Some(a) = first {
+                assert_eq!(a.is_back(), mode == "intlstud");
+                assert_entry_submitted(&mut e, &hub, a);
+            }
+        }
+    }
+}
+
+#[test]
+fn navigation_recovers_conflicting_focus_once_without_pressing_or_renewing() {
+    for mode in ["intlweekly", "intlladder", "intl"] {
+        let mut e = r2_engine(mode);
+        let mut hub = r2_hub();
+        hub.hub_focus_needs_retry = true;
+        for seconds in [0, 13, 13] {
+            e.match_entry.elapse(seconds);
+            assert!(matches!(e.tick(&hub), BotAction::Wait(_)));
+        }
+        assert_eq!(e.poll_side_channels().logs.iter().filter(|s| s.contains("重新定位一次")).count(), 1);
+        e.match_entry.elapse(5);
+        e.tick(&hub);
+        assert!(e.is_stopped());
+    }
 }

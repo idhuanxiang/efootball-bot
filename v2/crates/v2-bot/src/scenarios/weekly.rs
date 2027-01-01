@@ -51,6 +51,7 @@ struct TailScan {
     from: Option<crate::probes::WeeklyListPosition>,
     settling: Option<(crate::probes::WeeklyListPosition, bool)>,
     left_moves: u8,
+    retried: bool,
 }
 
 
@@ -195,6 +196,7 @@ pub struct WeeklyScenario {
     difficulty_modal_deadline: Option<Instant>,
     difficulty_modal_submitted: bool,
     difficulty_submit_deadline: Option<Instant>,
+    difficulty_loading_anchor: Option<Instant>,
     difficulty_submit_retried: bool,
     difficulty_moves: Seq,
     handoff_target: Option<String>,
@@ -307,6 +309,7 @@ impl WeeklyScenario {
             difficulty_modal_deadline: None,
             difficulty_modal_submitted: false,
             difficulty_submit_deadline: None,
+            difficulty_loading_anchor: None,
             difficulty_submit_retried: false,
             difficulty_moves: Seq::new(),
             handoff_target: None,
@@ -611,12 +614,26 @@ impl WeeklyScenario {
                 || (pos.column == from.column && pos.column > 0 && pos.distance(from) >= 14);
             if !moved {
                 self.tail.settling = None;
+                // The first Right may have been dropped or delayed. Re-anchor
+                // before walking to the same target; never count an unverified move.
+                if self.final_card_waits >= 11 && !self.tail.retried {
+                    self.tail = TailScan { retried: true, left_moves: 1, ..Default::default() };
+                    self.final_card_waits = 0;
+                    self.logs.push(format!("[周活动] 未核实右移，返回首卡后重新定位第 {} 张活动卡一次", self.slot_index + 1));
+                    return BotAction::DpadLeft.with_wait(180);
+                }
                 return self.wait_for_tail();
             }
             if !self.tail.settling.is_some_and(|(prev, edge)| {
                 edge == last && prev.column == pos.column && prev.distance(pos) <= 5
             }) {
+                let first_receipt = self.tail.settling.is_none();
                 self.tail.settling = Some((pos, last));
+                // A verified movement on the last observation deserves its
+                // normal second frame; a fluctuating receipt cannot renew the budget.
+                if first_receipt && self.final_card_waits == 11 {
+                    return BotAction::Wait(220);
+                }
                 return self.wait_for_tail();
             }
             self.tail.index += 1;
@@ -1689,6 +1706,19 @@ impl Scenario for WeeklyScenario {
         let obs = frame.observation;
         self.decision_reason = None;
         if self.stop_requested { return BotAction::Nothing; }
+        let pending = if self.difficulty_modal_submitted {
+            Some(*self.difficulty_modal_deadline.get_or_insert_with(|| Instant::now() + cfg.timing.verify_timeout()))
+        } else {
+            self.difficulty_submit_deadline
+        };
+        super::pre_match::remember_difficulty_loading(obs, pending, &mut self.difficulty_loading_anchor);
+        if let Some(action) = pending.and_then(|deadline| super::pre_match::difficulty_transition_wait(obs, deadline)) {
+            if action == BotAction::Nothing {
+                self.stop_requested = true;
+                self.stop_reason = Some("赛事等级确认后画面长时间未恢复，已停止，未重复按 A".into());
+            }
+            return action;
+        }
         if self.reward.pending() && (frame.weekly_page() != WkScreen::EventHome || !is_main_reward_done(obs)) {
             self.reward = Default::default();
         }
@@ -1891,9 +1921,9 @@ impl Scenario for WeeklyScenario {
                 self.difficulty_modal_submitted = false;
                 self.difficulty_modal_polls = 0;
                 self.difficulty_modal_deadline = None;
-            } else if *self.difficulty_modal_deadline
-                .get_or_insert_with(|| Instant::now() + cfg.timing.verify_timeout())
-                <= Instant::now()
+            } else if super::pre_match::effective_difficulty_deadline(
+                *self.difficulty_modal_deadline.get_or_insert_with(|| Instant::now() + cfg.timing.verify_timeout()),
+                self.difficulty_loading_anchor) <= Instant::now()
             {
                 self.stop_requested = true;
                 self.stop_reason = Some("赛事等级最终确认后未核验到下一页，已停止，未重复按 A".into());
@@ -1913,7 +1943,8 @@ impl Scenario for WeeklyScenario {
                 || matches!(ml, MenuScreen::MatchStartPage | MenuScreen::InMatch)
             {
                 self.difficulty_submit_deadline = None;
-            } else if !self.difficulty_submit_retried && wk == WkScreen::EventDifficulty
+            } else if !self.difficulty_submit_retried && self.difficulty_loading_anchor != Some(deadline)
+                && wk == WkScreen::EventDifficulty
                 && obs.probes.has_pixels && !obs.probes.dialog_panel_on_black
                 && !obs.probes.unlabelled_popup_button && obs.popup_buttons.is_empty()
                 && !has_ocr_ok_button(obs) && !obs.contains_joined("取消")
@@ -1927,8 +1958,9 @@ impl Scenario for WeeklyScenario {
                 self.difficulty_submit_deadline = Some(Instant::now() + cfg.timing.verify_timeout());
                 self.logs.push("[周活动] 赛事等级仍在目标高亮，核验新画面后补按一次 A".into());
                 return BotAction::Confirm.with_wait(if self.phase == WkPhase::ChallengeList { 800 } else { 2400 });
-            } else if Instant::now() >= deadline {
+            } else if Instant::now() >= super::pre_match::effective_difficulty_deadline(deadline, self.difficulty_loading_anchor) {
                 self.difficulty_submit_deadline = None;
+                self.difficulty_loading_anchor = None;
                 self.stop_requested = true;
                 self.stop_reason = Some("赛事等级确认后未识别到下一页，已停止，未继续按 A".into());
                 return BotAction::Nothing;
@@ -2129,7 +2161,7 @@ impl Scenario for WeeklyScenario {
                 self.list_focus_waits = 0;
             } else {
                 if focus != Unknown {
-                    self.tail = TailScan::default();
+                    self.tail = TailScan { retried: self.tail.retried, ..Default::default() };
                     self.seq.clear();
                     self.slot_press_queued = false;
                     self.slot_submitted = None;

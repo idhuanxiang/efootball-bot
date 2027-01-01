@@ -591,11 +591,58 @@ fn release_replay_ladder_late_promotion_rejects_unverified_receipts() {
     ambiguous.replace_words(ambiguous.words.clone());
     let mut unlabelled = receipt.clone();
     unlabelled.probes.unlabelled_popup_button = true;
-    for frame in [&loading, &stale, &sensitive, &ambiguous, &unlabelled] {
+    let mut pending = AiLadderScenario::new();
+    pending.promotion = Some((5, Approve, Instant::now() - Duration::from_secs(16)));
+    assert_eq!(pending.priority_control(&loading, &cfg), Some(BotAction::Wait(220)));
+    assert_eq!(pending.promotion_receipts_seen, 0);
+    assert!(pending.promotion_late_receipt_at.is_none());
+    pending.promotion = Some((5, Approve, Instant::now() - Duration::from_secs(21)));
+    assert_eq!(pending.priority_control(&loading, &cfg), Some(BotAction::Nothing));
+    assert!(pending.should_stop() && !pending.goal_completed());
+    let mut cancel = receipt.clone();
+    cancel.popup_buttons.push(crate::popup_brain::PopupButton {
+        label: "取消".into(), is_confirm: false, center_x: 0.5, center_y: 0.65,
+        w: 0.1, h: 0.04, luma: 160, accent: 0.9,
+    });
+    let spend = receipt.with_additional_words([w("确认付款", 0.4, 0.5)]);
+    let release = receipt.with_additional_words([w("解约", 0.4, 0.5)]);
+    for frame in [&stale, &sensitive, &ambiguous, &unlabelled, &cancel, &spend, &release] {
         let mut s = AiLadderScenario::new();
         s.promotion = Some((5, Approve, Instant::now() - Duration::from_secs(16)));
         assert_eq!(s.priority_control(frame, &cfg), Some(BotAction::Nothing));
         assert!(s.should_stop() && !s.goal_completed());
         assert_eq!(s.completed_menu_objectives(), 0);
     }
+}
+
+#[test]
+fn navigation_recovers_loading_then_ignores_old_division_flashback() {
+    use crate::probes::LadderSkipFocus::{Approve, Skip};
+    let mut cfg = AppConfig::default();
+    cfg.ai_ladder.auto_skip_division = true;
+    cfg.ai_ladder.stop_at_division = 3;
+    let mut s = AiLadderScenario::new();
+    let mut page = obs(vec![w("加载中", 0.4, 0.4)], vec![]);
+    page.probes.has_pixels = true;
+    page.probes.corner_loading_verified = true;
+    let sent = Instant::now() - Duration::from_secs(16);
+    s.promotion = Some((5, Approve, sent));
+    assert_eq!(s.priority_control(&page, &cfg), Some(BotAction::Wait(220)));
+    assert_eq!(s.promotion, Some((5, Approve, sent)));
+    page.probes.corner_loading_verified = false;
+    page.replace_words(vec![w("已升级至组别4", 0.4, 0.3), w("OK", 0.45, 0.65)]);
+    assert!(s.priority_control(&page, &cfg).unwrap().is_confirm());
+    page.replace_words(vec![w("组别5", 0.1, 0.04), w("前往比赛", 0.09, 0.23),
+        w("当前积分", 0.6, 0.3), w("跳过", 0.4, 0.22)]);
+    page.probes.ladder_skip_focus = Some(Skip);
+    for _ in 0..3 { assert_eq!(s.priority_control(&page, &cfg), Some(BotAction::Wait(220))); }
+    assert_eq!(s.completed_menu_objectives(), 0);
+    page.replace_words(vec![w("组别4", 0.1, 0.04), w("前往比赛", 0.09, 0.23)]);
+    assert_eq!(s.priority_control(&page, &cfg), None);
+    assert_eq!(s.completed_menu_objectives(), 1);
+    s.reset();
+    s.promotion = Some((5, Approve, Instant::now() - Duration::from_secs(21)));
+    page.probes.corner_loading_verified = true;
+    assert_eq!(s.priority_control(&page, &cfg), Some(BotAction::Nothing));
+    assert!(s.should_stop());
 }

@@ -280,6 +280,7 @@ pub struct AiLadderScenario {
     promotion_receipts_seen: u8,
     /// One bounded grace starts only on an unseen, verified late receipt.
     promotion_late_receipt_at: Option<Instant>,
+    approval_loading_seen: bool,
     promoted_from: u16,
     promotion_detail: &'static str,
     division_logged: i32,
@@ -318,6 +319,7 @@ impl AiLadderScenario {
         self.promotion_notice = None;
         self.promotion_receipts_seen = 0;
         self.promotion_late_receipt_at = None;
+        self.approval_loading_seen = false;
     }
 
     fn late_receipt_window_open(&self, sent: Instant) -> bool {
@@ -329,7 +331,8 @@ impl AiLadderScenario {
 
     fn approval_expired(&self, sent: Instant) -> bool {
         sent.elapsed() >= Self::APPROVAL_TIMEOUT
-            && (self.promotion_late_receipt_at.is_none() || !self.late_receipt_window_open(sent))
+            && (!(self.approval_loading_seen || self.promotion_late_receipt_at.is_some())
+                || !self.late_receipt_window_open(sent))
     }
 
     fn stop_promotion_review(&mut self) -> BotAction {
@@ -361,6 +364,7 @@ impl AiLadderScenario {
             promotion_notice: None,
             promotion_receipts_seen: 0,
             promotion_late_receipt_at: None,
+            approval_loading_seen: false,
             promoted_from: 0,
             promotion_detail: "",
             division_logged: 0,
@@ -684,6 +688,26 @@ impl AiLadderScenario {
     }
 }
 
+fn verified_promotion_ok(obs: &Observation) -> bool {
+    if obs.probes.unlabelled_popup_button || obs.contains_any(&["取消", "覆盖", "解约", "付款", "使用金币",
+        "支付", "购买", "消耗", "放弃", "删除"])
+        || crate::engine::popup_safety::sensitive_reason(obs).is_some()
+    {
+        return false;
+    }
+    let mut labels = obs.words.iter().filter(|w| w.text.trim().eq_ignore_ascii_case("ok"));
+    let Some(ok) = labels.next() else { return false };
+    if labels.next().is_some() || !(0.44..0.56).contains(&cx(ok)) || !(0.53..0.81).contains(&cy(ok)) {
+        return false;
+    }
+    match obs.popup_buttons.as_slice() {
+        [] => true,
+        [button] => button.is_confirm && button.label.eq_ignore_ascii_case("ok")
+            && (button.center_x - cx(ok)).abs() < 0.06 && (button.center_y - cy(ok)).abs() < 0.06,
+        _ => false,
+    }
+}
+
 impl Default for AiLadderScenario {
     fn default() -> Self {
         Self::new()
@@ -727,6 +751,11 @@ impl Scenario for AiLadderScenario {
         }
         let approval_loading = self.promotion.is_some_and(|(_, focus, _)| focus == Approve)
             && obs.probes.loading_veto(true);
+        // Only a fresh loading ring buys time, never a stale frame or a weak hint.
+        // Gaps in OCR cannot restart the original 20-second absolute deadline.
+        if approval_loading && obs.probes.has_pixels && !obs.evidence_stale {
+            self.approval_loading_seen = true;
+        }
         if obs.evidence_stale || obs.mostly_black || !obs.probes.has_pixels || approval_loading {
             self.promotion_exit = None;
             self.promotion_detail = "晋级画面过期、黑屏、加载或缺少像素，等待新帧。";
@@ -756,10 +785,7 @@ impl Scenario for AiLadderScenario {
                 && self.promotion_receipts_seen & receipt_bit == 0;
             if (in_time || new_late_receipt)
                 && (new_round || obs.contains_joined("已升级至组别"))
-                && !obs.contains_any(&["取消", "支付", "购买", "覆盖", "消耗", "放弃", "删除"])
-                && obs.words.iter().filter(|w| w.text.trim().eq_ignore_ascii_case("ok")
-                    && (0.44..0.56).contains(&cx(w)) && (0.53..0.81).contains(&cy(w))).count() == 1
-                && !obs.probes.unlabelled_popup_button && obs.popup_buttons.len() <= 1
+                && verified_promotion_ok(obs)
             {
                 if self.promotion_notice.is_some_and(|(last, at)| last == new_round
                     && at.elapsed() < Duration::from_millis(1500)) {
@@ -775,19 +801,14 @@ impl Scenario for AiLadderScenario {
                 return Some(BotAction::Confirm.with_wait(350));
             }
             // Approval is a one-shot submission. Wait through unchanged or
-            // partially-read dialogs; a fresh home with a new division (or an
-            // observed promotion receipt) is required before navigating again.
+            // partially-read dialogs. Closing OK does not change the division:
+            // the old home can briefly reappear before the new home loads.
             let current_division = parse_division(obs);
             if classify_ai_ladder(obs) == AlScreen::DivisionHome && Seq::current_menu(obs)
                 && !popup_on_top(obs) && !obs.contains_joined("跳过剩余比赛")
                 && !obs.contains_joined("结束本轮前往下一轮")
-                && current_division.is_some_and(|div| div < approved_division
-                    || self.promotion_notice.is_some()) {
-                // Only a lower division number after approval earns credit,
-                // once per source division even if the same receipt returns.
-                if current_division.is_some_and(|div| div < approved_division) {
-                    self.promoted_from |= 1 << approved_division;
-                }
+                && current_division.is_some_and(|div| div < approved_division) {
+                self.promoted_from |= 1 << approved_division;
                 self.promotion_detail = "";
                 self.promotion = None;
                 self.promotion_since = None;

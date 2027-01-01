@@ -108,6 +108,18 @@ fn activity_art(obs: &Observation) -> Option<Vec<usize>> {
     None
 }
 
+// Match menus often include telemetry in the same OCR box as the temperature.
+// Strip only that complete token, never an arbitrary line containing "GPU".
+fn gpu_overlay(obs: &Observation, w: &crate::Word) -> bool {
+    if !(0.0..0.06).contains(&obs.probes.client_y(w.y + w.h)) { return false; }
+    let text = w.text.trim().to_ascii_uppercase();
+    let Some(rest) = text.strip_prefix("GPU") else { return false };
+    let value = rest.trim();
+    if value.is_empty() { return true; }
+    let number = value.strip_suffix("°C").or_else(|| value.strip_suffix('℃'));
+    number.is_some_and(|n| n.trim().parse::<u8>().is_ok_and(|temp| temp <= 150))
+}
+
 // Only called for a verified match menu with a visible Back control.
 // The performance overlay may include "GPU", which is not a GP price.
 pub(crate) fn verified_hub_promo_back(obs: &Observation) -> bool {
@@ -128,8 +140,7 @@ pub(crate) fn verified_hub_promo_back(obs: &Observation) -> bool {
             w.x >= left && w.x + w.w <= right && (0.74..0.85).contains(&crate::scenarios::cy(w))
                 && w.text.trim().trim_end_matches('。') == "赢得比赛并签下球员"
         });
-        let overlay = w.y + w.h < 0.06 && w.text.trim().eq_ignore_ascii_case("GPU");
-        !indices.contains(i) && !caption && !overlay
+        !indices.contains(i) && !caption && !gpu_overlay(obs, w)
     }).map(|(_, w)| w.clone()).collect());
     !local.contains_any(&["确认", "确定", "取消", "是否", "签约", "签下", "GP", "金币", "Confirm", "Proceed"])
         && !dialog_review::protected(&local)
@@ -137,6 +148,12 @@ pub(crate) fn verified_hub_promo_back(obs: &Observation) -> bool {
 }
 
 fn hub_protected(obs: &Observation) -> bool {
+    let mut menu;
+    let obs = if obs.words.iter().any(|w| gpu_overlay(obs, w)) {
+        menu = obs.clone();
+        menu.replace_words(obs.words.iter().filter(|w| !gpu_overlay(obs, w)).cloned().collect());
+        &menu
+    } else { obs };
     if !dialog_review::protected(obs) { return false; }
     if !obs.probes.has_pixels || obs.yolo_timed_out
         || obs.contains_any(&["确认", "确定", "取消", "是否", "签约", "GP", "金币", "Confirm", "Proceed"])
@@ -341,9 +358,6 @@ impl BotEngine {
         }
         let entry = if hub { Entry::Hub } else { Entry::Launch };
         let focus = if hub {
-            if obs.hub_focus_needs_retry {
-                return self.entry_wait("比赛页高亮边框与卡片位置有冲突，等待复核。");
-            }
             if !crate::hub_tiles::is_real_match_hub(obs, hub) {
                 return self.entry_wait("比赛页卡片标题不足，等待复核。");
             }
@@ -354,7 +368,8 @@ impl BotEngine {
             // reset a submitted entry, card-confirmation counter or timer.
             if let Some(scan) = &mut self.match_entry.locating {
                 if !scan.recovered && now.duration_since(scan.since) >= Duration::from_secs(12)
-                    && obs.focused_hub_slot.is_none() && obs.probes.has_pixels && !obs.yolo_timed_out && hub_header(obs)
+                    && (obs.focused_hub_slot.is_none() || obs.hub_focus_needs_retry)
+                    && obs.probes.has_pixels && !obs.yolo_timed_out && hub_header(obs)
                     && !obs.contains_any(&["确认", "取消", "是否", "签约", "付款"])
                     && !popup_safety::navigation_spend_prompt(obs)
                     && crate::hub_tiles::visible_tile_slot(obs, target)
@@ -364,9 +379,12 @@ impl BotEngine {
                     scan.recovered = true;
                     self.static_ocr_pixels = None;
                     self.pending_ui_refresh = true;
-                    self.diag_logs.push(format!("[比赛入口] 目标={target}，焦点缺失，重新定位一次，未发送按键"));
+                    self.diag_logs.push(format!("[比赛入口] 目标={target}，焦点缺失或冲突，重新定位一次，未发送按键"));
                     return self.entry_wait("已清理入口导航，正在重新定位焦点。");
                 }
+            }
+            if obs.hub_focus_needs_retry {
+                return self.entry_wait("比赛页高亮边框与卡片位置有冲突，等待复核。");
             }
             let Some(slot) = obs.focused_hub_slot else {
                 return self.entry_wait("等待比赛页高亮卡片。");

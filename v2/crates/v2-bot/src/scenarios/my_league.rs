@@ -158,6 +158,7 @@ pub struct MyLeagueScenario {
     /// 难度确认后核验下一页的墙钟截止：快机核验成功即提前退出，
     /// 慢机（30 帧老电脑）页面转换慢，给足等待而不是按次数判死。
     difficulty_launch_deadline: Option<Instant>,
+    difficulty_loading_anchor: Option<Instant>,
     difficulty_last_probe: Option<crate::probes::LeagueDifficultyProbe>,
     difficulty_same_reads: u8,
     key_rows_pending: bool,
@@ -263,6 +264,7 @@ impl MyLeagueScenario {
             difficulty_confirm_round: 0,
             difficulty_safe_attempts: 0,
             difficulty_launch_deadline: None,
+            difficulty_loading_anchor: None,
             difficulty_last_probe: None,
             difficulty_same_reads: 0,
             key_rows_pending: false,
@@ -1216,6 +1218,17 @@ impl Scenario for MyLeagueScenario {
         &mut self, base: &Observation, cfg: &AppConfig,
         reread: &mut crate::scenario::FragmentReread<'_>,
     ) -> BotAction {
+        super::pre_match::remember_difficulty_loading(base, self.difficulty_launch_deadline,
+            &mut self.difficulty_loading_anchor);
+        if let Some(action) = self.difficulty_launch_deadline
+            .and_then(|deadline| super::pre_match::difficulty_transition_wait(base, deadline))
+        {
+            if action == BotAction::Nothing {
+                self.stop_requested = true;
+                self.stop_reason = Some("联赛难度确认后画面长时间未恢复，已停止，未重复按 A".into());
+            }
+            return action;
+        }
         // Only the explicit player-buying scenario can accept a payment dialog.
         // Do not let any earlier league navigation queue supply a stray confirm.
         if base.contains_joined("付款确认") {
@@ -1354,8 +1367,10 @@ impl Scenario for MyLeagueScenario {
                 || back_home
             {
                 self.difficulty_launch_deadline = None;
-            } else if Instant::now() >= deadline {
+                self.difficulty_loading_anchor = None;
+            } else if Instant::now() >= super::pre_match::effective_difficulty_deadline(deadline, self.difficulty_loading_anchor) {
                 self.difficulty_launch_deadline = None;
+                self.difficulty_loading_anchor = None;
                 self.stop_requested = true;
                 self.stop_reason = Some("联赛难度确认后未核验到下一页，已停止，未重复按 A".into());
                 return BotAction::Nothing;

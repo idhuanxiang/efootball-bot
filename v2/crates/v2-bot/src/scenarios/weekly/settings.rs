@@ -30,7 +30,12 @@ impl WeeklyScenario {
             }
             let deadline = *self.difficulty_modal_deadline
                 .get_or_insert_with(|| Instant::now() + verify_timeout);
-            if Instant::now() >= deadline {
+            let effective = if self.difficulty_modal_submitted {
+                crate::scenarios::pre_match::effective_difficulty_deadline(deadline, self.difficulty_loading_anchor)
+            } else {
+                deadline
+            };
+            if Instant::now() >= effective {
                 self.stop_requested = true;
                 self.stop_reason = Some(if self.difficulty_modal_submitted {
                     "赛事等级最终确认后未离开弹窗，已停止，未重复按 A".into()
