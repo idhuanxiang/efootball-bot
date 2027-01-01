@@ -1188,14 +1188,104 @@ fn r2_hub() -> Observation {
     hub
 }
 
+struct EntryFixture;
+impl Capturer for EntryFixture {
+    fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> { Ok(None) }
+    fn backend_name(&self) -> &'static str { "fixture" }
+    fn recycle(&mut self, _: Vec<u8>) {}
+}
+
+fn assert_entry_submitted(e: &mut BotEngine, o: &Observation, action: BotAction) {
+    let evidence = FrameEvidence::from_observation(o, true, false, false);
+    let mut pad = RecordingPad::new();
+    let (sent, _) = e.execute_on_observation(action.clone(), o, evidence, 0, &mut EntryFixture, &mut pad);
+    assert_eq!(sent.inner(), action.inner());
+    assert!(e.last_feedback_submitted && pad.publish_calls > 0);
+}
+
+#[test]
+#[ignore = "EFB_LADDER_FRAMES must contain private promotion.png and hub.png"]
+fn ladder_fix_local_frames() {
+    use v2_core::config::OcrModelTier;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let dir = std::path::PathBuf::from(std::env::var_os("EFB_LADDER_FRAMES").unwrap());
+    let mut failures = Vec::new();
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let mut vision = Vision::from_models_dir(
+            root.join("src/EfootballBot/models"), v2_vision::Ep::Cpu,
+            v2_vision::VisionOptions { tier, ..Default::default() },
+        ).unwrap();
+        for name in ["promotion.png", "hub.png"] {
+            let (bgra, w, h) = v2_vision::load_image_bgra(&dir.join(name)).unwrap();
+            let frame = Frame { bgra, w, h, stride: w * 4, dbg: String::new() };
+            let mut e = r2_engine("intlladder");
+            e.cfg.ocr_tier = tier;
+            e.cfg.ai_ladder.auto_skip_division = true;
+            if name == "hub.png" { e.cfg.ai_ladder.stop_at_rating = 2300; }
+            let o = e.observe(&frame, &mut vision).unwrap();
+            let first = (0..3).map(|_| e.tick(&o)).find(|a| !matches!(a, BotAction::Wait(_)));
+            match first {
+                Some(a) if matches!(a.inner(), BotAction::DpadRight) => assert_entry_submitted(&mut e, &o, a),
+                other => failures.push(format!("{tier:?} {name} {other:?} {:?}", e.last_decision_reason)),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+fn promo_hub() -> Observation {
+    let mut hub = r2_hub();
+    hub.words.push(Word { text: "SIGN 1 RANDOM PLAYER!".into(), x: 0.09, y: 0.55,
+        w: 0.21, h: 0.04, score: 0.95 });
+    hub
+}
+
+#[test]
+fn ladder_fix_activity_art_preserves_target_and_two_frame_review() {
+    for (mode, slot) in [("intlweekly", 0), ("intlladder", 1), ("intl", 2)] {
+        let mut hub = promo_hub();
+        hub.focused_hub_slot = Some(slot);
+        assert!(dialog_review::protected(&hub));
+        let mut e = r2_engine(mode);
+        assert!(!e.tick(&hub).is_confirm());
+        let confirm = (0..4).map(|_| e.tick(&hub)).find(BotAction::is_confirm).expect(mode);
+        assert_entry_submitted(&mut e, &hub, confirm);
+        assert!(dialog_review::protected(&hub));
+    }
+}
+
+#[test]
+fn ladder_fix_never_confirms_spend_or_unverified_art() {
+    for text in ["Sign", "SIGN 1 RANDOM PLAYER!", "Buy now", "Pay 100 GP", "付款", "是否签约", "取消", "确认"] {
+        let mut hub = promo_hub();
+        hub.words.push(Word { text: text.into(), x: 0.45, y: 0.5, w: 0.1, h: 0.04, score: 0.95 });
+        let mut e = r2_engine("intlweekly");
+        assert!((0..5).all(|_| !e.tick(&hub).is_confirm()), "{text}");
+    }
+    for (x, y) in [(0.40, 0.55), (0.09, 0.75), (0.23, 0.55)] {
+        let mut hub = promo_hub();
+        let ad = hub.words.last_mut().unwrap();
+        ad.x = x;
+        ad.y = y;
+        let mut e = r2_engine("intlweekly");
+        assert!((0..5).all(|_| !e.tick(&hub).is_confirm()), "{x} {y}");
+    }
+    for case in ["modal", "conflict", "no pixels", "no header", "stale"] {
+        let mut hub = promo_hub();
+        match case {
+            "modal" => hub.probes.unlabelled_popup_button = true,
+            "conflict" => hub.hub_focus_needs_retry = true,
+            "no pixels" => hub.probes.has_pixels = false,
+            "no header" => hub.words[0].text.clear(),
+            _ => hub.evidence_stale = true,
+        }
+        let mut e = r2_engine("intlweekly");
+        assert!((0..5).all(|_| !e.tick(&hub).is_confirm()), "{case}");
+    }
+}
+
 #[test]
 fn r2_weekly_hub_rechecks_after_a_real_press_without_advancing() {
-    struct Source;
-    impl Capturer for Source {
-        fn next_frame(&mut self, _: u32) -> io::Result<Option<Frame>> { Ok(None) }
-        fn backend_name(&self) -> &'static str { "fixture" }
-        fn recycle(&mut self, _: Vec<u8>) {}
-    }
     let mut e = test_engine();
     e.register(Box::new(crate::scenarios::weekly::WeeklyScenario::new()));
     assert!(e.set_active("intlweekly"));
@@ -1203,7 +1293,7 @@ fn r2_weekly_hub_rechecks_after_a_real_press_without_advancing() {
     let mut pad = RecordingPad::new();
     let confirm = (0..5).map(|_| e.tick(&hub)).find(BotAction::is_confirm).expect("first A");
     let evidence = FrameEvidence::from_observation(&hub, true, false, false);
-    e.execute_on_observation(confirm, &hub, evidence, 0, &mut Source, &mut pad);
+    e.execute_on_observation(confirm, &hub, evidence, 0, &mut EntryFixture, &mut pad);
     assert!(e.last_feedback_submitted);
     e.match_entry.elapse(4);
     let actions: Vec<_> = (0..5).map(|_| e.tick(&hub)).collect();

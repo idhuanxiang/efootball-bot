@@ -195,6 +195,23 @@ pub fn parse_home_rating(obs: &Observation) -> Option<i32> {
     best.map(|(_, score)| score)
 }
 
+// Tiny 有时漏读积分栏标题。只接受组别主页右侧的完整晋级提示，
+// 不把说明文字当作可点击的跳过按钮或弹窗确认依据。
+fn has_promotion_banner(obs: &Observation) -> bool {
+    obs.contains_joined("组别分布")
+        && obs.popup_buttons.is_empty()
+        && !obs.probes.loading_veto(true)
+        && !obs.contains_any(&["付款", "签约", "兑换", "使用GP", "使用金币", "是否"])
+        && crate::engine::popup_safety::has_sensitive_english(obs).is_none()
+        && obs.words.iter().any(|w| {
+            if !(0.49..0.62).contains(&w.x) || !(0.25..0.34).contains(&cy(w)) {
+                return false;
+            }
+            let text = norm(&w.text);
+            text.contains("已成功升级") && text.contains("跳过剩余的比赛") && text.contains("下一轮")
+        })
+}
+
 /// 组别主页上的盖层弹窗探测（C# `AiLadderScenario.PopupOnTop`）。
 #[must_use]
 pub fn popup_on_top(obs: &Observation) -> bool {
@@ -714,7 +731,7 @@ impl Scenario for AiLadderScenario {
                 if focus == Cancel { BotAction::DpadUp } else { BotAction::Confirm }
             }
             Match | Info | Skip if !dialog && !obs.contains_joined("取消")
-                && Seq::current_menu(obs) && obs.contains_joined("当前积分") => {
+                && Seq::current_menu(obs) && (obs.contains_joined("当前积分") || has_promotion_banner(obs)) => {
                 if focus == Skip { BotAction::Confirm } else { BotAction::DpadRight }
             }
             _ => return wait,

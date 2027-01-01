@@ -62,6 +62,49 @@ fn ladder_home_needs_verified_focus_on_the_upper_left_card() {
 }
 
 #[test]
+fn ladder_fix_success_banner_can_replace_missing_points_on_verified_home() {
+    use crate::probes::LadderSkipFocus::*;
+    let mut cfg = AppConfig::default();
+    cfg.ai_ladder.auto_skip_division = true;
+    cfg.ai_ladder.stop_at_division = 3;
+    let banner = "你已成功升级！你可以选择跳过剩余的比赛井进入下一轮。";
+    let home = || {
+        let mut o = obs(vec![w("组别4",0.11,0.04), w("前往比赛",0.09,0.23),
+            w("跳过",0.4,0.23), w("组别分布",0.35,0.34), w(banner,0.53,0.27)], vec![]);
+        o.probes.has_pixels = true;
+        o.probes.ladder_skip_focus = Some(Skip);
+        o
+    };
+    for case in 0..9 {
+        let mut o = home();
+        match case {
+            0 => o.words[4].y = 0.6,
+            1 => o.words[4].text = "可以选择跳过剩余的比赛".into(),
+            2 => { o.words.remove(3); }
+            3 => o.words.push(w("购买",0.5,0.5)),
+            4 => o.words.push(w("Sign",0.5,0.5)),
+            5 => o.evidence_stale = true,
+            6 => o.probes.unlabelled_popup_button = true,
+            7 => o.probes.ladder_skip_focus = None,
+            _ => o.words[0].text = "组别3".into(),
+        }
+        let a = AiLadderScenario::new().priority_control(&o, &cfg);
+        assert!(matches!(a, None | Some(BotAction::Wait(_))), "{case} {a:?}");
+    }
+    let mut s = AiLadderScenario::new();
+    let mut o = home();
+    for (focus, action) in [(Match, BotAction::DpadRight), (Info, BotAction::DpadRight),
+        (Skip, BotAction::Confirm), (Cancel, BotAction::DpadUp), (Approve, BotAction::Confirm)] {
+        if focus == Cancel {
+            o.replace_words(vec![w("组别4",0.1,0.1),w("跳过剩余比赛",0.4,0.3),w("取消",0.45,0.62)]);
+        }
+        o.probes.ladder_skip_focus = Some(focus);
+        assert_eq!(s.priority_control(&o, &cfg), Some(action.with_wait(350)), "{focus:?}");
+        assert_eq!(s.priority_control(&o, &cfg), Some(BotAction::Wait(220)));
+    }
+}
+
+#[test]
 fn release_replay_ladder_skip_requires_current_division_and_button() {
     use crate::probes::LadderSkipFocus::*;
     let mut cfg = AppConfig::default();

@@ -749,9 +749,34 @@ Section Uninstall
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
-  ; Delete the app directory and its content from disk
-  ; Copy main executable
-  Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+  ; Keep the registered uninstaller and all resources intact until the main
+  ; file is gone. A process may still be releasing its image after exit.
+  Push $0
+  Push $1
+  Push $2
+  StrCpy $2 40
+  remove_main:
+    System::Call 'kernel32::DeleteFileW(w "$INSTDIR\${MAINBINARYNAME}.exe") i.r0 ?e'
+    Pop $1
+    StrCmp $0 0 0 main_removed
+    StrCmp $1 2 main_removed ; ERROR_FILE_NOT_FOUND
+    StrCmp $1 32 retry_main ; ERROR_SHARING_VIOLATION
+    StrCmp $1 33 retry_main ; ERROR_LOCK_VIOLATION
+    StrCmp $1 5 retry_main main_failed ; ERROR_ACCESS_DENIED
+  retry_main:
+    IntCmp $2 0 main_failed
+    IntOp $2 $2 - 1
+    Sleep 250
+    Goto remove_main
+  main_failed:
+    DetailPrint "Cannot remove ${MAINBINARYNAME}.exe (Win32 $1)"
+    MessageBox MB_OK|MB_ICONSTOP "无法删除主程序（系统错误 $1）。请关闭助手，检查文件权限后重新卸载。" /SD IDOK
+    SetErrorLevel $1
+    Abort
+  main_removed:
+  Pop $2
+  Pop $1
+  Pop $0
 
   ; Delete resources
   {{#each resources}}

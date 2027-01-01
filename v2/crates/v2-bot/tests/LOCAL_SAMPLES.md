@@ -4,6 +4,7 @@ The following ignored integration tests require real, private game-window screen
 
 | Test | Env Var | Expected Files |
 |---|---|---|
+| `engine::tests::ladder_fix_local_frames` | `EFB_LADDER_FRAMES` | Directory with `promotion.png` (promotion banner, Match focused) and `hub.png` (activity art, ladder to the right) for Tiny and Small |
 | `league_difficulty::restricted_five_row_key_match` | `KEY_DIFFICULTY_FRAME` | Single screenshot: 5 difficulty choices, Legend checked, Confirm focused |
 | `weekly_ocr::local_weekly_reward_chain` | `WEEKLY_POINTS`, `WEEKLY_REWARD`, `WEEKLY_TRACK` | 1280×759 window screenshots |
 | `weekly_ocr::local_weekly_settings` | `WEEKLY_FRAMES` | Difficulty, expanded list, auto control, flexible window screenshots |

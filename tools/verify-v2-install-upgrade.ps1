@@ -150,7 +150,6 @@ function Uninstall-Checked([string]$InstallDir,[string]$Exe,$Fixtures) {
     # No /DELETEAPPDATA. Check registry and exact executable removal as well
     # as preserved fixtures; leave runner cleanup to the disposable runner.
     $uninstaller = Join-Path $InstallDir 'uninstall.exe'
-    Run-Checked $uninstaller '/S'
     $observe = {
         [PSCustomObject]@{
             RegistryPresent = Test-Path -LiteralPath $reg
@@ -158,9 +157,28 @@ function Uninstall-Checked([string]$InstallDir,[string]$Exe,$Fixtures) {
             UninstallerPresent = Test-Path -LiteralPath $uninstaller
         }
     }
-    $initial = & $observe
-    Write-Host "Uninstall launcher exited: registry=$($initial.RegistryPresent), executable=$($initial.ExePresent), uninstaller=$($initial.UninstallerPresent)"
-    $elapsed = Wait-Uninstalled $observe
+    try {
+        Run-Checked $uninstaller '/S'
+        $initial = & $observe
+        Write-Host "Uninstall launcher exited: registry=$($initial.RegistryPresent), executable=$($initial.ExePresent), uninstaller=$($initial.UninstallerPresent)"
+        $elapsed = Wait-Uninstalled $observe
+    } catch {
+        $state = & $observe
+        Write-Host "Uninstall failed in $InstallDir registry=$($state.RegistryPresent), executable=$($state.ExePresent), uninstaller=$($state.UninstallerPresent)"
+        if ($state.ExePresent) {
+            try {
+                $file = Get-Item -LiteralPath $Exe -Force
+                Write-Host "Remaining file: $($file.FullName) size=$($file.Length) attributes=$($file.Attributes)"
+                $stream = [IO.File]::Open($Exe, 'Open', 'Read', 'None')
+                $stream.Dispose()
+                Write-Host 'Exclusive read succeeded after uninstall failure'
+            } catch {
+                $reason = $_.Exception.GetBaseException()
+                Write-Host "Remaining file probe: HRESULT=$($reason.HResult) $($reason.Message)"
+            }
+        }
+        throw
+    }
     Verify-UserData $Fixtures
     Write-Host "Uninstall postconditions verified in $($elapsed)ms"
 }

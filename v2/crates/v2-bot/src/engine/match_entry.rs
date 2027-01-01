@@ -53,6 +53,32 @@ impl EntryWatch {
     }
 }
 
+// 仅在已核实的比赛页排除活动卡图内的整句宣传语。保留原帧供弹窗、
+// 焦点和输入复核使用，其他词（包括第二处 Sign）仍走完整保护。
+fn hub_protected(obs: &Observation) -> bool {
+    use crate::hub_tiles::HUB_SLOT_RANGES;
+    if !dialog_review::protected(obs) { return false; }
+    if !obs.probes.has_pixels || obs.contains_any(&["确认", "确定", "取消", "是否", "签约", "GP"])
+        || popup_safety::navigation_spend_prompt(obs)
+        || !obs.words.iter().any(|w| w.text.trim() == "比赛" && w.x < 0.20 && w.y < 0.15)
+    {
+        return true;
+    }
+    let Some(index) = obs.words.iter().position(|w| {
+        w.text.trim().eq_ignore_ascii_case("SIGN 1 RANDOM PLAYER!")
+            && w.y >= 0.46 && w.y + w.h <= 0.64
+            && HUB_SLOT_RANGES.iter().enumerate().any(|(slot, &(left, right))| {
+                w.x >= left && w.x + w.w <= right
+                    && input_review::unique_title(obs, slot).as_deref() == Some("活动")
+            })
+    }) else { return true };
+    let mut review = obs.clone();
+    let mut words = std::mem::take(&mut review.words);
+    words.remove(index);
+    review.replace_words(words);
+    dialog_review::protected(&review)
+}
+
 fn pairing_text(obs: &Observation) -> bool {
     ["配对中", "匹配中", "正在配对", "正在匹配", "寻找对手"]
         .iter().any(|s| obs.contains_joined(s))
@@ -140,7 +166,10 @@ impl BotEngine {
         let pending = self.match_entry.pending.as_ref().map(|p| p.entry);
         let hub = page == PageKind::MatchHub
             || crate::scenarios::classify_menu(obs) == crate::scenarios::MenuScreen::MatchHub;
-        if !obs.probes.has_pixels && pending.is_none() { return None; }
+        // 纯文字回放沿用场景导航，但不能借此绕过比赛页的敏感操作保护。
+        if !obs.probes.has_pixels && pending.is_none() && !(hub && dialog_review::protected(obs)) {
+            return None;
+        }
         if !hub && pending.is_none() && !obs.contains_joined("前往比赛") {
             if current && !matches!(page, PageKind::Unknown | PageKind::Black) {
                 self.match_entry.locating = None;
@@ -212,10 +241,11 @@ impl BotEngine {
         }
         let entry = if hub { Entry::Hub } else { Entry::Launch };
         let focus = if hub {
-            if obs.hub_focus_needs_retry || !crate::hub_tiles::is_real_match_hub(obs, hub)
-                || dialog_review::protected(obs)
-            {
+            if obs.hub_focus_needs_retry || !crate::hub_tiles::is_real_match_hub(obs, hub) {
                 return self.entry_wait("比赛页焦点或标题有冲突，等待复核。");
+            }
+            if hub_protected(obs) {
+                return self.entry_wait("比赛页检测到敏感操作或其他弹窗，等待复核。");
             }
             let Some(slot) = obs.focused_hub_slot else {
                 return self.entry_wait("等待比赛页高亮卡片。");
