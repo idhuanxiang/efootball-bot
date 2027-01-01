@@ -144,6 +144,19 @@ impl BoundGameProcess {
         Ok(bound)
     }
 
+    /// Read only from the original, already bound process. A lost HWND by
+    /// itself does not prove process exit, even if enumeration failed.
+    pub(crate) fn exit_code(&self) -> Option<u32> {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+        if unsafe { WaitForSingleObject(self.handle, 0) } != WAIT_OBJECT_0 {
+            return None;
+        }
+        let mut code = 0;
+        unsafe { GetExitCodeProcess(self.handle, &mut code) }.ok()?;
+        Some(code)
+    }
+
     pub(crate) fn still_matches(&self, hwnd: isize, pid: u32) -> bool {
         use windows::Win32::Foundation::{HWND, WAIT_TIMEOUT};
         use windows::Win32::System::Threading::{GetProcessId, WaitForSingleObject};
@@ -405,6 +418,7 @@ mod tests {
         assert!(!bound.terminate_stop_aware(|| false, || false).1, "stale decision must never attempt termination");
         unsafe { DestroyWindow(h) }.unwrap();
         assert!(!bound.still_matches(hwnd, pid));
+        assert_eq!(bound.exit_code(), None, "window destruction is not a process exit");
         let (killed, attempted, _) = bound.terminate_stop_aware(|| true, || false);
         assert!(!killed && !attempted, "stale window must never terminate the fixture process");
     }

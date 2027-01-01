@@ -1282,6 +1282,8 @@ pub fn compute_screen_probes(frame: &Frame, words: &[Word]) -> ScreenProbes {
         swap: compute_swap_probes(frame, words),
         weekly_card_green_checks: weekly_card_green_checks(frame),
         weekly_list_focus: weekly_focus,
+        weekly_list_position: (weekly_focus == WeeklyListFocus::AiCard)
+            .then(|| weekly_list_position(&v, frame)).flatten(),
         weekly_list_card_edge: (weekly_focus == WeeklyListFocus::AiCard)
             .then(|| weekly_list_card_edge(&v, frame)).flatten(),
         weekly_main_reward_green_check: weekly_main_reward_green_check(frame),

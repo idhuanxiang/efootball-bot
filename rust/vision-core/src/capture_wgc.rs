@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIResource};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RoGetActivationFactory, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
@@ -32,6 +33,28 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 use crate::capture::{qpc_instant, GrabResult};
 
 const FRAME_POOL_SIZE: i32 = 2;
+
+// WGC can omit invisible resize margins. Use the origin whose dimensions
+// match ContentSize, never the padded D3D texture or a stale DWM rectangle.
+fn client_offset(frame: (u32, u32), window: RECT, visible: Option<RECT>,
+    client: POINT, size: (u32, u32)) -> (u32, u32) {
+    if frame == size { return (0, 0); }
+    let extent = |r: RECT| (r.right.abs_diff(r.left), r.bottom.abs_diff(r.top));
+    let offset = |r: RECT| (client.x.saturating_sub(r.left).max(0) as u32,
+                            client.y.saturating_sub(r.top).max(0) as u32);
+    if extent(window) != frame {
+        if let Some(r) = visible.filter(|r| extent(*r) == frame
+            && r.left >= window.left && r.top >= window.top
+            && r.right <= window.right && r.bottom <= window.bottom
+            && client.x >= r.left && client.y >= r.top) {
+            let (x, y) = offset(r);
+            if x.saturating_add(size.0) <= frame.0 && y.saturating_add(size.1) <= frame.1 {
+                return (x, y);
+            }
+        }
+    }
+    offset(window)
+}
 const MAX_QUEUED_FRAME_AGE_MS: i64 = 150;
 
 /// WinRT 公寓初始化是按线程生效的，每次新线程建 WGC 时调用（已初始化时返回 S_FALSE / RPC_E_CHANGED_MODE，安全幂等）。
@@ -269,10 +292,16 @@ impl WgcCapturer {
                 && GetClientRect(self.hwnd, &mut cr).is_ok()
                 && ClientToScreen(self.hwnd, &mut pt).as_bool()
             {
-                let ox = (pt.x - wr.left).max(0) as u32;
-                let oy = (pt.y - wr.top).max(0) as u32;
                 let rw = (cr.right - cr.left).max(0) as u32;
                 let rh = (cr.bottom - cr.top).max(0) as u32;
+                let mut visible = RECT::default();
+                let need_bounds = (fw, fh) != (rw, rh)
+                    && (fw, fh) != (wr.right.abs_diff(wr.left), wr.bottom.abs_diff(wr.top));
+                let bounds = (need_bounds && DwmGetWindowAttribute(
+                    self.hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut visible as *mut RECT).cast(),
+                    std::mem::size_of::<RECT>() as u32,
+                ).is_ok()).then_some(visible);
+                let (ox, oy) = client_offset((fw, fh), wr, bounds, pt, (rw, rh));
                 if ox < tw && oy < th && rw > 0 && rh > 0 {
                     (ox, oy, rw.min(tw - ox), rh.min(th - oy))
                 } else {
@@ -355,7 +384,7 @@ impl WgcCapturer {
             stride,
             bgra: std::mem::take(&mut self.buf),
             dbg: format!(
-                "backend=wgc RowPitch={} frame={}x{} crop={}x{} probe_nonzero={}/{}",
+                "backend=wgc RowPitch={} frame={}x{} crop={}x{} origin={off_x},{off_y} probe_nonzero={}/{}",
                 mapped.RowPitch,
                 fw,
                 fh,
@@ -374,4 +403,20 @@ impl Drop for WgcCapturer {
         let _ = self.pool.Close();
         let _: RECT = RECT::default();
     }
+}
+
+#[test]
+fn wgc_uses_visible_bounds_only_for_a_matching_frame() {
+    let wr = RECT { left: 2624, top: 306, right: 3922, bottom: 1073 };
+    let visible = RECT { left: 2626, top: 306, right: 3920, bottom: 1071 };
+    let pt = POINT { x: 2633, y: 344 };
+    let size = (1280, 720);
+    let crop = |frame, bounds| client_offset(frame, wr, bounds, pt, size);
+    assert_eq!(crop((1294, 765), Some(visible)), (7, 38));
+    assert_eq!(crop((1298, 767), Some(visible)), (9, 38));
+    assert_eq!(crop(size, Some(visible)), (0, 0));
+    assert_eq!(crop((1294, 765), None), (9, 38));
+    assert_eq!(crop((1294, 765), Some(RECT { left: 0, right: 1294, ..visible })), (9, 38));
+    let upper = RECT { top: 308, ..visible };
+    assert_eq!(crop((1294, 763), Some(upper)), (7, 36));
 }

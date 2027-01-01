@@ -77,10 +77,13 @@ pub(crate) fn verified_other_module_back(obs: &Observation) -> Option<&'static s
     } else {
         obs.clone()
     };
-    if crate::engine::popup_safety::sensitive_reason(&local).is_some() {
+    let hub = crate::hub_tiles::is_real_match_hub(obs, scenarios::classify_menu(obs) == MenuScreen::MatchHub);
+    if crate::engine::popup_safety::sensitive_reason(&local).is_some()
+        && !(hub && crate::engine::verified_hub_promo_back(obs))
+    {
         return None;
     }
-    if crate::hub_tiles::is_real_match_hub(obs, scenarios::classify_menu(obs) == MenuScreen::MatchHub) {
+    if hub {
         return Some("比赛入口");
     }
     match classify_ai_ladder(obs) {

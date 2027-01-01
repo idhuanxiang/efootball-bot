@@ -875,6 +875,106 @@
         assert!(scenario.done_slots().is_empty(), "a failed entry isn't a completed event");
     }
 
+    fn set_list_position(list: &mut Observation, index: usize, total: usize) {
+        list.probes.weekly_list_card_edge = if index == 0 { Some(0) }
+            else if index + 1 == total { Some(3) } else { None };
+        list.probes.weekly_list_position = Some(crate::probes::WeeklyListPosition {
+            column: index.min(2), art: [30 * index as u8; 24],
+        });
+    }
+
+    #[test]
+    fn r5_fourth_card_before_right_edge_is_not_skipped() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+        list.probes.has_pixels = true;
+        list.probes.weekly_list_focus = crate::probes::WeeklyListFocus::AiCard;
+        list.probes.weekly_card_green_checks = [true; 4];
+        for index in 0..4 {
+            set_list_position(&mut list, index, 5);
+            if index > 0 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
+            let action = s.step(&list, &cfg);
+            if index == 3 {
+                assert_eq!(action, BotAction::Confirm);
+                assert!(s.final_card_submitted.is_none());
+            } else {
+                assert_eq!(action, BotAction::DpadRight.with_wait(180));
+            }
+        }
+    }
+
+    #[test]
+    fn r5_ai_carousel_checks_every_extra_card_and_requires_last_receipt() {
+        for total in 4..=6 {
+            let mut s = WeeklyScenario::new();
+            let cfg = AppConfig::default();
+            let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+            list.probes.has_pixels = true;
+            list.probes.weekly_list_focus = crate::probes::WeeklyListFocus::AiCard;
+            list.probes.weekly_card_green_checks = [true; 4];
+            for target in 3..total {
+                if target > 3 {
+                    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+                }
+                for index in 0..=target {
+                    set_list_position(&mut list, index, total);
+                    if index > 0 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
+                    if index < target {
+                        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+                        assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+                    }
+                }
+                assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
+                assert_eq!(s.slot_index(), target as i32);
+                assert_eq!(s.final_card_submitted, (target + 1 == total).then_some(target as i32));
+                assert!(!s.should_stop());
+                s.slot_submitted = None;
+                assert_eq!(s.retire_completed_event(), BotAction::Back);
+                assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
+            }
+            assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+            set_list_position(&mut list, 0, total);
+            assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
+            assert_eq!(s.done_slots().len(), total);
+            assert_eq!(s.stop_reason.as_deref(), Some(WEEKLY_COMPLETED_STOP_REASON));
+        }
+    }
+
+    #[test]
+    fn r5_missing_final_receipt_cannot_finish_or_handoff() {
+        let mut s = WeeklyScenario::new();
+        let mut cfg = AppConfig::default();
+        cfg.weekly.after_complete_module = "intl".into();
+        s.done_slots.extend(0..4);
+        s.slot_index = 4;
+        s.final_card_submitted = Some(4);
+        let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+        list.probes.has_pixels = true;
+        list.probes.weekly_list_focus = crate::probes::WeeklyListFocus::AiCard;
+        set_list_position(&mut list, 0, 5);
+        assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+        assert_ne!(s.stop_reason.as_deref(), Some(WEEKLY_COMPLETED_STOP_REASON));
+        assert_ne!(s.phase, WkPhase::Handoff);
+    }
+
+    #[test]
+    fn r5_stuck_carousel_never_counts_duplicate_frames_or_confirms() {
+        let mut s = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+        list.probes.has_pixels = true;
+        list.probes.weekly_list_focus = crate::probes::WeeklyListFocus::AiCard;
+        list.probes.weekly_card_green_checks = [true; 4];
+        set_list_position(&mut list, 0, 5);
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+        for _ in 0..11 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
+        assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
+        assert!(s.should_stop());
+        assert_ne!(s.stop_reason.as_deref(), Some(WEEKLY_COMPLETED_STOP_REASON));
+    }
+
     #[test]
     fn final_card_verifies_once_even_with_green_then_returns_to_first() {
         use crate::probes::WeeklyListFocus::AiCard;
@@ -884,10 +984,14 @@
         list.probes.has_pixels = true;
         list.probes.weekly_list_focus = AiCard;
         list.probes.weekly_card_green_checks = [true; 4];
-        list.probes.weekly_list_card_edge = Some(0);
+        set_list_position(&mut list, 0, 4);
         assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
         assert_eq!(s.done_slots().len(), 3);
-        list.probes.weekly_list_card_edge = Some(3);
+        for index in 1..=3 {
+            set_list_position(&mut list, index, 4);
+            assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+            if index < 3 { assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180)); }
+        }
         assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
         assert!(matches!(s.step(&list, &cfg), BotAction::Wait(_)));
         assert_eq!(s.entry_list_returns, 0);
@@ -1764,8 +1868,15 @@
             w: 0.04, h: 0.04, luma: 41, accent: 0.02,
         });
         assert_eq!(classify_weekly(&list), WkScreen::EventsList);
+        set_list_position(&mut list, 2, 5);
         assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
         assert_eq!(s.slot_index(), 3);
+        // Re-anchor before seeking card four. A focused Continue button
+        // on the just-completed third card must not be confirmed again.
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+        set_list_position(&mut list, 1, 5);
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+        set_list_position(&mut list, 0, 5);
         assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
 
         list.words.push(w("OK", 0.49, 0.64));

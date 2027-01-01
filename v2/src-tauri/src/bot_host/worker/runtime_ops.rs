@@ -3,6 +3,91 @@
 //! routing all lifecycle state changes through `HostState::transition`.
 use super::*;
 
+/// A window move must happen with the proxy released. A previous pause
+/// already owns the lease. Never take another one or change its target.
+#[derive(Default)]
+pub(super) struct InputHandoff {
+    pub(super) lease: Option<super::super::worker_pad::PausePadLease>,
+    pub(super) target: Option<(isize, u32)>,
+    pub(super) verifying_unpark: bool,
+    pub(super) awaiting_capture: bool,
+}
+
+impl InputHandoff {
+    fn release(&mut self, pad: &mut WorkerPad, state: &Arc<Mutex<HostState>>,
+        target: (isize, u32), switch_backend: bool) -> Result<(), String> {
+        if !pad.pause_is_native() {
+            pad.publish(&v2_input::PadState::neutral());
+            return Ok(());
+        }
+        if self.lease.is_none() {
+            self.lease = Some(pad.release_for_pause(state)?);
+        }
+        if !self.lease.as_ref().is_some_and(|lease| pad.unpark_release_confirmed(lease, state)) {
+            return Err("解除停靠前输入释放未核实".into());
+        }
+        if target.0 == 0 || target.1 == 0 || self.target.is_some_and(|bound| bound != target) {
+            return Err("解除停靠期间游戏窗口已变化".into());
+        }
+        self.target = Some(target);
+        self.awaiting_capture |= switch_backend;
+        Ok(())
+    }
+
+    pub(super) fn unpark(&mut self, tick: &mut WindowsTickState, pad: &mut WorkerPad,
+        state: &Arc<Mutex<HostState>>, stop: &AtomicBool, cause: &str,
+        destination: Option<(isize, u32)>) -> Result<(), String> {
+        if tick.parker.is_none() { return Ok(()); }
+        self.release(pad, state, destination.unwrap_or((tick.hwnd, tick.capture_pid)), destination.is_some())?;
+        if self.target.is_some() {
+            tick.proxy_watch = ProxyWatch::default();
+            lock(state).push_log("info", format!("[输入恢复] {cause}前已释放 XInput 接管"));
+        }
+        super::stop_parking_checked_with_cancel(&mut tick.parker, state, cause, || stop.load(Ordering::Acquire))?;
+        v2_vision::Capturer::discard_frames_before(&mut tick.capturer, Instant::now());
+        Ok(())
+    }
+
+    pub(super) fn failed(state: &Arc<Mutex<HostState>>, detail: String) -> StopReason {
+        let message = format!("解除停靠未核实，停止挂机：{detail}");
+        let mut st = lock(state);
+        st.note_error(message.clone());
+        st.note_stop_reason(message);
+        StopReason::WindowUnavailable
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_unpark_releases_before_backend_replacement_and_preserves_pause() {
+    let state = Arc::new(Mutex::new(HostState::default()));
+    let owner = std::process::id();
+    for paused in [false, true] {
+        let mut storage = [0u8; v2_input::pad::STRUCT_SIZE];
+        let mut writer = v2_input::PadWriter::new(&mut storage).unwrap();
+        writer.init(owner);
+        writer.set_active(true, false);
+        writer.publish(&v2_input::PadState::neutral().with_button(1));
+        let mut pad = WorkerPad::Proxy(writer);
+        let mut pending = InputHandoff::default();
+        if paused { pending.lease = Some(pad.release_for_pause(&state).unwrap()); }
+        let bound = (2163650, 34684);
+        pending.release(&mut pad, &state, bound, true).unwrap();
+        assert!(pending.awaiting_capture);
+        assert!(pad.unpark_release_confirmed(pending.lease.as_ref().unwrap(), &state));
+        assert!(matches!(&pad, WorkerPad::Proxy(w) if !w.is_owned(owner)));
+        // Neither an unrelated window nor another recovery attempt can
+        // authorize use of the old black stream.
+        assert!(pending.release(&mut pad, &state, (bound.0, 77), true).is_err());
+        assert_eq!(pending.target, Some(bound));
+        pending.release(&mut pad, &state, bound, false).unwrap();
+        assert!(pending.awaiting_capture);
+        lock(&state).session_generation += 1;
+        assert!(pending.release(&mut pad, &state, bound, true).is_err());
+        assert!(matches!(&pad, WorkerPad::Proxy(w) if w.release_confirmed()));
+    }
+}
+
 pub(super) struct CaptureRebuildRequest {
     pub(super) no_frames: bool,
     pub(super) persistent_black: bool,
@@ -20,7 +105,7 @@ pub(super) fn maybe_rebuild_capture(
     stop: &Arc<AtomicBool>,
     pad: &mut WorkerPad,
     tick: &mut WindowsTickState,
-    verifying_unpark: &mut bool,
+    input: &mut InputHandoff,
     req: CaptureRebuildRequest,
 ) -> Option<StopReason> {
     let CaptureRebuildRequest {
@@ -30,6 +115,8 @@ pub(super) fn maybe_rebuild_capture(
         allow_screen_capture,
         now,
     } = req;
+    // Never reclaim against the old stream if opening the replacement failed.
+    let no_frames = no_frames || input.awaiting_capture;
     if !capture_recovery::capture_identity_matches(tick.hwnd, tick.capture_pid) {
         tick.rebind_required = true;
     }
@@ -81,6 +168,7 @@ pub(super) fn maybe_rebuild_capture(
         st.task_status.begin_capture();
         st.task_status.capture_reason = Some(cause);
     }
+    let mut parked_source = None;
     let rebuilt = match window {
         Some(h) => {
             let hwnd = h.0 as isize;
@@ -96,19 +184,20 @@ pub(super) fn maybe_rebuild_capture(
                 "warn",
                 format!("捕获{cause}：尝试连接 {backend}，等待两张新鲜完整画面"),
             );
-            // A screen-based backend should not probe an off-screen game.
-            if !probe_only && backend != "wgc" && tick.parker.is_some() {
-                tick.blind_unparked = true;
-                if !super::stop_parking_checked(&mut tick.parker, state, "捕获后端切换") {
-                    return Some(StopReason::WindowUnavailable);
-                }
+            let changed = hwnd != tick.hwnd || pid != tick.capture_pid;
+            if input.target.is_some_and(|bound| bound != (hwnd, pid)) {
+                return Some(InputHandoff::failed(state, "捕获重建期间窗口再次变化".into()));
             }
-            if hwnd != tick.hwnd || pid != tick.capture_pid {
-                let parked = tick.parker.is_some();
-                if !super::stop_parking_checked(&mut tick.parker, state, "游戏窗口换绑") {
-                    return Some(StopReason::WindowUnavailable);
+            if tick.parker.is_some() && (changed || (!probe_only && backend != "wgc")) {
+                if !probe_only && backend != "wgc" {
+                    tick.parking_lifecycle.wait_for_toggle();
+                    parked_source = Some((tick.hwnd, tick.capture_pid));
                 }
-                tick.park_after_resize |= parked && tick.resize_target.is_some() && !tick.blind_unparked;
+                let why = if changed { "游戏窗口换绑" } else { "捕获后端切换" };
+                if let Err(err) = input.unpark(tick, pad, state, stop, why, Some((hwnd, pid))) {
+                    return Some(InputHandoff::failed(state, err));
+                }
+                tick.park_after_resize |= changed && tick.resize_target.is_some();
             }
             // Open the process binding before a capture stream may provide its
             // first decision. A failed binding disables automatic termination,
@@ -147,7 +236,7 @@ pub(super) fn maybe_rebuild_capture(
         }
         None if tick.rebind_required => Some(Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "重启后未找到可重绑的游戏窗口",
+            "原游戏窗口已失效，暂未找到可重绑的窗口",
         ))),
         None if probe_only => {
             lock(state).task_status.finish_capture();
@@ -214,14 +303,21 @@ pub(super) fn maybe_rebuild_capture(
                 st.capture_active = Some(c.backend_name());
                 st.push_log(
                     "info",
-                    format!("捕获已恢复：{} 已核实两张新鲜完整画面，可以继续操作", c.backend_name()),
+                    format!("捕获已恢复：{} 已核实两张新鲜完整画面，{}", c.backend_name(),
+                        if input.target.is_some() { "等待输入恢复核验" } else { "可以继续操作" }),
                 );
             }
-            *verifying_unpark = false;
+            input.verifying_unpark = false;
+            if parked_source.is_some() && tick.parking_lifecycle.verified_fallback(
+                parked_source == Some((hwnd, pid)), tick.capturer.backend_name(), c.backend_name(),
+            ) {
+                lock(state).push_log("info", "GDI 画面已恢复，输入就绪后将核验并重试一次后台停靠");
+            }
             tick.backend_wgc = c.backend_name() == "wgc";
-            if !matches!(c.backend_name(), "wgc" | "gdi")
-                && !super::stop_parking_checked(&mut tick.parker, state, "桌面捕获切换") {
-                return Some(StopReason::WindowUnavailable);
+            if !matches!(c.backend_name(), "wgc" | "gdi") && tick.parker.is_some() {
+                if let Err(err) = input.unpark(tick, pad, state, stop, "桌面捕获切换", None) {
+                    return Some(InputHandoff::failed(state, err));
+                }
             }
             tick.capturer = frame_ring::TappingCapturer::with_tracker(
                 c,
@@ -232,6 +328,7 @@ pub(super) fn maybe_rebuild_capture(
             // Validate frames were consumed; only post-validation frames
             // may become live decision evidence.
             v2_vision::Capturer::discard_frames_before(&mut tick.capturer, Instant::now());
+            input.awaiting_capture = false;
             tick.stale
                 .lock()
                 .map(|mut s| s.note_rebuild(true, Instant::now()))

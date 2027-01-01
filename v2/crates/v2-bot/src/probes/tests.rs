@@ -447,6 +447,10 @@ use super::weekly::*;
             assert_eq!(weekly_list_focus(&v, &frame), expected, "{file}");
             if expected == WeeklyListFocus::AiCard {
                 assert_eq!(weekly_list_card_edge(&v, &frame), Some(0), "{file}");
+                let position = weekly_list_position(&v, &frame).unwrap();
+                assert_eq!(position.column, 0, "{file}");
+                assert_eq!(position.distance(position), 0);
+                assert!(position.art.iter().any(|&value| value > 40), "{file}");
             }
         }
     }

@@ -43,7 +43,7 @@ fn restart_failed_with_parking_restored(restored: bool, pending: bool) -> Result
 fn restore_failed_restart(tick: &mut WindowsTickState, state: &Arc<Mutex<HostState>>, was_parked: bool) -> Result<(), StopReason> {
     // An unsuccessful restart never re-parks a possibly inaccessible window.
     if was_parked {
-        tick.blind_unparked = true;
+        tick.parking_lifecycle.block();
         tick.park_after_resize = false;
     }
     let restored = super::worker::stop_parking_checked(&mut tick.parker, state, "重启失败");
@@ -91,7 +91,7 @@ pub(super) fn do_restart_game(
         log(state, "info", "原游戏窗口身份已变化，取消重启并重新绑定".into());
         return Ok(());
     }
-    let was_parked = tick.parker.is_some() && !tick.blind_unparked;
+    let was_parked = tick.parker.is_some();
     if let Some(p) = tick.parker.as_mut() { p.stop_watchdog_only(); }
     // The API retains the same process handle and checks this admission again
     // immediately before terminating. A fresh process found by name is never used.

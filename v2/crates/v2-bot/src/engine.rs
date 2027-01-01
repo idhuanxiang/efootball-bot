@@ -142,6 +142,7 @@ mod lifecycle;
 mod progress;
 mod wait_watch;
 mod match_entry;
+pub(crate) use match_entry::verified_hub_promo_back;
 mod loop_watch;
 mod recovery;
 mod input_review;

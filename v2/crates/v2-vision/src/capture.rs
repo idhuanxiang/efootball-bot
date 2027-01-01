@@ -160,7 +160,7 @@ const DIB_RGB_COLORS: u32 = 0;
 const BI_RGB: u32 = 0;
 /// 抓帧最小间隔（与 C# `GdiWindowCapture` 的 33ms 一致）。
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(33);
-/// 高超过此值时等比降采样（与 C# `WindowCapture.MaxUnscaledHeight` 的 780 一致，保留 1282×759 窗口帧不缩放）。
+/// 客户区高度超过此值时等比降采样。
 const MAX_UNSCALED_HEIGHT: i32 = 780;
 
 type Hwnd = isize;
@@ -169,12 +169,65 @@ type Hbitmap = isize;
 type Hgdiobj = isize;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Rect {
     left: i32,
     top: i32,
     right: i32,
     bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Point { x: i32, y: i32 }
+
+// PrintWindow returns the entire window DIB, unlike the client-only
+// recognition frame. Read both rectangles in the same coordinate system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClientCrop {
+    outer: (i32, i32),
+    origin: (i32, i32),
+    size: (i32, i32),
+}
+
+impl ClientCrop {
+    fn measure(hwnd: Hwnd) -> Result<Self, String> {
+        let mut window = Rect::default();
+        let mut client = Rect::default();
+        let mut pt = Point::default();
+        if unsafe { GetWindowRect(hwnd, &mut window) == 0 || GetClientRect(hwnd, &mut client) == 0
+            || ClientToScreen(hwnd, &mut pt) == 0 } {
+            return Err("无法核实 GDI 窗口客户区".into());
+        }
+        Self::checked(window, client, pt).ok_or_else(|| "GDI 客户区越界，等待窗口稳定".into())
+    }
+
+    fn checked(window: Rect, client: Rect, pt: Point) -> Option<Self> {
+        let w = window.right.checked_sub(window.left)?;
+        let h = window.bottom.checked_sub(window.top)?;
+        let cw = client.right.checked_sub(client.left)?;
+        let ch = client.bottom.checked_sub(client.top)?;
+        let x = pt.x.checked_sub(window.left)?;
+        let y = pt.y.checked_sub(window.top)?;
+        if !(2..=8192).contains(&w) || !(2..=8192).contains(&h)
+            || !(2..=w).contains(&cw) || !(2..=h).contains(&ch)
+            || !(0..=w-cw).contains(&x) || !(0..=h-ch).contains(&y) { return None; }
+        Some(Self { outer: (w, h), origin: (x, y), size: (cw, ch) })
+    }
+
+    fn copy(self, dib: &[u8], dst: &mut [u8]) {
+        if self.size == self.outer {
+            dst.copy_from_slice(dib);
+            return;
+        }
+        let pitch = self.outer.0 as usize * 4;
+        let width = self.size.0 as usize * 4;
+        let offset = self.origin.1 as usize * pitch + self.origin.0 as usize * 4;
+        for (row, out) in dst.chunks_exact_mut(width).enumerate() {
+            let start = offset + row * pitch;
+            out.copy_from_slice(&dib[start..start+width]);
+        }
+    }
 }
 
 #[repr(C)]
@@ -204,6 +257,8 @@ extern "system" {
     fn IsWindow(hwnd: Hwnd) -> i32;
     fn IsHungAppWindow(hwnd: Hwnd) -> i32;
     fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn ClientToScreen(hwnd: Hwnd, pt: *mut Point) -> i32;
     fn PrintWindow(hwnd: Hwnd, hdc_blt: Hdc, flags: u32) -> i32;
 }
 
@@ -330,15 +385,8 @@ fn capture_once(&mut self) -> Result<Frame, String> {
                 std::thread::sleep(MIN_FRAME_INTERVAL - elapsed);
             }
         }
-        let mut rc = Rect::default();
-        let ok = unsafe { GetWindowRect(self.hwnd, &mut rc) };
-        if ok == 0 {
-            return Err("GetWindowRect 失败（窗口句柄可能已失效）".to_string());
-        }
-        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-        if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
-            return Err(format!("窗口尺寸异常 {w}×{h}"));
-        }
+        let crop = ClientCrop::measure(self.hwnd)?;
+        let (w, h) = crop.outer;
         self.ensure_dib(w, h)?;
         let len = (w as usize) * (h as usize) * 4;
         // A partial PrintWindow draw must not retain pixels from the prior frame.
@@ -346,10 +394,13 @@ fn capture_once(&mut self) -> Result<Frame, String> {
         if unsafe { PrintWindow(self.hwnd, self.hdc_mem, PW_RENDERFULLCONTENT) } == 0 {
             return Err("PrintWindow 无法读取游戏窗口，未回退到桌面".to_string());
         }
-        let mut full = self.take_full_buf(len);
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.bits as *const u8, full.as_mut_ptr(), full.len());
+        if ClientCrop::measure(self.hwnd)? != crop {
+            return Err("GDI 取帧期间窗口尺寸发生变化，丢弃过渡帧".into());
         }
+        let (w, h) = crop.size;
+        let mut full = self.take_full_buf((w * h * 4) as usize);
+        // ensure_dib allocated the full top-down BGRA surface validated above.
+        crop.copy(unsafe { std::slice::from_raw_parts(self.bits as *const u8, len) }, &mut full);
         if is_mostly_black(&full, w, h) {
             self.full_buf = full;
             return Err("PrintWindow 返回黑帧，等待游戏窗口出图（不读取桌面）".to_string());
@@ -358,7 +409,7 @@ fn capture_once(&mut self) -> Result<Frame, String> {
         self.update_frame_signature(&full);
         let (dw, dh) = cap_size(w, h);
         let (data, ow, oh) = if dw == w && dh == h {
-            let mut out = self.take_buf(len);
+            let mut out = self.take_buf(full.len());
             out.copy_from_slice(&full);
             self.full_buf = full;
             (out, w, h)
@@ -389,7 +440,8 @@ fn capture_once(&mut self) -> Result<Frame, String> {
             h: oh as u32,
             stride: (ow * 4) as u32,
             bgra: data,
-            dbg: String::new(),
+            dbg: format!("backend=gdi frame={}x{} crop={w}x{h} origin={},{}",
+                crop.outer.0, crop.outer.1, crop.origin.0, crop.origin.1),
         })
     }
 
@@ -737,6 +789,27 @@ pub fn list_outputs() -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gdi_keeps_every_client_pixel_and_excludes_white_frame() {
+        let client = Rect { left: 0, top: 0, right: 1280, bottom: 720 };
+        for (w,h,x,y) in [(1298,767,9,38), (1280,720,0,0), (1282,759,1,38)] {
+            let window = Rect { left: -2200, top: 306, right: -2200+w, bottom: 306+h };
+            let crop = ClientCrop::checked(window, client, Point { x: -2200+x, y: 306+y }).unwrap();
+            let mut dib = vec![255; (w*h*4) as usize];
+            for row in 0..720 {
+                let start = (((row+y)*w+x)*4) as usize;
+                dib[start..start+1280*4].fill((row % 251) as u8);
+            }
+            let mut pixels = vec![0; 1280*720*4];
+            crop.copy(&dib, &mut pixels);
+            for (row, data) in pixels.as_chunks::<{ 1280*4 }>().0.iter().enumerate() {
+                assert!(data.iter().all(|&p| p == (row % 251) as u8));
+            }
+            assert!(ClientCrop::checked(window, client, Point { x: -2201, y: 306 }).is_none());
+            assert!(ClientCrop::checked(window, client, Point { x: -2200, y: 306+h-719 }).is_none());
+        }
+    }
 
     #[test]
     fn window_errors_distinguish_missing_hung_and_capture_failure() {

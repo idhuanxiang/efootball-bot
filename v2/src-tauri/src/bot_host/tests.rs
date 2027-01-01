@@ -649,7 +649,8 @@ fn start_stop_cycle_updates_state_and_records_events() {
     host.switch_scenario("intlladder").unwrap();
     let switch_deadline = Instant::now() + Duration::from_secs(4);
     while host.status().active_scenario.as_deref() != Some("intlladder") {
-        assert!(Instant::now() < switch_deadline, "scenario switch was not confirmed");
+        assert!(Instant::now() < switch_deadline, "scenario switch was not confirmed: {:?}",
+            host.logs(8).iter().map(|l| &l.message).collect::<Vec<_>>());
         thread::sleep(Duration::from_millis(20));
     }
     // Commands may return before the worker confirms the requested state.

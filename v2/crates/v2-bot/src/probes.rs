@@ -164,12 +164,14 @@ pub struct ScreenProbes {
     pub blue_share: f32,
     /// 满级换人巡逻探针（G15②；无像素输入时为 `SwapProbes::empty()`）。
     pub swap: SwapProbes,
-    /// 周活动列表页 4 张卡右上角绿勾（C# `WeeklyBrain.DetectGreenCheck`）。
+    /// 周活动列表可见卡右上角绿勾，按屏幕位置排列。
     pub weekly_card_green_checks: [bool; 4],
     /// Match the selected tab fill and distinguish a white card action from tab focus.
     pub weekly_list_focus: WeeklyListFocus,
     /// Verified first/last card focus after accounting for horizontal scroll.
     pub weekly_list_card_edge: Option<usize>,
+    /// Focused physical column and its artwork, independent of event names.
+    pub weekly_list_position: Option<WeeklyListPosition>,
     /// 周活动主页右栏主要奖励绿勾（C# `WeeklyBrain.IsMainRewardDone` 像素备份）。
     pub weekly_main_reward_green_check: bool,
     /// Completed non-points challenge: title and main-reward green badges.
@@ -331,6 +333,7 @@ mod league;
 mod stud_nav_focus;
 pub(crate) use stud_nav_focus::{main_label_rank as stud_main_label_rank, MAIN_LABELS as STUD_MAIN_LABELS};
 mod weekly;
+pub use weekly::WeeklyListPosition;
 mod swap;
 
 pub use bgra::{area_factor, to_reference, count_green, count_red, count_blue, median_luma, band_luma, accent_share, is_dialog_panel_on_black, HUB_SLOTS, bright_percent, count_white_ring, find_focused_slot, find_focused_slot_with_diag, frame_luma_grid, frame_motion_mad};

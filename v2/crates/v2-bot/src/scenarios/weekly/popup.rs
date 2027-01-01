@@ -229,7 +229,7 @@ impl WeeklyScenario {
             return None;
         }
         if fresh && wk == WkScreen::EventsList && started.elapsed() >= Duration::from_millis(2800) {
-            if self.final_card_submitted {
+            if self.final_card_submitted.is_some() {
                 self.slot_submitted = None;
                 return Some(self.stop_last_card("最后一张活动卡按 A 后未进入详情，未重复进入"));
             }

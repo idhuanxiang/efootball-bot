@@ -99,11 +99,22 @@ pub(crate) fn verified_capture_window(raw: isize) -> Option<HWND> {
     size(h).ok().filter(|&(w, height)| w > 100 && height > 100).map(|_| h)
 }
 
-pub(crate) fn is_framed_window(raw: isize) -> bool {
+fn plain_popup(style: u32) -> bool {
+    style & (WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_CHILD).0 == WS_POPUP.0
+}
+
+/// The render gate may accept a frameless window only while this resize
+/// owns its recovery marker. An arbitrary fullscreen popup is not ready.
+pub(crate) fn is_prepared_window(raw: isize) -> bool {
     let h = HWND(raw as _);
     raw != 0 && unsafe {
         let style = GetWindowLongW(h, GWL_STYLE) as u32;
-        style & (WS_CAPTION | WS_POPUP | WS_MINIMIZE | WS_MAXIMIZE).0 == WS_CAPTION.0
+        if style & (WS_CAPTION | WS_POPUP | WS_MINIMIZE | WS_MAXIMIZE).0 == WS_CAPTION.0 {
+            return true;
+        }
+        let owner = GetPropW(h, MARK).0 as usize;
+        owner != 0 && plain_popup(style) && style & (WS_MINIMIZE | WS_MAXIMIZE).0 == 0
+            && owner == pid(h) as usize
     }
 }
 
@@ -177,20 +188,26 @@ fn apply(h: HWND, style: i32, target: (i32, i32)) -> Result<(), String> {
         if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
         }
-        let framed = (style as u32 & !(WS_POPUP | WS_MAXIMIZE | WS_MINIMIZE).0)
-            | WS_CAPTION.0
-            | WS_SYSMENU.0
-            | WS_MINIMIZEBOX.0;
+        // Adding WS_CAPTION to a native UE popup also adds a white dialog
+        // frame around its swapchain. Preserve the game's frameless style.
+        let base = style as u32 & !(WS_MAXIMIZE | WS_MINIMIZE).0;
+        let resized = if plain_popup(base) {
+            base
+        } else {
+            (base & !WS_POPUP.0) | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0
+        };
         // Apply the non-client style and target size together. A style-only
         // FRAMECHANGED first shrinks the old client, leaving copied edges.
         let mut outer = RECT { right: target.0, bottom: target.1, ..Default::default() };
         let ex_style = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
         let dpi = GetDpiForWindow(h);
         if dpi == 0 { return Err("无法核实游戏窗口 DPI".into()); }
-        AdjustWindowRectExForDpi(&mut outer, WINDOW_STYLE(framed), !GetMenu(h).is_invalid(), ex_style, dpi)
+        AdjustWindowRectExForDpi(&mut outer, WINDOW_STYLE(resized), !GetMenu(h).is_invalid(), ex_style, dpi)
             .map_err(|e| format!("计算游戏客户区尺寸失败：{e}"))?;
         let first = (outer.right - outer.left, outer.bottom - outer.top);
-        SetWindowLongW(h, GWL_STYLE, framed as i32);
+        if resized != style as u32 {
+            SetWindowLongW(h, GWL_STYLE, resized as i32);
+        }
         let base_flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOCOPYBITS;
         for attempt in 0..5 {
             let mut r = RECT::default();
@@ -217,8 +234,9 @@ fn apply(h: HWND, style: i32, target: (i32, i32)) -> Result<(), String> {
             SetWindowPos(h, None, x, y, width, height, flags).map_err(|e| e.to_string())?;
             repaint_client(h);
             thread::sleep(Duration::from_millis(100));
+            let mask = (WS_CAPTION | WS_POPUP | WS_THICKFRAME | WS_MINIMIZE | WS_MAXIMIZE).0;
             if size(h)? == target
-                && GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0
+                && GetWindowLongW(h, GWL_STYLE) as u32 & mask == resized & mask
             {
                 return Ok(());
             }
@@ -858,6 +876,15 @@ mod tests {
         unsafe extern "system" fn test_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             if msg == WM_WINDOWPOSCHANGING && lp.0 != 0 {
                 let flags = unsafe { (*(lp.0 as *const WINDOWPOS)).flags };
+                // Plain non-resizable popups can skip WM_GETMINMAXINFO.
+                // Model a game that enforces its cap in the resize itself.
+                if !flags.contains(SWP_NOSIZE) && unsafe { GetWindowLongPtrW(h, GWLP_USERDATA) } != 0
+                    && plain_popup(unsafe { GetWindowLongW(h, GWL_STYLE) } as u32)
+                {
+                    let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+                    pos.cx = pos.cx.min(1000);
+                    pos.cy = pos.cy.min(650);
+                }
                 if flags.contains(SWP_FRAMECHANGED) {
                     if flags.contains(SWP_NOSIZE) { INTERMEDIATE_FRAME.store(true, Ordering::Relaxed); }
                     if flags.contains(SWP_NOCOPYBITS) { FRESH_SURFACE.store(true, Ordering::Relaxed); }
@@ -902,6 +929,15 @@ mod tests {
                     FRESH_SURFACE.store(false, Ordering::Relaxed);
                     guard.bind(h.0 as isize).unwrap();
                     assert_eq!(size(h).unwrap(), TARGET);
+                    assert!(is_prepared_window(h.0 as isize));
+                    if original == WS_POPUP {
+                        let mut bounds = RECT::default();
+                        GetWindowRect(h, &mut bounds).unwrap();
+                        assert_eq!((bounds.right - bounds.left, bounds.bottom - bounds.top), TARGET);
+                        assert!(plain_popup(GetWindowLongW(h, GWL_STYLE) as u32));
+                    } else {
+                        assert_eq!(GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0, WS_CAPTION.0);
+                    }
                     assert!(!INTERMEDIATE_FRAME.load(Ordering::Relaxed), "style-only resize exposes an intermediate client");
                     assert!(FRESH_SURFACE.load(Ordering::Relaxed), "do not copy the old client perimeter");
                     assert!(path(&dir).exists());
@@ -916,6 +952,7 @@ mod tests {
                     drop(guard);
                     assert_eq!(size(h).unwrap(), old);
                     assert_eq!(GetWindowLongW(h, GWL_STYLE), style);
+                    if original == WS_POPUP { assert!(!is_prepared_window(h.0 as isize)); }
                     assert!(!path(&dir).exists());
                 }
                 // The native restore succeeds but Windows refuses to delete

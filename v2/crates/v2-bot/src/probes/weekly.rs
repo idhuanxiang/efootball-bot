@@ -6,7 +6,52 @@ use super::bgra::*;
 // 周活动完成态绿勾探针（C# `WeeklyBrain.DetectGreenCheck` / `IsMainRewardDone`）
 // ---------------------------------------------------------------------------
 
-/// 周活动列表卡右缘 x 坐标（槽位 0..4；C# `WeeklyBrain.CardRightEdges`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeeklyListPosition {
+    pub column: usize,
+    pub art: [u8; 24],
+}
+
+impl WeeklyListPosition {
+    pub(crate) fn distance(self, other: Self) -> u32 {
+        self.art.iter().zip(other.art).map(|(a, b)| u32::from(a.abs_diff(b))).sum::<u32>() / 24
+    }
+}
+
+fn white_footer(get: impl Fn(f64, f64) -> (u8, u8, u8), x: f64) -> bool {
+    [-0.072, -0.048, 0.045, 0.072].into_iter()
+        .flat_map(|dx| [0.790, 0.805, 0.818].map(|y| (dx, y)))
+        .filter(|&(dx, y)| {
+            let (b, g, r) = get(x + dx, y);
+            b.min(g).min(r) >= 205
+        }).count() >= 9
+}
+
+const COLUMNS: [f64; 3] = [0.20, 0.50, 0.80];
+
+// While the carousel scrolls, two adjacent selections can occupy the same
+// column. Compare small patches inside the selected art, away from timer,
+// badges and button. No weekly title or fixed number of events is assumed.
+pub(super) fn weekly_list_position(v: &BgraView<'_>, frame: &Frame) -> Option<WeeklyListPosition> {
+    let (top, height) = client_vertical_bounds(frame);
+    let get = |x: f64, y: f64| v.px((x * v.w as f64) as usize, (top + y * height) as usize);
+    let column = COLUMNS.iter().position(|&x| white_footer(get, x))?;
+    let mut art = [0; 24];
+    for (i, patch) in art.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let x = COLUMNS[column] + (i % 4) as f64 * 0.06 - 0.09;
+        let y = 0.41 + (i / 4) as f64 * 0.13;
+        let mut sum = [0u16; 3];
+        for dx in [-0.009, 0.0, 0.009] {
+            for dy in [-0.015, 0.0, 0.015] {
+                let (b, g, r) = get(x + dx, y + dy);
+                for (s, c) in sum.iter_mut().zip([b, g, r]) { *s += u16::from(c); }
+            }
+        }
+        *patch = sum.map(|s| (s / 9) as u8);
+    }
+    Some(WeeklyListPosition { column, art })
+}
+
 pub(super) fn weekly_list_focus(v: &BgraView<'_>, frame: &Frame) -> WeeklyListFocus {
     use WeeklyListFocus::*;
     let (top, height) = client_vertical_bounds(frame);
@@ -41,14 +86,7 @@ pub(super) fn weekly_list_focus(v: &BgraView<'_>, frame: &Frame) -> WeeklyListFo
             _ => Unknown,
         };
     }
-    let white_card = [0.20, 0.50, 0.80].into_iter().filter(|x| {
-        [-0.072, -0.048, 0.045, 0.072].into_iter()
-            .flat_map(|dx| [0.790, 0.805, 0.818].map(|y| (dx, y)))
-            .filter(|&(dx, y)| {
-                let (b, g, r) = get(x + dx, y);
-                b.min(g).min(r) >= 205
-            }).count() >= 9
-    }).count() == 1;
+    let white_card = COLUMNS.into_iter().filter(|&x| white_footer(get, x)).count() == 1;
     match (ai, white_card) {
         (true, true) => AiCard,
         (false, true) => PlayersCard,
@@ -59,14 +97,7 @@ pub(super) fn weekly_list_focus(v: &BgraView<'_>, frame: &Frame) -> WeeklyListFo
 pub(super) fn weekly_list_card_edge(v: &BgraView<'_>, frame: &Frame) -> Option<usize> {
     let (top, height) = client_vertical_bounds(frame);
     let pixel = |x: f64, y: f64| v.px((x * v.w as f64) as usize, (top + y * height) as usize);
-    let bright_footer = |x: f64| {
-        [-0.072, -0.048, 0.045, 0.072].into_iter()
-            .flat_map(|dx| [0.790, 0.805, 0.818].map(|y| (dx, y)))
-            .filter(|&(dx, y)| {
-                let (b, g, r) = pixel(x + dx, y);
-                b.min(g).min(r) >= 205
-            }).count() >= 9
-    };
+    let bright_footer = |x| white_footer(pixel, x);
     let artwork = |x: f64| {
         [0.28, 0.34, 0.40, 0.46, 0.52, 0.58, 0.64, 0.70].into_iter()
             .filter(|&y| {

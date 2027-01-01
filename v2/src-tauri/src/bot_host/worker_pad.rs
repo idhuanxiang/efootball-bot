@@ -178,8 +178,119 @@ impl WorkerPad<'_> {
         }
     }
 
+    pub(super) fn unpark_release_confirmed(&self, lease: &PausePadLease, state: &Arc<Mutex<HostState>>) -> bool {
+        matches!(self, Self::Proxy(w) if lease.epoch.is_some()
+            && w.owner_epoch(std::process::id()) == lease.epoch && w.release_confirmed())
+            && lock(state).session_generation == lease.generation
+    }
+
+    /// Reclaim only the original released session, then wait for a new
+    /// neutral state read from the bound game before allowing any button.
+    /// A read receipt confirms polling, not that the game consumed a press.
+    pub(super) fn resume_after_unpark(&mut self, lease: &PausePadLease,
+        tick: &WindowsTickState, state: &Arc<Mutex<HostState>>, stop: &AtomicBool,
+        (hwnd, game_pid): (isize, u32)) -> Result<(), String> {
+        let allowed = || {
+            let same_session = {
+                let st = lock(state);
+                st.session_generation == lease.generation
+                    && std::ptr::eq(Arc::as_ptr(&st.stop), stop)
+                    && st.running && !st.stopping && !stop.load(Ordering::Acquire)
+                    && !st.pause_signal.load(Ordering::Acquire)
+            };
+            same_session && hwnd == tick.hwnd && game_pid != 0 && game_pid == tick.capture_pid
+                && crate::window720::window_pid(hwnd) == game_pid
+                && !crate::window720::is_minimized(hwnd)
+                && tick.steam_input.as_ref().is_none_or(|session| session.verified())
+        };
+        if !allowed() || !self.unpark_release_confirmed(lease, state) {
+            return Err("解除停靠后原手柄会话或窗口已变化".into());
+        }
+        let epoch = lease.epoch.ok_or("解除停靠缺少 XInput 接管凭据")?;
+        let before = self.timed_proxy_reply().ok_or("解除停靠未找到 XInput 回报")?.0.state_calls;
+        self.resume_after_pause(lease, tick, state, stop)?;
+        let Self::Proxy(w) = self else { return Err("解除停靠时手柄后端已变化".into()); };
+        confirm_reclaimed_unpark(w, (std::process::id(), epoch),
+            (game_pid, before), allowed, Duration::from_millis(PROXY_SEEN_FRESH_MS),
+            |writer| sample_proxy_reply(|| writer.proxy_reply(), v2_input::shm::tick_ms))
+    }
+
     pub(super) fn pause_is_native(&self) -> bool {
         matches!(self, Self::Proxy(_))
+    }
+}
+
+/// Only a current read of the newly reclaimed neutral sequence may resume a
+/// hot-unpark session. Timeout/cancellation always restores native passthrough.
+#[cfg(windows)]
+fn confirm_reclaimed_unpark(
+    w: &mut v2_input::PadWriter<'_>,
+    (owner, epoch): (u32, u32),
+    (game_pid, before): (u32, u32),
+    mut allowed: impl FnMut() -> bool,
+    budget: Duration,
+    mut sample: impl FnMut(&v2_input::PadWriter<'_>) -> (v2_input::pad::ProxyReply, u64),
+) -> Result<(), String> {
+    let seq = w.seq() as u32;
+    let deadline = Instant::now() + budget;
+    while Instant::now() < deadline && allowed()
+        && w.is_owned(owner) && w.owner_epoch(owner) == Some(epoch)
+    {
+        let (reply, now) = sample(w);
+        if read_receipt(reply, now, seq, before, || Some(game_pid)) && Instant::now() < deadline && allowed()
+            && w.is_owned(owner) && w.owner_epoch(owner) == Some(epoch)
+        {
+            return Ok(());
+        }
+        // Keep only the newly reclaimed neutral state alive, not a press.
+        if !allowed() || !w.is_owned(owner) || w.owner_epoch(owner) != Some(epoch) { break; }
+        w.heartbeat(now);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if w.owner_epoch(owner) == Some(epoch) {
+        w.panic_release();
+    }
+    Err("等待新中性输入回报超时或会话已变化".into())
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn hot_unpark_neutral_read_gate_returns_native_on_stale_wrong_target_and_cancel() {
+    use v2_input::{PadWriter, PadState};
+    use v2_input::pad::{ProxyReply, TARGET_GLOBAL};
+    let owner = std::process::id();
+    for variant in 0..7 {
+        let mut bytes = [0u8; v2_input::pad::STRUCT_SIZE];
+        let mut w = PadWriter::new(&mut bytes).unwrap();
+        w.init(owner);
+        w.set_active(true, false);
+        w.publish(&PadState::neutral().with_button(1));
+        let old = w.seq() as u32;
+        let epoch = w.owner_epoch(owner).unwrap();
+        w.panic_release();
+        assert!(w.release_confirmed() && !w.is_owned(owner)); // Before window restore.
+        assert!(w.reclaim_paused(owner, epoch, TARGET_GLOBAL)); // After verified render.
+        let seq = w.seq();
+        let mut checks = 0;
+        let allowed = || { checks += 1; variant != 4 && (variant != 5 || checks < 2) };
+        let lease_epoch = if variant == 6 { epoch.wrapping_add(1) } else { epoch };
+        let result = confirm_reclaimed_unpark(&mut w, (owner, lease_epoch), (123, 11),
+            allowed, Duration::from_millis(5), |_| (ProxyReply {
+                seen_at_ms: Some(if variant == 3 { 1 } else { 6000 }),
+                pid: if variant == 2 { 321 } else { 123 },
+                state_calls: if variant == 1 { 11 } else { 12 },
+                last_served_seq: if variant == 3 { old } else { seq as u32 },
+                ..Default::default()
+            }, 6001));
+        if variant == 0 {
+            assert!(result.is_ok() && w.is_owned(owner));
+            assert_eq!(w.seq(), seq, "read gate must not submit a button");
+        } else if variant == 6 {
+            assert!(result.is_err() && w.is_owned(owner), "foreign epoch must not be modified");
+            assert_eq!(w.seq(), seq);
+        } else {
+            assert!(result.is_err() && w.release_confirmed(), "variant {variant} must release");
+        }
     }
 }
 

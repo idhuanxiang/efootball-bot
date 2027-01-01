@@ -1047,14 +1047,8 @@ export default function BotPage({
                                 evidence?.receipt?.observedPage || evidence?.receipt?.delayedPage,
                               );
                               return (
-                                <details
-                                  className="group min-w-0 overflow-hidden rounded-xl border"
-                                  style={{
-                                    background: "var(--surface-subtle)",
-                                    borderColor: "var(--border)",
-                                  }}
-                                >
-                                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2.5 px-3 py-2 text-xs select-none [&::-webkit-details-marker]:hidden">
+                                <details className="group mt-1 min-w-0">
+                                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2.5 py-2 text-xs select-none [&::-webkit-details-marker]:hidden">
                                     <div className="flex min-w-0 flex-1 items-center gap-2">
                                       <span
                                         className="inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium"
@@ -1117,7 +1111,7 @@ export default function BotPage({
                                     </div>
                                   </summary>
                                   <div
-                                    className="space-y-2 border-t px-3 py-2.5 text-xs"
+                                    className="space-y-2 border-t py-2.5 text-xs"
                                     style={{
                                       borderColor: "var(--border)",
                                       color: "var(--text-secondary)",

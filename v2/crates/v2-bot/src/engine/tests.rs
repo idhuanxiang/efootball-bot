@@ -1360,6 +1360,18 @@ fn ladder_fix_local_frames() {
             e.cfg.ai_ladder.auto_skip_division = true;
             if name == "hub.png" { e.cfg.ai_ladder.stop_at_rating = 2300; }
             let o = e.observe(&frame, &mut vision).unwrap();
+            if name == "hub.png" {
+                for mode in ["intlstud", "intlstudbuy", "intlstudtrain"] {
+                    let mut workshop = r2_engine(mode);
+                    workshop.cfg.ocr_tier = tier;
+                    let action = (0..4).map(|_| workshop.tick(&o)).find(|a| !matches!(a, BotAction::Wait(_)));
+                    match action {
+                        Some(a) if a.is_back() => assert_entry_submitted(&mut workshop, &o, a),
+                        a => failures.push(format!("{tier:?} {mode} {a:?} {:?} {:?}", workshop.last_decision_reason,
+                            o.words.iter().map(|w| &w.text).collect::<Vec<_>>())),
+                    }
+                }
+            }
             let first = (0..3).map(|_| e.tick(&o)).find(|a| !matches!(a, BotAction::Wait(_)));
             match first {
                 Some(a) if matches!(a.inner(), BotAction::DpadRight) => assert_entry_submitted(&mut e, &o, a),
@@ -1368,6 +1380,47 @@ fn ladder_fix_local_frames() {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn r5_workshop_hub_promo_back_only() {
+    let mut hub = promo_hub();
+    hub.words.push(Word { text: "GPU".into(), x: 0.52, y: 0.005, w: 0.03, h: 0.02, score: 0.99 });
+    hub.words.push(Word { text: "返回".into(), x: 0.06, y: 0.92, w: 0.06, h: 0.03, score: 0.99 });
+    hub.probes.back_only_footer = true;
+    for mode in ["intlstud", "intlstudbuy", "intlstudtrain"] {
+        let mut engine = r2_engine(mode);
+        let steps: Vec<_> = (0..5).map(|_| engine.tick(&hub)).collect();
+        assert!(steps.iter().any(|a| a.is_back()), "{mode}: {steps:?}");
+        assert!(steps.iter().all(|a| !a.is_confirm()));
+        let mut e = r2_engine(mode);
+        let back = (0..5).map(|_| e.tick(&hub)).find(|a| a.is_back()).unwrap();
+        assert_entry_submitted(&mut e, &hub, back);
+    }
+    for case in 0..9 {
+        let mut invalid = hub.clone();
+        match case {
+            0 => invalid.words[5].text = "SIGN".into(),
+            1 => invalid.words[5].y = 0.4,
+            2 => invalid.words[6].text = "100 GP".into(),
+            3 => invalid.words[7].text = "".into(),
+            4 => invalid.evidence_stale = true,
+            5 => invalid.probes.dialog_panel_on_black = true,
+            6 => invalid.words[6].text = "确认签约".into(),
+            7 | 8 => {
+                invalid.words[3].text = "初出茅庐".into();
+                invalid.words.push(Word { text: "赢得比赛并签下球员。".into(),
+                    x: if case == 7 { 0.4 } else { 0.69 }, y: if case == 7 { 0.77 } else { 0.41 },
+                    w: 0.19, h: 0.035, score: 0.98 });
+            }
+            _ => unreachable!(),
+        }
+        let mut engine = r2_engine("intlstud");
+        for _ in 0..4 {
+            let a = engine.tick(&invalid);
+            assert!(!a.is_back() && !a.is_confirm(), "{case}: {a:?}");
+        }
+    }
 }
 
 fn promo_hub() -> Observation {
@@ -2829,6 +2882,38 @@ fn league_kickoff_conflicting_weekly_detection_must_not_escape() {
     menu.known.set(Some((engine.match_brain.page_classifier_context(), PageKind::Unknown)));
     let exit = engine.tick_frame(&menu, true, &mut |_| None);
     assert_eq!(exit.inner(), &BotAction::Back);
+}
+
+#[test]
+fn league_long_settlement_without_live_hud_never_opens_or_skips_a_match() {
+    let mut engine = test_engine();
+    engine.register(Box::new(crate::scenarios::my_league::MyLeagueScenario::new()));
+    assert!(engine.set_active("intl"));
+    engine.force_match_started_secs_ago(800);
+    let ft = words_obs(&["全场", "球员评价", "下一步"]);
+    engine.match_brain.observe_page(PageKind::FullTime, &ft);
+    engine.observe_match_session(PageKind::FullTime, &ft);
+    assert_eq!(engine.matches_done(), 1);
+    // R3: ratings stalled for seven minutes, exceeding both restart gates.
+    let end = Instant::now() - Duration::from_secs(426);
+    engine.match_last_end_at = Some(end);
+    engine.match_need_menu_since = Some(end);
+    let mut obs = words_obs(&["FPS 120 CPU 86 GPU 79"]);
+    obs.probes.has_pixels = true;
+    obs.probes.pitch_like = true;
+    for _ in 0..158 {
+        let frame = FramePage::new(&obs);
+        frame.known.set(Some((engine.match_brain.page_classifier_context(), PageKind::InMatch)));
+        let a = engine.tick_frame(&frame, true, &mut |_| None);
+        assert!(!engine.match_active(), "settlement opened a phantom match: {a:?}");
+        assert!(matches!(a, BotAction::Wait(_) | BotAction::Nothing), "{a:?}");
+    }
+    assert!(!engine.is_stopped());
+    assert_eq!(engine.matches_started, 0);
+    obs.replace_words(vec![Word { text: "35:10".into(), x: 0.05, y: 0.05, w: 0.05, h: 0.03, score: 0.99 }]);
+    for _ in 0..STEADY_IN_MATCH_MIN_STREAK { engine.tick(&obs); }
+    assert!(engine.match_active());
+    assert_eq!(engine.matches_started, 1);
 }
 
 #[test]

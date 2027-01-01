@@ -108,6 +108,34 @@ fn activity_art(obs: &Observation) -> Option<Vec<usize>> {
     None
 }
 
+// Only called for a verified match menu with a visible Back control.
+// The performance overlay may include "GPU", which is not a GP price.
+pub(crate) fn verified_hub_promo_back(obs: &Observation) -> bool {
+    if !hub_header(obs) || obs.yolo_timed_out || !obs.popup_buttons.is_empty()
+        || popup_safety::navigation_spend_prompt(obs)
+    {
+        return false;
+    }
+    let Some(indices) = activity_art(obs) else { return false };
+    // The adjacent beginner tile advertises its reward below the title.
+    // Keep every other occurrence of 签下, including actual dialog text.
+    let beginner = crate::hub_tiles::visible_tile_slot(obs, "初出茅庐")
+        .filter(|&slot| input_review::unique_title(obs, slot).as_deref() == Some("初出茅庐"))
+        .map(|slot| crate::hub_tiles::HUB_SLOT_RANGES[slot]);
+    let mut local = obs.clone();
+    local.replace_words(obs.words.iter().enumerate().filter(|(i, w)| {
+        let caption = beginner.is_some_and(|(left, right)| {
+            w.x >= left && w.x + w.w <= right && (0.74..0.85).contains(&crate::scenarios::cy(w))
+                && w.text.trim().trim_end_matches('。') == "赢得比赛并签下球员"
+        });
+        let overlay = w.y + w.h < 0.06 && w.text.trim().eq_ignore_ascii_case("GPU");
+        !indices.contains(i) && !caption && !overlay
+    }).map(|(_, w)| w.clone()).collect());
+    !local.contains_any(&["确认", "确定", "取消", "是否", "签约", "签下", "GP", "金币", "Confirm", "Proceed"])
+        && !dialog_review::protected(&local)
+        && popup_safety::sensitive_reason(&local).is_none()
+}
+
 fn hub_protected(obs: &Observation) -> bool {
     if !dialog_review::protected(obs) { return false; }
     if !obs.probes.has_pixels || obs.yolo_timed_out

@@ -63,7 +63,7 @@ pub(super) fn safe_navigation_frame(obs: &Observation) -> bool {
     safe_navigation_frame_with_verified_footer(obs, false)
 }
 
-fn safe_navigation_frame_with_verified_footer(obs: &Observation, verified_footer: bool) -> bool {
+pub(super) fn safe_navigation_frame_with_verified_footer(obs: &Observation, verified_footer: bool) -> bool {
     obs.probes.has_pixels && !obs.evidence_stale && !obs.mostly_black
         && obs.popup_buttons.is_empty()
         // The post-match experience screen contains bright decorative pixels

@@ -1087,6 +1087,62 @@
     }
 
     #[test]
+    fn release_replay_league_campaign_to_standings_preserves_bounded_footer() {
+        // Reproduce a campaign -> standings transition on one engine. A cold
+        // standings-only replay cannot reveal an outstanding campaign review.
+        let word = |text: &str, x, y, w, h| crate::Word {
+            text: text.into(), x, y, w, h, score: 0.98,
+        };
+        let mut table = Observation::default();
+        table.probes.has_pixels = true;
+        table.probes.blue_advance_button = true;
+        table.probes.corner_loading_spinner = true;
+        table.replace_words(vec![
+            word("排名", 0.09, 0.18, 0.04, 0.04),
+            word("球队", 0.32, 0.18, 0.04, 0.04),
+            word("场数", 0.53, 0.18, 0.04, 0.04),
+            word("胜", 0.59, 0.18, 0.02, 0.04),
+            word("净胜球", 0.82, 0.18, 0.05, 0.04),
+            word("积分", 0.88, 0.18, 0.04, 0.04),
+            word("下一步", 0.88, 0.92, 0.07, 0.03),
+        ]);
+        assert!(crate::screen_predicates::verified_league_postmatch_next(&table));
+        for initial_weak in [true, false] {
+            let mut e = BotEngine::new(AppConfig { dry_run: false, ..Default::default() });
+            for scenario in crate::scenarios::all_scenarios() { e.register(scenario); }
+            assert!(e.set_active("intl"));
+            let (reward, track) = campaign_samples();
+            assert!(e.tick(&reward).is_confirm());
+            assert!(e.tick(&track).is_confirm());
+            assert_eq!(e.dialog_review.campaign_kind, Some(super::campaign::CampaignPage::Track));
+
+            // A true loading ring and a stale frame never permit input or
+            // prematurely clear the old campaign state.
+            let mut strong = table.clone();
+            strong.probes.corner_loading_verified = true;
+            assert!(!e.tick(&strong).is_confirm());
+            assert!(e.dialog_review.campaign_kind.is_some());
+            let mut stale = table.clone();
+            stale.evidence_stale = true;
+            assert!(!e.tick(&stale).is_confirm());
+            assert!(e.dialog_review.campaign_kind.is_some());
+
+            let mut first = table.clone();
+            first.probes.corner_loading_spinner = initial_weak;
+            let action = e.tick(&first);
+            assert!(action.is_confirm(), "new verified standings must advance despite prior campaign (weak={initial_weak}), got {action:?}, reason={:?}", e.decision_code());
+            assert!(e.dialog_review.campaign_kind.is_none(), "positive standings must clear the old campaign");
+            let start = e.dialog_review.unknown.as_ref().unwrap().since.unwrap();
+            assert!(!e.tick(&table).is_confirm(), "same page respects cooldown");
+            assert!(e.review_campaign(&table, PageKind::HasConfirm, true, start + Duration::from_secs(3)).is_none());
+            assert!(e.review_unknown_menu(&table, true, start + Duration::from_secs(3)).unwrap().is_confirm());
+            assert!(!e.review_unknown_menu(&table, true, start + Duration::from_secs(6)).unwrap().is_confirm());
+            assert_eq!(e.review_unknown_menu(&table, true, start + Duration::from_secs(30)), Some(BotAction::Nothing));
+            assert!(e.is_stopped() && e.take_failure_dump_request());
+        }
+    }
+
+    #[test]
     fn release_replay_league_standings_footer_weak_hint_not_loading() {
         let make_engine = |mode: &str| {
             let mut e = BotEngine::new(AppConfig::default());

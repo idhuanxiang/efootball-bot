@@ -201,6 +201,7 @@ $expectedLibReplays = @(
     'engine::dialog_review::tests::release_replay_unknown_footer_retries_then_relocates_and_stops',
     'engine::dialog_review::tests::release_replay_league_exp_footer_ignores_false_left_spinner_and_late_first_read',
     'engine::dialog_review::tests::release_replay_league_standings_footer_weak_hint_not_loading',
+    'engine::dialog_review::tests::release_replay_league_campaign_to_standings_preserves_bounded_footer',
     'engine::dialog_review::tests::release_replay_league_matchday_and_overview_structural_routing',
     'probes::tests::release_replay_loading_ring_separates_weak_decorations_and_real_spinner',
     'page_lite::tests::release_replay_loading_evidence_rich_background_cannot_override_real_loader',
@@ -268,6 +269,13 @@ Invoke-ReplaySuite -CargoArgs @(
     'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'page_classification_replay',
     '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
 ) -ExpectedTests $expectedClassificationReplays
+
+# Real fulltime/experience/home frames plus controlled reward -> standings
+# transition in both OCR tiers; private historical images stay local.
+Invoke-ReplaySuite -CargoArgs @(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'league_postmatch_history',
+    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) -ExpectedTests @('release_replay_league_settlement_real_ocr_chain') -ExpectedIgnored @('local_league_postmatch_history', 'local_gdi_ratings')
 
 $expectedStabilityReplays = @(
     'v2_7_my_league_stability_paths',

@@ -468,8 +468,6 @@ pub(super) struct WindowsTickState {
     /// G-虚拟显示器：本次会话的停靠目标（重停靠时沿用；默认屏外）。
     pub(super) park_target: parker::ParkTarget,
     blind: parker::ParkedBlindWatch,
-    /// 盲视触发过还原后，本会话不再重新停靠（避免“停靠→黑帧→还原→停靠”死循环）。
-    pub(super) blind_unparked: bool,
     watcher: NotifyWatcher,
     pub(super) ring: FrameRing,
     notify: Arc<Feed>,
@@ -787,7 +785,7 @@ fn worker_loop_windows(deps: LoopDeps) {
             let loading = v2_bot::probes::verified_corner_loading_ring(&frame);
             let in_match = frame_looks_like_live_pitch(&frame);
             capturer.recycle(frame.bgra);
-            let framed = crate::window720::is_framed_window(hwnd);
+            let framed = crate::window720::is_prepared_window(hwnd);
             let monitor_bounds = crate::window720::monitor_bounds_of(hwnd);
             // A desktop capture can show a different foreground application.
             // Only a direct window capture can establish live pitch readiness.
@@ -827,7 +825,7 @@ fn worker_loop_windows(deps: LoopDeps) {
                         capturer.as_mut(), target, Duration::from_millis(2500), None,
                         || stop.load(Ordering::Acquire) || pause.load(Ordering::Acquire)
                             || crate::window720::window_pid(hwnd) != target_pid,
-                        || client_size_of(hwnd) == Some(target) && crate::window720::is_framed_window(hwnd),
+                        || client_size_of(hwnd) == Some(target) && crate::window720::is_prepared_window(hwnd),
                     ));
                     match result {
                         Ok(()) => {
@@ -1153,7 +1151,7 @@ fn worker_loop_windows(deps: LoopDeps) {
                         }
                         if pause.load(Ordering::Acquire)
                             || lock(&state).pending_hot_config.as_ref().is_some_and(|c| !c.background_parking.enabled)
-                        { parking_lifecycle.rearm(); } else { parking_lifecycle.block(); }
+                        { parking_lifecycle.rearm(); } else { parking_lifecycle.wait_for_toggle(); }
                         lock(&state).push_log("warn", format!("停靠未启用（继续前台挂机）：{e}"))
                     }
                 }
@@ -1190,7 +1188,6 @@ fn worker_loop_windows(deps: LoopDeps) {
         park_after_resize,
         park_interval,
         blind: parker::ParkedBlindWatch::new(),
-        blind_unparked: false,
         watcher: NotifyWatcher::from_state(&lock(&state)),
         ring: Arc::clone(&ring),
         notify: Arc::clone(&notify),

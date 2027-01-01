@@ -15,6 +15,7 @@ The following ignored integration tests require real, private game-window screen
 | `weekly_ocr::local_plan_notice` | `PLAN_NOTICE` | Weekly entry game-window screenshot |
 | `engine::tests::local_ladder_rating_receipt` | `EFB_RATING_SAMPLE` | Original `rating.jpeg` rating settlement screenshot |
 | `engine::tests::local_ladder_rating_history` | `EFB_RATING_HISTORY` | Original `rating-history/01.jpg` through `21.jpg`, `22.png` in order; 21 bright OK frames and one genuine dim fade-in frame (05), including increases, decreases and unchanged scores |
+| `league_postmatch_history::local_gdi_ratings` | `EFB_GDI_RATINGS` | Framed 1298×767 GDI ratings page with a 1280×720 client at (9,38). |
 | `league_postmatch_history::local_league_postmatch_history` | `EFB_LEAGUE_POSTMATCH_HISTORY` | Six original historical league post-match screenshots, standings, two matchday results, two populated overview frames, one empty overview transition; source SHA256 indexed privately |
 | `weekly_ocr::local_inbox_fullscreen` | `WEEKLY_INBOX` | Fullscreen activity inbox reward screenshot |
 | `item_scroll` / `shop_pad_replay` | `ITEM_FRAMES` | Directory containing `first.png`, `three.png`, `four.png` |

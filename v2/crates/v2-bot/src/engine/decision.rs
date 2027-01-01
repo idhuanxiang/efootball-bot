@@ -438,7 +438,12 @@ impl BotEngine {
         let league_match_conflict = page == PageKind::InMatch && self.active_scenario_id() == Some("intl")
             && crate::scenarios::my_league::is_weekly_residual(obs);
         // 冲突画面不能累积开赛帧数。已有比赛和明确的实时比分仍按原规则跟踪。
-        let ambiguous_start = league_match_conflict && !self.match_active
+        // Ratings or a slow reward transition can outlast both match timers.
+        // A pitch vote alone cannot start a second match during settlement.
+        let settlement_pitch = page == PageKind::InMatch && self.active_scenario_id() == Some("intl")
+            && !self.match_active && self.match_need_menu && self.match_brain.in_settlement_chain()
+            && obs.probes.has_pixels && !crate::match_brain::has_live_match_hud(obs);
+        let ambiguous_start = (league_match_conflict || settlement_pitch) && !self.match_active
             && !crate::match_brain::has_live_match_hud(obs);
         if page == PageKind::InMatch && obs.probes.pitch_like && !obs.probes.mostly_light_page && !ambiguous_start {
             self.steady_in_match_streak = self.steady_in_match_streak.saturating_add(1);
@@ -451,7 +456,7 @@ impl BotEngine {
         self.record_page_history(session_page, fresh_ocr.then_some(&frame_page.scenario));
         let new_loop = self.last_loop_diag_at.is_some() && self.last_loop_diag_at != prior_loop;
         self.note_hard_case(obs, page, new_loop);
-        self.match_brain.observe_page(page, obs);
+        self.match_brain.observe_page(if settlement_pitch { PageKind::Unknown } else { page }, obs);
         self.observe_match_session(session_page, obs);
 
         // G15①：比赛中满级提示（OCR 含“满级”+ 60s 节流 → maxed_count）。
@@ -855,6 +860,11 @@ impl BotEngine {
         // `HasConfirm`（排除难度选择页/画面设置弹窗/专属拦截）时再交给 `PopupBrain`）。
         if let Some(i) = self.active {
             // 开球过场可能早于比赛计数。冲突帧不交给残留页导航，否则会误发 B。
+            if settlement_pitch {
+                self.wait_watch.force_read = true;
+                self.diagnostic_reason("league_settlement_transition", "联赛结算过渡，等待菜单或实时比分。");
+                return BotAction::Wait(600);
+            }
             if league_match_conflict {
                 let wait = BotAction::Wait(150);
                 self.review_short_wait(i, page, obs, &wait, now);

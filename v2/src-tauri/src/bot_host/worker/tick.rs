@@ -37,7 +37,7 @@ pub(super) fn worker_loop_windows_tick(
         (cfg.timing.compat_mode, cfg.capture_mode == v2_core::config::CaptureMode::Dxgi
             && !cfg.background_parking.enabled)
     });
-    let mut verifying_unpark = false;
+    let mut input = runtime_ops::InputHandoff::default();
     let mut sleep_inhibitor = SleepInhibitor::default();
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
     let mut last_heartbeat = Instant::now();
@@ -45,7 +45,6 @@ pub(super) fn worker_loop_windows_tick(
     let sampling_origin = last_heartbeat;
     let mut next_memory_sample = 0;
     let mut auto_dump_armed = false;
-    let mut pause_lease: Option<super::super::worker_pad::PausePadLease> = None;
     let reason = loop {
         let wall_now = std::time::SystemTime::now();
         if let Ok(gap) = wall_now.duration_since(last_tick_wall) {
@@ -117,10 +116,10 @@ pub(super) fn worker_loop_windows_tick(
             lock(state).note_stop_reason("停靠中的游戏被最小化，停止操作并恢复窗口和输入".into());
             break StopReason::WindowUnavailable;
         }
-        if paused && pause_lease.is_none() {
+        if paused && input.lease.is_none() {
             match pad.release_for_pause(state) {
                 Ok(lease) => {
-                    pause_lease = Some(lease);
+                    input.lease = Some(lease);
                     // Native passthrough is expected during pause; no watchdog
                     // should treat the absence of synthetic fetches as a fault.
                     tick.proxy_watch = ProxyWatch::default();
@@ -139,13 +138,20 @@ pub(super) fn worker_loop_windows_tick(
                 }
             }
         }
+        if let Some((hwnd, pid)) = input.target.filter(|_| !input.awaiting_capture) {
+            if hwnd != tick.hwnd || pid != tick.capture_pid
+                || !capture_recovery::capture_identity_matches(hwnd, pid)
+            {
+                lock(state).note_stop_reason("解除停靠期间游戏窗口已变化，保持手柄释放并停止挂机".into());
+                break StopReason::WindowUnavailable;
+            }
+        }
         if !capture_recovery::capture_identity_matches(tick.hwnd, tick.capture_pid) && !tick.rebind_required {
             tick.rebind_required = true;
             tick.resize_sample = None;
             pad.publish(&v2_input::PadState::neutral());
             if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
         }
-        if tick.blind_unparked { tick.parking_lifecycle.block(); }
         // A pending resize must not hold a background request for an entire
         // match. Fall back to the existing two-frame pre/post parking checks.
         let park_current_size = tick.resize_pending && tick.resize_wait.parking_due(Instant::now());
@@ -164,19 +170,19 @@ pub(super) fn worker_loop_windows_tick(
             let hwnd = tick.hwnd;
             let pid = crate::window720::window_pid(hwnd);
             let pause = Arc::clone(&lock(state).pause_signal);
-            let restored = super::with_resize_pad_keepalive(pad, hwnd, stop, &pause, || {
-                super::stop_parking_checked_with_cancel(&mut tick.parker, state, cause, || stop.load(Ordering::Acquire))
-                    .map_err(|e| format!("停靠恢复未核实：{e}"))?;
-                // While paused the checked geometry/style suffices; the
-                // next resume (and any future parking) must take fresh frames.
-                if paused { return Ok(()); }
+            let native = pad.pause_is_native();
+            let restored = (|| {
+                input.unpark(tick, pad, state, stop, cause, None)?;
+                // Native input remains released until a fresh render check
+                // immediately before reclaim, including a later real resume.
+                if native || paused || pause.load(Ordering::Acquire) { return Ok(()); }
                 let target = client_size_of(hwnd).ok_or("恢复后无法核实游戏客户区")?;
                 super::verify_resize_render_with_loading(
                     &mut tick.capturer, target, Duration::from_millis(2500), Duration::from_secs(8), None,
                     || stop.load(Ordering::Acquire) || pid == 0 || crate::window720::window_pid(hwnd) != pid,
                     || client_size_of(hwnd) == Some(target),
                 )
-            });
+            })();
             if let Err(err) = restored {
                 pad.panic_release();
                 if stop.load(Ordering::Acquire) { break StopReason::UserStop; }
@@ -185,13 +191,15 @@ pub(super) fn worker_loop_windows_tick(
                 lock(state).note_stop_reason(message);
                 break StopReason::WindowUnavailable;
             }
-            tick.capturer.discard_frames_before(Instant::now());
             if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
-            lock(state).push_log("info", if paused { "已解除停靠并保持暂停" }
+            lock(state).push_log("info", if paused || pause.load(Ordering::Acquire) { "已解除停靠并保持暂停" }
+                else if native { "已解除停靠，等待窗口及输入读取核验" }
                 else { "已关闭后台停靠，继续前台挂机" });
             continue;
         }
-        if parking == ParkingTransition::TryPark && (!tick.resize_pending || park_current_size)
+        if parking == ParkingTransition::TryPark && input.target.is_none() && !input.awaiting_capture
+            && !paused && !input.verifying_unpark
+            && (!tick.resize_pending || park_current_size)
             && !tick.rebind_required && !crate::window720::is_minimized(tick.hwnd)
         {
             if !matches!(tick.capturer.backend_name(), "wgc" | "gdi") {
@@ -225,6 +233,7 @@ pub(super) fn worker_loop_windows_tick(
                 match result {
                     Ok(p) => {
                         tick.parker = Some(p);
+                        tick.blind = parker::ParkedBlindWatch::new();
                         tick.resize_sample = None;
                         tick.parking_lifecycle.complete();
                         tick.capturer.discard_frames_before(Instant::now());
@@ -244,8 +253,8 @@ pub(super) fn worker_loop_windows_tick(
                             || crate::window720::is_minimized(hwnd)
                             || lock(state).pending_hot_config.as_ref().is_some_and(|c| !c.background_parking.enabled);
                         if !interrupted {
-                            tick.parking_lifecycle.block();
-                            lock(state).push_log("warn", format!("{}，保持当前窗口，本会话不盲目重试：{e}",
+                            tick.parking_lifecycle.wait_for_toggle();
+                            lock(state).push_log("warn", format!("{}，保持前台，可关闭再开启后台停靠重试：{e}",
                                 if requested { "重新停靠失败" } else { "重新停靠画面核验未通过" }));
                         }
                     }
@@ -265,6 +274,11 @@ pub(super) fn worker_loop_windows_tick(
                 GAME_GONE_GRACE,
             ) {
                 pad.publish(&v2_input::PadState::neutral());
+                if let Some(code) = tick.restart_target.as_ref().and_then(|p| p.exit_code()) {
+                    lock(state).push_log("info", format!(
+                        "[游戏进程] 原进程退出码 {code} (0x{code:08X})，捕获 {}，停靠 {}",
+                        tick.capturer.backend_name(), tick.parker.is_some()));
+                }
                 lock(state).note_stop_reason(
                     "游戏进程已退出，自动停止挂机".to_string(),
                 );
@@ -316,7 +330,7 @@ pub(super) fn worker_loop_windows_tick(
         // 断流、窗口更换和进程退出仍走各自的恢复路径。
         let (no_frames, mut persistent_black, black_timeout) = tick.stale.lock()
             .map(|mut tracker| capture_recovery::capture_health(
-                &mut tracker, now, last_poll, tick.rebind_required, compat_mode, verifying_unpark,
+                &mut tracker, now, last_poll, tick.rebind_required, compat_mode, input.verifying_unpark,
             ))
             .unwrap_or_default();
         if !tick.rebind_required && last_poll == (true, Some(false)) && tick.last_hwnd_gone.take().is_some() {
@@ -325,29 +339,22 @@ pub(super) fn worker_loop_windows_tick(
             st.task_status.finish_capture();
             st.push_log("info", "原捕获会话已收到有效帧，清除窗口丢失计时");
         }
-        if persistent_black && !no_frames && !tick.rebind_required
+        if persistent_black && !no_frames && !tick.rebind_required && tick.parker.is_some()
             && matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough)
         {
-            if let Some(mut parked) = tick.parker.take() {
-                tick.blind_unparked = true;
-                if parked.stop_checked() {
-                    verifying_unpark = true;
-                    lock(state).push_log("info", format!(
-                        "透明穿透停靠期间连续黑屏 {} 秒。本次挂机已关闭停靠，正在检查画面。",
-                        black_timeout.as_secs()
-                    ));
-                    if let Ok(mut stale) = tick.stale.lock() {
-                        stale.note_frame(Instant::now());
-                    }
-                    persistent_black = false;
-                } else {
-                    let message = "透明穿透停靠后持续黑屏，未能确认窗口已还原，停止挂机并保留恢复记录";
-                    lock(state).note_error(message.into());
-                    lock(state).note_stop_reason(message.into());
-                    pad.panic_release();
-                    break StopReason::WindowUnavailable;
-                }
+            tick.parking_lifecycle.wait_for_toggle();
+            if let Err(err) = input.unpark(tick, pad, state, stop, "透明穿透持续黑屏", None) {
+                break runtime_ops::InputHandoff::failed(state, err);
             }
+            input.verifying_unpark = true;
+            lock(state).push_log("info", format!(
+                "透明穿透停靠期间连续黑屏 {} 秒。已解除停靠，正在检查画面。",
+                black_timeout.as_secs()
+            ));
+            if let Ok(mut stale) = tick.stale.lock() {
+                stale.note_frame(Instant::now());
+            }
+            persistent_black = false;
         }
         if let Some(reason) = runtime_ops::maybe_rebuild_capture(
             engine,
@@ -355,7 +362,7 @@ pub(super) fn worker_loop_windows_tick(
             stop,
             pad,
             tick,
-            &mut verifying_unpark,
+            &mut input,
             runtime_ops::CaptureRebuildRequest {
                 no_frames,
                 persistent_black,
@@ -370,8 +377,8 @@ pub(super) fn worker_loop_windows_tick(
             break StopReason::UserStop;
         }
         // Never feed the old process's images to the new game's input loop.
-        if tick.rebind_required {
-            pad.publish(&v2_input::PadState::neutral());
+        if tick.rebind_required || input.awaiting_capture {
+            if input.lease.is_none() { pad.publish(&v2_input::PadState::neutral()); }
             thread::sleep(TICK_INTERVAL);
             continue;
         }
@@ -393,16 +400,44 @@ pub(super) fn worker_loop_windows_tick(
         // Reclaim only for a real resume or a single explicitly requested
         // paused step, after window/rebind handling. Never retain an old frame.
         let stepping = paused && step_pending;
-        if (!paused || stepping) && pause_lease.is_some() {
-            if let Some(lease) = pause_lease.as_ref() {
-                if let Err(err) = pad.resume_after_pause(lease, tick, state, stop) {
+        if (!paused || stepping) && input.lease.is_some() {
+            if let Some(lease) = input.lease.as_ref() {
+                let resumed = if let Some((hwnd, pid)) = input.target {
+                    let pause = Arc::clone(&lock(state).pause_signal);
+                    let cancelled = || stop.load(Ordering::Acquire) || pause.load(Ordering::Acquire)
+                        || hwnd != tick.hwnd || pid != tick.capture_pid
+                        || !capture_recovery::capture_identity_matches(hwnd, pid)
+                        || tick.steam_input.as_ref().is_some_and(|session| !session.verified());
+                    let render = if cancelled() || tick.parker.is_some() {
+                        Err("解除停靠后原窗口或会话已变化".into())
+                    } else {
+                        client_size_of(hwnd).ok_or("恢复后无法核实游戏客户区".to_string())
+                            .and_then(|target| super::verify_resize_render_with_loading(
+                                &mut tick.capturer, target, Duration::from_millis(2500), Duration::from_secs(8), None,
+                                cancelled, || client_size_of(hwnd) == Some(target),
+                            ))
+                    };
+                    render.and_then(|_| pad.resume_after_unpark(lease, tick, state, stop, (hwnd, pid)))
+                } else {
+                    pad.resume_after_pause(lease, tick, state, stop)
+                };
+                if let Err(err) = resumed {
                     if stop.load(Ordering::Acquire) { break StopReason::UserStop; }
                     if lock(state).pause_signal.load(Ordering::Acquire) { continue; }
-                    lock(state).note_error(err);
+                    if input.target.is_some() {
+                        let message = format!("解除停靠后输入未核实，已交还手柄并停止挂机：{err}");
+                        lock(state).note_error(message.clone());
+                        lock(state).note_stop_reason(message);
+                    } else {
+                        lock(state).note_error(err);
+                    }
                     break StopReason::EngineStop;
                 }
             }
-            pause_lease = None;
+            if input.target.take().is_some() {
+                lock(state).push_log("info", "[输入恢复] 游戏窗口及新中性输入回报已核实，可以继续挂机");
+            }
+            input.lease = None;
             tick.capturer.discard_frames_before(Instant::now());
             if let Some(e) = lock(engine).as_mut() { e.capture_rebound(); }
             if !stepping {
@@ -476,7 +511,7 @@ pub(super) fn worker_loop_windows_tick(
                     // for this attempt, even if capture failed before decision.
                     if e.step_pending() { e.set_paused(true); }
                     match pad.release_for_pause(state) {
-                        Ok(lease) => pause_lease = Some(lease),
+                        Ok(lease) => input.lease = Some(lease),
                         Err(err) => {
                             lock(state).note_error(err);
                             return None;
@@ -635,26 +670,31 @@ pub(super) fn worker_loop_windows_tick(
                         let hwnd = tick.hwnd;
                         let pid = crate::window720::window_pid(hwnd);
                         let source = size.expect("ready resize observed live client size");
-                        let session = tick.steam_input.as_ref();
-                        let cancelled = || stop.load(Ordering::Acquire) || pause.load(Ordering::Acquire)
-                            || pid == 0 || pid != tick.capture_pid || crate::window720::window_pid(hwnd) != pid
-                            || session.is_some_and(|s| !s.verified());
                         let mut attempted = false;
                         let mut verified = false;
                         if capture_recovery::is_native_game_resolution(source, crate::window720::monitor_bounds_of(hwnd))
-                            || (source == target && crate::window720::is_framed_window(hwnd))
+                            || (source == target && crate::window720::is_prepared_window(hwnd))
                         {
+                            // Return the fallback window before the resize keepalive. The
+                            // keepalive skips a released mapping, including during rollback.
+                            let was_parked = tick.parker.is_some();
+                            let restored = if was_parked && !stop.load(Ordering::Acquire)
+                                && !pause.load(Ordering::Acquire) && pid != 0 && pid == tick.capture_pid
+                                && tick.steam_input.as_ref().is_none_or(|s| s.verified()) {
+                                input.unpark(tick, pad, state, stop, "安全菜单已就绪，准备调整窗口", None)
+                            } else { Ok(()) };
+                            let session = tick.steam_input.as_ref();
+                            let cancelled = || stop.load(Ordering::Acquire) || pause.load(Ordering::Acquire)
+                                || pid == 0 || pid != tick.capture_pid || crate::window720::window_pid(hwnd) != pid
+                                || session.is_some_and(|s| !s.verified());
                             let result = super::with_resize_pad_keepalive(pad, hwnd, stop, &pause, || {
-                                // A fallback park can only be superseded on a safe menu.
                                 // Restore its journal before snapshotting window geometry.
-                                if tick.parker.is_some() {
-                                    if cancelled() { return Err("窗口调整已取消".into()); }
-                                    if let Err(err) = super::stop_parking_checked_with_cancel(
-                                        &mut tick.parker, state, "安全菜单已就绪，准备调整窗口", cancelled,
-                                    ) {
+                                if was_parked {
+                                    if let Err(err) = restored {
                                         resize_restore_failed = !stop.load(Ordering::Acquire);
                                         return Err(err);
                                     }
+                                    if tick.parker.is_some() || cancelled() { return Err("窗口调整已取消".into()); }
                                     tick.park_after_resize = park_enabled;
                                     tick.resize_wait = capture_recovery::ResizeWaitBudget::new(Instant::now());
                                     tick.capturer.discard_frames_before(Instant::now());
@@ -668,14 +708,14 @@ pub(super) fn worker_loop_windows_tick(
                                 )?;
                                 if cancelled() { return Err("窗口调整已取消".into()); }
                                 attempted = true;
-                                if source == target && crate::window720::is_framed_window(hwnd) {
+                                if source == target && crate::window720::is_prepared_window(hwnd) {
                                     return Ok(());
                                 }
                                 tick.window720.bind(hwnd)?;
                                 super::verify_resize_render(
                                     &mut tick.capturer, target, Duration::from_millis(2500), None,
                                     cancelled,
-                                    || client_size_of(hwnd) == Some(target) && crate::window720::is_framed_window(hwnd),
+                                    || client_size_of(hwnd) == Some(target) && crate::window720::is_prepared_window(hwnd),
                                 )
                             });
                             if attempted {
@@ -708,7 +748,7 @@ pub(super) fn worker_loop_windows_tick(
                             let park_requested = std::mem::take(&mut tick.park_after_resize);
                             // Consume pending controls before reusing the verified
                             // parking path on the next tick.
-                            if verified && park_requested && park_enabled && !tick.blind_unparked {
+                            if verified && park_requested && park_enabled {
                                 tick.parking_lifecycle.rearm();
                             } else if !verified {
                                 tick.parking_lifecycle.block();
@@ -868,8 +908,9 @@ pub(super) fn worker_loop_windows_tick(
                 && !matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough)
                 && tick.parker.is_some()
             {
-                tick.blind_unparked = true;
-                if !super::stop_parking_checked(&mut tick.parker, state, "持续黑屏") {
+                tick.parking_lifecycle.wait_for_toggle();
+                if let Err(err) = input.unpark(tick, pad, state, stop, "持续黑屏", None) {
+                    runtime_ops::InputHandoff::failed(state, err);
                     resize_restore_failed = true;
                 }
             }
@@ -952,7 +993,7 @@ pub(super) fn worker_loop_windows_tick(
                 }
                 // G32：虚拟手柄提交失败计数与重建（3 次失败重建，
                 // 2 次重建失败记错停机；返回 true = 已放弃）。
-                if !paused && handle_pad_rebuild(engine, state, pad, tick, now, stop) {
+                if !paused && input.lease.is_none() && handle_pad_rebuild(engine, state, pad, tick, now, stop) {
                     break StopReason::EngineStop;
                 }
                 // G11：场景请求重启 → 在 worker 循环内执行重启编排。
@@ -977,9 +1018,9 @@ pub(super) fn worker_loop_windows_tick(
                 // G24：停靠盲视看门狗（每拍检查，间隔 ≥1s 才计一次）。
                 let fresh_frame_black = tick.capturer.frame_black();
                 if fresh_frame_black == Some(false) {
-                    if verifying_unpark {
-                        verifying_unpark = false;
-                        lock(state).push_log("info", "游戏画面已恢复。本次挂机不再停靠，下次启动仍按原设置运行。");
+                    if input.verifying_unpark {
+                        input.verifying_unpark = false;
+                        lock(state).push_log("info", "游戏画面已恢复，可关闭再开启后台停靠重试。");
                     }
                     tick.last_hwnd_gone = None;
                     tick.capture_retry.recovered();
@@ -990,13 +1031,12 @@ pub(super) fn worker_loop_windows_tick(
                 if tick.parker.is_some()
                     && !tick.backend_wgc
                     && !matches!(tick.park_target, parker::ParkTarget::TransparentClickThrough)
-                    && !tick.blind_unparked
                     && fresh_frame_black
                         .is_some_and(|black| tick.blind.observe(true, false, black, now))
                 {
-                    tick.blind_unparked = true;
-                    if !super::stop_parking_checked(&mut tick.parker, state, "停靠盲视：连续 3 帧全黑") {
-                        break StopReason::WindowUnavailable;
+                    tick.parking_lifecycle.wait_for_toggle();
+                    if let Err(err) = input.unpark(tick, pad, state, stop, "停靠盲视：连续 3 帧全黑", None) {
+                        break runtime_ops::InputHandoff::failed(state, err);
                     }
                 }
                 // 成功时 `run_step` 自带 200ms 取帧超时做节拍，不再补睡；

@@ -295,18 +295,40 @@ pub(crate) struct ParkingLifecycle {
     enabled: bool,
     rearm: bool,
     blocked: bool,
+    retry_on_toggle: bool,
+    fallback_used: bool,
 }
 impl ParkingLifecycle {
     pub(crate) fn new(enabled: bool, rearm: bool) -> Self {
-        Self { enabled, rearm, blocked: false }
+        Self { enabled, rearm, blocked: false, retry_on_toggle: false, fallback_used: false }
     }
-    pub(crate) fn rearm(&mut self) { if !self.blocked { self.rearm = true; } }
+    pub(crate) fn rearm(&mut self) {
+        if !self.blocked && !self.retry_on_toggle { self.rearm = true; }
+    }
+    // The window has been restored. Suppress automatic retries until the user
+    // explicitly switches parking off and on. Hard safety blocks stay latched.
+    pub(crate) fn wait_for_toggle(&mut self) {
+        self.retry_on_toggle = true;
+        self.rearm = false;
+    }
+    // Called only after validating two fresh frames on the replacement stream.
+    // One attempt per explicit enable, even if WGC and GDI keep alternating.
+    pub(crate) fn verified_fallback(&mut self, same_window: bool, from: &str, to: &str) -> bool {
+        if !self.enabled || self.blocked || !self.retry_on_toggle || self.fallback_used
+            || !same_window || from != "wgc" || to != "gdi" { return false; }
+        self.fallback_used = true;
+        self.retry_on_toggle = false;
+        self.rearm();
+        true
+    }
     pub(crate) fn complete(&mut self) { self.rearm = false; }
     pub(crate) fn block(&mut self) { self.blocked = true; self.rearm = false; }
     pub(crate) fn plan(&mut self, enabled: bool, parked: bool) -> ParkingTransition {
         if !enabled {
             self.enabled = false;
             self.rearm = false;
+            self.retry_on_toggle = false;
+            self.fallback_used = false;
             return if parked { ParkingTransition::ShowDisabled } else { ParkingTransition::None };
         }
         if !self.enabled { self.rearm(); }
@@ -1587,6 +1609,36 @@ mod tests {
         assert_eq!(p.plan(true, false), None);
         assert_eq!(p.plan(false, false), None);
         assert_eq!(p.plan(true, false), None, "failed recovery does not blindly re-park");
+    }
+
+    #[test]
+    fn recovered_parking_retries_once_and_only_explicit_toggle_reopens_budget() {
+        use ParkingTransition::*;
+        let mut p = ParkingLifecycle::new(true, false);
+        p.wait_for_toggle();
+        for _ in 0..20 {
+            p.rearm();
+            assert_eq!(p.plan(true, false), None);
+        }
+        assert!(!p.verified_fallback(false, "wgc", "gdi"));
+        assert!(!p.verified_fallback(true, "wgc", "dxgi"));
+        assert!(!p.verified_fallback(true, "gdi", "gdi"));
+        assert!(p.verified_fallback(true, "wgc", "gdi"));
+        assert_eq!(p.plan(true, false), TryPark);
+        p.complete();
+        p.wait_for_toggle();
+        assert!(!p.verified_fallback(true, "wgc", "gdi"));
+        assert_eq!(p.plan(true, false), None);
+        assert_eq!(p.plan(false, false), None);
+        assert_eq!(p.plan(true, false), TryPark);
+        p.complete();
+        assert_eq!(p.plan(true, true), None);
+        p.wait_for_toggle();
+        assert!(p.verified_fallback(true, "wgc", "gdi"));
+        p.wait_for_toggle();
+        p.block();
+        assert_eq!(p.plan(false, false), None);
+        assert_eq!(p.plan(true, false), None);
     }
 
     #[test]

@@ -74,6 +74,21 @@ impl BotEngine {
         } else {
             None
         };
+        // A verified My League results table is independent destination
+        // evidence, even when it remains HasConfirm and a weak corner hint
+        // survives the preceding campaign. Hand it to the bounded footer
+        // reviewer (which still vetoes stale frames, real loaders and modals).
+        // Do not grant a new campaign budget on ambiguous or stale evidence.
+        if kind.is_none()
+            && self.active_scenario_id() == Some("intl")
+            && crate::screen_predicates::verified_league_postmatch_next(obs)
+        {
+            self.dialog_review.campaign_evidence.interrupt();
+            if fresh && super::unknown::safe_navigation_frame_with_verified_footer(obs, true) {
+                self.dialog_review.clear_campaign();
+            }
+            return None;
+        }
         // A verified receipt/track already has independent foreground and
         // button evidence. Weak corner decoration must not freeze it; a real
         // loading ring or unverified transition still interrupts the review.
