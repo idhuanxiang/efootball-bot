@@ -201,3 +201,31 @@ fn local_league_postmatch_history() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires private low-resolution standings and player ratings frames"]
+fn local_small_settlement_controls() {
+    common::ensure_ort_dylib();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = PathBuf::from(std::env::var_os("EFB_SMALL_SETTLEMENT").unwrap());
+    let mut failures = Vec::new();
+    for tier in [OcrModelTier::Tiny, OcrModelTier::Small] {
+        let cfg = AppConfig { ocr_tier: tier, dry_run: false, ..Default::default() };
+        let mut vision = Vision::from_models_dir(repo.join("src/EfootballBot/models"), Ep::Cpu,
+            VisionOptions { tier, ..Default::default() }).unwrap();
+        for name in ["standings.png", "ratings.png"] {
+            let (bgra, w, h) = load_image_bgra(&root.join(name)).unwrap();
+            let raw = Frame { bgra, w, h, stride: w * 4, dbg: name.into() };
+            for frame in [&raw, &scaled(&raw, 1280, 720), &scaled(&raw, 640, 360)] {
+                let mut e = engine(&cfg);
+                let o = e.observe(frame, &mut vision).unwrap();
+                let a = e.tick(&o);
+                eprintln!("{tier:?} {name} {} {} {a:?} {:?}", frame.w, e.last_page_label(), e.decision_code());
+                if !a.is_confirm() {
+                    failures.push(format!("{tier:?} {name} {} {a:?}", frame.w));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}

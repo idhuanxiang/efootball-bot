@@ -142,6 +142,7 @@ mod lifecycle;
 mod progress;
 mod wait_watch;
 mod match_entry;
+mod login_recovery;
 pub(crate) use match_entry::verified_hub_promo_back;
 mod loop_watch;
 mod recovery;
@@ -465,6 +466,7 @@ pub struct BotEngine {
     stale_watch: wait_watch::StaleWatch,
     wait_watch: wait_watch::WaitWatch,
     match_entry: match_entry::EntryWatch,
+    login_recovery: login_recovery::LoginRecovery,
     loop_watch: loop_watch::LoopWatch,
     field_review: field_review::FieldReview,
     /// 输入活性探针是否已触发停机（G10①）。
@@ -621,6 +623,7 @@ impl BotEngine {
             stale_watch: Default::default(),
             wait_watch: Default::default(),
             match_entry: Default::default(),
+            login_recovery: Default::default(),
             loop_watch: Default::default(),
             field_review: field_review::FieldReview::default(),
             input_not_responding: false,

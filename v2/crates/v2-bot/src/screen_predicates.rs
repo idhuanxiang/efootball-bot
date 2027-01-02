@@ -244,7 +244,7 @@ pub(crate) fn is_full_time_header(obs: &Observation) -> bool {
     if obs.contains_joined("比赛历史") {
         return false;
     }
-    crate::match_brain::text_lines(obs).iter().any(|l| {
+    focused_ratings_next(obs) || crate::match_brain::text_lines(obs).iter().any(|l| {
         (l.center_y < 0.35 && l.text.contains("全场"))
             || (l.center_y < 0.45 && {
                 let compact: String = l.text.chars().filter(|c| !c.is_whitespace()).collect();
@@ -446,6 +446,36 @@ pub(crate) fn is_weekly_reward_track(obs: &Observation) -> bool {
         && !is_challenge_unlock_popup(obs)
         && crate::post_match::is_reward_track(obs)
 }
+// On small client areas the yellow Full Time title may disappear completely.
+// Prove the two player score columns independently of the focused left tile.
+pub(crate) fn focused_ratings_next(obs: &Observation) -> bool {
+    if !obs.probes.has_pixels || obs.mostly_black || obs.probes.back_only_footer
+        || !obs.detects.iter().any(|d| d.c == crate::match_brain::CLASS_BUTTON_FOCUSED
+            && d.s >= 0.60 && (0.08..0.19).contains(&(d.x + d.w * 0.5))
+            && (0.15..0.34).contains(&(d.y + d.h * 0.5))
+            && (0.13..0.28).contains(&d.w) && (0.27..0.52).contains(&d.h))
+        || !v2_vision::next_caption(&obs.words, [0.055, 0.19, 0.225, 0.38])
+    { return false; }
+
+    let mut scores = [0u16; 2];
+    for w in &obs.words {
+        let y = cy(w);
+        if w.score < 0.65 || !(0.30..0.81).contains(&y)
+            || !matches!(w.text.trim().as_bytes(), [b'1'..=b'9', b'.', b'0' | b'5'] | [b'1', b'0', b'.', b'0'])
+        { continue; }
+        let x = cx(w);
+        let column = if (0.50..0.58).contains(&x) { 0 }
+            else if (0.85..0.94).contains(&x) { 1 } else { continue };
+        scores[column] |= 1 << ((y - 0.30) * 20.0) as u32;
+    }
+    (scores[0] & scores[1]).count_ones() >= 3
+}
+
+pub(crate) fn competing_footer(obs: &Observation) -> bool {
+    obs.words.iter().any(|w| cy(w) > 0.84
+        && matches!(w.text.trim(), "返回" | "B返回" | "Back" | "back" | "取消" | "跳过" | "确认" | "确定"))
+}
+
 // A standings table has independent left, middle and right header evidence
 // on the same horizontal row. Do not treat a blue footer alone as proof;
 // a genuine loading ring, competing modal or stale frame still vetoes it.
@@ -468,8 +498,21 @@ pub(crate) fn verified_league_postmatch_next(obs: &Observation) -> bool {
     // `league_matchday_results_layout` or the standings `row_evidence` check below.
     let partial_next = obs.words.iter().any(|w| footer_text(w) && w.score >= 0.70
         && matches!(w.text.trim(), "一步" | "下一"));
-    if !exact_next && !partial_next { return false; }
-    if league_matchday_results_layout(obs) { return true; }
+    if (exact_next || partial_next) && league_matchday_results_layout(obs) { return true; }
+    if competing_footer(obs) { return false; }
+    let local = obs.footer_caption == Some("下一步")
+        || v2_vision::next_caption(&obs.words, [0.78, 0.845, 0.985, 0.99]);
+    (exact_next || local || partial_next) && standings_layout(obs, exact_next || local)
+}
+
+// A right-hand blue control on a real table can be mislabelled btn_back.
+// A missing caption warrants a local reread, never an inferred A or B.
+pub(crate) fn standings_candidate(obs: &Observation) -> bool {
+    obs.probes.has_pixels && obs.probes.blue_advance_button && !obs.probes.back_only_footer
+        && !obs.mostly_black && standings_layout(obs, true)
+}
+
+fn standings_layout(obs: &Observation, complete_caption: bool) -> bool {
     let headers: Vec<_> = obs.words.iter()
         .filter(|w| w.score.is_finite() && w.score >= 0.45)
         .filter_map(|w| {
@@ -489,13 +532,13 @@ pub(crate) fn verified_league_postmatch_next(obs: &Observation) -> bool {
         let left = headers.iter().any(|(x,y,score,label)| {
             (0.04..=0.47).contains(x) && (y-ry).abs() <= 0.045
                 && (label.contains("排名") || label.contains("球队"))
-                && (*score >= 0.80 || (exact_next && row_evidence))
+                && (*score >= 0.80 || (complete_caption && row_evidence))
         });
         // An older standings sample loses BOTH left header glyphs at 640.
         // Require clear played/points headers and three independently aligned
         // team-name / numeric rows before accepting this missing-header case.
         let missing_left = row_evidence && middle && league_standings_team_rows(obs,*ry);
-        (exact_next || (partial_next && row_evidence))
+        (complete_caption || row_evidence)
             && (0.74..=0.97).contains(rx) && *rs >= 0.80
             && (right.contains("净胜球") || right.contains("积分"))
             && (left || missing_left) && (middle || row_evidence)

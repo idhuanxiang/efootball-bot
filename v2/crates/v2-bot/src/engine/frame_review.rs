@@ -233,7 +233,7 @@ impl BotEngine {
             && !self.collection_guard && !looks_like_own_gui(&obs)
         {
             let mut duration = None;
-            obs.footer_caption = crate::visual_signals::read_footer(&obs, |region| {
+            let mut read = |region: crate::match_numbers::Region| {
                 if self.inference_pressure > 0 { return None; }
                 let crop = region.crop_line(frame)?;
                 let start = Instant::now();
@@ -243,7 +243,20 @@ impl BotEngine {
                 } else { result };
                 duration = Some(start.elapsed());
                 result
-            });
+            };
+            obs.footer_caption = if self.active_scenario_id() == Some("intl")
+                && crate::screen_predicates::standings_candidate(&obs)
+                && !crate::screen_predicates::verified_league_postmatch_next(&obs)
+                && !crate::screen_predicates::competing_footer(&obs)
+                && !obs.yolo_timed_out && !obs.slow_frame_degraded
+                && dialog_review::safe_navigation_frame_with_verified_footer(&obs, true)
+            {
+                // Exclude the controller glyph on the right. Never override raw words.
+                read(crate::match_numbers::Region { x0: 0.86, x1: 0.921, y0: 0.906, y1: 0.96 })
+                    .filter(|w| w.score >= 0.90 && w.text.trim() == "下一步").map(|_| "下一步")
+            } else {
+                crate::visual_signals::read_footer(&obs, read)
+            };
             if let Some(cost) = duration { self.add_roi_ocr_cost(cost); }
         }
         if let Some(i) = review {

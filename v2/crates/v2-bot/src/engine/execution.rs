@@ -334,6 +334,9 @@ impl BotEngine {
         }
         if let Some(pressed) = measured.pressed_at {
             if measured.submitted.is_some() && !self.cfg.dry_run && evidence.ocr == EvidenceOrigin::CurrentFrame {
+                if self.decision_code() == Some("login_recovery") {
+                    self.login_recovery.submitted(&action);
+                }
                 self.note_popup_press(obs, &action, pressed);
             }
             if action.is_confirm() && evidence.ocr == EvidenceOrigin::CurrentFrame

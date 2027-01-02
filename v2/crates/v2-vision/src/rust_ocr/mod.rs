@@ -1,4 +1,6 @@
 //! In-process PP-OCRv6 for game frames. The host supplies the shared ORT runtime.
+mod caption;
+pub use caption::next_caption;
 mod image;
 mod reuse;
 

@@ -11,6 +11,7 @@ mod return_retry;
 mod submenu;
 mod stud_exit;
 mod unknown;
+pub(super) use unknown::safe_navigation_frame_with_verified_footer;
 #[cfg(test)]
 mod tests;
 

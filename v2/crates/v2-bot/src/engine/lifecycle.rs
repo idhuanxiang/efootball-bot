@@ -302,6 +302,7 @@ impl BotEngine {
         self.stale_watch = Default::default();
         self.wait_watch = Default::default();
         self.match_entry = Default::default();
+        self.login_recovery = Default::default();
         self.loop_watch = Default::default();
         self.steady_in_match_streak = 0;
         self.diag_logs.clear();

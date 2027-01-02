@@ -280,7 +280,7 @@ Invoke-ReplaySuite -CargoArgs @(
 Invoke-ReplaySuite -CargoArgs @(
     'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'league_postmatch_history',
     '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
-) -ExpectedTests @('release_replay_league_settlement_real_ocr_chain') -ExpectedIgnored @('local_league_postmatch_history', 'local_gdi_ratings')
+) -ExpectedTests @('release_replay_league_settlement_real_ocr_chain') -ExpectedIgnored @('local_league_postmatch_history', 'local_gdi_ratings', 'local_small_settlement_controls')
 
 $expectedStabilityReplays = @(
     'v2_7_my_league_stability_paths',
@@ -437,6 +437,12 @@ Invoke-ReplaySuite -CargoArgs (@(
 
 # Navigation recovery from v5.1.4: exact cases must all run, never silently skip.
 $expectedV515Navigation = @(
+    'engine::tests::audit516_split_standings_routes_and_handoff',
+    'engine::tests::audit516_split_standings_vetoes',
+    'engine::tests::audit516_ratings_require_focus_and_two_columns',
+    'engine::tests::audit516_login_never_queues_blind_confirm',
+    'engine::tests::audit516_login_only_counts_submitted_round_trips',
+    'engine::tests::audit516_login_verified_destination_and_outage',
     'engine::input_review::v516_challenge_return_ends_sleep_only_on_a_clean_new_page',
     'engine::tests::v516_late_destination_after_verified_loading_can_still_advance',
     'engine::tests::v516_late_hub_receipt_releases_original_input_after_reconnect',

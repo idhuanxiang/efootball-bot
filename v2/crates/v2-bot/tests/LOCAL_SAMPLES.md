@@ -4,6 +4,7 @@ The following ignored integration tests require real, private game-window screen
 
 | Test | Env Var | Expected Files |
 |---|---|---|
+| `league_postmatch_history::local_small_settlement_controls` | `EFB_SMALL_SETTLEMENT` | Optional private directory with `standings.png` and `ratings.png` (852×478). Run this ignored test directly for both OCR tiers at native, 1280×720 and 640×360. |
 | `engine::tests::local_loan_notice_confirms_only_once` | `EFB_LOAN_NOTICE` | Use `<Root>/loan-notice` with two diagnostic frames (`before-1.png`, `screenshot.png`) and the original `1440p.png`. Both OCR tiers must close the loan news once and wait on a repeated frame. |
 | `engine::tests::ladder_fix_local_frames` | `EFB_LADDER_FRAMES` | The private runner sets this to `<Root>/ladder`. Store `promotion.png` (promotion banner, Match focused) and `hub.png` (activity art, ladder to the right) for Tiny and Small. |
 | `league_difficulty::restricted_five_row_key_match` | `KEY_DIFFICULTY_FRAME` | Single screenshot: 5 difficulty choices, Legend checked, Confirm focused |

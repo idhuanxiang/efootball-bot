@@ -300,6 +300,17 @@ impl BotEngine {
         // Prioritize verified workshop subpages and semantic spending guards
         // before accepting a general `MainMenu`/`MatchHub` handoff target.
         let stud_exit = verified_stud_exit(obs);
+        let league = state.completed_task.as_deref() == Some("intl");
+        let settlement = (league && crate::screen_predicates::verified_league_postmatch_next(obs))
+            || (matches!(state.completed_task.as_deref(), Some("intl" | "intlweekly" | "intlladder"))
+                && crate::screen_predicates::focused_ratings_next(obs));
+        if (settlement || (league && crate::screen_predicates::standings_candidate(obs)))
+            && (!settlement || crate::screen_predicates::competing_footer(obs)
+                || !dialog_review::safe_navigation_frame_with_verified_footer(obs, true))
+        {
+            state.target_seen = None;
+            return wait;
+        }
         let at_target = match state.target {
             HandoffTarget::MainMenu => page == PageKind::MainMenu,
             HandoffTarget::MatchHubOrMainMenu => {
@@ -308,7 +319,7 @@ impl BotEngine {
                         && crate::hub_tiles::is_real_match_hub(obs, true))
             }
         };
-        if at_target
+        if at_target && !settlement
             && stud_exit.is_none()
             && !sensitive
             && crate::engine::popup_safety::sensitive_reason(obs).is_none()
@@ -397,7 +408,7 @@ impl BotEngine {
         let is_hub_or_league = page == PageKind::LeaguePage
             || (page == PageKind::MatchHub && state.target == HandoffTarget::MainMenu);
         // Workshop pages are handled exclusively by `verified_stud_exit(obs)` above.
-        let safe_module_back = page != PageKind::MainMenu
+        let safe_module_back = page != PageKind::MainMenu && !settlement
             && has_back
             && non_modal_buttons
             && !DialogReview::has_next_footer(obs)
@@ -415,6 +426,7 @@ impl BotEngine {
             return wait;
         }
         let action = match obs.popup_buttons.as_slice() {
+            [] if settlement => BotAction::Confirm,
             _ if matches!(page, PageKind::HasConfirm | PageKind::Unknown | PageKind::PointsPage)
                 && (crate::post_match::verified_activity_center_reward(obs)
                     || crate::post_match::verified_campaign_progress(obs)) => BotAction::Confirm,

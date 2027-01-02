@@ -4826,3 +4826,181 @@ fn v516_late_hub_receipt_releases_original_input_after_reconnect() {
         assert!(!e.is_stopped(), "{mode}");
     }
 }
+
+// Reconstructed from diagnostic fields, not a private frame or a full OCR dump.
+fn split_standings() -> Observation {
+    let mut o = Observation::default();
+    o.probes.has_pixels = true;
+    o.probes.blue_advance_button = true;
+    o.probes.corner_loading_spinner = true;
+    o.detects = vec![
+        Detect { c: 1, s: 0.5195, x: 0.78145, y: 0.90166, w: 0.18398, h: 0.06406 },
+        Detect { c: 5, s: 0.62, x: 0.1, y: 0.1, w: 0.8, h: 0.7 },
+    ];
+    o.replace_words([
+        ("排名", 0.09), ("球队", 0.32), ("场数", 0.53), ("胜", 0.59), ("平", 0.64),
+        ("负", 0.68), ("得", 0.72), ("失", 0.76), ("净胜球", 0.82), ("积分", 0.88),
+        ("下-", 0.835), ("步", 0.868), ("2", 0.95),
+    ].into_iter().enumerate().map(|(i, (text, x))| crate::Word {
+        text: text.into(), x, y: if i < 10 { 0.18 } else { 0.92 },
+        w: if i == 10 { 0.03 } else { 0.018 }, h: 0.03, score: 0.96,
+    }).collect());
+    o
+}
+
+#[test]
+fn audit516_split_standings_routes_and_handoff() {
+    let o = split_standings();
+    let mut e = r2_engine("intl");
+    assert_eq!(e.match_brain.classify(&o), PageKind::HasConfirm);
+    assert_eq!(crate::scenarios::classify_menu(&o), crate::scenarios::MenuScreen::HasConfirm);
+    let action = e.tick(&o);
+    assert!(action.is_confirm(), "{action:?}");
+    assert_entry_submitted(&mut e, &o, BotAction::Confirm);
+    assert!(!e.tick(&o).is_confirm());
+    for next in ["intlladder", "intlweekly", "intlstudtrain"] {
+        let mut e = r2_engine("intl");
+        e.queue_return = Some(queue_return::QueueReturn::for_chain("intl".into(), next.into()));
+        assert!(e.tick(&o).is_confirm(), "{next}");
+        assert!(!e.tick(&o).is_confirm());
+        assert_eq!(e.active_scenario_id(), Some("intl"));
+    }
+}
+
+#[test]
+fn audit516_split_standings_vetoes() {
+    for variant in 0..10 {
+        let mut o = split_standings();
+        match variant {
+            0 => o.probes.corner_loading_verified = true,
+            1 => o.evidence_stale = true,
+            2 => o.probes.dialog_panel_on_black = true,
+            3 => o.probes.unlabelled_popup_button = true,
+            4..=7 => {
+                let text = ["支付", "取消", "返回", "购买"][variant - 4];
+                o = o.with_additional_words([crate::Word {
+                    text: text.into(), x: 0.08, y: 0.92, w: 0.06, h: 0.03, score: 0.99,
+                }]);
+            }
+            8 => o.words[11].y = 0.86,
+            _ => o.words[11].x = 0.965,
+        }
+        for queue in [false, true] {
+            let mut e = r2_engine("intl");
+            if queue {
+                e.queue_return = Some(queue_return::QueueReturn::for_chain("intl".into(), "intlweekly".into()));
+            }
+            for _ in 0..12 {
+                let a = e.tick(&o);
+                assert!(!a.is_confirm() && !a.is_back(), "{variant} queue={queue}: {a:?}");
+            }
+        }
+    }
+}
+
+fn login_sample(controller: bool) -> Observation {
+    let mut o = Observation::default();
+    o.probes.has_pixels = true;
+    o.probes.not_logged_in_focus = crate::probes::LoginButtonFocus::Login;
+    let words = if controller {
+        vec!["添加控制器", "指令配置", "主场", "客场", "返回", "下-", "步"]
+    } else {
+        vec!["未登录", "请检查你的网络环境并登录游戏。", "登录", "退出游戏", "友谊赛"]
+    };
+    o.replace_words(words.into_iter().enumerate().map(|(i, s)| crate::Word {
+        text: s.into(), x: 0.1 + i as f32 * 0.12, y: 0.55, w: 0.08, h: 0.03, score: 0.99,
+    }).collect());
+    o
+}
+
+#[test]
+fn audit516_login_only_counts_submitted_round_trips() {
+    for mode in ["intl", "intlweekly", "intlladder"] {
+        let mut e = r2_engine(mode);
+        let login = login_sample(false);
+        let controller = login_sample(true);
+        for _ in 0..5 {
+            assert!(e.tick(&login).is_confirm());
+        }
+        for _ in 0..3 {
+            assert!(e.tick(&login).is_confirm());
+            assert_entry_submitted(&mut e, &login, BotAction::Confirm);
+            assert!(e.tick(&controller).is_back());
+            assert_entry_submitted(&mut e, &controller, BotAction::Back);
+            assert!(!e.tick(&controller).is_back());
+        }
+        assert_eq!(e.tick(&login), BotAction::Nothing);
+        assert!(e.session.stopped && !e.session.task_completed);
+        assert!(e.session.stop_note.as_deref().unwrap().contains("控制器"));
+    }
+}
+
+#[test]
+fn audit516_login_never_queues_blind_confirm() {
+    use crate::probes::LoginButtonFocus;
+    let mut e = r2_engine("intl");
+    let mut o = login_sample(false);
+    o.probes.not_logged_in_focus = LoginButtonFocus::ExitGame;
+    assert_eq!(e.tick(&o).inner(), &BotAction::DpadUp);
+    o.probes.not_logged_in_focus = LoginButtonFocus::None;
+    for _ in 0..5 { assert!(!e.tick(&o).is_confirm()); }
+    o.probes.not_logged_in_focus = LoginButtonFocus::Login;
+    o.evidence_stale = true;
+    assert!(!e.tick(&o).is_confirm());
+    o.evidence_stale = false;
+    assert!(e.tick(&o).is_confirm());
+}
+
+#[test]
+fn audit516_login_verified_destination_and_outage() {
+    let mut e = r2_engine("intl");
+    let login = login_sample(false);
+    let controller = login_sample(true);
+    for attempt in 0..4 {
+        let a = e.tick(&login);
+        assert!(a.is_confirm(), "{attempt}: {a:?} {:?} {:?}", e.decision_code(), e.session.stop_note);
+        assert_entry_submitted(&mut e, &login, BotAction::Confirm);
+        assert!(e.tick(&controller).is_back());
+        assert_entry_submitted(&mut e, &controller, BotAction::Back);
+        let a = e.tick(&r2_hub());
+        assert_eq!(e.last_page, PageKind::MatchHub, "{a:?} {:?}", e.decision_code());
+        assert!(!e.session.stopped);
+    }
+    let offline = login.with_additional_words([crate::Word {
+        text: "无法连接到服务器".into(), x: 0.35, y: 0.45, w: 0.30, h: 0.04, score: 0.98,
+    }]);
+    assert!(outage_watch::OutageWatch::classify(PageKind::NotLoggedIn, &offline).is_some());
+    assert!(outage_watch::OutageWatch::classify(PageKind::NotLoggedIn, &login).is_none());
+}
+
+#[test]
+fn audit516_ratings_require_focus_and_two_columns() {
+    let mut o = Observation::default();
+    o.probes.has_pixels = true;
+    o.detects.push(Detect { c: 6, s: 0.88, x: 0.037, y: 0.06, w: 0.20, h: 0.39 });
+    let word = |text: &str, x, y| crate::Word {
+        text: text.into(), x, y, w: 0.018, h: 0.026, score: 0.99,
+    };
+    let mut words = vec![word("步", 0.138, 0.274), word("下", 0.112, 0.273), word("球員评价", 0.60, 0.29)];
+    for y in [0.35, 0.42, 0.49, 0.58] {
+        words.extend([word("6.0", 0.53, y), word("5.5", 0.89, y)]);
+    }
+    o.replace_words(words);
+    for mode in ["intl", "intlweekly", "intlladder"] {
+        let mut e = r2_engine(mode);
+        assert!(e.tick(&o).is_confirm(), "{mode}");
+        assert_eq!(e.last_page, PageKind::FullTime);
+        for label in ["取消", "支付", "购买", "返回"] {
+            let guarded = o.with_additional_words([word(label, 0.1, 0.92)]);
+            assert!(!r2_engine(mode).tick(&guarded).is_confirm());
+        }
+        let mut blocked = o.clone();
+        blocked.probes.corner_loading_verified = true;
+        assert!(!r2_engine(mode).tick(&blocked).is_confirm());
+    }
+    let mut incomplete = o.clone();
+    incomplete.words.retain(|w| w.x < 0.8);
+    assert!(!crate::screen_predicates::is_full_time_header(&incomplete));
+    o.detects[0].y = 0.50;
+    assert!(!crate::screen_predicates::is_full_time_header(&o));
+}

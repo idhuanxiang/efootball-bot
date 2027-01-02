@@ -629,7 +629,8 @@ impl MatchBrain {
                 && count(CLASS_MAIN_MENU) == 0
                 && !has_main_menu_nav_bar(obs)
                 && obs.word_count() <= 8
-                && contains_text("footbal"))
+                && contains_text("footbal")
+                && !is_match_hub(obs))
         {
             return PageKind::BootSplash;
         }

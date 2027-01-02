@@ -507,6 +507,7 @@ pub fn has_live_match_hud(obs: &Observation) -> bool {
 pub fn is_settlement_evidence(obs: &Observation) -> bool {
     contains(obs, "全场")
         || contains(obs, "球员评分")
+        || crate::screen_predicates::focused_ratings_next(obs)
         || contains(obs, "本场最佳")
         || contains(obs, "比赛数据")
 }

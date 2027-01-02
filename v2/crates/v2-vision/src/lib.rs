@@ -23,7 +23,7 @@ pub mod inference_selection;
 mod inference_evidence;
 mod frame_layout;
 mod rust_ocr;
-pub use rust_ocr::{OcrCacheStats, OcrTimings};
+pub use rust_ocr::{next_caption, OcrCacheStats, OcrTimings};
 mod weekly_text;
 
 /// 捕获后端偏好记录（`capture-backend.json`，C# `CaptureBackendMemory` 的 v2 版）。

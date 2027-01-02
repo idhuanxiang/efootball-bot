@@ -582,9 +582,35 @@ impl BotEngine {
             }
         }
 
+        // Keep weak panel geometry and a right-hand btn_back from taking
+        // ownership of an unresolved settlement. Explicit reconnect still wins.
+        let shared = matches!(self.active_scenario_id(), Some("intl" | "intlweekly" | "intlladder"));
+        let standings = self.active_scenario_id() == Some("intl")
+            && crate::screen_predicates::standings_candidate(obs);
+        let ratings = shared && crate::screen_predicates::focused_ratings_next(obs);
         // 掉线重连弹窗（系统级，盖在任何界面上）：引擎层统一拦截。
         // G14：版式兜底（`dialog_panel_on_black`）连成 2 轮才 Act。
         let (verdict, text_evidence) = self.reconnect_watch.observe_with_probes(obs, &obs.probes);
+        if !text_evidence {
+            if let Some(action) = self.review_login_recovery(obs, page, fresh_ocr) {
+                self.reconnect_watch.reset();
+                return action;
+            }
+        }
+        if !text_evidence && (standings || ratings)
+            && (!fresh_ocr || obs.evidence_stale || obs.probes.loading_veto(true)
+                || obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button
+                || obs.probes.weekly_footer_unlabelled_button || !obs.popup_buttons.is_empty()
+                || crate::screen_predicates::competing_footer(obs)
+                || (standings && !crate::screen_predicates::verified_league_postmatch_next(obs))
+                || (ratings && !dialog_review::safe_navigation_frame_with_verified_footer(obs, true)))
+        {
+            self.reconnect_watch.reset();
+            self.match_brain.clear_sequence();
+            self.wait_watch.force_read = true;
+            self.diagnostic_reason("settlement_control_review", "赛后按钮证据不完整，复核当前画面。");
+            return self.review_unknown_menu(obs, false, now).unwrap_or(BotAction::Wait(350));
+        }
         match verdict {
             ReconnectVerdict::Act | ReconnectVerdict::Pending
                 if !text_evidence && ((league_debit_owned && spend_prompt) || obs.probes.unlabelled_popup_button
