@@ -348,7 +348,7 @@ export default function UpdatePage({
     if (view !== "log") {
       void doCheck();
     }
-    void loadChangelog();
+    void loadChangelog(manualVersionRef.current && version ? version : undefined);
     void getConfig()
       .then((cfg) => {
         if (cfg.Update?.Repository) setRepo(cfg.Update.Repository);

@@ -1,5 +1,8 @@
 import { Dropdown } from "../components/Dropdown";
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { DelayCurve, Stat } from "./network/DelayCurve";
+import { TargetRow } from "./network/TargetRow";
+import { bars, loss, ms, READ_DELAY_ERROR, READ_DELAY_MS, TARGET_KINDS, text } from "./network/networkFormat";
 import {
   fastgithubApply,
   fastgithubRestore,
@@ -34,7 +37,6 @@ import {
   Muted,
   PageContainer,
   SectionTitle,
-  Toggle,
 } from "../components/ui";
 import { Modal } from "../components/Modal";
 import { createGuardedPolling, createPollLane, waitForPoll } from "../guardedPolling";
@@ -46,144 +48,10 @@ import { startVisibilityInterval } from "../visibilityInterval";
  * 一律显示 "—"，不编造数据；后端命令未接入时友好降级。
  */
 
-/** 延迟类字段：-1 或非有限数表示未知。P1-4：0 不显示成 “0 ms”——
- * 本机 ping 全是 <1ms（ICMP 被本地/代理应答），0 是取整后的亚毫秒值，
- * 显示 “<1ms” 才诚实；游戏服目标全部为 0 时另有“延迟不可信”提示
- *（见目标表下方）。 */
-function ms(v: number): string {
-  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return "—";
-  if (v === 0) return "<1ms";
-  return `${v} ms`;
-}
-
-/** 丢包：-1 表示未知，不显示 0%/100%。F10：一位小数。 */
-function loss(v: number): string {
-  return typeof v !== "number" || !Number.isFinite(v) || v < 0
-    ? "—"
-    : `${v.toFixed(1)}%`;
-}
-
-/** F5：信号格数，<0 或非有限数显示 —，不再是“-1.0 格”。 */
-function bars(v: number): string {
-  return typeof v !== "number" || !Number.isFinite(v) || v < 0
-    ? "—"
-    : v.toFixed(1);
-}
-
-function text(v: string): string {
-  return v ? v : "—";
-}
-
-const TARGET_KINDS = ["game", "update", "candidate", "domain", "manual"] as const;
-
-/** 延迟曲线：取最近 60 个点画 inline SVG 折线（-1 的点跳过）。 */
-function DelayCurve({ curve }: { curve: number[] }) {
-  const pts = curve.slice(-60).filter((v) => v >= 0);
-  if (pts.length < 2) {
-    return (
-      <p className="mt-3 text-sm" style={{ color: "var(--text-muted)" }}>
-        暂无曲线数据
-      </p>
-    );
-  }
-  const W = 120;
-  const H = 40;
-  const max = Math.max(...pts);
-  // F17：全 0 点位时 max=0 会让 v/max 得 NaN，分母保底 1。
-  const safeMax = max > 0 ? max : 1;
-  const step = pts.length > 1 ? W / (pts.length - 1) : W;
-  const points = pts
-    .map((v, i) => `${(i * step).toFixed(1)},${(H - 2 - (v / safeMax) * (H - 4)).toFixed(1)}`)
-    .join(" ");
-  return (
-    <svg
-      viewBox={`0 0 ${W} ${H}`}
-      preserveAspectRatio="none"
-      className="mt-3 h-20 w-full"
-      role="img"
-      aria-label={`最近延迟曲线，最高 ${max} 毫秒`}
-    >
-      <polyline
-        points={points}
-        fill="none"
-        stroke="var(--accent)"
-        strokeWidth={1.5}
-        vectorEffect="non-scaling-stroke"
-        strokeLinejoin="round"
-        strokeLinecap="round"
-      />
-    </svg>
-  );
-}
-
-function Stat({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="min-w-0 rounded-xl border border-[var(--border)] bg-[var(--side-left)] px-3 py-3 sm:px-4">
-      <div className="text-xs" style={{ color: "var(--text-secondary)" }}>{label}</div>
-      <div className="mt-1 break-words text-xl font-semibold tabular-nums sm:text-2xl"
-        style={{ color: value === "—" ? "var(--text-muted)" : undefined }}>{value}</div>
-    </div>
-  );
-}
-
-/**
- * 目标行（memo）：net_status 每秒轮询引起父级重渲染时，只要 targets
- * 数组里的对象引用没变（测速/增删才换），155 行都不重渲染。
- */
-const TargetRow = memo(function TargetRow({
-  t,
-  disabled,
-  onSetMonitor,
-  onRemoveTarget,
-}: {
-  t: TargetDto;
-  disabled: boolean;
-  onSetMonitor: (t: TargetDto, on: boolean) => void;
-  onRemoveTarget: (t: TargetDto) => void;
-}) {
-  return (
-    <div
-      className="flex flex-wrap items-center gap-3 rounded-xl px-3 py-2.5 text-sm"
-      style={{
-        background: "var(--side-left)",
-        border: "1px solid var(--border)",
-      }}
-    >
-      <div className="min-w-0 flex-1">
-        <div className="font-medium">{t.label || t.ip}</div>
-        <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-          {t.ip}:{t.port} · {t.kind}
-          {t.country || t.region
-            ? ` · ${[t.country, t.region].filter(Boolean).join(" ")}`
-            : ""}
-          {t.use_icmp ? " · ICMP" : ""}
-        </div>
-      </div>
-      <span className="w-16 shrink-0 text-right font-semibold" style={{ fontVariantNumeric: "tabular-nums" }}>{ms(t.last_ms)}</span>
-      <span className="flex items-center gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
-        监控
-        <Toggle
-          checked={t.monitor}
-          label={`监控目标 ${t.label || t.ip}`}
-          onChange={(next) => void onSetMonitor(t, next)}
-        />
-      </span>
-      <GhostButton
-        onClick={() => onRemoveTarget(t)}
-        disabled={disabled}
-      >
-        删除
-      </GhostButton>
-    </div>
-  );
-});
-
 const lanes = {
   status: createPollLane(), targets: createPollLane(), matches: createPollLane(),
   p2p: createPollLane(), fg: createPollLane(), overlay: createPollLane(),
 };
-const READ_DELAY_MS = 15_000;
-const READ_DELAY_ERROR = new Error("请求超时（15 秒无响应），请检查网络后重试");
 
 export default function NetworkPage({
   onGoGithub,
@@ -377,8 +245,10 @@ export default function NetworkPage({
   const monitoring = status?.monitoring === true;
 
   // F4：测速结果不再丢弃——把返回的 {id, ms}[] 合并进 targets 显示出来。
+  const measureCancelledRef = useRef(false);
   const onMeasureAll = () =>
     runAction("measure", async () => {
+      measureCancelledRef.current = false;
       const results = await netMeasureAll();
       const hit = new Map(results.map((r) => [r.id, r.ms]));
       setTargets((prev) =>
@@ -399,11 +269,13 @@ export default function NetworkPage({
       const shown = results.filter(
         (r) => r.ms >= 0 && (serverIds.size === 0 || serverIds.has(r.id)),
       ).length;
-      setMeasureMsg(
-        results.length === 0
-          ? "测速完成，未返回任何结果"
-          : `测速完成，已更新 ${shown} 个目标的延迟`,
-      );
+      if (!measureCancelledRef.current) {
+        setMeasureMsg(
+          results.length === 0
+            ? "测速完成，未返回任何结果"
+            : `测速完成，已更新 ${shown} 个目标的延迟`,
+        );
+      }
     }, undefined, [readers.targets]);
 
   const onToggleMonitor = () =>
@@ -421,10 +293,12 @@ export default function NetworkPage({
 
   // J2：测速取消（net_measure_cancel 置位，后端提前返回已测部分）。
   const onMeasureCancel = async () => {
+    measureCancelledRef.current = true;
     try {
       await netMeasureCancel();
       setMeasureMsg("已取消测速（保留已测出的结果）");
     } catch (err) {
+      measureCancelledRef.current = false;
       setMeasureMsg(friendlyInvokeError(err));
     }
   };

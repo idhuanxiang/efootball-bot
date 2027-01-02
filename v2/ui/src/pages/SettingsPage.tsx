@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { startVisibilityInterval } from "../visibilityInterval";
 import type { ReactNode } from "react";
+import { useHotkeyCapture } from "./settings/useHotkeyCapture";
+import { usePadBackendControl } from "./settings/usePadBackendControl";
 import {
   clearTrainingSamples,
   friendlyInvokeError,
@@ -13,9 +15,6 @@ import {
   notifyTest,
   openPath,
   openSamplingDir,
-  padBackendStatus,
-  proxyInstall,
-  proxyRemove,
   changedConfigFields,
   patchConfig,
   systemNotifyTest,
@@ -43,10 +42,7 @@ import {
   getByPath,
   keyName,
   mergeDirty,
-  modifiersFromEvent,
-  parseKeyCode,
   setByPath,
-  specDisplay,
 } from "./settings/helpers";
 import type { RowDef, SettingsTabId } from "./settings/helpers";
 import { generalRows } from "./settings/general";
@@ -60,6 +56,11 @@ export type { SettingsTabId } from "./settings/helpers";
 let cachedDraft: AppConfig | null = null;
 let cachedSnapshot: AppConfig | null = null;
 let saveSettled: Promise<void> = Promise.resolve();
+let activeSettingsFlush: (() => Promise<boolean>) | null = null;
+
+export function flushSettingsAutosave(): Promise<boolean> {
+  return activeSettingsFlush ? activeSettingsFlush() : Promise.resolve(true);
+}
 
 export default function SettingsPage({
   focusSection,
@@ -205,55 +206,23 @@ export default function SettingsPage({
     if (focusSection) setSectionOnly(focusSection);
   }, [focusSection]);
 
-  const padRequest = useRef(0);
   const selectedPadBackend = (draft?.Pad?.Backend ?? 1) === 0 ? "Viiper" : "XInputProxy";
-  const loadPadStatus = useCallback(async () => {
-    const request = ++padRequest.current;
-    try {
-      const status = await padBackendStatus(selectedPadBackend);
-      if (request === padRequest.current) setPadStatus(status);
-    } catch (err) {
-      if (request !== padRequest.current) return;
-      setPadStatus(null);
-      setPadMsg(friendlyInvokeError(err));
-    }
-  }, [selectedPadBackend]);
   const hasDraft = draft !== null;
   const searchActive = debouncedQuery.trim().length > 0;
   const showPadSettings = searchActive
     || ((!onlyRowIds || onlyRowIds.includes("pad-backend"))
       && !excludeRowIds?.includes("pad-backend")
       && (!onlySections || onlySections.includes("手柄")));
-  useLayoutEffect(() => {
-    if (!hasDraft || !showPadSettings) return;
-    setPadStatus(null);
-    setPadMsg(null);
-    void loadPadStatus();
-    return () => { ++padRequest.current; };
-  }, [hasDraft, showPadSettings, loadPadStatus]);
-
-  // Returning from Steam/game may mean the process was restarted. Refresh
-  // only while this settings pane is visible, and bound unresolved retries.
-  useEffect(() => {
-    if (!hasDraft || !showPadSettings || selectedPadBackend !== "XInputProxy") return;
-    const refresh = () => { void loadPadStatus(); };
-    window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
-  }, [hasDraft, showPadSettings, selectedPadBackend, loadPadStatus]);
-  const proxyPending = selectedPadBackend === "XInputProxy" && !!padStatus?.proxy_installed
-    && !!padStatus.game_running && (padStatus.proxy_loaded !== true || !!padStatus.proxy_restart_required);
-  useEffect(() => {
-    if (!hasDraft || !showPadSettings || !proxyPending) return;
-    let remaining = 6;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const retry = async () => {
-      await loadPadStatus();
-      if (!cancelled && --remaining > 0) timer = setTimeout(retry, 5000);
-    };
-    timer = setTimeout(retry, 5000);
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [hasDraft, showPadSettings, proxyPending, loadPadStatus]);
+  const { loadPadStatus, onProxyInstall, onProxyRemove } = usePadBackendControl({
+    hasDraft,
+    showPadSettings,
+    selectedPadBackend,
+    gameDir,
+    padStatus,
+    setPadStatus,
+    setPadMsg,
+    setPadBusy,
+  });
 
   // 搜索防抖 150ms（与 C# SettingsSearch 同款）。
   useEffect(() => {
@@ -315,8 +284,10 @@ export default function SettingsPage({
         ...prev,
         Appearance: { ...prev.Appearance, MotionMode: payload.Appearance?.MotionMode },
       } : prev);
-      cachedDraft = null;
-      cachedSnapshot = null;
+      if (!savePendingRef.current) {
+        cachedDraft = null;
+        cachedSnapshot = null;
+      }
       setSaveMsg(null);
       const toastDecision = decideAutosaveSuccessToast(
         savePendingRef.current,
@@ -372,71 +343,34 @@ export default function SettingsPage({
     [scheduleSave],
   );
 
-  // F7：捕获式录制监听（keydown / mousedown，支持鼠标键；Esc 取消；录制结果走 patch 自动保存）。
+  useHotkeyCapture({
+    captureTarget,
+    setCaptureTarget,
+    setCaptureNotice,
+    setHotkeyText,
+    setHotkeyInvalid,
+    setResumeHotkeyText,
+    setResumeHotkeyInvalid,
+    patch,
+  });
+
   useEffect(() => {
-    if (!captureTarget) return;
-    const applyRecorded = (vk: number, mods: number, isMouse: boolean) => {
-      if (captureTarget === "main") {
-        patch((c) => {
-          c.Hotkey = { ...(c.Hotkey ?? {}), VirtualKey: vk, IsMouse: isMouse, Modifiers: mods };
-        });
-        setHotkeyText(isMouse ? "" : keyName(vk));
-        setHotkeyInvalid(false);
-      } else {
-        patch((c) => {
-          c.Hotkey = {
-            ...(c.Hotkey ?? {}),
-            ResumeVirtualKey: vk,
-            ResumeIsMouse: isMouse,
-            ResumeModifiers: mods,
-          };
-        });
-        setResumeHotkeyText(isMouse ? "" : keyName(vk));
-        setResumeHotkeyInvalid(false);
+    activeSettingsFlush = async () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        return await save();
       }
-      setCaptureTarget(null);
-      setCaptureNotice({ target: captureTarget, text: `已录制：${specDisplay(vk, mods, isMouse)}` });
+      if (savingRef.current) {
+        await saveSettled;
+        return savePendingRef.current ? await save() : true;
+      }
+      return true;
     };
-    const onKey = (e: KeyboardEvent) => {
-      e.preventDefault();
-      if (e.key === "Escape" && e.code === "Escape") {
-        setCaptureTarget(null);
-        setCaptureNotice({ target: captureTarget, text: "已取消录制" });
-        return;
-      }
-      const vk = parseKeyCode(e.code);
-      if (vk === null) {
-        setCaptureNotice({
-          target: captureTarget,
-          text: `该按键无法录制（${e.code}），请换一个键或按 Esc 取消`,
-        });
-        return;
-      }
-      applyRecorded(vk, modifiersFromEvent(e), false);
-    };
-    const onMouse = (e: MouseEvent) => {
-      if ((e.target as HTMLElement | null)?.closest?.("[data-capture-ui]")) return;
-      e.preventDefault();
-      const vk = e.button === 0 ? 1 : e.button === 2 ? 2 : e.button === 1 ? 4 : null;
-      if (vk === null) {
-        setCaptureNotice({
-          target: captureTarget,
-          text: "该鼠标键无法录制，请换一个键或按 Esc 取消",
-        });
-        return;
-      }
-      applyRecorded(vk, modifiersFromEvent(e), true);
-    };
-    const onCtx = (e: MouseEvent) => e.preventDefault();
-    window.addEventListener("keydown", onKey, true);
-    window.addEventListener("mousedown", onMouse, true);
-    window.addEventListener("contextmenu", onCtx, true);
     return () => {
-      window.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("mousedown", onMouse, true);
-      window.removeEventListener("contextmenu", onCtx, true);
+      activeSettingsFlush = null;
     };
-  }, [captureTarget, patch]);
+  }, [save]);
 
   // 动效模式变更后走同一套自动保存（跳过首屏挂载，避免把 config.json 覆写成默认值；
   // 主题由 ThemeContext / ThemeDialog 自行持久化，不在这里监听，以免预览误落盘）。
@@ -553,28 +487,6 @@ export default function SettingsPage({
     },
     [patch],
   );
-
-  const runProxyAction = async (action: "install" | "remove") => {
-    if (selectedPadBackend !== "XInputProxy") return;
-    const request = ++padRequest.current;
-    const isCurrent = () => request === padRequest.current;
-    setPadBusy(action);
-    setPadMsg(null);
-    try {
-      const result = action === "install"
-        ? await proxyInstall(gameDir.trim() || undefined)
-        : await proxyRemove();
-      if (!isCurrent()) return;
-      setPadMsg(result.message);
-      await loadPadStatus();
-    } catch (err) {
-      if (isCurrent()) setPadMsg(friendlyInvokeError(err));
-    } finally {
-      setPadBusy(null);
-    }
-  };
-  const onProxyInstall = () => runProxyAction("install");
-  const onProxyRemove = () => runProxyAction("remove");
 
   const onNotifyTest = async (d: AppConfig) => {
     const url = d.Notify?.WebhookUrl?.trim() ?? "";

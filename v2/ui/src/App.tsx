@@ -30,6 +30,7 @@ import { SideList } from "./components/SideList";
 import { ThemeDialog } from "./components/ThemeDialog";
 import HomePage from "./pages/HomePage";
 import BotPage from "./pages/BotPage";
+import { flushSettingsAutosave } from "./pages/SettingsPage";
 import { moduleAutosave } from "./moduleAutosave";
 import LogsPage from "./pages/LogsPage";
 import OverlayPage from "./pages/OverlayPage";
@@ -440,7 +441,11 @@ function TitleBar({
           aria-label="关闭"
           title="关闭"
           onClick={() => act(async (w) => {
-            if (await moduleAutosave.flush() || window.confirm("任务设置未能保存，仍要关闭吗？")) {
+            const [modOk, settingsOk] = await Promise.all([
+              moduleAutosave.flush(),
+              flushSettingsAutosave(),
+            ]);
+            if ((modOk && settingsOk) || window.confirm("部分设置未能保存，仍要关闭吗？")) {
               await w.close();
             }
           })}

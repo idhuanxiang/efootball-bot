@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { friendlyInvokeError, proxyInstall } from "../api";
 import { useToast } from "./toast";
 import { AccentButton, GhostButton, InlineNotice, cardStyle } from "./ui";
@@ -26,6 +26,14 @@ export function ProxyUpdateDialog({
   const { pushToast } = useToast();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, onClose]);
 
   const onUpdate = async () => {
     if (busy) return;

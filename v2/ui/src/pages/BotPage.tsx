@@ -30,7 +30,6 @@ import {
   previewStop,
   changedConfigFields,
   patchConfig,
-  setRightPanelWidth,
 } from "../api";
 import type { AppConfig, BotModule, BotStatus } from "../api";
 import type { ProxyUpdatePrompt } from "../components/ProxyUpdateDialog";
@@ -42,15 +41,14 @@ import {
   Kbd,
   Muted,
   SectionTitle,
-  SettingRow,
   Toggle,
 } from "../components/ui";
-import { Dropdown } from "../components/Dropdown";
 import FeedbackResult from "../components/FeedbackResult";
 import { queueGoalIssue, type QueueGoalIssue } from "../components/QueueGoalDialog";
 import { describeRunStep, formatLastAction } from "../actionLabels";
 import { ModuleIcon } from "../components/ModuleIcon";
-import { PreMatch } from "../components/PreMatch";
+import { BotPrematchView } from "./bot/BotPrematchView";
+import { useResizableRail } from "./bot/useResizableRail";
 import { PreviewPanel } from "../components/PreviewPanel";
 import { SideList } from "../components/SideList";
 import {
@@ -64,7 +62,6 @@ import {
   FALLBACK_MODULES,
   LEFT_ITEMS,
   MODULE_META,
-  RAIL_WIDTH_KEY,
   START_CONFIRMED_KEY,
 } from "./bot/botPageConstants";
 import { BotModals } from "./bot/BotModals";
@@ -285,6 +282,9 @@ export default function BotPage({
   const pickModule = useCallback(
     (id: LeftId) => {
       lastUserPickRef.current = Date.now();
+      if (id === "task-queue") {
+        void moduleAutosave.flush();
+      }
       setSelected(id);
       onSelectedChange?.(id);
     },
@@ -598,83 +598,8 @@ export default function BotPage({
   const pausePending = typeof status?.pause_pending === "boolean";
   // 右栏宽（拖动调宽，落本地记忆 + 写回配置）与折叠态。
   // 本地记忆负责“立刻可用”（不用等配置读完），配置里的
-  // `Appearance.RightPanelWidth` 才是跨机器/清缓存后仍生效的那份。
-  const [railWidth, setRailWidth] = useState(() => {
-    try {
-      const v = Number(localStorage.getItem(RAIL_WIDTH_KEY));
-      return Number.isFinite(v) && v >= 280 && v <= 520 ? v : 360;
-    } catch {
-      return 360;
-    }
-  });
-  const railWidthRef = useRef(railWidth);
-  const [railCollapsed, setRailCollapsed] = useState(false);
+  const { railWidth, railCollapsed, setRailCollapsed, onRailDragStart } = useResizableRail(config);
   const topPreview = compact && !railCollapsed && railTab === "overview";
-  // 配置到手且本地没有记忆时，用配置里的宽度（换机器/清缓存后还原）。
-  useEffect(() => {
-    if (!config) return;
-    let hasLocal = false;
-    try {
-      hasLocal = localStorage.getItem(RAIL_WIDTH_KEY) !== null;
-    } catch {
-      /* 读不到 localStorage 就当没有记忆 */
-    }
-    if (hasLocal) return;
-    const v = Number(config.Appearance?.RightPanelWidth ?? 0);
-    if (Number.isFinite(v) && v >= 280 && v <= 520) {
-      railWidthRef.current = v;
-      setRailWidth(v);
-    }
-  }, [config]);
-  // 拖动结束：先落本地，再回写配置（失败只影响跨机器记忆，不影响本次宽度）。
-  const persistRailWidth = useCallback(async (w: number) => {
-    try {
-      localStorage.setItem(RAIL_WIDTH_KEY, String(w));
-    } catch {
-      /* 本地写失败不影响本次宽度 */
-    }
-    try {
-      // 只写这一个字段：整份 set_config 会把设置页正在编辑的其他字段
-      // 一起回写，和这里形成「谁最后保存谁赢」的覆盖竞态。
-      await setRightPanelWidth(w);
-    } catch {
-      /* 配置回写失败不打扰用户：下次拖动会再试 */
-    }
-  }, []);
-  const railDragCleanupRef = useRef<(() => void) | null>(null);
-  useEffect(() => () => {
-    railDragCleanupRef.current?.();
-  }, []);
-  const onRailDragStart = useCallback(
-    (e: React.PointerEvent) => {
-      e.preventDefault();
-      railDragCleanupRef.current?.();
-      const startX = e.clientX;
-      const startW = railWidthRef.current;
-      const onMove = (ev: PointerEvent) => {
-        const w = Math.min(520, Math.max(280, startW + (startX - ev.clientX)));
-        railWidthRef.current = w;
-        setRailWidth(w);
-      };
-      const cleanup = () => {
-        document.removeEventListener("pointermove", onMove);
-        document.removeEventListener("pointerup", onUp);
-        document.removeEventListener("pointercancel", onUp);
-        if (railDragCleanupRef.current === cleanup) {
-          railDragCleanupRef.current = null;
-        }
-      };
-      const onUp = () => {
-        cleanup();
-        void persistRailWidth(railWidthRef.current);
-      };
-      railDragCleanupRef.current = cleanup;
-      document.addEventListener("pointermove", onMove);
-      document.addEventListener("pointerup", onUp);
-      document.addEventListener("pointercancel", onUp);
-    },
-    [persistRailWidth],
-  );
   const hotkeySpec = config?.Hotkey
     ? hotkeySpecDisplay(
         config.Hotkey.VirtualKey ?? 0x54,
@@ -846,78 +771,16 @@ export default function BotPage({
         <div className="bot-content">
           {topPreview && <Card className="p-3">{previewBlock}</Card>}
           {selected === "prematch" ? (
-            <div className="flex min-w-0 flex-col gap-3">
-              <Card>
-                <SectionTitle>赛前快捷设置</SectionTitle>
-                <Muted>启动游戏，或打开官方设置工具调整窗口分辨率和按键。</Muted>
-                <div className="mt-3">
-                  <PreMatch />
-                </div>
-              </Card>
-              <Card>
-                <SectionTitle>挂机画面设置</SectionTitle>
-                <Muted>挂机时自动调整运行中的游戏窗口，不修改 settings.dat（不影响键位、手柄与音频）；下次开始挂机生效。</Muted>
-                <div className="mt-3 flex flex-col divide-y" style={{ borderColor: "var(--border)" }}>
-                  <SettingRow
-                    title="挂机时自动切换窗口模式"
-                    desc="启动时核实画面稳定后调整到所选分辨率。比赛中接手也会检测，加载或画面不完整时等待。独占全屏保留原画面。"
-                  >
-                    <Toggle
-                      label="挂机时自动切换窗口模式"
-                      checked={config?.AutoWindowMode ?? true}
-                      disabled={!config || configSaving}
-                      onChange={(v) => {
-                        if (!config) return;
-                        const next = { ...structuredClone(config), AutoWindowMode: v };
-                        saveDraft(next, true);
-                      }}
-                    />
-                  </SettingRow>
-                  <SettingRow
-                    title="挂机分辨率"
-                    desc="支持游戏原生提供的四档 16:9 窗口分辨率。"
-                  >
-                    <Dropdown
-                      value={config?.BotWindowResolution ?? "1280x720"}
-                      ariaLabel="挂机分辨率"
-                      disabled={!config || configSaving || (config.AutoWindowMode ?? true) === false}
-                      onChange={(v) => {
-                        if (!config) return;
-                        const next = { ...structuredClone(config), BotWindowResolution: v };
-                        saveDraft(next, true);
-                      }}
-                      className="rounded-lg px-2 py-1.5 text-sm"
-                      options={[
-                        { value: "1280x720", label: "1280 × 720（推荐）" },
-                        { value: "1600x900", label: "1600 × 900" },
-                        { value: "1920x1080", label: "1920 × 1080" },
-                        { value: "2240x1260", label: "2240 × 1260" },
-                      ]}
-                    />
-                  </SettingRow>
-                  <SettingRow
-                    title="停止挂机后恢复原始窗口"
-                    desc="停止挂机或关闭软件后自动还原窗口大小、位置与样式；异常退出时下次启动也会自动恢复。"
-                  >
-                    <Toggle
-                      label="停止挂机后恢复原始窗口"
-                      checked={config?.RestoreWindowOnStop ?? true}
-                      disabled={!config || configSaving || (config.AutoWindowMode ?? true) === false}
-                      onChange={(v) => {
-                        if (!config) return;
-                        const next = { ...structuredClone(config), RestoreWindowOnStop: v };
-                        saveDraft(next, true);
-                      }}
-                    />
-                  </SettingRow>
-                </div>
-                {configMsg ? <div className="mt-2"><Muted>{configMsg}</Muted></div> : null}
-              </Card>
-            </div>
+            <BotPrematchView
+              config={config}
+              configSaving={configSaving}
+              configMsg={configMsg}
+              saveDraft={saveDraft}
+            />
           ) : selected === "task-queue" ? (
             <TaskQueuePanel running={!!status?.running || !!status?.steam_rotation_active}
               botBusy={busy !== null || status?.session_phase === "starting" || !!status?.stop_pending}
-              draft={config} onPlan={onPlan} onOpenTask={openTask} />
+              draft={config} onPlan={onPlan} onSaveDraft={async () => { await moduleAutosave.flush(); }} onOpenTask={openTask} />
           ) : meta && selectedModule ? (
             <>
               <Card className={`run-console ${running && !paused && !statusError && !recovery ? "run-console-live" : ""}`}>
@@ -1399,7 +1262,20 @@ export default function BotPage({
                     ) : null}
                   </div>
                   {saveFailed && config ? (
-                    <GhostButton small onClick={() => saveDraft(config, true)}>重试保存</GhostButton>
+                    <div className="flex items-center gap-2">
+                      <GhostButton small onClick={() => saveDraft(config, true)}>重试保存</GhostButton>
+                      <GhostButton small onClick={() => {
+                        moduleAutosave.discard();
+                        setSaveFailed(false);
+                        setConfigSaving(false);
+                        setConfigMsg(null);
+                        if (savedRef.current) {
+                          const restored = JSON.parse(savedRef.current) as AppConfig;
+                          draftRef.current = restored;
+                          setConfigDraft(restored);
+                        }
+                      }}>放弃改动</GhostButton>
+                    </div>
                   ) : config ? (
                     <span role="status" className="text-xs text-sec">
                       {configSaving ? "自动保存中…" : configMsg ?? "修改后自动保存"}

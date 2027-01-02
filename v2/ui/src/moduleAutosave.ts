@@ -35,7 +35,11 @@ export function createModuleAutosave(delay = 350) {
     });
     return active;
   }
-  return { schedule, flush };
+  function discard() {
+    clearTimeout(timer);
+    waiting = undefined;
+  }
+  return { schedule, flush, discard };
 }
 
 export const moduleAutosave = createModuleAutosave();

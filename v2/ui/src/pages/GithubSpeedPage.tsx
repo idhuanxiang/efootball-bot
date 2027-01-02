@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   friendlyInvokeError,
   measureGithubHosts,
@@ -44,8 +44,10 @@ export default function GithubSpeedPage() {
   const [measuring, setMeasuring] = useState(false);
   const [probing, setProbing] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const cancelledRef = useRef(false);
 
   const run = async (probe: boolean) => {
+    cancelledRef.current = false;
     setMeasuring(true);
     setProbing(probe);
     setMsg(null);
@@ -61,11 +63,13 @@ export default function GithubSpeedPage() {
     try {
       const r = await measureGithubHosts(SPEED_DOMAINS, probe);
       setRows(r);
-      setMsg(
-        probe
-          ? "内核测速完成（TCP 初筛 + HTTPS 复验，只测速不改 hosts）。"
-          : "测量完成。",
-      );
+      if (!cancelledRef.current) {
+        setMsg(
+          probe
+            ? "内核测速完成（TCP 初筛 + HTTPS 复验，只测速不改 hosts）。"
+            : "测量完成。",
+        );
+      }
     } catch (err) {
       setRows(null);
       setMsg(friendlyInvokeError(err));
@@ -76,10 +80,12 @@ export default function GithubSpeedPage() {
   };
 
   const onCancel = async () => {
+    cancelledRef.current = true;
     try {
       await measureGithubHostsCancel();
       setMsg("已取消（当前域名测完后停下）。");
     } catch (err) {
+      cancelledRef.current = false;
       setMsg(friendlyInvokeError(err));
     }
   };

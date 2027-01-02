@@ -54,3 +54,14 @@ test("newer changes supersede an older failed write", async () => {
   assert.equal(await close, true);
   assert.deepEqual(writes, ["new"]);
 });
+
+test("discard drops a failed queued write so subsequent flush succeeds without retrying", async () => {
+  const queue = createModuleAutosave();
+  let tries = 0;
+  queue.schedule(async () => { ++tries; throw Error("locked"); });
+  assert.equal(await queue.flush(), false);
+  assert.equal(tries, 1);
+  queue.discard();
+  assert.equal(await queue.flush(), true);
+  assert.equal(tries, 1);
+});
