@@ -575,7 +575,6 @@ pub(super) fn worker_loop_windows_tick(
                     if idle && !adaptive.constrained && plan.poll() {
                         change = Some(([false; 2], "启动测速已完成".to_owned()));
                     } else {
-                        let auto = plan.auto_gpu();
                         let enabled = [0, 1].map(|i| auto[i] &&
                             (adaptive.cpu[i] || actual[i] == Some(v2_vision::Ep::Dml)));
                         change = adaptive.observe(now, samples, enabled, idle || failed);
