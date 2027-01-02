@@ -15,6 +15,10 @@ import type { PreviewFrameDto, PreviewStatusDto } from "../api";
 import { openStandaloneWindow } from "../openWindow";
 import { createGuardedPolling, createPollLane } from "../guardedPolling";
 import {
+  isMainDwmPreviewSuspended,
+  subscribeMainDwmPreviewSuspend,
+} from "../dwmPreviewControl";
+import {
   AccentButton,
   Card,
   GhostButton,
@@ -182,6 +186,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     let lastKey = "";
     let hiddenByClip = false;
     let dragging = false;
+    let suspended = !standalone && isMainDwmPreviewSuspended();
     let syncing = false;
     let pendingSync = false;
 
@@ -197,17 +202,21 @@ export const PreviewPanel = memo(function PreviewPanel({
       return null;
     };
 
-    const hideTemp = () => {
-      if (hiddenByClip) return;
+    const hideTemp = (immediate = false) => {
+      if (hiddenByClip && !immediate) return;
       hiddenByClip = true;
       lastKey = "";
+      if (immediate) {
+        // 先直发隐藏，不等 dwmLane 前序请求结束，避免切页动画首帧仍残影。
+        void previewDwmSetVisible(false).catch(() => {});
+      }
       void dwmLane(async () => {
-        if (!cancelled && hiddenByClip) await previewDwmSetVisible(false);
+        if (!cancelled && (suspended || hiddenByClip)) await previewDwmSetVisible(false);
       }).catch(() => {});
     };
 
     const syncNow = async () => {
-      if (cancelled || dragging) return;
+      if (cancelled || dragging || suspended) return;
       if (syncing) {
         pendingSync = true;
         return;
@@ -246,10 +255,10 @@ export const PreviewPanel = memo(function PreviewPanel({
         lastKey = key;
         hiddenByClip = false;
         await dwmLane(async () => {
-          if (cancelled || dragging || hiddenByClip || key !== lastKey) return;
+          if (cancelled || dragging || suspended || hiddenByClip || key !== lastKey) return;
           try {
             const info = await previewDwmSync(x, y, w, h);
-            if (!cancelled && !dragging && !hiddenByClip && key === lastKey) {
+            if (!cancelled && !dragging && !suspended && !hiddenByClip && key === lastKey) {
               if (info.source_width > 0 && info.source_height > 0) {
                 const ratio = Math.min(4, Math.max(0.5, info.source_width / info.source_height));
                 setSourceAspect((prev) => (Math.abs(ratio - prev) > 0.01 ? ratio : prev));
@@ -259,7 +268,7 @@ export const PreviewPanel = memo(function PreviewPanel({
               setDwmMsg(info.message);
             }
           } catch (err) {
-            if (!cancelled && !dragging && !hiddenByClip && key === lastKey) {
+            if (!cancelled && !dragging && !suspended && !hiddenByClip && key === lastKey) {
               setDwmState("fail");
               setDwmMsg(friendlyInvokeError(err));
             }
@@ -267,7 +276,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         });
       } finally {
         syncing = false;
-        if (pendingSync && !cancelled && !dragging) {
+        if (pendingSync && !cancelled && !dragging && !suspended) {
           pendingSync = false;
           scheduleSync();
         }
@@ -275,7 +284,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     };
 
     const scheduleSync = () => {
-      if (cancelled || dragging) return;
+      if (cancelled || dragging || suspended) return;
       if (raf) cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
         raf = 0;
@@ -296,6 +305,22 @@ export const PreviewPanel = memo(function PreviewPanel({
         scheduleSync();
       }
     };
+
+    const unsubscribeSuspend = standalone
+      ? () => {}
+      : subscribeMainDwmPreviewSuspend((next) => {
+          suspended = next;
+          if (next) {
+            if (raf) {
+              cancelAnimationFrame(raf);
+              raf = 0;
+            }
+            hideTemp(true);
+          } else {
+            hiddenByClip = false;
+            scheduleSync();
+          }
+        });
 
     window.addEventListener("dwm-window-drag", onDragEvent);
     window.addEventListener("resize", scheduleSync);
@@ -330,7 +355,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     let lastHealth = 0;
     let checkingHealth = false;
     const timer = window.setInterval(() => {
-      if (cancelled || dragging) return;
+      if (cancelled || dragging || suspended) return;
       scheduleSync();
       const now = Date.now();
       if (checkingHealth || hiddenByClip || now - lastHealth < 1000) return;
@@ -338,9 +363,9 @@ export const PreviewPanel = memo(function PreviewPanel({
       lastHealth = now;
       const key = lastKey;
       void dwmLane(async () => {
-        if (cancelled || dragging || hiddenByClip || !key || key !== lastKey) return;
+        if (cancelled || dragging || suspended || hiddenByClip || !key || key !== lastKey) return;
         const ok = await previewDwmStatus();
-        if (!cancelled && !dragging && !hiddenByClip && key === lastKey && !ok) {
+        if (!cancelled && !dragging && !suspended && !hiddenByClip && key === lastKey && !ok) {
           setDwmState("fail");
           setDwmMsg("游戏画面暂时无合成表面（最小化 / 独占全屏 / 停靠到屏幕外）");
         }
@@ -351,11 +376,16 @@ export const PreviewPanel = memo(function PreviewPanel({
       });
     }, DWM_SYNC_MS);
 
-    scheduleSync();
+    if (suspended) {
+      hideTemp(true);
+    } else {
+      scheduleSync();
+    }
     return () => {
       cancelled = true;
       if (raf) cancelAnimationFrame(raf);
       window.clearInterval(timer);
+      unsubscribeSuspend();
       window.removeEventListener("dwm-window-drag", onDragEvent);
       window.removeEventListener("resize", scheduleSync);
       window.removeEventListener("scroll", scheduleSync, true);
@@ -363,7 +393,8 @@ export const PreviewPanel = memo(function PreviewPanel({
       unlistenResize?.();
       unlistenMoved?.();
       unlistenScale?.();
-      // 先等上一次真正完成，再注销；避免晚到的同步把旧缩略图挂回去。
+      // 先直发隐藏再排队注销，避免退出动画或前序 sync 导致缩略图残留。
+      void previewDwmSetVisible(false).catch(() => {});
       void dwmLane(() => previewDwmDetach()).catch(() => {});
     };
     // dwmState 变化不重跑：失败由 catch 里的 return 终止，成功由 lastKey 保持。

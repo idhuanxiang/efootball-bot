@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -26,6 +26,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { RunBar } from "./components/RunBar";
 import { StatusBar } from "./components/StatusBar";
 import { PreviewPanel } from "./components/PreviewPanel";
+import { setMainDwmPreviewSuspended } from "./dwmPreviewControl";
 import { SideList } from "./components/SideList";
 import { ThemeDialog } from "./components/ThemeDialog";
 import HomePage from "./pages/HomePage";
@@ -653,6 +654,32 @@ function Shell() {
   const goHome = useCallback(() => setPage("home"), []);
   const openTheme = useCallback(() => setThemeOpen(true), []);
 
+  const suspendDwm =
+    page !== "bot" ||
+    themeOpen ||
+    Boolean(viiperPrompt) ||
+    Boolean(proxyUpdatePrompt);
+
+  useLayoutEffect(() => {
+    setMainDwmPreviewSuspended(suspendDwm);
+    if (suspendDwm) {
+      void previewDwmSetVisible(false).catch(() => {});
+    }
+  }, [suspendDwm]);
+
+  useEffect(() => () => {
+    setMainDwmPreviewSuspended(false);
+  }, []);
+
+  const onSelectPage = useCallback((next: PageId) => {
+    if (next !== "bot") {
+      // 点击切页的同一帧立即隐藏原生 DWM 缩略图，避免 150ms 退出动画期间仍浮在顶层。
+      setMainDwmPreviewSuspended(true);
+      void previewDwmSetVisible(false).catch(() => {});
+    }
+    setPage(next);
+  }, []);
+
   return (
     <ToastProvider>
       <EventToastBridge onGoLogs={goLogs} />
@@ -665,7 +692,7 @@ function Shell() {
         */}
       <TitleBar
         page={page}
-        onGoPage={setPage}
+        onGoPage={onSelectPage}
         onOpenTheme={openTheme}
       />
       {/* A4：全局 RunBar 已按原版并入顶栏（见 TitleBar 右侧胶囊），此处不再占一整行 */}
