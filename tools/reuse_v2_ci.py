@@ -16,12 +16,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 WORKFLOW = ".github/workflows/v2-ci.yml"
-REQUIRED_STEPS = (
-    "Restore tested frontend",
-    "Verify Tiny and Small OCR against full-frame references",
-    "Run shared release regression gate",
-    "Additional CI-only regressions previously excluded from release",
-)
+REQUIRED_JOB_STEPS = {
+    "check-core": (
+        "Restore tested frontend",
+        "Run shared release regression gate (core)",
+        "Additional CI-only regressions previously excluded from release",
+    ),
+    "check-replay": (
+        "Restore tested frontend",
+        "Verify Tiny and Small OCR against full-frame references",
+        "Run shared release regression gate (replay)",
+    ),
+}
 MAX_AGE = timedelta(days=7)
 ACTIVE_STATUSES = frozenset({"queued", "in_progress", "waiting", "pending", "requested"})
 
@@ -53,32 +59,49 @@ def verified_run(repo: str, sha: str, api: Callable, now: datetime) -> int | Non
     if not isinstance(run_id, int) or run_id <= 0:
         return None
     jobs = api(f"{base}/runs/{run_id}/attempts/1/jobs?per_page=100")["jobs"]
-    matches = [j for j in jobs if j["name"] == "check"]
-    if len(matches) != 1:
-        return None
-    job = matches[0]
-    if job["run_id"] != run_id or job["head_sha"] != sha or job["status"] != "completed" or job["conclusion"] != "success":
-        return None
-    for name in REQUIRED_STEPS:
-        # Nested composite steps are not considered evidence; the top-level
-        # step itself must be present and have succeeded.
-        steps = [s for s in job["steps"] if s["name"] == name]
-        if len(steps) != 1 or steps[0]["status"] != "completed" or steps[0]["conclusion"] != "success":
+    for job_name, required_steps in REQUIRED_JOB_STEPS.items():
+        matches = [j for j in jobs if j["name"] == job_name]
+        if len(matches) != 1:
             return None
+        job = matches[0]
+        if (
+            job["run_id"] != run_id
+            or job["head_sha"] != sha
+            or job["status"] != "completed"
+            or job["conclusion"] != "success"
+        ):
+            return None
+        for name in required_steps:
+            # Nested composite steps are not considered evidence; the top-level
+            # step itself must be present and have succeeded.
+            steps = [s for s in job["steps"] if s["name"] == name]
+            if len(steps) != 1 or steps[0]["status"] != "completed" or steps[0]["conclusion"] != "success":
+                return None
     return run_id
 
 
 def finishing_gate(base: str, run_id: int, sha: str, api: Callable) -> bool:
     """Late progress may extend polling once. It never authorizes reuse."""
     jobs = api(f"{base}/runs/{run_id}/attempts/1/jobs?per_page=100").get("jobs", [])
-    checks = [job for job in jobs if job["name"] == "check"]
-    if len(checks) != 1:
-        return False
-    check = checks[0]
-    if check["head_sha"] != sha or check["run_id"] != run_id or check["status"] != "in_progress":
-        return False
-    return any(step["name"] in REQUIRED_STEPS[-2:] and step["status"] == "in_progress"
-               for step in check["steps"])
+    saw_running = False
+    for job_name, required_steps in REQUIRED_JOB_STEPS.items():
+        checks = [job for job in jobs if job["name"] == job_name]
+        if len(checks) != 1:
+            return False
+        check = checks[0]
+        if check["head_sha"] != sha or check["run_id"] != run_id:
+            return False
+        if check["status"] == "completed":
+            if check.get("conclusion") != "success":
+                return False
+            continue
+        if check["status"] != "in_progress":
+            return False
+        if not any(step["name"] in required_steps[-2:] and step["status"] == "in_progress"
+                   for step in check["steps"]):
+            return False
+        saw_running = True
+    return saw_running
 
 
 def wait_for_verified_run(

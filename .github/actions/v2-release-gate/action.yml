@@ -1,43 +1,56 @@
 name: V2 Windows release regression gate
 description: Shared exact Rust regression suite for main CI and tagged release
+inputs:
+  mode:
+    description: "Subset to execute: 'all' (default), 'core', or 'replay'"
+    required: false
+    default: all
 runs:
   using: composite
   steps:
     - name: Run Rust architecture guard
+      if: ${{ inputs.mode == 'all' || inputs.mode == 'core' }}
       shell: pwsh
       run: ./tools/arch-guard/rust-arch-guard.ps1
 
     - name: Strict Rust workspace Clippy (all targets)
+      if: ${{ inputs.mode == 'all' || inputs.mode == 'core' }}
       shell: pwsh
       run: cargo clippy --locked --manifest-path v2/Cargo.toml --workspace --all-targets -- -D warnings
 
     - name: Verify replay result accounting detects missing tests
+      if: ${{ inputs.mode == 'all' || inputs.mode == 'replay' }}
       shell: pwsh
       run: ./tools/run_v2_replay_gate.ps1 -SelfTest
 
     - name: Test shared in-process vision core
+      if: ${{ inputs.mode == 'all' || inputs.mode == 'core' }}
       shell: pwsh
       env:
         ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
       run: cargo test --locked --manifest-path rust/Cargo.toml -p vision-core --lib
 
     - name: Test Rust EBDP1 patch generator and client decoder compatibility
+      if: ${{ inputs.mode == 'all' || inputs.mode == 'core' }}
       shell: pwsh
       run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-patchgen
 
     - name: Test league difficulty against real screenshots
+      if: ${{ inputs.mode == 'all' || inputs.mode == 'core' }}
       shell: pwsh
       env:
         ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
       run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --test league_difficulty
 
     - name: Test in-process Rust OCR
+      if: ${{ inputs.mode == 'all' || inputs.mode == 'core' }}
       shell: pwsh
       env:
         ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
       run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-vision --lib
 
     - name: Offline match action replay gate
+      if: ${{ inputs.mode == 'all' || inputs.mode == 'replay' }}
       shell: pwsh
       env:
         ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
@@ -45,10 +58,12 @@ runs:
 
     # Use the same isolated 50 ms performance gate as regular CI.
     - name: Check capture probe timing in isolation
+      if: ${{ inputs.mode == 'all' || inputs.mode == 'core' }}
       shell: pwsh
       run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib probes::tests::probe_cost_stays_within_heartbeat_budget -- --exact --test-threads=1
 
     - name: Run v2 test gate
+      if: ${{ inputs.mode == 'all' || inputs.mode == 'core' }}
       shell: pwsh
       env:
         ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll

@@ -81,6 +81,10 @@ if ($SelfTest) {
     return
 }
 
+# Pre-compile all v2-bot test binaries once in parallel before running manifests.
+& cargo test --no-run --locked --manifest-path $manifest -p v2-bot --lib --tests
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 $expectedLibReplays = @(
     'engine::dialog_review::tests::release_replay_493_late_body_and_stale_frames_keep_press_budget',
     'engine::dialog_review::tests::release_replay_493_unknown_blocked_page_cannot_renew_or_recover',
@@ -422,21 +426,15 @@ Invoke-ReplaySuite -CargoArgs @(
     'load_vision_with_corrupt_model_reports_vision_missing'
 )
 
-# v5.0.2 audit regressions are mandatory by exact name, not just by
-# inclusion in a broad test command. Every originally required test remains.
-$expectedV502Engine = @(
+# Merge exact v2-bot --lib replay assertions into a single test binary launch
+# while keeping strict per-test manifest accounting.
+$expectedExactLib = @(
+    # v5.0.2 audit regressions
     'engine::tests::rejected_capture_frame_cannot_publish_a_restart_request',
     'engine::tests::stale_restart_evidence_is_cancelled_and_fresh_evidence_is_one_shot',
     'scenarios::stud::journal::tests::completion_acknowledgement_requires_exact_mode_config_and_completion',
-    'scenarios::stud::journal::tests::legacy_guard_without_completion_marker_preserves_progress'
-)
-Invoke-ReplaySuite -CargoArgs (@(
-    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--lib',
-    '--', '--exact', '--test-threads=1', '--format', 'pretty', '--color', 'never'
-) + $expectedV502Engine) -ExpectedTests $expectedV502Engine
-
-# Navigation recovery from v5.1.4: exact cases must all run, never silently skip.
-$expectedV515Navigation = @(
+    'scenarios::stud::journal::tests::legacy_guard_without_completion_marker_preserves_progress',
+    # v5.1.4 - v5.1.7 navigation recovery
     'engine::tests::audit516_split_standings_routes_and_handoff',
     'engine::tests::audit516_split_standings_vetoes',
     'engine::tests::audit516_ratings_require_focus_and_two_columns',
@@ -461,12 +459,20 @@ $expectedV515Navigation = @(
     'scenarios::my_league::league_difficulty_route_tests::navigation_recovers_league_loading_without_repeating_difficulty',
     'scenarios::pre_match::navigation_recovers_difficulty_grace_only_for_its_verified_loading',
     'scenarios::weekly::tests::navigation_recovers_weekly_loading_without_duplicate_input',
-    'scenarios::weekly::tests::navigation_recovers_delayed_right_by_relocating_the_same_card'
+    'scenarios::weekly::tests::navigation_recovers_delayed_right_by_relocating_the_same_card',
+    # v5.1.8 weekly outer list & green-check skip regressions
+    'scenarios::weekly::tests::handoff_log_premature_edge_continues_to_fifth_card_then_finishes',
+    'scenarios::weekly::tests::handoff_log_real_four_cards_reuses_verified_receipt_and_returns_to_first',
+    'scenarios::weekly::tests::handoff_seven_cards_and_missing_edge_verify_last_and_return_to_first',
+    'scenarios::weekly::tests::handoff_similar_adjacent_cards_and_swallowed_right_do_not_stop_early',
+    'scenarios::weekly::tests::handoff_queued_first_card_aborts_when_homing_reveals_green_check',
+    'scenarios::weekly::tests::handoff_five_all_green_cards_enters_only_actual_last_card',
+    'scenarios::weekly::tests::handoff_audit_resets_waits_retried_aligns_slot_and_guards_first_card_art'
 )
 Invoke-ReplaySuite -CargoArgs (@(
     'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--lib',
     '--', '--exact', '--test-threads=1', '--format', 'pretty', '--color', 'never'
-) + $expectedV515Navigation) -ExpectedTests $expectedV515Navigation
+) + $expectedExactLib) -ExpectedTests $expectedExactLib
 
 $expectedV502Host = @(
     'bot_host::worker::render_tests::recovery_accepts_complete_weak_decoration_in_two_frames',

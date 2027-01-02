@@ -9,3 +9,6 @@ members = [
     "crates/v2-net",
     "crates/v2-patchgen",
 ]
+
+[profile.dev.package."*"]
+opt-level = 2

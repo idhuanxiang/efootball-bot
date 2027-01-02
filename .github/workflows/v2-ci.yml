@@ -132,7 +132,7 @@ jobs:
       - name: Test YOLO profile comparison
         run: python -B -m unittest discover -s tools -p test_compare_yolo_profiles.py
 
-  check:
+  check-core:
     needs: frontend-and-python
     runs-on: windows-latest
     steps:
@@ -152,7 +152,61 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: v2
+          workspaces: |
+            v2
+            rust
+          key: ci-core
+
+      - name: Test legacy network parser
+        run: cargo test --locked --manifest-path rust/Cargo.toml -p net-probe --lib
+
+      - name: Run shared release regression gate (core)
+        uses: ./.github/actions/v2-release-gate
+        with:
+          mode: core
+
+      - name: Additional CI-only regressions previously excluded from release
+        shell: pwsh
+        env:
+          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+        run: |
+          foreach ($case in 'single_ocr_failure_still_reuses_last_words_once', 'ocr_failures_reuse_stale_words_only_up_to_cap_then_error') {
+            $out = @(cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib $case -- --format pretty)
+            $code = $LASTEXITCODE
+            $out | Write-Host
+            if ($code -ne 0) { exit $code }
+            if (@($out -cmatch ('^test .*::' + [regex]::Escape($case) + ' \.\.\. ok\s*$')).Count -ne 1) { throw "Missing CI-only test: $case" }
+          }
+          foreach ($case in 'cleanup_expired_only_deletes_old_files', 'cleanup_removes_old_and_excess_files') {
+            $out = @(cargo test --locked --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot $case -- --format pretty)
+            $code = $LASTEXITCODE
+            $out | Write-Host
+            if ($code -ne 0) { exit $code }
+            if (@($out -cmatch ('^test .*::' + [regex]::Escape($case) + ' \.\.\. ok\s*$')).Count -ne 1) { throw "Missing CI-only test: $case" }
+          }
+
+  check-replay:
+    needs: frontend-and-python
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore tested frontend
+        uses: actions/download-artifact@v8
+        with:
+          name: v2-tested-frontend-${{ github.run_id }}
+          path: v2/ui/dist
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            v2
+            rust
+          key: ci-replay
 
       - name: Verify Tiny and Small OCR against full-frame references
         timeout-minutes: 12
@@ -182,34 +236,10 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
 
-      - name: Test legacy network parser
-        run: cargo test --locked --manifest-path rust/Cargo.toml -p net-probe --lib
-
-      - name: Check Rust workspace
-        run: cargo check --locked --manifest-path v2/Cargo.toml --workspace
-
-      - name: Run shared release regression gate
+      - name: Run shared release regression gate (replay)
         uses: ./.github/actions/v2-release-gate
-
-      - name: Additional CI-only regressions previously excluded from release
-        shell: pwsh
-        env:
-          ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-        run: |
-          foreach ($case in 'single_ocr_failure_still_reuses_last_words_once', 'ocr_failures_reuse_stale_words_only_up_to_cap_then_error') {
-            $out = @(cargo test --locked --manifest-path v2/Cargo.toml -p v2-bot --lib $case -- --format pretty)
-            $code = $LASTEXITCODE
-            $out | Write-Host
-            if ($code -ne 0) { exit $code }
-            if (@($out -cmatch ('^test .*::' + [regex]::Escape($case) + ' \.\.\. ok\s*$')).Count -ne 1) { throw "Missing CI-only test: $case" }
-          }
-          foreach ($case in 'cleanup_expired_only_deletes_old_files', 'cleanup_removes_old_and_excess_files') {
-            $out = @(cargo test --locked --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot $case -- --format pretty)
-            $code = $LASTEXITCODE
-            $out | Write-Host
-            if ($code -ne 0) { exit $code }
-            if (@($out -cmatch ('^test .*::' + [regex]::Escape($case) + ' \.\.\. ok\s*$')).Count -ne 1) { throw "Missing CI-only test: $case" }
-          }
+        with:
+          mode: replay
 
   vision-comparison:
     # Timing is advisory; same-weight parity and formal-model semantic checks are mandatory.
