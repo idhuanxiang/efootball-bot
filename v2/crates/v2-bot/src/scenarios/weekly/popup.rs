@@ -178,6 +178,10 @@ impl WeeklyScenario {
 
     pub(super) fn handle_popup_with_page(&mut self, obs: &Observation, raw_page: Option<WkScreen>) -> BotAction {
         use crate::popup_brain::VERIFIED_POPUP_RECHECK_MS;
+        if crate::engine::popup_safety::sensitive_reason(obs).is_some() {
+            self.popup_focus_wait = None;
+            return BotAction::Nothing;
+        }
         if self.popup_focus_wait.as_ref().is_some_and(|state| state.since.elapsed() >= Duration::from_secs(8)) {
             self.popup_focus_wait = None;
             self.stop_requested = true;
@@ -510,5 +514,33 @@ impl WeeklyScenario {
         self.popup_submitted = Some(WeeklyPopupSubmission { stage, since: Instant::now(), ..previous });
         self.logs.push(format!("[周活动] 同一弹窗未推进，执行有限恢复动作：{action:?}"));
         Some(action)
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+    use crate::popup_brain::PopupButton;
+
+    #[test]
+    fn weekly_handle_popup_yields_on_sensitive_dialog() {
+        for word in ["使用金币", "解约"] {
+            let mut scenario = WeeklyScenario::new();
+            let mut obs = Observation::default();
+            obs.words.push(crate::Word { text: word.into(), x: 0.45, y: 0.35, w: 0.12, h: 0.04, score: 0.99 });
+            obs.words.push(crate::Word { text: "OK".into(), x: 0.48, y: 0.62, w: 0.05, h: 0.04, score: 0.99 });
+            obs.popup_buttons.push(PopupButton {
+                label: "ok".into(),
+                is_confirm: true,
+                center_x: 0.50,
+                center_y: 0.64,
+                w: 0.12,
+                h: 0.06,
+                luma: 220,
+                accent: 0.8,
+            });
+            assert_eq!(scenario.handle_popup_with_page(&obs, Some(WkScreen::EntryPopup)), BotAction::Nothing, "word={word}");
+            assert!(scenario.popup_submitted.is_none(), "must not record submission for {word}");
+        }
     }
 }

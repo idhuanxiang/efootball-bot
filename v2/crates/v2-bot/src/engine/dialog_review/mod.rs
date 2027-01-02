@@ -28,6 +28,7 @@ pub(super) enum ReservedConfirm {
     Campaign,
     RewardTrack,
     Unknown,
+    LeagueDebit,
 }
 
 pub(in crate::engine) struct DialogReview {
@@ -127,6 +128,11 @@ impl DialogReview {
                         n.chain_confirms = n.chain_confirms.saturating_sub(1);
                         n.last_confirm = n.previous_confirm.take();
                     }
+                }
+            }
+            Some(ReservedConfirm::LeagueDebit) => {
+                if let Some(review) = &mut self.league_debit {
+                    review.reject_submitted();
                 }
             }
         }

@@ -128,6 +128,7 @@ impl WeeklyScenario {
             return Some(self.handle_popup(obs));
         }
         if wk != WkScreen::EventSettings {
+            self.settings_switch_total_attempts = 0;
             return None;
         }
         if obs.probes.weekly_dropdown_focus.is_some() {
@@ -147,6 +148,12 @@ impl WeeklyScenario {
             use crate::probes::WeeklySettingsRow::*;
             let focus = obs.probes.weekly_settings_focus;
             if obs.evidence_stale || obs.mostly_black { return Some(BotAction::Wait(220)); }
+            self.settings_switch_total_attempts = self.settings_switch_total_attempts.saturating_add(1);
+            if self.settings_switch_total_attempts > 18 {
+                self.stop_requested = true;
+                self.stop_reason = Some("周活动设置：开关状态反复抖动超时，未继续开赛".into());
+                return Some(BotAction::Nothing);
+            }
             let evidence = (focus, settings.auto_control, settings.flexible_auto_control);
             if self.settings_switch_evidence != Some(evidence) {
                 self.settings_switch_evidence = Some(evidence);
@@ -183,6 +190,7 @@ impl WeeklyScenario {
                 std::cmp::Ordering::Equal => BotAction::Confirm.with_wait(650),
             });
         }
+        self.settings_switch_total_attempts = 0;
         let has_level_row = obs.contains_joined("赛事等级");
         if !challenge_settings && (has_level_row || settings.level.is_some())
             && settings.level.as_ref() != Some(wanted_level)
@@ -324,4 +332,35 @@ impl WeeklyScenario {
         Some(BotAction::Back)
     }
 
+}
+
+#[cfg(test)]
+mod flicker_tests {
+    use super::*;
+
+    #[test]
+    fn handle_settings_stops_on_unbounded_switch_evidence_flicker() {
+        let mut scenario = WeeklyScenario::new();
+        let cfg = AppConfig::default();
+        let make_obs = |focus| {
+            let mut obs = Observation::default();
+            obs.probes.weekly_settings_focus = focus;
+            obs
+        };
+        let mut stopped_at = None;
+        for step in 1..=25 {
+            let focus = if step % 2 == 0 {
+                Some(crate::probes::WeeklySettingsRow::Auto)
+            } else {
+                Some(crate::probes::WeeklySettingsRow::Flexible)
+            };
+            if scenario.handle_settings(WkScreen::EventSettings, &make_obs(focus), &cfg) == Some(BotAction::Nothing) {
+                stopped_at = Some(step);
+                break;
+            }
+        }
+        assert_eq!(stopped_at, Some(19));
+        assert!(scenario.stop_requested);
+        assert!(scenario.stop_reason.as_deref().is_some_and(|s| s.contains("抖动")));
+    }
 }

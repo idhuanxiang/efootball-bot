@@ -11,6 +11,10 @@ pub(super) struct LeagueDebitReview {
 }
 
 impl LeagueDebitReview {
+    pub(super) fn reject_submitted(&mut self) {
+        self.submitted = None;
+    }
+
     fn back(&mut self, now: Instant) -> BotAction {
         if self.backed.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(1200)) {
             return BotAction::Wait(150);
@@ -56,7 +60,7 @@ impl DialogReview {
         if self.league_debit.as_ref().is_some_and(|review| review.price != price) {
             self.clear_league_debit();
         }
-        self.league_debit
+        let action = self.league_debit
             .get_or_insert(LeagueDebitReview {
                 price,
                 started: now,
@@ -66,7 +70,11 @@ impl DialogReview {
                 backed: None,
                 backs: 0,
             })
-            .step(focus, now)
+            .step(focus, now);
+        if action.is_confirm() {
+            self.pending_confirm = Some(ReservedConfirm::LeagueDebit);
+        }
+        action
     }
 }
 
@@ -101,4 +109,24 @@ fn league_debit_slow_focus_change_is_bounded_and_never_queues_confirm() {
         review.pause_reset();
         assert_eq!(review.review_league_debit(price, Some(true), at(100)), BotAction::Wait(150));
     }
+}
+
+#[test]
+fn league_debit_rejected_confirm_rolls_back_while_committed_stays_latched() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut review = DialogReview::default();
+    assert!(review.review_league_debit(3000, Some(true), at(0)).is_confirm());
+    assert!(review.has_pending_confirm());
+    // Suppressed/cancelled pre-press rolls back submitted so the next frame can retry.
+    review.reject_confirmation();
+    assert!(!review.has_pending_confirm());
+    assert!(review.review_league_debit(3000, Some(true), at(100)).is_confirm());
+    // Committed press stays latched and never double-submits.
+    review.commit_confirmation();
+    assert!(!review.has_pending_confirm());
+    assert_eq!(review.review_league_debit(3000, Some(true), at(200)), BotAction::Wait(150));
+    // Subsequent unrelated reject does not undo an already committed debit.
+    review.reject_confirmation();
+    assert_eq!(review.review_league_debit(3000, Some(true), at(300)), BotAction::Wait(150));
 }
