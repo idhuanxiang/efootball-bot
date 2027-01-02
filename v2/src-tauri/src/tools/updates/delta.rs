@@ -1,18 +1,7 @@
 use super::*;
 
-/// 差量更新（C# `UpdateApplier.TryDeltaAsync` 同款，最小可用版：只支持
-/// 「上一版 → 新版」一跳）。
-///
-/// 从同一发布源优先取 `patch-<当前版本>-to-<新版本>.ebdp2`（EBDP2），
-/// 不可用时回退旧式 `patch-<当前版本>-to-<新版本>.bin`（EBDP1；两种发布约定都试：
-/// ① R2 桶目录 `<dir>/patches/patch-xxx.bin`；
-/// ② 与 exe 同目录的旧式资产 `<dir>/patch-xxx.bin`），对当前 exe 应用补丁，
-/// 产出的文件必须与整包 SHA256 完全一致才返回。
-///
-/// 返回 `None` 表示「没有差量可用」——没配 SHA256、下载地址不是 exe、
-/// 没有补丁、补丁下载/应用/校验任一失败。调用方在这种情况直接走整包，
-/// 用户无感。差量只加速，不承担正确性。
-/// R2 的标准路径先试；两个候选均无可用补丁时回落整包。
+/// Try the canonical EBDP2 patch and verify the reconstructed executable.
+/// On any missing or invalid patch, the caller downloads the verified full package.
 pub(super) fn try_delta(
     info: &UpdateInfo,
     current_exe: &Path,
@@ -47,48 +36,22 @@ pub(super) fn try_delta(
     }
     let slash = info.download_url.rfind('/')?;
     let dir = &info.download_url[..=slash];
-    let patch_v2 = format!("patch-{from}-to-{to}.ebdp2");
-    let patch_v1 = format!("patch-{from}-to-{to}.bin");
-    let candidates = [
-        (format!("{dir}patches/{patch_v2}"), patch_v2.as_str()),
-        (format!("{dir}patches/{patch_v1}"), patch_v1.as_str()),
-        (format!("{dir}{patch_v1}"), patch_v1.as_str()),
-    ];
-    let mut patch_path = tmp_dir.join(&patch_v2);
-    let mut selected_name = patch_v2.as_str();
-    let mut downloaded = false;
-    for (url, name) in &candidates {
-        let dest = tmp_dir.join(name);
-        let phase = if name.ends_with(".ebdp2") {
-            "下载增量补丁（EBDP2）"
-        } else {
-            "下载增量补丁"
-        };
-        emit(phase, 0, None);
-        match crate::http_client::http_download(url, &dest, 60, |d, total| {
-            emit(phase, d, total);
-        }) {
-            Ok(()) => {
-                patch_path = dest;
-                selected_name = name;
-                downloaded = true;
-                break;
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&dest);
-                append_update_log(data_dir, &format!("差量候选 {url} 取不到：{e}"));
-            }
-        }
-    }
-    if !downloaded {
+    let patch_name = format!("patch-{from}-to-{to}.ebdp2");
+    let url = format!("{dir}patches/{patch_name}");
+    let patch_path = tmp_dir.join(&patch_name);
+    let phase = "下载增量补丁（EBDP2）";
+    emit(phase, 0, None);
+    if let Err(e) = crate::http_client::http_download(&url, &patch_path, 60, |d, total| {
+        emit(phase, d, total);
+    }) {
+        let _ = fs::remove_file(&patch_path);
         append_update_log(
             data_dir,
-            &format!("未取到差量补丁（{patch_v2} / {patch_v1}），改走整包下载"),
+            &format!("未取到差分补丁 {url}：{e}，改走整包下载"),
         );
-        let _ = fs::remove_file(&patch_path);
         return None;
     }
-    append_update_log(data_dir, &format!("已下载差量补丁：{selected_name}"));
+    append_update_log(data_dir, &format!("已下载差量补丁：{patch_name}"));
     let patch_size = fs::metadata(&patch_path).map(|m| m.len()).unwrap_or(0);
     if patch_size == 0 {
         append_update_log(data_dir, "差量补丁为空，改走整包下载");
@@ -148,4 +111,3 @@ pub(super) fn try_delta(
     let _ = fs::remove_file(&patch_path);
     Some(out_exe)
 }
-

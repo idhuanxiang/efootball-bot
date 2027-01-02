@@ -449,11 +449,6 @@ mod tests {
         let (base, server) = serve(vec![
             (
                 "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.ebdp2",
-                "404 Not Found",
-                vec![],
-            ),
-            (
-                "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.bin",
                 "200 OK",
                 b"bad patch".to_vec(),
             ),
@@ -474,49 +469,36 @@ mod tests {
     }
 
     #[test]
-    fn valid_r2_delta_uses_the_published_path_and_skips_whole_download() {
-        use sha2::{Digest, Sha256};
-
-        let dir = tmpdir("canonical-delta");
+    fn missing_r2_delta_falls_back_to_the_verified_whole_payload() {
+        let dir = tmpdir("delta-missing");
         let current = dir.join("old.exe");
+        let input = dir.join("fixture.bin");
         let stage = dir.join("staging");
         fs::create_dir_all(&stage).unwrap();
         fs::write(&current, b"old").unwrap();
-        let payload = b"new payload";
-        let digest = Sha256::digest(payload);
-        let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        // One INSERT op with the independently verified digest as its trailer.
-        let mut patch = b"EBDP1\0".to_vec();
-        patch.extend_from_slice(&(payload.len() as i64).to_le_bytes());
-        patch.extend_from_slice(&1_i32.to_le_bytes());
-        patch.push(2);
-        patch.extend_from_slice(&(payload.len() as i32).to_le_bytes());
-        patch.extend_from_slice(payload);
-        patch.extend_from_slice(&digest);
+        let payload = b"whole-payload";
+        fs::write(&input, payload).unwrap();
+        let hash = sha256_file(&input).unwrap();
         let (base, server) = serve(vec![
             (
                 "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.ebdp2",
                 "404 Not Found",
                 vec![],
             ),
-            (
-                "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.bin",
-                "200 OK",
-                patch,
-            ),
+            ("/v2/new.exe", "200 OK", payload.to_vec()),
         ]);
         let info = local_exe_update(&base, payload.len() as u64, hash.clone());
         let staged =
             prepare_verified_update(&info, &current, &dir, &stage, &hash, &|_, _, _| {}).unwrap();
         server.join().unwrap();
-        assert_eq!(staged, stage.join("delta_new.exe"));
-        assert_eq!(fs::read(staged).unwrap(), payload);
+        assert_eq!(fs::read(&staged).unwrap(), payload);
         assert_eq!(fs::read(&current).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&stage).unwrap().count(), 1, "no patch residue");
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn valid_ebdp2_delta_is_preferred_over_legacy_bin() {
+    fn valid_r2_delta_uses_the_published_path_and_skips_whole_download() {
         use sha2::{Digest, Sha256};
 
         let dir = tmpdir("ebdp2-delta");
@@ -565,16 +547,6 @@ mod tests {
         let (base, server) = serve(vec![
             (
                 "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.ebdp2",
-                "404 Not Found",
-                vec![],
-            ),
-            (
-                "/v2/patches/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.bin",
-                "404 Not Found",
-                vec![],
-            ),
-            (
-                "/v2/patch-2.0.0-alpha.18-to-2.0.0-alpha.19.bin",
                 "404 Not Found",
                 vec![],
             ),

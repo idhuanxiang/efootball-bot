@@ -30,7 +30,7 @@ runs:
         ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
       run: cargo test --locked --manifest-path rust/Cargo.toml -p vision-core --lib
 
-    - name: Test Rust EBDP1 patch generator and client decoder compatibility
+    - name: Test Rust EBDP2 patch generator and client decoder compatibility
       if: ${{ inputs.mode == 'all' || inputs.mode == 'core' }}
       shell: pwsh
       run: cargo test --locked --manifest-path v2/Cargo.toml -p v2-patchgen

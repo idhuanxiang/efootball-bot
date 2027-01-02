@@ -534,7 +534,7 @@ class ArchiveTests(unittest.TestCase):
             (assets / "EfootballBot-4.2.2.exe").write_bytes(b"portable")
             (assets / "EfootballBot-4.2.2-x64-setup.exe").write_bytes(b"setup")
             (assets / "patch-4.2.1-to-4.2.2.ebdp2").write_bytes(b"ebdp2")
-            (assets / "patch-4.2.1-to-4.2.2.bin").write_bytes(b"ebdp1")
+            (assets / "patch-4.2.1-to-4.2.2.bin").write_bytes(b"historical patch")
             meta = archive_metadata(root, {
                 "GITHUB_REF_NAME": "v4.2.2",
                 "GITHUB_SHA": "a" * 40,

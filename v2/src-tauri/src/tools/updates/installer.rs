@@ -12,7 +12,7 @@ pub struct UpdateProgress {
 /// 应用更新（`apply_update`，B1，与 C# `UpdateApplier.cs` 同口径）。
 /// 流程：重查更新 → 只认 R2 清单通道（GitHub 兜底只有发布页链接，没有
 /// 可下载的文件包，拒绝）→ 清单缺 SHA256 时拒绝（宁可拒绝更新，不可装
-/// 来源不明的包）→ 差量优先：有 `patch-<当前>-to-<新版>.bin` 时先打补丁
+/// 来源不明的包）→ 差量优先：有 `patch-<当前>-to-<新版>.ebdp2` 时先打补丁
 ///（产物 SHA256 必须与整包一致，否则回落整包）→ 整包流式下载到
 /// `data/tmp/update/<guid>/`（300s 超时，进度发 `update-progress`）
 /// → 大小 + SHA256 校验 → `.exe` 直接换、`.zip` 解包后取根目录或下一级
@@ -355,7 +355,7 @@ pub(super) fn prepare_verified_update(
     let tmp_file = tmp_dir.join(&file_name);
     emit("检查差量补丁", 0, info.size);
     // ①' 差量优先（C# `UpdateApplier.TryDeltaAsync` 同款）：从同一发布源取
-    // `patch-<当前版本>-to-<新版本>.ebdp2/.bin`，打到当前 exe 上；产物必须与整包
+    // `patch-<当前版本>-to-<新版本>.ebdp2`，打到当前 exe 上；产物必须与整包
     // SHA256 完全一致才算数，任何失败都静默回落整包下载（用户无感）。
     // 差量只加速，不承担正确性。
     let new_exe = match try_delta(info, current, data_dir, tmp_dir, emit) {

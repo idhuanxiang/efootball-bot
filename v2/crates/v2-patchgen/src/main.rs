@@ -1,8 +1,6 @@
-//! Release-only EBDP1 generator. Tests and post-generation validation use the
-//! actual V2 client decoder; the desktop runtime is not changed.
+//! Release-only EBDP2 generator. Validate each patch with the production decoder.
 #[path = "../../../src-tauri/src/delta_patch.rs"]
 mod delta_patch;
-mod gear;
 mod writer;
 
 use std::path::PathBuf;
@@ -14,20 +12,19 @@ fn main() {
         std::process::exit(2);
     }
     let [old, new, patch] = std::array::from_fn(|i| PathBuf::from(&args[i]));
-    let use_v2 = patch
+    if !patch
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("ebdp2"));
+        .is_some_and(|e| e.eq_ignore_ascii_case("ebdp2"))
+    {
+        eprintln!("PATCH FAIL: output must use the .ebdp2 extension");
+        std::process::exit(2);
+    }
     let start = std::time::Instant::now();
-    let result = if use_v2 {
-        writer::create_verified_v2(&old, &new, &patch)
-    } else {
-        writer::create_verified(&old, &new, &patch)
-    };
+    let result = writer::create_verified_v2(&old, &new, &patch);
     match result {
         Ok((patch_bytes, new_bytes)) => println!(
-            "PATCH OK ({}): {} — {}，elapsed {}ms",
-            if use_v2 { "EBDP2" } else { "EBDP1" },
+            "PATCH OK (EBDP2): {} — {}，elapsed {}ms",
             patch.display(),
             delta_patch::describe(patch_bytes, new_bytes),
             start.elapsed().as_millis()
