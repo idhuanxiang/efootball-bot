@@ -154,6 +154,11 @@ pub(crate) fn is_minimized(raw: isize) -> bool {
     raw != 0 && unsafe { IsIconic(HWND(raw as _)).as_bool() }
 }
 
+pub(crate) fn is_window_hung(raw: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow;
+    raw != 0 && unsafe { IsHungAppWindow(HWND(raw as _)).as_bool() }
+}
+
 pub(crate) fn restore_minimized_game(raw: isize) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindowAsync, SW_SHOWNOACTIVATE};
     let h = HWND(raw as _);

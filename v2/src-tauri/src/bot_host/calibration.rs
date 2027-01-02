@@ -8,6 +8,146 @@ use v2_vision::{inference_selection, Ep, Vision, VisionOptions};
 
 type Winners = [Option<i32>; 2];
 
+const CALIBRATION_CACHE_FILE: &str = "vision-calibration.json";
+const CALIBRATION_CACHE_VERSION: u32 = 1;
+const CALIBRATION_CACHE_TTL_SECS: u64 = 7 * 24 * 3600;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CalibrationCacheFile {
+    version: u32,
+    fingerprint: String,
+    saved_at_unix: u64,
+    winners: Winners,
+    summary: String,
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn calibration_fingerprint(req: &Request) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let feed_u64 = |h: &mut Sha256, v: u64| h.update(v.to_le_bytes());
+    let feed_str = |h: &mut Sha256, s: &str| {
+        feed_u64(h, s.len() as u64);
+        h.update(s.as_bytes());
+    };
+    feed_u64(&mut hasher, u64::from(CALIBRATION_CACHE_VERSION));
+    feed_str(&mut hasher, &req.models.to_string_lossy());
+    feed_u64(&mut hasher, req.files.len() as u64);
+    for (path, len, mtime) in &req.files {
+        feed_str(&mut hasher, &path.to_string_lossy());
+        feed_u64(&mut hasher, *len);
+        let secs = mtime
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        feed_u64(&mut hasher, secs);
+    }
+    feed_u64(&mut hasher, req.adapters.len() as u64);
+    for (idx, name) in &req.adapters {
+        hasher.update(idx.to_le_bytes());
+        feed_str(&mut hasher, name);
+    }
+    feed_str(&mut hasher, &format!("{:?}", req.options.tier));
+    hasher.update(req.options.det_limit.to_le_bytes());
+    hasher.update([
+        u8::from(req.options.line_reread),
+        u8::from(req.options.prefer_int8),
+        u8::from(req.options.low_cpu_impact),
+    ]);
+    feed_u64(&mut hasher, req.options.max_lines as u64);
+    hasher.update(req.yolo_thresholds.detection.to_bits().to_le_bytes());
+    hasher.update(req.yolo_thresholds.iou.to_bits().to_le_bytes());
+    hasher.update(req.yolo_thresholds.classify.to_bits().to_le_bytes());
+    hasher.update([u8::from(req.auto[0]), u8::from(req.auto[1])]);
+    let cores = std::thread::available_parallelism().map_or(0, |n| n.get() as u64);
+    feed_u64(&mut hasher, cores);
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn should_persist_calibration(summary: &str) -> bool {
+    !summary.starts_with("[DirectML]")
+        && ![
+            "已取消测速",
+            "测速样本",
+            "没有可用",
+            "无法解码",
+            "未完成或结果不稳定",
+        ]
+        .iter()
+        .any(|needle| summary.contains(needle))
+}
+
+fn load_cached_calibration(
+    path: &Path,
+    fingerprint: &str,
+    adapters: &[(i32, String)],
+    auto: [bool; 2],
+    now_unix: u64,
+) -> Option<(Winners, String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let entry: CalibrationCacheFile = serde_json::from_str(&text).ok()?;
+    if entry.version != CALIBRATION_CACHE_VERSION || entry.fingerprint != fingerprint {
+        return None;
+    }
+    if entry.saved_at_unix > now_unix.saturating_add(86_400)
+        || now_unix.saturating_sub(entry.saved_at_unix) > CALIBRATION_CACHE_TTL_SECS
+    {
+        return None;
+    }
+    for i in 0..2 {
+        if let Some(id) = entry.winners[i] {
+            if !auto[i] || !adapters.iter().any(|(idx, _)| *idx == id) {
+                return None;
+            }
+        }
+    }
+    Some((entry.winners, entry.summary))
+}
+
+fn save_cached_calibration(
+    path: &Path,
+    fingerprint: &str,
+    winners: Winners,
+    summary: &str,
+    now_unix: u64,
+) {
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let payload = CalibrationCacheFile {
+        version: CALIBRATION_CACHE_VERSION,
+        fingerprint: fingerprint.to_owned(),
+        saved_at_unix: now_unix,
+        winners,
+        summary: summary.to_owned(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else { return };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, bytes).is_err() {
+        return;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn lower_current_thread_priority() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct Request {
     models: PathBuf,
@@ -20,6 +160,8 @@ struct Request {
 
 pub(super) struct Benchmark {
     request: Request,
+    cache_path: PathBuf,
+    fingerprint: String,
     result: OnceLock<Winners>,
     cancel: AtomicBool,
 }
@@ -78,6 +220,7 @@ impl Benchmark {
 
 pub(super) struct Plan {
     request: Request,
+    cache_path: PathBuf,
     manual: [(Ep, Option<i32>); 2],
     pending: Option<Arc<Benchmark>>,
     winners: Winners,
@@ -107,6 +250,7 @@ impl Plan {
                 models, files, adapters, options,
                 yolo_thresholds: (&cfg.yolo).into(), auto,
             },
+            cache_path: data_dir.join(CALIBRATION_CACHE_FILE),
             manual: choices.map(inference_selection::parse),
             pending: None,
             winners: [None; 2],
@@ -141,8 +285,44 @@ impl Plan {
             } else if !allow_start {
                 return Ok(());
             }
+            let fingerprint = calibration_fingerprint(&self.request);
+            if allow_start && !manual && v2_vision::check_runtime().is_ok() {
+                if let Some((winners, _)) = load_cached_calibration(
+                    &self.cache_path,
+                    &fingerprint,
+                    &self.request.adapters,
+                    self.request.auto,
+                    now_unix_secs(),
+                ) {
+                    let job = Arc::new(Benchmark {
+                        request: self.request.clone(),
+                        cache_path: self.cache_path.clone(),
+                        fingerprint,
+                        result: OnceLock::new(),
+                        cancel: AtomicBool::new(false),
+                    });
+                    let _ = job.result.set(winners);
+                    st.calibration = Some(Arc::clone(&job));
+                    let label = |id: Option<i32>| id.map_or_else(|| "CPU".to_owned(), |i| format!("GPU {i}"));
+                    st.push_log(
+                        "info",
+                        format!(
+                            "[视觉] 复用上次测速结果（7天有效）：YOLO={} OCR={}",
+                            label(winners[0]),
+                            label(winners[1])
+                        ),
+                    );
+                    drop(st);
+                    self.pending = Some(job);
+                    return Ok(());
+                }
+            }
             let job = Arc::new(Benchmark {
-                request: self.request.clone(), result: OnceLock::new(), cancel: AtomicBool::new(false),
+                request: self.request.clone(),
+                cache_path: self.cache_path.clone(),
+                fingerprint,
+                result: OnceLock::new(),
+                cancel: AtomicBool::new(false),
             });
             st.calibration = Some(Arc::clone(&job));
             job
@@ -150,6 +330,7 @@ impl Plan {
         self.pending = Some(Arc::clone(&job));
         let host = Arc::clone(state);
         let spawn = std::thread::Builder::new().name("vision-calibration".into()).spawn(move || {
+            lower_current_thread_priority();
             // Never contend for the accelerator with a superseded benchmark.
             static SERIAL: Mutex<()> = Mutex::new(());
             let _permit = lock(&SERIAL);
@@ -169,6 +350,15 @@ impl Plan {
             let (winners, message) = job.run();
             let mut st = lock(&host);
             if !job.cancel.load(Ordering::Acquire) {
+                if should_persist_calibration(&message) {
+                    save_cached_calibration(
+                        &job.cache_path,
+                        &job.fingerprint,
+                        winners,
+                        &message,
+                        now_unix_secs(),
+                    );
+                }
                 let _ = job.result.set(winners);
                 st.push_log("info", message);
             }
@@ -299,11 +489,52 @@ mod tests {
     fn prime(p: &Plan, result: Option<Winners>) -> Arc<Mutex<HostState>> {
         let mut state = HostState::default();
         let job = Arc::new(Benchmark {
-            request: p.request.clone(), result: OnceLock::new(), cancel: AtomicBool::new(false),
+            request: p.request.clone(),
+            cache_path: p.cache_path.clone(),
+            fingerprint: calibration_fingerprint(&p.request),
+            result: OnceLock::new(),
+            cancel: AtomicBool::new(false),
         });
         if let Some(value) = result { job.result.set(value).unwrap(); }
         state.calibration = Some(job);
         Arc::new(Mutex::new(state))
+    }
+
+    #[test]
+    fn calibration_cache_validates_fingerprint_ttl_adapters_and_summary() {
+        let dir = std::env::temp_dir().join(format!(
+            "efootball-cal-cache-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(CALIBRATION_CACHE_FILE);
+        let adapters = vec![(0, "RTX 5060".to_owned()), (1, "Intel Graphics".to_owned())];
+        let fp = "abc123";
+        let now = 1_800_000_000u64;
+
+        save_cached_calibration(&path, fp, [Some(0), None], "[视觉] YOLO 选择 GPU 0 OCR 选择 CPU", now);
+        assert_eq!(
+            load_cached_calibration(&path, fp, &adapters, [true, true], now + 60),
+            Some(([Some(0), None], "[视觉] YOLO 选择 GPU 0 OCR 选择 CPU".to_owned()))
+        );
+        // Wrong fingerprint, expired TTL, missing adapter, or non-auto slot invalidates cache.
+        assert!(load_cached_calibration(&path, "other", &adapters, [true, true], now + 60).is_none());
+        assert!(load_cached_calibration(&path, fp, &adapters, [true, true], now + CALIBRATION_CACHE_TTL_SECS + 1).is_none());
+        assert!(load_cached_calibration(&path, fp, &[(1, "Intel Graphics".to_owned())], [true, true], now + 60).is_none());
+        assert!(load_cached_calibration(&path, fp, &adapters, [false, true], now + 60).is_none());
+
+        // Corrupt JSON is ignored cleanly.
+        std::fs::write(&path, b"{not valid json").unwrap();
+        assert!(load_cached_calibration(&path, fp, &adapters, [true, true], now + 60).is_none());
+
+        // Incomplete or error summaries are never persisted.
+        assert!(should_persist_calibration("[视觉] 逐帧测速(ms) YOLO 选择 GPU 0 OCR 选择 CPU"));
+        assert!(!should_persist_calibration("[DirectML] CPU benchmark baseline unavailable"));
+        assert!(!should_persist_calibration("[视觉] 已取消测速"));
+        assert!(!should_persist_calibration("[视觉] OCR 测速未完成或结果不稳定；"));
+        assert!(!should_persist_calibration("[视觉] 未启用测速或没有可用显卡"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

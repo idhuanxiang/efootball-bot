@@ -2,7 +2,7 @@
 use super::*;
 #[cfg(target_os = "windows")]
 use v2_vision::Capturer;
-use super::setup::{error_backoff_ms, SleepInhibitor};
+use super::setup::{error_backoff_ms, SleepInhibitor, WorkerPriorityGuard};
 use super::runtime_ops;
 
 struct ParkAttempt {
@@ -39,6 +39,7 @@ pub(super) fn worker_loop_windows_tick(
     });
     let mut input = runtime_ops::InputHandoff::default();
     let mut sleep_inhibitor = SleepInhibitor::default();
+    let mut worker_priority = WorkerPriorityGuard::default();
     // G31 心跳：每 30 分钟写一行（只写文件，不进内存环），定位死亡时间。
     let mut last_heartbeat = Instant::now();
     let mut last_tick_wall = std::time::SystemTime::now();
@@ -67,8 +68,14 @@ pub(super) fn worker_loop_windows_tick(
             }
         }
         last_tick_wall = wall_now;
-        let prevent_sleep = lock(engine).as_ref().is_some_and(|e| e.config().prevent_sleep);
+        let (prevent_sleep, lower_priority) = lock(engine).as_ref().map_or((false, false), |e| {
+            (
+                e.config().prevent_sleep,
+                e.config().ocr_perf.desktop_smooth_mode || e.match_active(),
+            )
+        });
         sleep_inhibitor.set_enabled(prevent_sleep, state);
+        worker_priority.set_below_normal(lower_priority);
         let elapsed = sampling_origin.elapsed().as_secs();
         if elapsed >= next_memory_sample {
             next_memory_sample = elapsed + 300;

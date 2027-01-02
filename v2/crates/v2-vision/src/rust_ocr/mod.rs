@@ -101,8 +101,9 @@ fn ocr_timings_breakdown_matches_total() {
 
 #[test]
 fn dml_warmup_heights_include_windowed_titlebar_aspect_for_small() {
-    assert_eq!(RustOcr::dml_warmup_heights(800), vec![480]);
-    assert_eq!(RustOcr::dml_warmup_heights(832), vec![480, 512]);
+    assert_eq!(RustOcr::dml_warmup_heights_for(800, false), vec![480]);
+    assert_eq!(RustOcr::dml_warmup_heights_for(832, false), vec![480, 512]);
+    assert_eq!(RustOcr::dml_warmup_heights_for(832, true), vec![480]);
 }
 
 #[test]
@@ -252,6 +253,8 @@ pub(crate) struct RustOcr {
     pub(super) review_counts: (u64, u64),
     review_threads: usize,
     use_dml: bool,
+    det_threads: usize,
+    intra_op_spinning: bool,
     det_path: std::path::PathBuf,
     roi_detector: Option<Option<Session>>,
     detector: Session,
@@ -299,7 +302,7 @@ fn lower_current_thread_priority() {
 
 impl RustOcr {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub(crate) fn new_with_warmup(
         env: &Environment,
         det: &Path,
         rec: &Path,
@@ -310,6 +313,7 @@ impl RustOcr {
         intra_op_spinning: bool,
         ep: vision_core::infer::Ep,
         device: Option<i32>,
+        calibration_warmup: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let session = |threads: usize, ep: vision_core::infer::Ep| -> Result<SessionBuilder, Box<dyn Error>> {
             if ep != vision_core::infer::Ep::Cpu {
@@ -399,6 +403,8 @@ impl RustOcr {
             review_counts: (0, 0),
             review_threads: threads.clamp(1, 2),
             use_dml: ep == vision_core::infer::Ep::Dml,
+            det_threads: threads.max(1),
+            intra_op_spinning,
             det_path: det.to_path_buf(),
             roi_detector: None,
             detector,
@@ -421,7 +427,7 @@ impl RustOcr {
             lines: Vec::new(),
         };
         if ep == vision_core::infer::Ep::Dml {
-            ocr.warmup_dml_detector();
+            ocr.warmup_dml_detector(calibration_warmup);
             // Dynamic recognition stays on CPU even when detection runs on DML.
             // Exercise the real workers without populating the text cache.
             let bucket = ocr.profile.bucket_width;
@@ -433,10 +439,80 @@ impl RustOcr {
         Ok(ocr)
     }
 
+    pub(crate) const fn is_dml(&self) -> bool {
+        self.use_dml
+    }
+
+    fn rebuild_cpu_detector(
+        detector: &mut Session,
+        use_dml: &mut bool,
+        roi_detector: &mut Option<Option<Session>>,
+        det_path: &Path,
+        det_threads: usize,
+        intra_op_spinning: bool,
+        reason: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let env = vision_core::infer::env()?;
+        let builder = Session::builder(env)?
+            .with_intra_threads(det_threads)?
+            .with_intra_op_spinning(intra_op_spinning)?
+            .with_config_entry("session.set_denormal_as_zero", "1")?;
+        let mut builder = if intra_op_spinning {
+            builder
+                .with_config_entry("session.intra_op.spin_duration_us", "150")?
+                .with_config_entry("session.intra_op.spin_backoff_max", "8")?
+        } else {
+            builder
+        };
+        *detector = builder.commit_from_file(det_path)?;
+        *use_dml = false;
+        *roi_detector = None;
+        eprintln!("[v2-vision] OCR DirectML 设备丢失，检测器已热切换至 CPU：{reason}");
+        Ok(())
+    }
+
+    fn run_detector_into_boxes(
+        detector: &mut Session,
+        input: TensorRef<'_, f32>,
+        scale_xy: (f32, f32),
+        field_mode: bool,
+        components: &mut Components,
+        boxes: &mut Vec<TextBox>,
+    ) -> Result<(), Box<dyn Error>> {
+        let result = detector.run(ort::inputs![input])?;
+        if result.len() == 0 {
+            return Err("Missing OCR detector output".into());
+        }
+        let (shape, probability) = result[0].try_extract_tensor::<f32>()?;
+        let [1, 1, dim_h, dim_w] = shape.as_ref() else {
+            return Err("Invalid OCR detector shape".into());
+        };
+        let (ph, pw) = (usize::try_from(*dim_h)?, usize::try_from(*dim_w)?);
+        let plane = ph
+            .checked_mul(pw)
+            .filter(|&len| len > 0)
+            .ok_or("Empty OCR detector map")?;
+        let values = probability.get(..plane).ok_or("Incomplete OCR detector map")?;
+        components.detect(
+            values,
+            pw,
+            ph,
+            (scale_xy.0 / pw as f32, scale_xy.1 / ph as f32),
+            field_mode,
+            boxes,
+        );
+        Ok(())
+    }
+
     /// Compute deduplicated DirectML warmup heights for standard 16:9 and
     /// windowed-720p-with-titlebar (1280x759) aspect ratios.
-    fn dml_warmup_heights(iw: usize) -> Vec<usize> {
+    /// When `calibration_only` is true, warm up only the 16:9 shape used by
+    /// the bundled startup calibration scenes so multi-GPU probing stays fast.
+    fn dml_warmup_heights_for(iw: usize, calibration_only: bool) -> Vec<usize> {
         let h_16_9 = ((iw * 9) / 16).next_multiple_of(32).clamp(192, 960);
+        if calibration_only {
+            return vec![h_16_9];
+        }
         let h_win = ((iw * 759) / 1280).next_multiple_of(32).clamp(192, 960);
         if h_win != h_16_9 {
             vec![h_16_9, h_win]
@@ -448,9 +524,9 @@ impl RustOcr {
     /// Run silent forward passes on DirectML for common full-screen 16:9 and
     /// windowed-720p (1280x759) shapes so shader compilation happens at session
     /// creation instead of stalling live frames.
-    fn warmup_dml_detector(&mut self) {
+    fn warmup_dml_detector(&mut self, calibration_only: bool) {
         let iw = self.limit.next_multiple_of(32).clamp(320, 1536);
-        for ih in Self::dml_warmup_heights(iw) {
+        for ih in Self::dml_warmup_heights_for(iw, calibration_only) {
             let len = 3 * iw * ih;
             let tensor = tensor_view(&mut self.tensor, len);
             tensor.fill(0.0);
@@ -561,10 +637,17 @@ impl RustOcr {
             // Dynamic cropped ROIs (Field/Card) trigger ~850ms DirectML JIT shader
             // compilation on every new (ih, iw) shape. Lazily route them through a
             // lightweight CPU detector session when the primary detector uses DirectML.
-            let detector = if self.use_dml && matches!(mode, ReadMode::Field | ReadMode::Card) {
+            let use_cpu_roi = self.use_dml && matches!(mode, ReadMode::Field | ReadMode::Card);
+            let scale_xy = (
+                image.w as f32 / w as f32 * iw as f32,
+                image.h as f32 / h as f32 * ih as f32,
+            );
+            let mut dml_lost_msg = None;
+            let result = if use_cpu_roi {
                 let det_path = &self.det_path;
                 let roi_threads = self.review_threads;
-                self.roi_detector
+                let detector = self
+                    .roi_detector
                     .get_or_insert_with(|| {
                         let load = || -> Result<Session, Box<dyn Error>> {
                             Ok(Session::builder(vision_core::infer::env()?)?
@@ -578,34 +661,43 @@ impl RustOcr {
                             .ok()
                     })
                     .as_mut()
-                    .unwrap_or(&mut self.detector)
+                    .unwrap_or(&mut self.detector);
+                Self::run_detector_into_boxes(
+                    detector, input, scale_xy, mode == ReadMode::Field, &mut self.components, &mut self.boxes,
+                )?;
+                Ok(())
             } else {
-                &mut self.detector
+                match Self::run_detector_into_boxes(
+                    &mut self.detector, input, scale_xy, mode == ReadMode::Field, &mut self.components, &mut self.boxes,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(err)
+                        if self.use_dml
+                            && vision_core::infer::is_dml_device_lost_error(&err.to_string()) =>
+                    {
+                        dml_lost_msg = Some(err.to_string());
+                        Err(err)
+                    }
+                    Err(err) => return Err(err),
+                }
             };
-            let result = detector.run(ort::inputs![input])?;
-            times.detect = start.elapsed().saturating_sub(times.preprocess);
-            if result.len() == 0 {
-                return Err("Missing OCR detector output".into());
+            if result.is_err() {
+                let msg = dml_lost_msg.unwrap_or_default();
+                Self::rebuild_cpu_detector(
+                    &mut self.detector,
+                    &mut self.use_dml,
+                    &mut self.roi_detector,
+                    &self.det_path,
+                    self.det_threads,
+                    self.intra_op_spinning,
+                    &msg,
+                )?;
+                let retry_input = TensorRef::from_array_view(([1, 3, ih, iw], &*tensor))?;
+                Self::run_detector_into_boxes(
+                    &mut self.detector, retry_input, scale_xy, mode == ReadMode::Field, &mut self.components, &mut self.boxes,
+                )?;
             }
-            let (shape, probability) = result[0].try_extract_tensor::<f32>()?;
-            let [1, 1, dim_h, dim_w] = shape.as_ref() else {
-                return Err("Invalid OCR detector shape".into());
-            };
-            let (ph, pw) = (usize::try_from(*dim_h)?, usize::try_from(*dim_w)?);
-            let plane = ph
-                .checked_mul(pw)
-                .filter(|&len| len > 0)
-                .ok_or("Empty OCR detector map")?;
-            let values = probability.get(..plane).ok_or("Incomplete OCR detector map")?;
-            self.components.detect(
-                values,
-                pw,
-                ph,
-                (image.w as f32 / w as f32 * iw as f32 / pw as f32,
-                 image.h as f32 / h as f32 * ih as f32 / ph as f32),
-                mode == ReadMode::Field,
-                &mut self.boxes,
-            );
+            times.detect = start.elapsed().saturating_sub(times.preprocess);
 
             self.lines.clear();
             self.lines.extend(self.boxes.iter().filter_map(|&bounds| {

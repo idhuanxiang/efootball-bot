@@ -166,7 +166,19 @@ pub(super) fn maybe_rebuild_capture(
     {
         let mut st = lock(state);
         st.task_status.begin_capture();
-        st.task_status.capture_reason = Some(cause);
+        if (no_frames || persistent_black)
+            && !tick.rebind_required
+            && tick.hwnd != 0
+            && crate::window720::is_window_hung(tick.hwnd)
+        {
+            st.task_status.capture_reason = Some("游戏窗口无响应");
+            st.push_log(
+                "warn",
+                "[游戏窗口] 检测到游戏窗口无响应（IsHungAppWindow=true），画面可能卡死或着色器编译阻塞，等待恢复或请重启游戏",
+            );
+        } else {
+            st.task_status.capture_reason = Some(cause);
+        }
     }
     let mut parked_source = None;
     let rebuilt = match window {

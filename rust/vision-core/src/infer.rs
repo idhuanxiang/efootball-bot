@@ -220,6 +220,34 @@ pub fn open_session_exact(ep: Ep, threads: usize, path: &std::path::Path, device
         .map_err(|e| io_stage("model session", e))
 }
 
+/// Returns true when an ONNX Runtime / DirectML error indicates a lost, reset,
+/// hung, or removed GPU device so callers can hot-fallback to CPU cleanly.
+#[must_use]
+pub fn is_dml_device_lost_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "dxgi_error_device_removed",
+        "dxgi_error_device_reset",
+        "dxgi_error_device_hung",
+        "887a0005",
+        "887a0006",
+        "887a0007",
+        "device has been removed",
+        "device instance has been suspended",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[test]
+fn dml_device_lost_error_matches_dxgi_codes_and_ignores_unrelated_errors() {
+    assert!(is_dml_device_lost_error("DML failed: DXGI_ERROR_DEVICE_REMOVED"));
+    assert!(is_dml_device_lost_error("HRESULT 0x887A0006 while executing graph"));
+    assert!(is_dml_device_lost_error("The GPU device instance has been suspended."));
+    assert!(!is_dml_device_lost_error("Invalid BGRA frame for YOLO"));
+    assert!(!is_dml_device_lost_error("YOLO 超时 2005ms"));
+}
+
 pub fn diagnostic_error(err: &dyn std::error::Error, paths: &[&std::path::Path]) -> String {
     let mut message = err.to_string();
     for p in paths {

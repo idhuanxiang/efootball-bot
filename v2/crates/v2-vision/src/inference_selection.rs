@@ -182,7 +182,7 @@ pub fn calibrate_with_thresholds(dir: &Path, options: &VisionOptions, frame: &Fr
     options.ocr_device = None;
     options.ocr_ep = Ep::Cpu;
     let init = Instant::now();
-    let Ok(mut cpu) = Vision::from_models_dir(dir, Ep::Cpu, options.clone()) else {
+    let Ok(mut cpu) = Vision::from_models_dir_for_calibration(dir, Ep::Cpu, options.clone()) else {
         return (None, None, "[DirectML] CPU benchmark baseline unavailable".into());
     };
     let cpu_init_ms = init.elapsed().as_secs_f64() * 1000.;
@@ -212,7 +212,7 @@ pub fn calibrate_with_thresholds(dir: &Path, options: &VisionOptions, frame: &Fr
         options.ocr_device = Some(a.index);
         options.ocr_ep = if o_base.is_some() { Ep::Dml } else { Ep::Cpu };
         let init = Instant::now();
-        let Ok(mut gpu) = Vision::from_models_dir(dir, if y_base.is_some() { Ep::Dml } else { Ep::Cpu }, options.clone()) else { summary.push_str(&format!(" {} 初始化失败；", a.name)); continue; };
+        let Ok(mut gpu) = Vision::from_models_dir_for_calibration(dir, if y_base.is_some() { Ep::Dml } else { Ep::Cpu }, options.clone()) else { summary.push_str(&format!(" {} 初始化失败；", a.name)); continue; };
         summary.push_str(&format!(" {} init={:.1};", a.name, init.elapsed().as_secs_f64() * 1000.));
         if let Some(reason) = gpu.yolo.as_ref().and_then(|e|e.fallback_reason.as_ref()) { summary.push_str(&format!(" {} YOLO: {reason};", a.name)); }
         if let Some(reason) = &gpu.ocr_fallback_reason { summary.push_str(&format!(" {} OCR: {reason};", a.name)); }

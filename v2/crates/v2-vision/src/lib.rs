@@ -538,6 +538,7 @@ fn load_ocr_with_int8_ladder(
     intra_op_spinning: bool,
     ep: Ep,
     device: Option<i32>,
+    calibration_warmup: bool,
 ) -> (Option<rust_ocr::RustOcr>, bool, Ep, Option<String>) {
     if !Path::new(&paths.det).exists() || !Path::new(&paths.rec).exists() {
         return (None, false, Ep::Cpu, None);
@@ -574,7 +575,7 @@ fn load_ocr_with_int8_ladder(
     for backend in backends {
     for (det, rec, int8, grade) in &attempts {
         let result = vision_core::infer::env().and_then(|env| {
-            rust_ocr::RustOcr::new(
+            rust_ocr::RustOcr::new_with_warmup(
                 env,
                 Path::new(&det),
                 Path::new(&rec),
@@ -585,6 +586,7 @@ fn load_ocr_with_int8_ladder(
                 intra_op_spinning,
                 backend,
                 device,
+                calibration_warmup,
             )
         });
         match result {
@@ -683,6 +685,23 @@ impl Vision {
     pub fn from_models_dir_with_threads(
         dir: impl AsRef<Path>, ep: Ep, options: VisionOptions, threads: usize,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::from_models_dir_inner(dir, ep, options, threads, false)
+    }
+
+    pub(crate) fn from_models_dir_for_calibration(
+        dir: impl AsRef<Path>, ep: Ep, options: VisionOptions,
+    ) -> Result<Self, Box<dyn Error>> {
+        let threads = if options.low_cpu_impact {
+            inference_threads().min(4)
+        } else {
+            inference_threads()
+        };
+        Self::from_models_dir_inner(dir, ep, options, threads, true)
+    }
+
+    fn from_models_dir_inner(
+        dir: impl AsRef<Path>, ep: Ep, options: VisionOptions, threads: usize, calibration_warmup: bool,
+    ) -> Result<Self, Box<dyn Error>> {
         if !(1..=8).contains(&threads) { return Err("expected 1..8 threads".into()); }
         let dir = dir.as_ref().to_path_buf();
         let paths = ModelPaths::from_dir(dir.to_str().ok_or("模型目录路径不是合法 UTF-8")?);
@@ -748,7 +767,7 @@ impl Vision {
                 };
                 let (engine, int8, actual, fallback) = load_ocr_with_int8_ladder(
                     selected, &dir, det_limit_for(tier), threads, options.prefer_int8, tier,
-                    !options.low_cpu_impact, options.ocr_ep, options.ocr_device,
+                    !options.low_cpu_impact, options.ocr_ep, options.ocr_device, calibration_warmup,
                 );
                 engine.map(|engine| (engine, int8, actual, fallback))
             },
@@ -903,6 +922,20 @@ impl Vision {
         )
     }
 
+    fn sync_live_eps(&mut self) {
+        if let Some(yolo) = &self.yolo {
+            self.yolo_ep = Some(yolo.effective_ep);
+        }
+        if let Some(ocr) = &self.ocr {
+            if self.ocr_ep == Some(Ep::Dml) && !ocr.is_dml() {
+                self.ocr_ep = Some(Ep::Cpu);
+                self.ocr_adapter_name = None;
+                self.ocr_fallback_reason
+                    .get_or_insert_with(|| "DirectML 设备丢失，OCR 已热切换至 CPU".into());
+            }
+        }
+    }
+
     /// YOLO 检测（阈值默认 [`YOLO_DEFAULT_SCORE_THRESH`] /
     /// [`YOLO_DEFAULT_IOU_THRESH`]）。
     pub fn detect(
@@ -911,13 +944,15 @@ impl Vision {
         score_thresh: f32,
         iou_thresh: f32,
     ) -> Result<Vec<Detect>, Box<dyn Error>> {
-        Self::detect_inner(
+        let res = Self::detect_inner(
             self.yolo.as_mut(),
             self.stop_flag.as_deref(),
             img,
             score_thresh,
             iou_thresh,
-        )
+        );
+        self.sync_live_eps();
+        res
     }
 
     fn detect_inner(
@@ -949,7 +984,7 @@ impl Vision {
 
     /// Only ordinary menus may reuse identical crops; forced reads always bypass reuse.
     pub fn recognize_frame(&mut self, img: &Bgra<'_>, incremental: bool) -> Result<Vec<Word>, Box<dyn Error>> {
-        Self::recognize_frame_inner(
+        let res = Self::recognize_frame_inner(
             self.ocr.as_mut(),
             self.ocr_tier,
             self.line_reread,
@@ -958,7 +993,9 @@ impl Vision {
             self.stop_flag.as_deref(),
             img,
             incremental,
-        )
+        );
+        self.sync_live_eps();
+        res
     }
 
     /// Run OCR and YOLO for the same frame concurrently when they use distinct
@@ -976,7 +1013,7 @@ impl Vision {
         let line_reread = self.line_reread;
         let max_lines = self.max_lines;
         let models_dir = &self.models_dir;
-        if parallel {
+        let out = if parallel {
             let yolo = self.yolo.as_mut();
             let ocr = self.ocr.as_mut();
             std::thread::scope(|scope| {
@@ -1036,7 +1073,9 @@ impl Vision {
             );
             let yolo_elapsed = yolo_started.elapsed();
             (ocr_res, ocr_elapsed, yolo_res, yolo_elapsed)
-        }
+        };
+        self.sync_live_eps();
+        out
     }
 
     #[allow(clippy::too_many_arguments)]

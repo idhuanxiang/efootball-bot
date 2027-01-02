@@ -58,6 +58,50 @@ impl Drop for SleepInhibitor {
     }
 }
 
+/// RAII toggle that lowers the worker/inference thread priority during smooth
+/// mode or active matches so game frame pacing stays responsive on lower-core CPUs.
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+pub(super) struct WorkerPriorityGuard {
+    below_normal: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl WorkerPriorityGuard {
+    pub(super) fn set_below_normal(&mut self, enabled: bool) {
+        if self.below_normal == enabled {
+            return;
+        }
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            THREAD_PRIORITY_NORMAL,
+        };
+        let level = if enabled {
+            THREAD_PRIORITY_BELOW_NORMAL
+        } else {
+            THREAD_PRIORITY_NORMAL
+        };
+        // SAFETY: pure thread priority toggle on the current worker thread.
+        if unsafe { SetThreadPriority(GetCurrentThread(), level) }.is_ok() {
+            self.below_normal = enabled;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WorkerPriorityGuard {
+    fn drop(&mut self) {
+        if self.below_normal {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+            };
+            // SAFETY: restore normal thread priority on worker exit/panic.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+            self.below_normal = false;
+        }
+    }
+}
+
 #[cfg(any(target_os = "windows", test))]
 pub(super) fn should_hide_physical_pads(
     hide_physical: bool,
@@ -97,5 +141,20 @@ mod worker_stability_tests {
         assert!(!should_hide_physical_pads(false, PadBackendKind::Viiper));
         assert!(!should_hide_physical_pads(true, PadBackendKind::XInputProxy));
         assert!(!should_hide_physical_pads(true, PadBackendKind::Unknown(99)));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn worker_priority_guard_toggles_idempotently_and_restores_on_drop() {
+        let mut guard = super::WorkerPriorityGuard::default();
+        assert!(!guard.below_normal);
+        guard.set_below_normal(true);
+        assert!(guard.below_normal);
+        guard.set_below_normal(true);
+        assert!(guard.below_normal);
+        guard.set_below_normal(false);
+        assert!(!guard.below_normal);
+        guard.set_below_normal(true);
+        drop(guard);
     }
 }

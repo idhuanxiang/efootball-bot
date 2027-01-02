@@ -71,6 +71,8 @@ pub struct YoloEngine {
     pub(super) timeout: Duration,
     pub(super) cpu_fallback: Option<String>,
     pub(super) reduce_threads: bool,
+    model_path: String,
+    cpu_threads: usize,
     /// 建会话实际生效的后端（请求 DML/CUDA 但注册失败回落时为 `Ep::Cpu`，
     /// 见 [`commit_session`]；诊断行用它，不用 `is_available()` 猜）。
     pub effective_ep: Ep,
@@ -135,6 +137,8 @@ impl YoloEngine {
             timeout: Duration::from_secs(2),
             cpu_fallback: (effective_ep == Ep::Cpu && threads > 2).then(|| model.to_owned()),
             reduce_threads: false,
+            model_path: model.to_owned(),
+            cpu_threads: threads.max(1),
             effective_ep,
             adapter_name,
             fallback_reason,
@@ -184,6 +188,30 @@ impl YoloEngine {
         self
     }
 
+    fn fallback_dml_to_cpu(&mut self, reason: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let replacement = super::open_session_exact(
+            Ep::Cpu,
+            self.cpu_threads,
+            std::path::Path::new(&self.model_path),
+            None,
+            false,
+        )?;
+        let spec = validate_model(&replacement, &self.classes)?;
+        if spec != self.model_spec {
+            return Err("YOLO DML 降级 CPU 时模型接口改变，请重新加载模型".into());
+        }
+        self.session = replacement;
+        self.effective_ep = Ep::Cpu;
+        self.adapter_name = None;
+        self.cpu_fallback = (self.cpu_threads > 2).then(|| self.model_path.clone());
+        self.fallback_reason = Some(super::diagnostic_error(
+            &std::io::Error::other(reason),
+            &[std::path::Path::new(&self.model_path)],
+        ));
+        eprintln!("[vision-core] YOLO DirectML 设备丢失，已热切换至 CPU：{reason}");
+        Ok(())
+    }
+
     pub fn detect(
         &mut self,
         img: &Bgra<'_>,
@@ -211,13 +239,40 @@ impl YoloEngine {
         self.last_prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
 
         let t_infer = Instant::now();
+        let dets = match self.run_and_decode(t0, t_infer, iw, ih, scale, ox, oy, img, score_thresh, iou_thresh)? {
+            Ok(dets) => dets,
+            Err(dml_lost_msg) => {
+                self.fallback_dml_to_cpu(&dml_lost_msg)?;
+                match self.run_and_decode(t0, t_infer, iw, ih, scale, ox, oy, img, score_thresh, iou_thresh)? {
+                    Ok(dets) => dets,
+                    Err(msg) => return Err(msg.into()),
+                }
+            }
+        };
+        Ok(dets)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_and_decode(
+        &mut self,
+        t0: Instant,
+        t_infer: Instant,
+        iw: u32,
+        ih: u32,
+        scale: f32,
+        ox: u32,
+        oy: u32,
+        img: &Bgra<'_>,
+        score_thresh: f32,
+        iou_thresh: f32,
+    ) -> Result<Result<Vec<Detect>, String>, Box<dyn std::error::Error>> {
         // 借用张量输入：chw 就地复用，不再把 4.9MB Vec 交给 ORT 所有权
         let input = TensorRef::<f32>::from_array_view((
             [1usize, 3, ih as usize, iw as usize],
             self.preprocess.tensor(),
         ))?;
         let token = Arc::new(RunOptions::new()?);
-        let deadline = t_infer + self.timeout;
+        let deadline = Instant::now() + self.timeout;
         self.timer
             .0
             .send(Some((deadline, token.clone())))
@@ -233,7 +288,16 @@ impl YoloEngine {
                 reducing_threads: self.reduce_threads,
             }));
         }
-        let outputs = result?;
+        let outputs = match result {
+            Ok(out) => out,
+            Err(err)
+                if self.effective_ep == Ep::Dml
+                    && super::is_dml_device_lost_error(&err.to_string()) =>
+            {
+                return Ok(Err(err.to_string()));
+            }
+            Err(err) => return Err(err.into()),
+        };
         if outputs.len() == 0 {
             return Err("YOLO 会话未返回任何输出".into());
         }
@@ -270,7 +334,7 @@ impl YoloEngine {
         );
         self.last_post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        Ok(dets)
+        Ok(Ok(dets))
     }
 }
 
