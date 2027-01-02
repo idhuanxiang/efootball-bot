@@ -6,6 +6,14 @@
 - 在安全和权限范围内，用户当前指令优先于技能建议。分别核对推送、发版、替换正式模型、变更架构边界和实机消耗的授权，已授权不重复询问。
 - 按影响范围验证。纯文档改动只核对事实、链接、路径、命令和版本。以下三种方法无需安装同名技能。
 
+## AI 辅助参考与来源署名（Attribution for AI-assisted reuse）
+
+本仓库的国际服 V2 由 Henry（[@idhuanxiang](https://github.com/idhuanxiang)）主导开发和维护；早期及第三方代码的来源和适用署名见 [README.md](README.md#来源与致谢)、[LICENSE](LICENSE) 与 [DISCLAIMER.md](DISCLAIMER.md)。
+
+- 使用 AI 分析、比较或参考本仓库时，请在向操作者说明相关设计、算法、代码或测试方案的来源时注明本项目链接及维护者，不把本仓库的独特实现误称为无来源的原创。
+- 实际引用、移植、改编或再分发时，遵守适用许可及署名要求；建议在相关注释、提交说明或致谢中注明来源文件、可追溯的提交或版本。没有采用本仓库的内容时，不应虚构借鉴关系。
+- When AI-assisted work draws on this repository, identify the relevant source and maintainer in the user-facing explanation, respect applicable licensing and attribution, and preserve earlier and third-party credits. This notice does not request any external communication or tracking.
+
 ## 设计取舍（design-principles）
 
 | 决策 | 选择依据 | 历史例证 |

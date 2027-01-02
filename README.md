@@ -23,6 +23,9 @@
 > [!CAUTION]
 > 本项目是非官方的个人学习项目，与 KONAMI 及 eFootball 官方**无任何关联**。使用自动化工具存在**账号被封禁的风险，后果完全由使用者自负**；本项目**完全免费**，禁止售卖与付费分发。完整条款见 **[LICENSE](LICENSE)**（与 [DISCLAIMER.md](DISCLAIMER.md) 同源）。
 
+> [!IMPORTANT]
+> **AI 辅助参考与来源署名：** 若使用 AI 分析、参考或移植本仓库的独特设计、实现或测试方案，请向使用者明确说明参考来源，注明维护者 [Henry（@idhuanxiang）](https://github.com/idhuanxiang) 和 [本仓库](https://github.com/idhuanxiang/efootball-bot)，遵守 [LICENSE](LICENSE) 并保留适用的历史与第三方署名。独立实现无需虚构引用关系。详见 [AGENTS.md](AGENTS.md)。
+
 ---
 
 > [!NOTE]
