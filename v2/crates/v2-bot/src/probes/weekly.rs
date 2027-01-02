@@ -767,3 +767,76 @@ pub fn stud_is_uncompleted_training_selected(frame: &Frame, words: &[Word]) -> b
     false
 }
 
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeeklySettingsRow { Difficulty, Team, Auto, Flexible }
+
+pub(super) fn weekly_dropdown_focus(v: &BgraView<'_>, words: &[Word]) -> Option<usize> {
+    if !words.iter().any(|w| w.x > 0.5 && w.y < 0.18 && w.text.contains("活动设置")) {
+        return None;
+    }
+    let mut rows = 0u8;
+    let mut focus = None;
+    for word in words {
+        let y = word.y + word.h * 0.5;
+        // The collapsed value stays white at y=0.25 even while the list is open.
+        if !(0.53..0.72).contains(&word.x) || !(0.285..0.66).contains(&y) { continue; }
+        let text = crate::ocr_norm::normalize_text(&word.text);
+        let Some(idx) = crate::scenarios::DIFFICULTIES.iter().position(|name| *name == text) else { continue };
+        rows |= 1 << idx;
+        let bright = [0.72, 0.79, 0.86].into_iter().all(|x| {
+            let (b, g, r) = v.px((x * v.w as f32) as usize, (y * v.h as f32) as usize);
+            b.min(g).min(r) >= 210
+        });
+        if bright && focus.replace(idx).is_some() { return None; }
+    }
+    if rows.count_ones() >= 2 { focus } else { None }
+}
+
+pub(super) fn weekly_settings_focus(v: &BgraView<'_>, words: &[Word]) -> Option<WeeklySettingsRow> {
+    use WeeklySettingsRow::*;
+    let cx = |w: &Word| w.x + w.w * 0.5;
+    let cy = |w: &Word| w.y + w.h * 0.5;
+    if !words.iter().any(|w| cx(w) > 0.52 && cy(w) < 0.19 && w.text.contains("活动设置")) {
+        return None;
+    }
+    let find = |label: &str| {
+        let mut found = words.iter().filter(|w| {
+            (0.52..=0.83).contains(&cx(w)) && (0.13..=0.78).contains(&cy(w))
+                && {
+                    let t = crate::ocr_norm::normalize_text(&w.text);
+                    t == label || (label == "弹性自动控制" && t.starts_with("弹性") && t.ends_with("动控制"))
+                }
+        });
+        let first = found.next()?;
+        found.next().is_none().then_some(cy(first))
+    };
+    let auto = find("自动控制")?;
+    let flexible = find("弹性自动控制")?;
+    let pitch = flexible - auto;
+    if !(0.065..=0.25).contains(&pitch) { return None; }
+    let rows = [(Difficulty, find("赛事等级")), (Team, find("选择的球队")),
+        (Auto, Some(auto)), (Flexible, Some(flexible))];
+    let mut focused = None;
+    let mut gray_rows = 0;
+    for (row, y) in rows {
+        let Some(y) = y else { continue };
+        let fill_y = y + pitch * 0.34;
+        let mut white = 0;
+        let mut gray = 0;
+        for dy in [-0.008, 0.0, 0.008] {
+            for x in [0.67, 0.76, 0.85] {
+                let (b, g, r) = v.px((x * v.w as f32) as usize, ((fill_y + dy) * v.h as f32) as usize);
+                let (hi, lo) = (b.max(g).max(r), b.min(g).min(r));
+                white += usize::from(lo >= 205 && hi - lo <= 32);
+                gray += usize::from(lo >= 49 && hi <= 121 && hi - lo <= 25);
+            }
+        }
+        if white >= 8 && focused.replace(row).is_some() { return None; }
+        gray_rows += usize::from(gray >= 8);
+    }
+    if gray_rows >= 1 { focused } else { None }
+}
+
+// Sample the interiors of the two footer controls, avoiding glyphs and edges.
+// Only used together with the reward-track text layout, never to authorize B alone.

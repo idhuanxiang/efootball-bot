@@ -762,3 +762,21 @@ use super::weekly::*;
             }
         }
     }
+
+#[test]
+fn back_footer_requires_left_blue_without_right_action() {
+    for (w, h) in [(640, 360), (1280, 720), (2560, 1440)] {
+        let mut data = vec![0_u8; w * h * 4];
+        let check = |data: &[u8]| back_only_footer(&BgraView { data, w, h, stride: w * 4 });
+        assert!(!check(&data));
+        for (start, expected) in [(3, true), (78, false)] {
+            for y in h * 90 / 100..h * 97 / 100 {
+                for x in w * start / 100..w * (start + 18) / 100 {
+                    data[4 * (y * w + x)] = 150;
+                }
+            }
+            assert_eq!(check(&data), expected);
+        }
+    }
+}
+

@@ -874,207 +874,212 @@ pub async fn yolo_review(
     .map_err(|e| e.to_string())?
 }
 
-#[test]
-fn only_explicit_negatives_and_valid_eleven_class_boxes() {
-    assert!(labels(&[], false).is_err());
-    assert_eq!(labels(&[], true).unwrap(), "");
-    for id in 0..YOLO_CLASS_COUNT_11 {
-        assert!(labels(&[[id as f64, 0.5, 0.5, 1., 1.]], false).is_ok());
-    }
-    for id in [-1., 2.5, 11., f64::NAN] {
-        assert!(labels(&[[id, 0.5, 0.5, 1., 1.]], false).is_err());
-    }
-    assert!(labels(&[[2., 0., 0., 1., 1.]], false).is_err());
-    assert!(labels(&[[2., 0.5, 0.5, 1.000001, 1.]], false).is_err());
-    assert!(source_parts("captures/20261212/../x.png").is_err());
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn review_is_bound_to_original_and_never_replaces_legacy_or_reviewed_labels() {
-    let root = std::env::temp_dir().join(format!(
-        "review-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let rel = "captures/20261222/a.png";
-    let path = root.join(rel);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/EfootballBot.Tests/TestData/match_start_page.png"),
-        &path,
-    )
-    .unwrap();
-    let txt = path.with_extension("txt");
-    fs::write(&txt, "2 0.5 0.5 0.1 0.1").unwrap();
-    let read = || inspect(&root, rel, "read", "", &[], false, None).unwrap();
-    let before = read();
-    assert_eq!(before["reviewed"], false);
-    let sha = before["sha"].as_str().unwrap();
-    let row = [10., 0.5, 0.5, 0.1, 0.1];
-    assert!(inspect(&root, rel, "save", "wrong", &[row], false, None).is_err());
-    assert!(labels(&[row, row], false).is_err());
-    inspect(&root, rel, "save", sha, &[row], false, None).unwrap();
-    assert!(inspect(&root, rel, "save", sha, &[], true, None).is_err());
-    let after = read();
-    assert_eq!(after["reviewed"], true);
-    assert!(after["text"].as_str().unwrap().starts_with("10 "));
-    assert_eq!(fs::read_to_string(txt).unwrap(), before["text"]);
-    assert_eq!(catalog(&root).unwrap()["counts"][10], 1);
-    assert_eq!(catalog(&root).unwrap()["total"], 1);
-    let first = after["revision"].as_str().unwrap();
-    assert!(inspect(&root, rel, "revise", sha, &[], true, None).is_err());
-    assert!(inspect(&root, rel, "revise", sha, &[row], false, Some(first)).is_err());
-    let revised = inspect(&root, rel, "revise", sha, &[], true, Some(first)).unwrap();
-    assert_eq!(revised["history_count"], 1);
-    assert_ne!(revised["revision"], first);
-    assert!(inspect(&root, rel, "revise", sha, &[row], false, Some(first)).is_err());
-    let prior = root.join("yolo11/reviews").join(format!("{sha}.txt"));
-    assert_eq!(
-        fs::read_to_string(prior).unwrap(),
-        after["text"].as_str().unwrap()
-    );
-    fs::remove_file(path).unwrap();
-    let index = catalog(&root).unwrap();
-    assert_eq!(index["reviewed"], 1);
-    assert_eq!(index["pending"], 0);
-    assert_eq!(index["missing"].as_array().unwrap().len(), YOLO_CLASS_COUNT_11);
-    let archived_rel = index["items"][0]["rel_path"].as_str().unwrap();
-    assert!(archived_rel.starts_with("yolo11/originals/20261222/"));
-    let archived = inspect(&root, archived_rel, "read", "", &[], false, None).unwrap();
-    assert_eq!(archived["sha"], sha);
-    assert_eq!(archived["text"], "");
-    assert_eq!(archived["revision"], revised["revision"]);
-    assert_eq!(archived["history_count"], 1);
-    let second = revised["revision"].as_str().unwrap();
-    inspect(
-        &root,
-        archived_rel,
-        "revise",
-        sha,
-        &[row],
-        false,
-        Some(second),
-    )
-    .unwrap();
-    assert_eq!(active_review(&root, sha, None).unwrap().unwrap().version, 2);
-    assert_eq!(
-        fs::read(root.join("yolo11/revisions").join(sha).join("00000001.txt")).unwrap(),
-        b""
-    );
-    fs::remove_dir_all(root).unwrap();
-}
+    #[test]
+    fn only_explicit_negatives_and_valid_eleven_class_boxes() {
+        assert!(labels(&[], false).is_err());
+        assert_eq!(labels(&[], true).unwrap(), "");
+        for id in 0..YOLO_CLASS_COUNT_11 {
+            assert!(labels(&[[id as f64, 0.5, 0.5, 1., 1.]], false).is_ok());
+        }
+        for id in [-1., 2.5, 11., f64::NAN] {
+            assert!(labels(&[[id, 0.5, 0.5, 1., 1.]], false).is_err());
+        }
+        assert!(labels(&[[2., 0., 0., 1., 1.]], false).is_err());
+        assert!(labels(&[[2., 0.5, 0.5, 1.000001, 1.]], false).is_err());
+        assert!(source_parts("captures/20261212/../x.png").is_err());
+    }
 
-#[test]
-fn catalog_counts_each_sha_once_across_pending_dates_and_archives() {
-    let root = std::env::temp_dir().join(format!(
-        "catalog-sha-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let raw = fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/EfootballBot.Tests/TestData/match_start_page.png"),
-    )
-    .unwrap();
-    let sha = hash(&raw);
-    let first = "captures/20261220/a.png";
-    let second = "captures/20261222/b.png";
-    for rel in [first, second] {
+    #[test]
+    fn review_is_bound_to_original_and_never_replaces_legacy_or_reviewed_labels() {
+        let root = std::env::temp_dir().join(format!(
+            "review-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let rel = "captures/20261222/a.png";
         let path = root.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, &raw).unwrap();
-    }
-    let pending = catalog(&root).unwrap();
-    assert_eq!(pending["total"], 1);
-    assert_eq!(pending["pending"], 1);
-    assert_eq!(pending["items"][0]["sha"], sha);
-    assert_eq!(
-        pending["items"][0]["dates"],
-        json!(["20261220", "20261222"])
-    );
-
-    inspect(
-        &root,
-        first,
-        "save",
-        &sha,
-        &[[8., 0.5, 0.5, 0.1, 0.1]],
-        false,
-        None,
-    )
-    .unwrap();
-    fs::remove_file(root.join(first)).unwrap();
-    let reviewed = catalog(&root).unwrap();
-    assert_eq!(reviewed["total"], 1);
-    assert_eq!(reviewed["reviewed"], 1);
-    assert_eq!(reviewed["pending"], 0);
-    assert_eq!(reviewed["counts"][8], 1);
-    assert_eq!(
-        reviewed["items"][0]["dates"],
-        json!(["20261220", "20261222"])
-    );
-    assert_eq!(reviewed["items"][0]["rel_path"], second);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn catalog_quarantines_corrupt_reviews_without_enabling_first_save() {
-    let root = std::env::temp_dir().join(format!(
-        "catalog-corrupt-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/EfootballBot.Tests/TestData/match_start_page.png");
-    let raw = fs::read(fixture).unwrap();
-    let bad_rel = "captures/20261222/bad.png";
-    let bad_path = root.join(bad_rel);
-    fs::create_dir_all(bad_path.parent().unwrap()).unwrap();
-    fs::write(&bad_path, &raw).unwrap();
-    // Keep another valid-header candidate in the catalog to detect a whole-scan failure.
-    let mut second = raw.clone();
-    second.push(0);
-    fs::write(root.join("captures/20261222/good.png"), second).unwrap();
-    let sha = hash(&raw);
-    let dir = root.join("yolo11/reviews");
-    fs::create_dir_all(&dir).unwrap();
-    let label = dir.join(format!("{sha}.txt"));
-    for corrupt in [
-        vec![0xff],
-        vec![b'x'; MAX_TEXT as usize + 1],
-        b" \r\n".to_vec(),
-        b"11 .5 .5 .1 .1".to_vec(),
-        b"0 .02 .5 .3 .3".to_vec(),
-        b"0 .5 .5 .1 .1\n0 .5 .5 .1 .1".to_vec(),
-    ] {
-        fs::write(&label, &corrupt).unwrap();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/EfootballBot.Tests/TestData/match_start_page.png"),
+            &path,
+        )
+        .unwrap();
+        let txt = path.with_extension("txt");
+        fs::write(&txt, "2 0.5 0.5 0.1 0.1").unwrap();
+        let read = || inspect(&root, rel, "read", "", &[], false, None).unwrap();
+        let before = read();
+        assert_eq!(before["reviewed"], false);
+        let sha = before["sha"].as_str().unwrap();
+        let row = [10., 0.5, 0.5, 0.1, 0.1];
+        assert!(inspect(&root, rel, "save", "wrong", &[row], false, None).is_err());
+        assert!(labels(&[row, row], false).is_err());
+        inspect(&root, rel, "save", sha, &[row], false, None).unwrap();
+        assert!(inspect(&root, rel, "save", sha, &[], true, None).is_err());
+        let after = read();
+        assert_eq!(after["reviewed"], true);
+        assert!(after["text"].as_str().unwrap().starts_with("10 "));
+        assert_eq!(fs::read_to_string(txt).unwrap(), before["text"]);
+        assert_eq!(catalog(&root).unwrap()["counts"][10], 1);
+        assert_eq!(catalog(&root).unwrap()["total"], 1);
+        let first = after["revision"].as_str().unwrap();
+        assert!(inspect(&root, rel, "revise", sha, &[], true, None).is_err());
+        assert!(inspect(&root, rel, "revise", sha, &[row], false, Some(first)).is_err());
+        let revised = inspect(&root, rel, "revise", sha, &[], true, Some(first)).unwrap();
+        assert_eq!(revised["history_count"], 1);
+        assert_ne!(revised["revision"], first);
+        assert!(inspect(&root, rel, "revise", sha, &[row], false, Some(first)).is_err());
+        let prior = root.join("yolo11/reviews").join(format!("{sha}.txt"));
+        assert_eq!(
+            fs::read_to_string(prior).unwrap(),
+            after["text"].as_str().unwrap()
+        );
+        fs::remove_file(path).unwrap();
         let index = catalog(&root).unwrap();
-        assert_eq!(index["review_errors"], 1);
-        assert_eq!(index["pending"], 1);
-        assert_eq!(index["items"][0]["rel_path"], "captures/20261222/good.png");
-        assert!(inspect(&root, bad_rel, "read", "", &[], false, None).is_err());
-        assert!(inspect(&root, bad_rel, "save", &sha, &[], true, None).is_err());
-        assert_eq!(fs::read(&label).unwrap(), corrupt);
+        assert_eq!(index["reviewed"], 1);
+        assert_eq!(index["pending"], 0);
+        assert_eq!(index["missing"].as_array().unwrap().len(), YOLO_CLASS_COUNT_11);
+        let archived_rel = index["items"][0]["rel_path"].as_str().unwrap();
+        assert!(archived_rel.starts_with("yolo11/originals/20261222/"));
+        let archived = inspect(&root, archived_rel, "read", "", &[], false, None).unwrap();
+        assert_eq!(archived["sha"], sha);
+        assert_eq!(archived["text"], "");
+        assert_eq!(archived["revision"], revised["revision"]);
+        assert_eq!(archived["history_count"], 1);
+        let second = revised["revision"].as_str().unwrap();
+        inspect(
+            &root,
+            archived_rel,
+            "revise",
+            sha,
+            &[row],
+            false,
+            Some(second),
+        )
+        .unwrap();
+        assert_eq!(active_review(&root, sha, None).unwrap().unwrap().version, 2);
+        assert_eq!(
+            fs::read(root.join("yolo11/revisions").join(sha).join("00000001.txt")).unwrap(),
+            b""
+        );
+        fs::remove_dir_all(root).unwrap();
     }
-    fs::remove_file(&label).unwrap();
-    let archive = root.join("yolo11/originals/20261221");
-    fs::create_dir_all(&archive).unwrap();
-    fs::write(archive.join(format!("{sha}.png")), &raw).unwrap();
-    assert_eq!(catalog(&root).unwrap()["review_errors"], 1);
-    assert!(inspect(&root, bad_rel, "save", &sha, &[], true, None).is_err());
-    fs::create_dir_all(root.join("yolo11/revisions").join(&sha)).unwrap();
-    assert_eq!(catalog(&root).unwrap()["review_errors"], 1);
-    assert!(inspect(&root, bad_rel, "save", &sha, &[], true, None).is_err());
-    assert!(!label.exists());
-    fs::remove_dir_all(root).unwrap();
+
+    #[test]
+    fn catalog_counts_each_sha_once_across_pending_dates_and_archives() {
+        let root = std::env::temp_dir().join(format!(
+            "catalog-sha-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let raw = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/EfootballBot.Tests/TestData/match_start_page.png"),
+        )
+        .unwrap();
+        let sha = hash(&raw);
+        let first = "captures/20261220/a.png";
+        let second = "captures/20261222/b.png";
+        for rel in [first, second] {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, &raw).unwrap();
+        }
+        let pending = catalog(&root).unwrap();
+        assert_eq!(pending["total"], 1);
+        assert_eq!(pending["pending"], 1);
+        assert_eq!(pending["items"][0]["sha"], sha);
+        assert_eq!(
+            pending["items"][0]["dates"],
+            json!(["20261220", "20261222"])
+        );
+
+        inspect(
+            &root,
+            first,
+            "save",
+            &sha,
+            &[[8., 0.5, 0.5, 0.1, 0.1]],
+            false,
+            None,
+        )
+        .unwrap();
+        fs::remove_file(root.join(first)).unwrap();
+        let reviewed = catalog(&root).unwrap();
+        assert_eq!(reviewed["total"], 1);
+        assert_eq!(reviewed["reviewed"], 1);
+        assert_eq!(reviewed["pending"], 0);
+        assert_eq!(reviewed["counts"][8], 1);
+        assert_eq!(
+            reviewed["items"][0]["dates"],
+            json!(["20261220", "20261222"])
+        );
+        assert_eq!(reviewed["items"][0]["rel_path"], second);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn catalog_quarantines_corrupt_reviews_without_enabling_first_save() {
+        let root = std::env::temp_dir().join(format!(
+            "catalog-corrupt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/EfootballBot.Tests/TestData/match_start_page.png");
+        let raw = fs::read(fixture).unwrap();
+        let bad_rel = "captures/20261222/bad.png";
+        let bad_path = root.join(bad_rel);
+        fs::create_dir_all(bad_path.parent().unwrap()).unwrap();
+        fs::write(&bad_path, &raw).unwrap();
+        // Keep another valid-header candidate in the catalog to detect a whole-scan failure.
+        let mut second = raw.clone();
+        second.push(0);
+        fs::write(root.join("captures/20261222/good.png"), second).unwrap();
+        let sha = hash(&raw);
+        let dir = root.join("yolo11/reviews");
+        fs::create_dir_all(&dir).unwrap();
+        let label = dir.join(format!("{sha}.txt"));
+        for corrupt in [
+            vec![0xff],
+            vec![b'x'; MAX_TEXT as usize + 1],
+            b" \r\n".to_vec(),
+            b"11 .5 .5 .1 .1".to_vec(),
+            b"0 .02 .5 .3 .3".to_vec(),
+            b"0 .5 .5 .1 .1\n0 .5 .5 .1 .1".to_vec(),
+        ] {
+            fs::write(&label, &corrupt).unwrap();
+            let index = catalog(&root).unwrap();
+            assert_eq!(index["review_errors"], 1);
+            assert_eq!(index["pending"], 1);
+            assert_eq!(index["items"][0]["rel_path"], "captures/20261222/good.png");
+            assert!(inspect(&root, bad_rel, "read", "", &[], false, None).is_err());
+            assert!(inspect(&root, bad_rel, "save", &sha, &[], true, None).is_err());
+            assert_eq!(fs::read(&label).unwrap(), corrupt);
+        }
+        fs::remove_file(&label).unwrap();
+        let archive = root.join("yolo11/originals/20261221");
+        fs::create_dir_all(&archive).unwrap();
+        fs::write(archive.join(format!("{sha}.png")), &raw).unwrap();
+        assert_eq!(catalog(&root).unwrap()["review_errors"], 1);
+        assert!(inspect(&root, bad_rel, "save", &sha, &[], true, None).is_err());
+        fs::create_dir_all(root.join("yolo11/revisions").join(&sha)).unwrap();
+        assert_eq!(catalog(&root).unwrap()["review_errors"], 1);
+        assert!(inspect(&root, bad_rel, "save", &sha, &[], true, None).is_err());
+        assert!(!label.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
