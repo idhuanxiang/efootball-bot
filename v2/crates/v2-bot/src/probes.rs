@@ -175,6 +175,8 @@ pub struct ScreenProbes {
     pub weekly_list_card_edge: Option<usize>,
     /// Focused physical column and its artwork, independent of event names.
     pub weekly_list_position: Option<WeeklyListPosition>,
+    /// Adjacent card artwork (column 1 when focus is at column 2) to detect scrolling between similar cards.
+    pub weekly_list_neighbor_art: Option<[u8; 24]>,
     /// 周活动主页右栏主要奖励绿勾（C# `WeeklyBrain.IsMainRewardDone` 像素备份）。
     pub weekly_main_reward_green_check: bool,
     /// Completed non-points challenge: title and main-reward green badges.
@@ -339,6 +341,7 @@ mod stud_nav_focus;
 pub(crate) use stud_nav_focus::{main_label_rank as stud_main_label_rank, MAIN_LABELS as STUD_MAIN_LABELS};
 mod weekly;
 pub use weekly::WeeklyListPosition;
+pub(crate) use weekly::art_distance;
 mod swap;
 
 pub use bgra::{area_factor, to_reference, count_green, count_red, count_blue, median_luma, band_luma, accent_share, is_dialog_panel_on_black, HUB_SLOTS, bright_percent, count_white_ring, find_focused_slot, find_focused_slot_with_diag, frame_luma_grid, frame_motion_mad};

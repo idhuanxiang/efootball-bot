@@ -881,10 +881,35 @@
         list.probes.weekly_list_position = Some(crate::probes::WeeklyListPosition {
             column: index.min(2), art: [30 * index as u8; 24],
         });
+        list.probes.weekly_list_neighbor_art = (index.min(2) == 2)
+            .then_some([30 * index.saturating_sub(1) as u8; 24]);
+    }
+
+    fn set_list_card(
+        list: &mut Observation,
+        column: usize,
+        card_id: u8,
+        edge: Option<usize>,
+        neighbor_id: Option<u8>,
+    ) {
+        list.probes.weekly_list_card_edge = edge;
+        list.probes.weekly_list_position = Some(crate::probes::WeeklyListPosition {
+            column,
+            art: [card_id.wrapping_mul(30); 24],
+        });
+        list.probes.weekly_list_neighbor_art = neighbor_id.map(|id| [id.wrapping_mul(30); 24]);
+    }
+
+    fn drive_right_wall_unchanged(s: &mut WeeklyScenario, list: &Observation, cfg: &AppConfig) -> BotAction {
+        assert_eq!(s.step(list, cfg), BotAction::Wait(220));
+        assert_eq!(s.step(list, cfg), BotAction::DpadRight.with_wait(180));
+        assert_eq!(s.step(list, cfg), BotAction::Wait(220));
+        s.step(list, cfg)
     }
 
     #[test]
     fn r5_fourth_card_before_right_edge_is_not_skipped() {
+        // (a) Unfinished card 4 is never blindly skipped by edge==Some(0) green checks.
         let mut s = WeeklyScenario::new();
         let cfg = AppConfig::default();
         let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
@@ -893,15 +918,34 @@
         list.probes.weekly_card_green_checks = [true; 4];
         for index in 0..4 {
             set_list_position(&mut list, index, 5);
+            if index == 3 {
+                list.probes.weekly_card_green_checks = [true, true, false, false];
+            }
             if index > 0 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
             let action = s.step(&list, &cfg);
             if index == 3 {
                 assert_eq!(action, BotAction::Confirm);
+                assert_eq!(s.slot_index(), 3);
                 assert!(s.final_card_submitted.is_none());
             } else {
                 assert_eq!(action, BotAction::DpadRight.with_wait(180));
             }
         }
+        // (b) Green-checked card 4 in a 5-card list probes Right first and skips card 4.
+        let mut s = WeeklyScenario::new();
+        list.probes.weekly_card_green_checks = [true, true, true, false];
+        for index in 0..4 {
+            set_list_position(&mut list, index, 5);
+            if index > 0 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
+            assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+        }
+        set_list_position(&mut list, 4, 5);
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+        assert_eq!(s.slot_index(), 4);
+        assert_eq!(drive_right_wall_unchanged(&mut s, &list, &cfg), BotAction::Confirm);
+        assert_eq!(s.slot_index(), 4);
+        assert_eq!(s.final_card_submitted, Some(4));
     }
 
     #[test]
@@ -912,28 +956,41 @@
             let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
             list.probes.has_pixels = true;
             list.probes.weekly_list_focus = crate::probes::WeeklyListFocus::AiCard;
-            list.probes.weekly_card_green_checks = [true; 4];
+            list.probes.weekly_card_green_checks = [true, true, true, false];
             for target in 3..total {
-                if target > 3 {
-                    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
-                }
-                for index in 0..=target {
-                    set_list_position(&mut list, index, total);
-                    if index > 0 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
-                    if index < target {
-                        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
-                        assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+                if target == 3 {
+                    for index in 0..=target {
+                        set_list_position(&mut list, index, total);
+                        if index == target {
+                            list.probes.weekly_card_green_checks = [true, true, false, false];
+                        }
+                        if index > 0 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
+                        if index < target {
+                            assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+                            assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+                        }
                     }
+                } else {
+                    // Direct continuation from the just-verified card at column 2.
+                    set_list_position(&mut list, target - 1, total);
+                    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+                    list.probes.weekly_card_green_checks = [true, true, false, false];
+                    set_list_position(&mut list, target, total);
+                    assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
                 }
                 assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
                 assert_eq!(s.slot_index(), target as i32);
-                assert_eq!(s.final_card_submitted, (target + 1 == total).then_some(target as i32));
+                assert!(s.final_card_submitted.is_none(), "must not assume last before Right wall proof");
                 assert!(!s.should_stop());
                 s.slot_submitted = None;
                 assert_eq!(s.retire_completed_event(), BotAction::Back);
                 assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
             }
-            assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+            // After retiring the real last card, prove right wall by Right failing twice.
+            set_list_position(&mut list, total - 1, total);
+            assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+            assert_eq!(drive_right_wall_unchanged(&mut s, &list, &cfg), BotAction::DpadLeft.with_wait(180));
+            assert_eq!(s.final_card_submitted, Some(total as i32 - 1));
             set_list_position(&mut list, 0, total);
             assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
             assert_eq!(s.done_slots().len(), total);
@@ -996,7 +1053,10 @@
             assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
             if index < 3 { assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180)); }
         }
-        assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
+        // On card 3 (col 2, green check true), probe Right first to prove right wall.
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+        assert_eq!(drive_right_wall_unchanged(&mut s, &list, &cfg), BotAction::Confirm);
+        assert_eq!(s.final_card_submitted, Some(3));
         assert!(matches!(s.step(&list, &cfg), BotAction::Wait(_)));
         assert_eq!(s.entry_list_returns, 0);
         // The ordinary in-activity completion handler, not the outside check,
@@ -1004,8 +1064,9 @@
         s.slot_submitted = None;
         assert_eq!(s.retire_completed_event(), BotAction::Back);
         assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
+        // Right wall was already proven before entering card 3; return left immediately.
         assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
-        list.probes.weekly_list_card_edge = Some(0);
+        set_list_position(&mut list, 0, 4);
         assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
         assert!(s.should_stop());
     }
@@ -2772,6 +2833,9 @@ fn navigation_recovers_delayed_right_by_relocating_the_same_card() {
     for index in 1..=3 {
         assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
         set_list_position(&mut list, index, 5);
+        if index == 3 {
+            list.probes.weekly_card_green_checks = [true, true, false, false];
+        }
         assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
     }
     assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
@@ -2800,8 +2864,15 @@ fn v516_weekly_four_to_six_cards_reanchor_on_missing_position_once() {
             assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
         }
         assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
-        assert_eq!(s.final_card_submitted, Some(total as i32 - 1));
+        assert_eq!(s.slot_index(), total as i32 - 1);
+        assert!(s.final_card_submitted.is_none());
         assert_eq!(s.done_slots().len(), total - 1);
+        s.slot_submitted = None;
+        assert_eq!(s.retire_completed_event(), BotAction::Back);
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+        assert_eq!(drive_right_wall_unchanged(&mut s, &list, &cfg), BotAction::DpadLeft.with_wait(180));
+        assert_eq!(s.final_card_submitted, Some(total as i32 - 1));
     }
 }
 
@@ -2829,4 +2900,377 @@ fn v516_late_activity_motion_cannot_use_stale_frames_or_renew_forever() {
     assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
     assert!(s.should_stop());
     assert_eq!(s.done_slots().len(), 3);
+}
+
+#[test]
+fn handoff_log_premature_edge_continues_to_fifth_card_then_finishes() {
+    let mut s = WeeklyScenario::new();
+    let cfg = AppConfig::default();
+    let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+    list.probes.has_pixels = true;
+    list.probes.weekly_list_focus = crate::probes::WeeklyListFocus::AiCard;
+    list.probes.weekly_card_green_checks = [true, true, true, false];
+    s.done_slots.extend([0, 1, 2, 3]);
+    s.slot_index = 4;
+    // Simulate returning to card 3 after retiring it, with premature edge Some(3).
+    set_list_card(&mut list, 2, 3, Some(3), Some(2));
+    s.entered_card = Some((3, list.probes.weekly_list_position.unwrap(), list.probes.weekly_list_neighbor_art));
+    s.verified_done_cards.insert(3, (list.probes.weekly_list_position.unwrap(), list.probes.weekly_list_neighbor_art));
+    // Must NOT stop on premature Some(3); must test Right.
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    // Real card 5 exists and is green; probe Right to confirm it's the actual last card.
+    set_list_card(&mut list, 2, 4, Some(3), Some(3));
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    assert_eq!(drive_right_wall_unchanged(&mut s, &list, &cfg), BotAction::Confirm);
+    assert_eq!(s.slot_index(), 4);
+    assert_eq!(s.final_card_submitted, Some(4));
+    assert!(!s.should_stop());
+    s.slot_submitted = None;
+    assert_eq!(s.retire_completed_event(), BotAction::Back);
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
+    // Right wall was already proven; return left immediately to card 0.
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+    set_list_card(&mut list, 0, 0, Some(0), None);
+    assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
+    assert_eq!(s.done_slots().len(), 5);
+    assert_eq!(s.stop_reason.as_deref(), Some(WEEKLY_COMPLETED_STOP_REASON));
+}
+
+#[test]
+fn handoff_log_real_four_cards_reuses_verified_receipt_and_returns_to_first() {
+    let mut s = WeeklyScenario::new();
+    let cfg = AppConfig::default();
+    let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+    list.probes.has_pixels = true;
+    list.probes.weekly_list_focus = crate::probes::WeeklyListFocus::AiCard;
+    list.probes.weekly_card_green_checks = [true, true, true, false];
+    s.done_slots.extend([0, 1, 2]);
+    set_list_card(&mut list, 0, 0, Some(0), None);
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    set_list_card(&mut list, 1, 1, None, None);
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    set_list_card(&mut list, 2, 2, None, Some(1));
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    // Edge probe missing (None) on real unfinished card 4.
+    list.probes.weekly_card_green_checks = [true, true, false, false];
+    set_list_card(&mut list, 2, 3, None, Some(2));
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
+    s.slot_submitted = None;
+    assert_eq!(s.retire_completed_event(), BotAction::Back);
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
+    // Probe Right; wall proven without re-entering card 4!
+    set_list_card(&mut list, 2, 3, Some(3), Some(2));
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    assert_eq!(drive_right_wall_unchanged(&mut s, &list, &cfg), BotAction::DpadLeft.with_wait(180));
+    assert_eq!(s.final_card_submitted, Some(3));
+    set_list_card(&mut list, 0, 0, Some(0), None);
+    assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
+    assert_eq!(s.done_slots().len(), 4);
+    assert_eq!(s.stop_reason.as_deref(), Some(WEEKLY_COMPLETED_STOP_REASON));
+}
+
+#[test]
+fn handoff_seven_cards_and_missing_edge_verify_last_and_return_to_first() {
+    let total = 7usize;
+    let mut s = WeeklyScenario::new();
+    let cfg = AppConfig::default();
+    let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+    list.probes.has_pixels = true;
+    list.probes.weekly_list_focus = crate::probes::WeeklyListFocus::AiCard;
+    // Mixed week: slots 0..=2 green, slot 3 green (skipped), slot 4 unfinished (entered),
+    // slot 5 green (skipped), slot 6 green (actual last, entered once).
+    list.probes.weekly_card_green_checks = [true, true, true, false];
+    for index in 0..=3 {
+        let edge = if index == 0 { Some(0) } else { None };
+        set_list_card(&mut list, index.min(2), index as u8, edge, (index.min(2) == 2).then_some(index.saturating_sub(1) as u8));
+        if index > 0 { assert_eq!(s.step(&list, &cfg), BotAction::Wait(220)); }
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+        assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    }
+    // Card 4 arrives unfinished; card 3 is skipped automatically.
+    list.probes.weekly_card_green_checks = [true, true, false, false];
+    set_list_card(&mut list, 2, 4, None, Some(3));
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
+    assert_eq!(s.slot_index(), 4);
+    assert!(s.done_slots().contains(&3));
+    s.slot_submitted = None;
+    assert_eq!(s.retire_completed_event(), BotAction::Back);
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
+    // Direct Right from card 4 to card 5 (green).
+    list.probes.weekly_card_green_checks = [true, true, true, false];
+    set_list_card(&mut list, 2, 4, None, Some(3));
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    set_list_card(&mut list, 2, 5, None, Some(4));
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    // Card 6 arrives green; card 5 is skipped automatically.
+    set_list_card(&mut list, 2, 6, None, Some(5));
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    assert_eq!(drive_right_wall_unchanged(&mut s, &list, &cfg), BotAction::Confirm);
+    assert_eq!(s.slot_index(), 6);
+    assert_eq!(s.final_card_submitted, Some(6));
+    assert!(s.done_slots().contains(&5));
+    s.slot_submitted = None;
+    assert_eq!(s.retire_completed_event(), BotAction::Back);
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
+    // Return 6 steps left across 7 cards, with a false Some(0) on card 1 and missing edge on card 0.
+    for idx in (1..total).rev() {
+        let false_edge = (idx == 1).then_some(0);
+        set_list_card(&mut list, idx.min(2), idx as u8, false_edge, None);
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+    }
+    set_list_card(&mut list, 0, 0, None, None);
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+    assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
+    assert_eq!(s.done_slots().len(), total);
+    assert_eq!(s.stop_reason.as_deref(), Some(WEEKLY_COMPLETED_STOP_REASON));
+}
+
+#[test]
+fn handoff_similar_adjacent_cards_and_swallowed_right_do_not_stop_early() {
+    let mut s = WeeklyScenario::new();
+    let cfg = AppConfig::default();
+    let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+    list.probes.has_pixels = true;
+    list.probes.weekly_list_focus = crate::probes::WeeklyListFocus::AiCard;
+    s.done_slots.extend([0, 1, 2, 3]);
+    s.slot_index = 4;
+    // Card 3 and card 4 share identical artwork (card_id = 3), only neighbor shifted (1 -> 2).
+    set_list_card(&mut list, 2, 3, None, Some(1));
+    s.entered_card = Some((3, list.probes.weekly_list_position.unwrap(), list.probes.weekly_list_neighbor_art));
+    s.verified_done_cards.insert(3, (list.probes.weekly_list_position.unwrap(), list.probes.weekly_list_neighbor_art));
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    // Simulate stale frames during wait: must NOT count as wall.
+    list.evidence_stale = true;
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    list.evidence_stale = false;
+    // First Right swallowed (unchanged 2 frames -> controlled retry #1).
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    // Retry succeeds; card 4 has same art but neighbor shifted from 1 to 2!
+    set_list_card(&mut list, 2, 3, None, Some(2));
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
+    assert_eq!(s.slot_index(), 4);
+    assert!(!s.should_stop());
+}
+
+#[test]
+fn handoff_queued_first_card_aborts_when_homing_reveals_green_check() {
+    use crate::probes::WeeklyListFocus::{AiCard, AiTab};
+    let cfg = AppConfig::default();
+
+    // Case A (02:48:15-02:48:16): AiTab -> DpadDown -> first AiCard has edge=None, then edge=Some(0) with green checks.
+    let mut s = WeeklyScenario::new();
+    let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+    list.probes.has_pixels = true;
+    list.probes.weekly_list_focus = AiTab;
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadDown.with_wait(500));
+    list.probes.weekly_list_focus = AiCard;
+    set_list_card(&mut list, 0, 0, None, None);
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft);
+    assert!(s.slot_press_queued);
+    // Next tick reveals edge=Some(0) and green checks on cards 0..=2.
+    set_list_card(&mut list, 0, 0, Some(0), None);
+    list.probes.weekly_card_green_checks = [true, true, true, false];
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    assert!(!s.slot_press_queued);
+    assert_eq!(s.slot_index(), 3);
+    assert_eq!(s.done_slots().len(), 3);
+
+    // Case B (02:18:40): starts on AiCard at card 4 (edge=Some(3)), drains DpadLeft to card 0 (edge=Some(0)).
+    let mut s = WeeklyScenario::new();
+    set_list_card(&mut list, 2, 4, Some(3), Some(3));
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft);
+    assert!(s.slot_press_queued);
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft);
+    set_list_card(&mut list, 0, 0, Some(0), None);
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadRight.with_wait(180));
+    assert!(!s.slot_press_queued);
+    assert_eq!(s.slot_index(), 3);
+    assert_eq!(s.done_slots().len(), 3);
+
+    // Case C (negative): card 0 without green check must NOT abort and must still confirm card 0.
+    let mut s = WeeklyScenario::new();
+    set_list_card(&mut list, 0, 0, None, None);
+    list.probes.weekly_card_green_checks = [false, true, true, false];
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft);
+    assert!(s.slot_press_queued);
+    set_list_card(&mut list, 0, 0, Some(0), None);
+    for _ in 0..5 {
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft);
+    }
+    assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
+    assert_eq!(s.slot_index(), 0);
+    assert!(s.done_slots().is_empty());
+}
+
+#[test]
+fn handoff_five_all_green_cards_enters_only_actual_last_card() {
+    use crate::probes::WeeklyListFocus::{AiCard, AiTab};
+    let cfg = AppConfig::default();
+    let mut s = WeeklyScenario::new();
+    let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+    list.probes.has_pixels = true;
+    list.probes.weekly_list_focus = AiTab;
+    list.probes.weekly_card_green_checks = [true, true, true, false];
+
+    let mut confirms = Vec::new();
+    let mut record = |sc: &WeeklyScenario, act: &BotAction| {
+        if act.is_confirm() {
+            confirms.push(sc.slot_index());
+        }
+    };
+
+    let a = s.step(&list, &cfg);
+    record(&s, &a);
+    assert_eq!(a, BotAction::DpadDown.with_wait(500));
+
+    list.probes.weekly_list_focus = AiCard;
+    set_list_card(&mut list, 0, 0, None, None);
+    let a = s.step(&list, &cfg);
+    record(&s, &a);
+    assert_eq!(a, BotAction::DpadLeft);
+
+    set_list_card(&mut list, 0, 0, Some(0), None);
+    let a = s.step(&list, &cfg);
+    record(&s, &a);
+    assert_eq!(a, BotAction::DpadRight.with_wait(180));
+
+    for idx in 1..=4 {
+        let edge = (idx == 4).then_some(3);
+        let col = idx.min(2);
+        let neigh = (col == 2).then_some((idx - 1) as u8);
+        set_list_card(&mut list, col, idx as u8, edge, neigh);
+        let a = s.step(&list, &cfg);
+        record(&s, &a);
+        assert_eq!(a, BotAction::Wait(220));
+        let a = s.step(&list, &cfg);
+        record(&s, &a);
+        assert_eq!(a, BotAction::DpadRight.with_wait(180));
+    }
+
+    // Card 4 hits physical right wall; Confirm is sent ONLY for slot 4.
+    let a = drive_right_wall_unchanged(&mut s, &list, &cfg);
+    record(&s, &a);
+    assert_eq!(a, BotAction::Confirm);
+    assert_eq!(confirms, vec![4]);
+    assert_eq!(s.final_card_submitted, Some(4));
+
+    s.slot_submitted = None;
+    assert_eq!(s.retire_completed_event(), BotAction::Back);
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(800));
+    for idx in (1..=4).rev() {
+        set_list_card(&mut list, idx.min(2), idx as u8, (idx == 4).then_some(3), (idx >= 2).then_some((idx - 1) as u8));
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+    }
+    set_list_card(&mut list, 0, 0, Some(0), None);
+    assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
+    assert_eq!(s.done_slots().len(), 5);
+    assert_eq!(s.stop_reason.as_deref(), Some(WEEKLY_COMPLETED_STOP_REASON));
+
+    // Single-frame green-check flicker on card 4 must NOT skip card 4.
+    let mut f = WeeklyScenario::new();
+    let mut flist = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+    flist.probes.has_pixels = true;
+    flist.probes.weekly_list_focus = AiCard;
+    flist.probes.weekly_card_green_checks = [true, true, true, false];
+    f.done_slots.extend([0, 1, 2]);
+    f.slot_index = 3;
+    set_list_card(&mut flist, 2, 2, None, Some(1));
+    assert_eq!(f.step(&flist, &cfg), BotAction::DpadLeft.with_wait(180));
+    set_list_card(&mut flist, 1, 1, None, None);
+    assert_eq!(f.step(&flist, &cfg), BotAction::DpadLeft.with_wait(180));
+    set_list_card(&mut flist, 0, 0, Some(0), None);
+    assert_eq!(f.step(&flist, &cfg), BotAction::DpadRight.with_wait(180));
+    set_list_card(&mut flist, 1, 1, None, None);
+    assert_eq!(f.step(&flist, &cfg), BotAction::Wait(220));
+    assert_eq!(f.step(&flist, &cfg), BotAction::DpadRight.with_wait(180));
+    set_list_card(&mut flist, 2, 2, None, Some(1));
+    assert_eq!(f.step(&flist, &cfg), BotAction::Wait(220));
+    assert_eq!(f.step(&flist, &cfg), BotAction::DpadRight.with_wait(180));
+    // First settling frame flickers green=true, second frame shows green=false -> must Confirm card 3.
+    set_list_card(&mut flist, 2, 3, None, Some(2));
+    flist.probes.weekly_card_green_checks = [true, true, true, false];
+    assert_eq!(f.step(&flist, &cfg), BotAction::Wait(220));
+    flist.probes.weekly_card_green_checks = [true, true, false, false];
+    assert_eq!(f.step(&flist, &cfg), BotAction::Confirm);
+    assert_eq!(f.slot_index(), 3);
+}
+
+#[test]
+fn handoff_audit_resets_waits_retried_aligns_slot_and_guards_first_card_art() {
+    use crate::probes::WeeklyListFocus::AiCard;
+    let cfg = AppConfig::default();
+
+    // (a) final_card_waits resets on mark_slot_verified_done and on finish_from_last_card progress.
+    let mut s = WeeklyScenario::new();
+    s.slot_index = 4;
+    s.final_card_waits = 9;
+    s.mark_slot_verified_done();
+    assert_eq!(s.final_card_waits, 0);
+    s.final_card_submitted = Some(4);
+    s.done_slots.extend(0..=4);
+    s.final_card_waits = 10;
+    let mut list = obs(vec![w("对阵AI", 0.38, 0.08), w("对阵玩家", 0.59, 0.08)]);
+    list.probes.has_pixels = true;
+    list.probes.weekly_list_focus = AiCard;
+    set_list_card(&mut list, 2, 4, Some(3), Some(3));
+    assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+    assert_eq!(s.final_card_waits, 0);
+
+    // (b) Right-wall drift aligns slot_index to tail.index even when verified_done_cards had old art.
+    let mut s = WeeklyScenario::new();
+    s.done_slots.extend(0..=4);
+    s.slot_index = 5;
+    s.tail.index = 4;
+    let old_pos = crate::probes::WeeklyListPosition { column: 2, art: [0; 24] };
+    s.verified_done_cards.insert(4, (old_pos, None));
+    set_list_card(&mut list, 2, 5, Some(3), Some(4));
+    s.tail.from = Some((list.probes.weekly_list_position.unwrap(), list.probes.weekly_list_neighbor_art));
+    assert_eq!(drive_right_wall_unchanged(&mut s, &list, &cfg), BotAction::Confirm);
+    assert_eq!(s.slot_index(), 4);
+    assert_eq!(s.final_card_submitted, Some(4));
+    assert!(!s.done_slots().contains(&4));
+
+    // (c) tail.retried resets after green-skipping a middle card.
+    let mut s = WeeklyScenario::new();
+    s.done_slots.extend(0..3);
+    s.slot_index = 3;
+    s.tail.index = 3;
+    s.tail.retried = true;
+    s.tail.green_skip_slot = Some(3);
+    let from_pos = crate::probes::WeeklyListPosition { column: 2, art: [3u8.wrapping_mul(30); 24] };
+    s.tail.from = Some((from_pos, Some([2u8.wrapping_mul(30); 24])));
+    list.probes.weekly_card_green_checks = [true, true, false, false];
+    set_list_card(&mut list, 2, 4, None, Some(3));
+    assert_eq!(s.step(&list, &cfg), BotAction::Wait(220));
+    assert_eq!(s.step(&list, &cfg), BotAction::Confirm);
+    assert!(!s.tail.retried);
+    assert_eq!(s.slot_index(), 4);
+
+    // (d) wall_first rejects swallowed DpadLeft at column 0 when card art != first_card_art.
+    let mut s = WeeklyScenario::new();
+    s.done_slots.extend(0..=4);
+    s.slot_index = 4;
+    s.final_card_submitted = Some(4);
+    s.first_card_art = Some(crate::probes::WeeklyListPosition { column: 0, art: [0; 24] });
+    set_list_card(&mut list, 0, 2, None, None);
+    for _ in 0..5 {
+        assert_eq!(s.step(&list, &cfg), BotAction::DpadLeft.with_wait(180));
+        assert!(!s.should_stop());
+    }
+    set_list_card(&mut list, 0, 0, Some(0), None);
+    assert_eq!(s.step(&list, &cfg), BotAction::Nothing);
+    assert_eq!(s.stop_reason.as_deref(), Some(WEEKLY_COMPLETED_STOP_REASON));
 }

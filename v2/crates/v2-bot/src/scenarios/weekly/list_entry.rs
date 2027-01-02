@@ -1,6 +1,43 @@
 use super::*;
 
 impl WeeklyScenario {
+    pub(super) fn mark_slot_verified_done(&mut self) {
+        self.done_slots.insert(self.slot_index);
+        self.final_card_waits = 0;
+        if let Some((slot, pos, neigh)) = self.entered_card {
+            if slot == self.slot_index {
+                self.verified_done_cards.insert(slot, (pos, neigh));
+            }
+        }
+    }
+
+    fn card_moved(
+        from_pos: crate::probes::WeeklyListPosition,
+        from_neigh: Option<[u8; 24]>,
+        cur_pos: crate::probes::WeeklyListPosition,
+        cur_neigh: Option<[u8; 24]>,
+    ) -> bool {
+        cur_pos.column == from_pos.column + 1
+            || (cur_pos.column == from_pos.column
+                && cur_pos.column > 0
+                && (cur_pos.distance(from_pos) >= 14
+                    || matches!((from_neigh, cur_neigh), (Some(a), Some(b)) if crate::probes::art_distance(a, b) >= 14)))
+    }
+
+    fn same_card(
+        a_pos: crate::probes::WeeklyListPosition,
+        a_neigh: Option<[u8; 24]>,
+        b_pos: crate::probes::WeeklyListPosition,
+        b_neigh: Option<[u8; 24]>,
+    ) -> bool {
+        a_pos.column == b_pos.column
+            && a_pos.distance(b_pos) <= 5
+            && match (a_neigh, b_neigh) {
+                (Some(a), Some(b)) => crate::probes::art_distance(a, b) <= 5,
+                _ => true,
+            }
+    }
+
     /// 进入当前槽位活动（C# `EnterNextEventAsync`）：
     /// 下×1（页签行→卡行）→ 饱和左移 → 略过已核验槽位 → 右×槽位 → A。
     pub(super) fn enter_next_event(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
@@ -12,7 +49,17 @@ impl WeeklyScenario {
         if self.pixel_list_seen && !obs.probes.has_pixels {
             return self.wait_for_tail();
         }
-        while self.slot_index < 6 {
+        if !obs.evidence_stale
+            && !obs.mostly_black
+            && obs.probes.has_pixels
+            && obs.probes.weekly_list_focus == crate::probes::WeeklyListFocus::AiCard
+            && obs.probes.weekly_list_card_edge == Some(0)
+        {
+            if let Some(pos) = obs.probes.weekly_list_position.filter(|p| p.column == 0) {
+                self.first_card_art.get_or_insert(pos);
+            }
+        }
+        while self.slot_index < MAX_WEEKLY_CARDS {
             let slot = self.slot_index;
             if self.done_slots.contains(&slot) {
                 self.slot_index += 1;
@@ -38,10 +85,10 @@ impl WeeklyScenario {
                 }
                 return self.finish_from_last_card(obs, cfg);
             }
-            if self.slot_index >= 6 {
-                return self.stop_last_card("已核验六张活动卡，仍未确认列表末端，已停止");
+            if self.slot_index >= MAX_WEEKLY_CARDS {
+                return self.stop_last_card("活动列表超出安全核验上限，已停止");
             }
-            return self.verify_tail_card(obs);
+            return self.verify_tail_card(obs, cfg);
         }
         if self.slot_index >= 4 {
             return self.finish_all_events(cfg);
@@ -89,6 +136,7 @@ impl WeeklyScenario {
     // position and a swallowed Right share one retry for the same target.
     pub(super) fn retry_tail_or_wait(&mut self, obs: &Observation) -> BotAction {
         self.tail.settling = None;
+        self.tail.settling_green = false;
         if self.final_card_waits >= 11 && self.tail.from.is_some() && !self.tail.retried
             && obs.probes.weekly_list_focus == crate::probes::WeeklyListFocus::AiCard
             && !obs.evidence_stale && !obs.mostly_black && !obs.probes.loading_veto(true)
@@ -103,80 +151,229 @@ impl WeeklyScenario {
         self.wait_for_tail()
     }
 
-    // The end marker means rightmost, not slot four. Start from the verified
-    // first card and advance only after each Right has a settled visual receipt.
-    pub(super) fn verify_tail_card(&mut self, obs: &Observation) -> BotAction {
+    // Last card is proven by a real Right failing to move after one retry,
+    // never by a fixed count or the outer edge probe alone.
+    pub(super) fn verify_tail_card(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
+        use crate::probes::WeeklyListFocus::AiCard;
+        if obs.evidence_stale || obs.mostly_black || obs.probes.loading_veto(true)
+            || obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button
+            || !classify::list_controls_clear(obs) || obs.probes.weekly_list_focus != AiCard
+        {
+            self.tail.settling = None;
+            self.tail.settling_green = false;
+            self.tail.wall_same_frames = 0;
+            self.tail.left_same_frames = 0;
+            return self.wait_for_tail();
+        }
         let Some(pos) = obs.probes.weekly_list_position else { return self.retry_tail_or_wait(obs) };
-        let last = obs.probes.weekly_list_card_edge == Some(3);
-        if let Some(from) = self.tail.from {
-            let moved = pos.column == from.column + 1
-                || (pos.column == from.column && pos.column > 0 && pos.distance(from) >= 14);
-            if !moved {
-                return self.retry_tail_or_wait(obs);
-            }
-            if !self.tail.settling.is_some_and(|(prev, edge)| {
-                edge == last && prev.column == pos.column && prev.distance(pos) <= 5
-            }) {
-                let first_receipt = self.tail.settling.is_none();
-                self.tail.settling = Some((pos, last));
-                // A verified movement on the last observation deserves its
-                // normal second frame; a fluctuating receipt cannot renew the budget.
-                if first_receipt && self.final_card_waits == 11 {
-                    // An intervening unknown focus clears settling, but must
-                    // not renew the last sample allowance on each flicker.
-                    self.final_card_waits += 1;
+        let neigh = obs.probes.weekly_list_neighbor_art;
+        let edge = obs.probes.weekly_list_card_edge;
+
+        let mut settled_green = false;
+        if let Some((from_pos, from_neigh)) = self.tail.from {
+            if Self::card_moved(from_pos, from_neigh, pos, neigh) {
+                self.tail.wall_same_frames = 0;
+                self.tail.wall_attempts = 0;
+                let cur_green = pos.column < 3 && obs.probes.weekly_card_green_checks[pos.column];
+                if !self.tail.settling.is_some_and(|(prev, prev_n)| Self::same_card(prev, prev_n, pos, neigh)) {
+                    let first_receipt = self.tail.settling.is_none();
+                    self.tail.settling = Some((pos, neigh));
+                    self.tail.settling_green = cur_green;
+                    // A verified movement on the last observation deserves its
+                    // normal second frame; a fluctuating receipt cannot renew the budget.
+                    if first_receipt && self.final_card_waits == 11 {
+                        self.final_card_waits += 1;
+                        return BotAction::Wait(220);
+                    }
+                    if self.final_card_waits >= 11 { return self.retry_tail_or_wait(obs); }
+                    return self.wait_for_tail();
+                }
+                settled_green = self.tail.settling_green && cur_green;
+                if let Some(skipped) = self.tail.green_skip_slot.take() {
+                    if skipped == self.tail.index && skipped == self.slot_index {
+                        self.done_slots.insert(skipped);
+                        self.slot_index += 1;
+                        self.tail.retried = false;
+                        self.logs.push(format!(
+                            "[周活动] 活动列表：第 {} 张卡有绿勾且右侧仍有活动，跳过",
+                            skipped + 1
+                        ));
+                    }
+                }
+                self.tail.index += 1;
+                self.tail.from = None;
+                self.tail.settling = None;
+                self.tail.settling_green = false;
+                self.final_card_waits = 0;
+                if self.slot_index >= MAX_WEEKLY_CARDS {
+                    return self.stop_last_card("活动列表超出安全核验上限，已停止");
+                }
+            } else if from_pos.column == 2 && Self::same_card(from_pos, from_neigh, pos, neigh) {
+                self.tail.settling = None;
+                self.tail.settling_green = false;
+                self.tail.wall_same_frames += 1;
+                if self.tail.wall_same_frames < 2 {
                     return BotAction::Wait(220);
                 }
-                if self.final_card_waits >= 11 { return self.retry_tail_or_wait(obs); }
-                return self.wait_for_tail();
+                self.tail.wall_attempts += 1;
+                self.tail.wall_same_frames = 0;
+                if self.tail.wall_attempts < 2 {
+                    self.logs.push(format!(
+                        "[周活动] 右移后仍停留在同一卡（目标槽位={}，当前计数={}，列={}，边界={:?}），复试一次右移排除吞键",
+                        self.slot_index + 1, self.tail.index + 1, pos.column, edge
+                    ));
+                    return BotAction::DpadRight.with_wait(180);
+                }
+                self.tail.green_skip_slot = None;
+                // Physically proven right wall: reuse completion receipt if we
+                // already entered and finished this exact rightmost card.
+                let already_verified = self.verified_done_cards.get(&self.tail.index).is_some_and(|&(dp, dn)| {
+                    Self::same_card(dp, dn, pos, neigh)
+                        || (dp.column == pos.column && pos.distance(dp) <= 8)
+                });
+                if already_verified {
+                    if !(0..=self.tail.index).all(|s| self.done_slots.contains(&s)) {
+                        return self.stop_last_card("末张活动卡尚未核验完成，已停止，未接力");
+                    }
+                    self.logs.push(format!(
+                        "[周活动] 已确认到达列表右末端（第 {} 张，列={}，边界={:?}），且已核验完成，开始左移回第一张",
+                        self.tail.index + 1, pos.column, edge
+                    ));
+                    self.final_card_submitted = Some(self.tail.index);
+                    self.tail = TailScan::default();
+                    self.final_card_waits = 0;
+                    return self.finish_from_last_card(obs, cfg);
+                }
+                self.done_slots.remove(&self.tail.index);
+                self.slot_index = self.tail.index;
+                self.entered_card = Some((self.slot_index, pos, neigh));
+                self.final_card_submitted = Some(self.slot_index);
+                self.tail = TailScan::default();
+                self.final_card_waits = 0;
+                self.reset_intro_entry();
+                if self.entry_retry_slot != Some(self.slot_index) {
+                    self.entry_retry_slot = Some(self.slot_index);
+                    self.entry_list_returns = 0;
+                }
+                self.slot_submitted = Some(Instant::now());
+                self.set_phase(WkPhase::IntroPopups);
+                self.logs.push(format!(
+                    "[周活动] 右移两次未换卡，确认第 {} 张为末张（列={}，边界={:?}），进入详情核验",
+                    self.slot_index + 1, pos.column, edge
+                ));
+                return BotAction::Confirm;
+            } else {
+                return self.retry_tail_or_wait(obs);
             }
-            self.tail.index += 1;
-            self.tail.settling = None;
-            self.final_card_waits = 0;
-        } else if obs.probes.weekly_list_card_edge != Some(0) || pos.column != 0 {
-            if self.tail.left_moves >= 6 { return self.wait_for_tail(); }
-            self.tail.left_moves += 1;
-            return BotAction::DpadLeft.with_wait(180);
+        } else if self.tail.index == 0
+            && self.tail.left_moves == 0
+            && self.slot_index > 0
+            && pos.column == 2
+            && self.verified_done_cards.get(&(self.slot_index - 1)).is_some_and(|&(dp, dn)| {
+                Self::same_card(dp, dn, pos, neigh)
+            })
+        {
+            // Returned directly to the just-verified card; probe Right from here.
+            self.tail.index = self.slot_index - 1;
+        } else if self.tail.index == 0 {
+            if pos.column == 0 && self.tail.left_from.is_some_and(|(lp, ln)| Self::same_card(lp, ln, pos, neigh)) {
+                self.tail.left_same_frames = self.tail.left_same_frames.saturating_add(1);
+            } else {
+                self.tail.left_same_frames = 0;
+            }
+            let matches_first = self.first_card_art.is_none_or(|first| pos.distance(first) <= 8);
+            let at_first = pos.column == 0
+                && matches_first
+                && (edge == Some(0) || self.tail.left_same_frames >= 2);
+            if !at_first {
+                let max_left = (self.slot_index.max(4) as u8).saturating_add(4);
+                if self.tail.left_moves >= max_left { return self.wait_for_tail(); }
+                self.tail.left_moves += 1;
+                self.tail.left_from = Some((pos, neigh));
+                return BotAction::DpadLeft.with_wait(180);
+            }
+            self.first_card_art.get_or_insert(pos);
+            self.tail.left_from = None;
+            self.tail.left_same_frames = 0;
         }
+
         if self.tail.index < self.slot_index {
-            if last {
-                return self.stop_last_card("活动列表提前到达末端，未确认目标卡，已停止");
-            }
-            self.tail.from = Some(pos);
+            self.tail.from = Some((pos, neigh));
+            self.tail.green_skip_slot = None;
+            self.tail.wall_same_frames = 0;
+            self.tail.wall_attempts = 0;
             return BotAction::DpadRight.with_wait(180);
         }
+        if pos.column == 2 && settled_green {
+            self.tail.from = Some((pos, neigh));
+            self.tail.green_skip_slot = Some(self.slot_index);
+            self.tail.wall_same_frames = 0;
+            self.tail.wall_attempts = 0;
+            return BotAction::DpadRight.with_wait(180);
+        }
+        self.entered_card = Some((self.slot_index, pos, neigh));
+        self.final_card_submitted = None;
         self.tail = TailScan::default();
+        self.final_card_waits = 0;
         self.reset_intro_entry();
         if self.entry_retry_slot != Some(self.slot_index) {
             self.entry_retry_slot = Some(self.slot_index);
             self.entry_list_returns = 0;
         }
         self.slot_submitted = Some(Instant::now());
-        self.final_card_submitted = last.then_some(self.slot_index);
         self.set_phase(WkPhase::IntroPopups);
-        self.logs.push(format!("[周活动] 已定位第 {} 张活动卡{}，进入详情核验",
-            self.slot_index + 1, if last { "（末张）" } else { "" }));
+        self.logs.push(format!(
+            "[周活动] 已定位第 {} 张活动卡（列={}，边界={:?}），进入详情核验",
+            self.slot_index + 1, pos.column, edge
+        ));
         BotAction::Confirm
     }
 
     pub(super) fn finish_from_last_card(&mut self, obs: &Observation, cfg: &AppConfig) -> BotAction {
         use crate::probes::WeeklyListFocus::AiCard;
-        if obs.evidence_stale || obs.mostly_black || obs.probes.dialog_panel_on_black
-            || obs.probes.unlabelled_popup_button || obs.probes.weekly_list_focus != AiCard
+        if obs.evidence_stale || obs.mostly_black || obs.probes.loading_veto(true)
+            || obs.probes.dialog_panel_on_black || obs.probes.unlabelled_popup_button
+            || !classify::list_controls_clear(obs) || obs.probes.weekly_list_focus != AiCard
         {
+            self.return_left_unchanged = 0;
             self.final_card_waits += 1;
             if self.final_card_waits >= 12 {
                 return self.stop_last_card("周活动已完成，但未核验到第一张卡焦点");
             }
             return BotAction::Wait(220);
         }
-        if obs.probes.weekly_list_card_edge == Some(0) {
+        self.final_card_waits = 0;
+        let edge = obs.probes.weekly_list_card_edge;
+        if let Some(pos) = obs.probes.weekly_list_position {
+            let neigh = obs.probes.weekly_list_neighbor_art;
+            if pos.column == 0 && self.return_left_from.is_some_and(|(lp, ln)| Self::same_card(lp, ln, pos, neigh)) {
+                self.return_left_unchanged = self.return_left_unchanged.saturating_add(1);
+            } else {
+                self.return_left_unchanged = 0;
+            }
+            let matches_first = self.first_card_art.is_none_or(|first| pos.distance(first) <= 8);
+            let edge_first = edge == Some(0) && pos.column == 0 && matches_first;
+            let wall_first = pos.column == 0 && matches_first && self.return_left_unchanged >= 2 && self.return_left_retries >= 1;
+            if edge_first || wall_first {
+                self.logs.push(format!(
+                    "[周活动] 已核验回到第一张活动卡（左移 {} 次，边界={:?}），结束本轮",
+                    self.final_card_return_moves, edge
+                ));
+                return self.finish_all_events(cfg);
+            }
+            if pos.column == 0 && self.return_left_unchanged >= 2 && self.return_left_retries == 0 {
+                self.return_left_retries = 1;
+                self.return_left_unchanged = 0;
+            }
+        } else if edge == Some(0) {
             return self.finish_all_events(cfg);
         }
-        if self.final_card_return_moves >= 6 {
+        let max_moves = (self.final_card_submitted.unwrap_or(self.slot_index).max(4) as u8).saturating_add(5);
+        if self.final_card_return_moves >= max_moves {
             return self.stop_last_card("周活动已完成，但未核验到第一张卡焦点");
         }
         self.final_card_return_moves += 1;
+        self.return_left_from = obs.probes.weekly_list_position.map(|p| (p, obs.probes.weekly_list_neighbor_art));
         BotAction::DpadLeft.with_wait(180)
     }
 
@@ -292,7 +489,7 @@ impl WeeklyScenario {
 
     /// 活动已完成 → 拉黑槽位并返回列表换下一个（C# `RetireCompletedEventAsync`）。
     pub(super) fn retire_completed_event(&mut self) -> BotAction {
-        self.done_slots.insert(self.slot_index);
+        self.mark_slot_verified_done();
         if self.slot_index >= 3 {
             self.final_card_waits = 0;
         }

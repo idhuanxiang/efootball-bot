@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { motion } from "framer-motion";
+import { acquireMainDwmPreviewOverlay } from "../dwmPreviewControl";
 import { useMotion } from "../motion";
 import { AccentButton, GhostButton, Kbd, SectionTitle, cardStyle } from "./ui";
 
@@ -28,6 +29,7 @@ export function Modal({
   onClose: () => void;
 }) {
   const { reduced } = useMotion();
+  useLayoutEffect(() => acquireMainDwmPreviewOverlay(), []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -120,6 +122,7 @@ export function TextInputModal({
 }) {
   const [value, setValue] = useState(initialValue);
   const { reduced } = useMotion();
+  useLayoutEffect(() => acquireMainDwmPreviewOverlay(), []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

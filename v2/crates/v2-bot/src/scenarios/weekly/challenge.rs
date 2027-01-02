@@ -215,7 +215,7 @@ impl WeeklyScenario {
         }
         self.challenge_checked.extend([1, 2]);
         self.challenge_highest = 2;
-        self.done_slots.insert(self.slot_index);
+        self.mark_slot_verified_done();
         self.logs.push("[周活动] 挑战清单 01、02 均有绿勾，右侧末尾已核实，按 B 返回活动列表".into());
         self.set_phase(WkPhase::ChallengeRetreat);
         Some(BotAction::Back)
@@ -647,7 +647,7 @@ impl WeeklyScenario {
                 self.stop_reason = Some("仍有可见挑战卡未核验，未标记活动完成".into());
                 return Some(BotAction::Nothing);
             }
-            self.done_slots.insert(self.slot_index);
+            self.mark_slot_verified_done();
             self.set_phase(WkPhase::ChallengeRetreat);
             return Some(BotAction::Back);
         };

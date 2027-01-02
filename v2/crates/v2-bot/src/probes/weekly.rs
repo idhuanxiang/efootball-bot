@@ -12,9 +12,13 @@ pub struct WeeklyListPosition {
     pub art: [u8; 24],
 }
 
+pub(crate) fn art_distance(a: [u8; 24], b: [u8; 24]) -> u32 {
+    a.iter().zip(b).map(|(x, y)| u32::from(x.abs_diff(y))).sum::<u32>() / 24
+}
+
 impl WeeklyListPosition {
     pub(crate) fn distance(self, other: Self) -> u32 {
-        self.art.iter().zip(other.art).map(|(a, b)| u32::from(a.abs_diff(b))).sum::<u32>() / 24
+        art_distance(self.art, other.art)
     }
 }
 
@@ -29,16 +33,10 @@ fn white_footer(get: impl Fn(f64, f64) -> (u8, u8, u8), x: f64) -> bool {
 
 const COLUMNS: [f64; 3] = [0.20, 0.50, 0.80];
 
-// While the carousel scrolls, two adjacent selections can occupy the same
-// column. Compare small patches inside the selected art, away from timer,
-// badges and button. No weekly title or fixed number of events is assumed.
-pub(super) fn weekly_list_position(v: &BgraView<'_>, frame: &Frame) -> Option<WeeklyListPosition> {
-    let (top, height) = client_vertical_bounds(frame);
-    let get = |x: f64, y: f64| v.px((x * v.w as f64) as usize, (top + y * height) as usize);
-    let column = COLUMNS.iter().position(|&x| white_footer(get, x))?;
+fn sample_card_art(get: impl Fn(f64, f64) -> (u8, u8, u8), col_x: f64) -> [u8; 24] {
     let mut art = [0; 24];
     for (i, patch) in art.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-        let x = COLUMNS[column] + (i % 4) as f64 * 0.06 - 0.09;
+        let x = col_x + (i % 4) as f64 * 0.06 - 0.09;
         let y = 0.41 + (i / 4) as f64 * 0.13;
         let mut sum = [0u16; 3];
         for dx in [-0.009, 0.0, 0.009] {
@@ -49,7 +47,27 @@ pub(super) fn weekly_list_position(v: &BgraView<'_>, frame: &Frame) -> Option<We
         }
         *patch = sum.map(|s| (s / 9) as u8);
     }
+    art
+}
+
+// While the carousel scrolls, two adjacent selections can occupy the same
+// column. Compare small patches inside the selected art, away from timer,
+// badges and button. No weekly title or fixed number of events is assumed.
+pub(super) fn weekly_list_position(v: &BgraView<'_>, frame: &Frame) -> Option<WeeklyListPosition> {
+    let (top, height) = client_vertical_bounds(frame);
+    let get = |x: f64, y: f64| v.px((x * v.w as f64) as usize, (top + y * height) as usize);
+    let column = COLUMNS.iter().position(|&x| white_footer(get, x))?;
+    let art = sample_card_art(get, COLUMNS[column]);
     Some(WeeklyListPosition { column, art })
+}
+
+// Sample the adjacent middle card when focused on column 2 so scrolling right
+// between two visually similar cards still produces a strong visual delta.
+pub(super) fn weekly_list_neighbor_art(v: &BgraView<'_>, frame: &Frame, column: usize) -> Option<[u8; 24]> {
+    if column != 2 { return None; }
+    let (top, height) = client_vertical_bounds(frame);
+    let get = |x: f64, y: f64| v.px((x * v.w as f64) as usize, (top + y * height) as usize);
+    Some(sample_card_art(get, COLUMNS[1]))
 }
 
 pub(super) fn weekly_list_focus(v: &BgraView<'_>, frame: &Frame) -> WeeklyListFocus {

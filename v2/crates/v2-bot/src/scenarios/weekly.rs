@@ -26,7 +26,7 @@
 //! - 比赛内挂机节奏与场次记账只走引擎：比赛中只返回 `IdleTap`，
 //!   停止场次由引擎调 [`WeeklyScenario::check_match_stop`] 判定。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use v2_core::AppConfig;
@@ -45,11 +45,20 @@ use crate::{BotAction, Observation, Scenario};
 /// Normal completion, not a recovery failure or an operator interruption.
 pub const WEEKLY_COMPLETED_STOP_REASON: &str = "对阵 AI 活动已逐张核验完成，自动停止挂机";
 
+/// Anti-runaway safety ceiling for outer AI event cards (not a fixed 4/6 count).
+const MAX_WEEKLY_CARDS: i32 = 20;
+
 #[derive(Default)]
 struct TailScan {
     index: i32,
-    from: Option<crate::probes::WeeklyListPosition>,
-    settling: Option<(crate::probes::WeeklyListPosition, bool)>,
+    from: Option<(crate::probes::WeeklyListPosition, Option<[u8; 24]>)>,
+    settling: Option<(crate::probes::WeeklyListPosition, Option<[u8; 24]>)>,
+    settling_green: bool,
+    green_skip_slot: Option<i32>,
+    wall_same_frames: u8,
+    wall_attempts: u8,
+    left_from: Option<(crate::probes::WeeklyListPosition, Option<[u8; 24]>)>,
+    left_same_frames: u8,
     left_moves: u8,
     retried: bool,
 }
@@ -161,6 +170,12 @@ pub struct WeeklyScenario {
     pixel_list_seen: bool,
     final_card_waits: u8,
     final_card_return_moves: u8,
+    first_card_art: Option<crate::probes::WeeklyListPosition>,
+    entered_card: Option<(i32, crate::probes::WeeklyListPosition, Option<[u8; 24]>)>,
+    verified_done_cards: HashMap<i32, (crate::probes::WeeklyListPosition, Option<[u8; 24]>)>,
+    return_left_from: Option<(crate::probes::WeeklyListPosition, Option<[u8; 24]>)>,
+    return_left_unchanged: u8,
+    return_left_retries: u8,
     hub_submitted: Option<Instant>,
     entry_retry_slot: Option<i32>,
     entry_list_returns: u8,
@@ -275,6 +290,12 @@ impl WeeklyScenario {
             pixel_list_seen: false,
             final_card_waits: 0,
             final_card_return_moves: 0,
+            first_card_art: None,
+            entered_card: None,
+            verified_done_cards: HashMap::new(),
+            return_left_from: None,
+            return_left_unchanged: 0,
+            return_left_retries: 0,
             hub_submitted: None,
             entry_retry_slot: None,
             entry_list_returns: 0,
@@ -365,7 +386,12 @@ impl WeeklyScenario {
             .collect::<Vec<_>>()
             .join("|");
         let focus = if wk == WkScreen::EventsList {
-            format!("{:?} · 边界={:?}", obs.probes.weekly_list_focus, obs.probes.weekly_list_card_edge)
+            format!(
+                "{:?} · 列={:?} · 边界={:?}",
+                obs.probes.weekly_list_focus,
+                obs.probes.weekly_list_position.map(|p| p.column),
+                obs.probes.weekly_list_card_edge
+            )
         } else {
             obs.focused_hub_slot.map_or_else(|| "未识别".to_owned(), |i| (i + 1).to_string())
         };
@@ -580,6 +606,10 @@ impl Scenario for WeeklyScenario {
     fn discard_frame_review(&mut self) {
         self.reward = Default::default();
         self.tail.settling = None;
+        self.tail.settling_green = false;
+        self.tail.wall_same_frames = 0;
+        self.tail.left_same_frames = 0;
+        self.return_left_unchanged = 0;
     }
     fn needs_frame_review(&self) -> bool { self.reward.pending() }
 
@@ -724,6 +754,10 @@ impl Scenario for WeeklyScenario {
             || self.failed_return.is_some()
             || matches!(self.phase, WkPhase::CompletedChallengeReturn | WkPhase::ChallengeRetreat)
             || self.slot_press_queued
+            || self.tail.from.is_some()
+            || self.tail.left_from.is_some()
+            || self.return_left_from.is_some()
+            || self.final_card_submitted.is_some()
             || self.challenge_pair_focus_moves != 0 || self.challenge_pair_right_probes != 0
             || self.difficulty_submit_deadline.is_some()
             || self.difficulty_modal_polls != 0
@@ -1331,6 +1365,10 @@ impl Scenario for WeeklyScenario {
                 self.list_focus_waits = 0;
             } else {
                 self.tail.settling = None;
+                self.tail.settling_green = false;
+                self.tail.wall_same_frames = 0;
+                self.tail.left_same_frames = 0;
+                self.return_left_unchanged = 0;
                 if focus != Unknown {
                     self.tail = TailScan { retried: self.tail.retried, ..Default::default() };
                     self.seq.clear();
@@ -1372,6 +1410,27 @@ impl Scenario for WeeklyScenario {
                 if self.seq.reached_launch(obs) {
                     return BotAction::Wait(100);
                 }
+                if self.slot_press_queued
+                    && wk == WkScreen::EventsList
+                    && !obs.evidence_stale
+                    && !obs.mostly_black
+                    && !obs.probes.loading_veto(true)
+                    && obs.probes.has_pixels
+                    && obs.probes.weekly_list_focus == AiCard
+                    && obs.probes.weekly_list_card_edge == Some(0)
+                    && (0..3).contains(&self.slot_index)
+                    && obs.probes.weekly_card_green_checks[self.slot_index as usize]
+                {
+                    self.seq.clear();
+                    self.slot_press_queued = false;
+                    self.set_phase(WkPhase::Flow);
+                    self.seq_screen = Some((wk, ml));
+                    self.logs.push(format!(
+                        "[周活动] 活动列表：归位首卡后检测到第 {} 张卡有绿勾，取消入场并跳过",
+                        self.slot_index + 1
+                    ));
+                    return self.enter_next_event(obs, cfg);
+                }
                 if let Some(a) = self.seq.next() {
                     if a.is_confirm() {
                         if std::mem::take(&mut self.slot_press_queued) {
@@ -1385,6 +1444,13 @@ impl Scenario for WeeklyScenario {
                                 }
                                 self.note_decision("weekly_card_focus", "活动列表", "焦点仍在其他卡片，重新定位。");
                                 return BotAction::Wait(300);
+                            }
+                            if let Some(pos) = obs.probes.weekly_list_position {
+                                self.entered_card = Some((
+                                    self.slot_index,
+                                    pos,
+                                    obs.probes.weekly_list_neighbor_art,
+                                ));
                             }
                             self.slot_submitted = Some(Instant::now());
                         } else if self.phase == WkPhase::Flow && self.hub_step > 0 && ml == MenuScreen::MatchHub {
