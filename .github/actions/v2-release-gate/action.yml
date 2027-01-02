@@ -54,7 +54,7 @@ runs:
       shell: pwsh
       env:
         ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
-      run: ./tools/run_v2_replay_gate.ps1
+      run: ./tools/run_v2_replay_gate.ps1 -Scope bot
 
     # Use the same isolated 50 ms performance gate as regular CI.
     - name: Check capture probe timing in isolation
@@ -78,3 +78,10 @@ runs:
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         cargo test --locked --manifest-path v2/Cargo.toml -p efootball-bot --bin efootball-bot -- --skip cleanup_expired_only_deletes_old_files --skip cleanup_removes_old_and_excess_files
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    - name: Offline host replay manifest gate
+      if: ${{ inputs.mode == 'all' || inputs.mode == 'core' }}
+      shell: pwsh
+      env:
+        ORT_DYLIB_PATH: ${{ github.workspace }}\v2\vendor\onnxruntime.dll
+      run: ./tools/run_v2_replay_gate.ps1 -Scope host

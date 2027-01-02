@@ -1,4 +1,8 @@
-param([switch]$SelfTest)
+param(
+    [switch]$SelfTest,
+    [ValidateSet('all', 'bot', 'host')]
+    [string]$Scope = 'all'
+)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $manifest = Join-Path $root 'v2/Cargo.toml'
@@ -81,6 +85,7 @@ if ($SelfTest) {
     return
 }
 
+if ($Scope -in @('all', 'bot')) {
 # Pre-compile all v2-bot test binaries once in parallel before running manifests.
 & cargo test --no-run --locked --manifest-path $manifest -p v2-bot --lib --tests
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -474,6 +479,28 @@ Invoke-ReplaySuite -CargoArgs (@(
     '--', '--exact', '--test-threads=1', '--format', 'pretty', '--color', 'never'
 ) + $expectedExactLib) -ExpectedTests $expectedExactLib
 
+$expectedV502Pad = @(
+    'physical_pad::tests::stopped_host_cancels_queued_hide_before_delayed_helper_can_touch_devices',
+    'physical_pad::tests::restore_waits_for_consumed_ticket_until_disable_journal_and_device_are_complete',
+    'physical_pad::tests::abandoned_owner_cancels_stale_hide_but_preserves_owned_records_for_restore',
+    'physical_pad::tests::delayed_restore_respects_foreign_live_owner_and_pending_restore_fences_new_hide',
+    'physical_pad::tests::os_operation_lock_fences_another_process_in_same_data_dir',
+    'physical_pad::tests::stale_same_process_stop_rechecks_generation_under_operation_lock',
+    'physical_pad::tests::new_owner_cannot_authorize_abandoned_ticket_or_publish_partial_credential'
+)
+Invoke-ReplaySuite -CargoArgs (@(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-input', '--lib',
+    '--', '--exact', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) + $expectedV502Pad) -ExpectedTests $expectedV502Pad
+
+# Workshop exit must be proven on actual screenshots, in both OCR tiers.
+Invoke-ReplaySuite -CargoArgs @(
+    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'stud_shared_navigation_replay',
+    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
+) -ExpectedTests @('release_replay_stud_to_match_modules_focus_exit', 'release_replay_stud_exit_low_resolution_never_confirms', 'release_replay_stud_step_guards_real_frames')
+}
+
+if ($Scope -in @('all', 'host')) {
 $expectedV502Host = @(
     'bot_host::worker::render_tests::recovery_accepts_complete_weak_decoration_in_two_frames',
     'bot_host::worker::render_tests::recovery_waits_for_real_ring_to_clear_and_two_new_frames',
@@ -500,23 +527,4 @@ Invoke-ReplaySuite -CargoArgs (@(
     'test', '--locked', '--manifest-path', $manifest, '-p', 'efootball-bot', '--bin', 'efootball-bot',
     '--', '--exact', '--test-threads=1', '--format', 'pretty', '--color', 'never'
 ) + $expectedV502Host) -ExpectedTests $expectedV502Host
-
-$expectedV502Pad = @(
-    'physical_pad::tests::stopped_host_cancels_queued_hide_before_delayed_helper_can_touch_devices',
-    'physical_pad::tests::restore_waits_for_consumed_ticket_until_disable_journal_and_device_are_complete',
-    'physical_pad::tests::abandoned_owner_cancels_stale_hide_but_preserves_owned_records_for_restore',
-    'physical_pad::tests::delayed_restore_respects_foreign_live_owner_and_pending_restore_fences_new_hide',
-    'physical_pad::tests::os_operation_lock_fences_another_process_in_same_data_dir',
-    'physical_pad::tests::stale_same_process_stop_rechecks_generation_under_operation_lock',
-    'physical_pad::tests::new_owner_cannot_authorize_abandoned_ticket_or_publish_partial_credential'
-)
-Invoke-ReplaySuite -CargoArgs (@(
-    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-input', '--lib',
-    '--', '--exact', '--test-threads=1', '--format', 'pretty', '--color', 'never'
-) + $expectedV502Pad) -ExpectedTests $expectedV502Pad
-
-# Workshop exit must be proven on actual screenshots, in both OCR tiers.
-Invoke-ReplaySuite -CargoArgs @(
-    'test', '--locked', '--manifest-path', $manifest, '-p', 'v2-bot', '--test', 'stud_shared_navigation_replay',
-    '--', '--test-threads=1', '--format', 'pretty', '--color', 'never'
-) -ExpectedTests @('release_replay_stud_to_match_modules_focus_exit', 'release_replay_stud_exit_low_resolution_never_confirms', 'release_replay_stud_step_guards_real_frames')
+}

@@ -372,28 +372,16 @@ jobs:
                 throw "Previous portable asset failed verification: $prevTag"
               }
               $logs = @()
-              # Always build EBDP2 (bsdiff4 + bzip2) for new clients.
+              # Build EBDP2 only (bsdiff4 + bzip2); older clients fall back to the verified full package.
               $patchV2Name = "patch-$prev-to-$cur.ebdp2"
               $stagedV2 = Join-Path $runnerTemp $patchV2Name
-              & $patchgenExe $basePath $candidateExe $stagedV2
+              $patchV2Out = @(& $patchgenExe $basePath $candidateExe $stagedV2 2>&1)
               if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagedV2 -PathType Leaf)) {
-                throw "PatchGen EBDP2 did not produce a complete patch for $prevTag"
+                throw "PatchGen EBDP2 did not produce a complete patch for $prevTag : $($patchV2Out -join '; ')"
               }
-              Move-Item -LiteralPath $stagedV2 -Destination (Join-Path $releaseDir $patchV2Name)
+              Move-Item -LiteralPath $stagedV2 -Destination (Join-Path $releaseDir $patchV2Name) | Out-Null
               $logs += "v2 EBDP2 patch built: release-v2/$patchV2Name"
-              # Keep one legacy EBDP1 patch for the immediate previous release so <=v4.2.1 clients transition smoothly.
-              if ($idx -eq 0) {
-                $patchV1Name = "patch-$prev-to-$cur.bin"
-                $stagedV1 = Join-Path $runnerTemp $patchV1Name
-                & $patchgenExe $basePath $candidateExe $stagedV1
-                if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagedV1 -PathType Leaf)) {
-                  $logs += "WARN: Legacy EBDP1 patch failed for $prevTag; EBDP2 remains available."
-                } else {
-                  Move-Item -LiteralPath $stagedV1 -Destination (Join-Path $releaseDir $patchV1Name)
-                  $logs += "v2 legacy EBDP1 patch built: release-v2/$patchV1Name"
-                }
-              }
-              Remove-Item -LiteralPath $basePath -Force -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath $basePath -Force -ErrorAction SilentlyContinue | Out-Null
               return [PSCustomObject]@{ Ok = $true; Message = ($logs -join "`n") }
             } catch {
               return [PSCustomObject]@{ Ok = $false; Message = "WARN: Delta build skipped for $prevTag : $_" }
@@ -401,8 +389,14 @@ jobs:
           })
           $builtAny = $false
           foreach ($res in $results) {
-            if ($res.Ok) { $builtAny = $true; Write-Host $res.Message }
-            else { Write-Warning $res.Message }
+            if ($res -is [psobject] -and $res.PSObject.Properties['Ok'] -and $res.Ok) {
+              $builtAny = $true
+              Write-Host ([string]$res.Message)
+            } elseif ($res -is [psobject] -and $res.PSObject.Properties['Message'] -and $res.Message) {
+              Write-Warning ([string]$res.Message)
+            } elseif ($null -ne $res -and "$res".Trim()) {
+              Write-Host "delta worker output: $res"
+            }
           }
           if (-not $builtAny) { throw 'No EBDP2 delta patches succeeded' }
 
