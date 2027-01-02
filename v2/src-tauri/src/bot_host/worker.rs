@@ -589,14 +589,6 @@ fn worker_loop_windows(deps: LoopDeps) {
             return;
         };
         let cfg = e.config();
-        if cfg.ocr_perf.desktop_smooth_mode {
-            unsafe {
-                use windows::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                };
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-        }
         let wgc = cfg.capture_mode == v2_core::config::CaptureMode::Wgc;
         (
             super::calibration::Plan::new(cfg, &data_dir),
@@ -866,9 +858,15 @@ fn worker_loop_windows(deps: LoopDeps) {
     let requested_tier = plan.tier();
     let mut vision: Vision = match plan.load([false; 2]) {
         Ok(v) => v,
-        Err(err) => return worker_loop_degraded(deps_for_degraded(), err),
+        Err(err) => {
+            drop(capturer);
+            drop(window720);
+            return worker_loop_degraded(deps_for_degraded(), err);
+        }
     };
     if collection.is_some() && vision.yolo.is_none() {
+        drop(capturer);
+        drop(window720);
         return worker_loop_degraded(deps_for_degraded(), "全流程采集缺少 YOLO，无法产出同帧标注。".into());
     }
     // P1-6：把宿主停机信号装进 Vision（与引擎 `set_stop_flag` 同一个
@@ -966,6 +964,8 @@ fn worker_loop_windows(deps: LoopDeps) {
         && !v2_input::pad_takeover_quiescent(&data_dir)
     {
         restore_pads_logged(&state, &data_dir, "接管任务仍未结束");
+        drop(capturer);
+        drop(window720);
         return worker_loop_degraded(deps_for_degraded(), "实体手柄接管或恢复尚未核实，请停止后重试。".into());
     }
     // W3-B(b)：按 `AppConfig.Pad.Backend` 选手柄后端（旧版无视配置、永远走代理
@@ -979,6 +979,8 @@ fn worker_loop_windows(deps: LoopDeps) {
                 Ok(m) => Some(m),
                 Err(err) => {
                     restore_pads_logged(&state, &data_dir, "Worker 断开时");
+                    drop(capturer);
+                    drop(window720);
                     return worker_loop_degraded(
                         deps_for_degraded(),
                         format!("手柄共享内存打开失败：{err}"),
@@ -1142,10 +1144,12 @@ fn worker_loop_windows(deps: LoopDeps) {
                     Err(e) => {
                         if parker::recovery_pending(&data_dir) {
                             pad.panic_release();
+                            drop(pad);
                             restore_pads_logged(&state, &data_dir, "停靠恢复失败");
                             let message = format!("停靠失败且恢复未核实，停止挂机：{e}");
                             lock(&state).note_error(message.clone());
                             lock(&state).note_stop_reason(message);
+                            drop(window720);
                             finish_worker(&state, &stop, StopReason::WindowUnavailable);
                             return;
                         }

@@ -659,13 +659,23 @@ impl RustOcr {
                         load()
                             .map_err(|err| eprintln!("[v2-vision] CPU ROI 检测器加载失败，回退主检测器：{err}"))
                             .ok()
-                    })
-                    .as_mut()
-                    .unwrap_or(&mut self.detector);
-                Self::run_detector_into_boxes(
+                    });
+                let fallback_to_primary = detector.is_none();
+                let detector = detector.as_mut().unwrap_or(&mut self.detector);
+                match Self::run_detector_into_boxes(
                     detector, input, scale_xy, mode == ReadMode::Field, &mut self.components, &mut self.boxes,
-                )?;
-                Ok(())
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(err)
+                        if fallback_to_primary
+                            && self.use_dml
+                            && vision_core::infer::is_dml_device_lost_error(&err.to_string()) =>
+                    {
+                        dml_lost_msg = Some(err.to_string());
+                        Err(err)
+                    }
+                    Err(err) => return Err(err),
+                }
             } else {
                 match Self::run_detector_into_boxes(
                     &mut self.detector, input, scale_xy, mode == ReadMode::Field, &mut self.components, &mut self.boxes,

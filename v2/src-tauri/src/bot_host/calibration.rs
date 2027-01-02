@@ -65,6 +65,28 @@ fn calibration_fingerprint(req: &Request) -> String {
     hasher.update([u8::from(req.auto[0]), u8::from(req.auto[1])]);
     let cores = std::thread::available_parallelism().map_or(0, |n| n.get() as u64);
     feed_u64(&mut hasher, cores);
+    hasher.update([u8::from(v2_vision::ep_registration_available(Ep::Dml))]);
+    let ort_path = std::env::var_os("ORT_DYLIB_PATH")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|dir| dir.join("onnxruntime.dll")))
+        });
+    let (ort_len, ort_mtime) = ort_path
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map_or((0u64, 0u64), |m| {
+            let secs = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            (m.len(), secs)
+        });
+    feed_u64(&mut hasher, ort_len);
+    feed_u64(&mut hasher, ort_mtime);
     let digest = hasher.finalize();
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -77,6 +99,7 @@ fn should_persist_calibration(summary: &str) -> bool {
             "没有可用",
             "无法解码",
             "未完成或结果不稳定",
+            "未测",
         ]
         .iter()
         .any(|needle| summary.contains(needle))
@@ -293,7 +316,10 @@ impl Plan {
                     &self.request.adapters,
                     self.request.auto,
                     now_unix_secs(),
-                ) {
+                )
+                .filter(|(w, _)| {
+                    !w.iter().any(Option::is_some) || v2_vision::ep_registration_available(Ep::Dml)
+                }) {
                     let job = Arc::new(Benchmark {
                         request: self.request.clone(),
                         cache_path: self.cache_path.clone(),
@@ -533,6 +559,7 @@ mod tests {
         assert!(!should_persist_calibration("[DirectML] CPU benchmark baseline unavailable"));
         assert!(!should_persist_calibration("[视觉] 已取消测速"));
         assert!(!should_persist_calibration("[视觉] OCR 测速未完成或结果不稳定；"));
+        assert!(!should_persist_calibration("[视觉] 逐帧测速(ms) OCR[未测]"));
         assert!(!should_persist_calibration("[视觉] 未启用测速或没有可用显卡"));
         let _ = std::fs::remove_dir_all(&dir);
     }

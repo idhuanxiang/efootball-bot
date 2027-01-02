@@ -136,6 +136,7 @@ pub(crate) struct HostState {
     pub(super) power_ctrl: super::power_action::PowerActionController,
     pub(super) diagnostic_telemetry: DiagnosticTelemetry,
     pub(super) updating: bool,
+    pub(super) rescuing: bool,
     pub(super) collection: Option<Arc<collection::Collector>>,
     pub(super) rotation_owner: Option<Arc<AtomicBool>>,
     #[cfg(windows)]
@@ -695,6 +696,7 @@ impl Default for HostState {
             power_ctrl: super::power_action::PowerActionController::default(),
             diagnostic_telemetry: DiagnosticTelemetry::default(),
             updating: false,
+            rescuing: false,
             collection: None,
             rotation_owner: None,
             #[cfg(windows)]

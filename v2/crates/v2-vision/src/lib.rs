@@ -1128,7 +1128,9 @@ impl Vision {
         if self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return None;
         }
-        self.ocr.as_mut()?.recognize(img, rust_ocr::ReadMode::Card).ok()
+        let res = self.ocr.as_mut()?.recognize(img, rust_ocr::ReadMode::Card).ok();
+        self.sync_live_eps();
+        res
     }
 
     /// A known field has less artwork. Allow smaller glyphs and preserve long lines.
@@ -1137,7 +1139,9 @@ impl Vision {
         if self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err("OCR 已停止".into());
         }
-        self.ocr.as_mut().ok_or("Rust OCR 模型未加载")?.recognize(img, rust_ocr::ReadMode::Field)
+        let res = self.ocr.as_mut().ok_or("Rust OCR 模型未加载")?.recognize(img, rust_ocr::ReadMode::Field);
+        self.sync_live_eps();
+        res
     }
 
     /// Second opinion only for a weak line on an already identified menu.

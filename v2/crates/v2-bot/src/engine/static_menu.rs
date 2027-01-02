@@ -33,6 +33,10 @@ fn compute_osd_rect(
     {
         return None;
     }
+    // Never mask the top-right skip_banner_has_check region.
+    if x1 > 0.90 && y1 > 0.01 {
+        return None;
+    }
     let pad_x = (0.015 * w as f32).max(8.0);
     let pad_y = (0.010 * h as f32).max(4.0);
     let max_bottom = ((0.12 * h as f32).ceil() as usize).min(h);
@@ -41,7 +45,7 @@ fn compute_osd_rect(
     let top = ((y0 * h as f32 - pad_y).floor().max(0.0) as usize).min(max_bottom);
     let bottom = ((y1 * h as f32 + pad_y).ceil() as usize).min(max_bottom);
     let max_h = ((0.09 * h as f32).ceil() as usize).max(1);
-    let max_w = ((0.70 * w as f32).ceil() as usize).max(1);
+    let max_w = ((0.45 * w as f32).ceil() as usize).max(1);
     if bottom <= top || right <= left || bottom - top > max_h || right - left > max_w {
         return None;
     }

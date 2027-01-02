@@ -543,6 +543,25 @@ pub(super) fn worker_loop_windows_tick(
                     let failed = matches!(&step, Err(v2_bot::engine::EngineError::Inference(_)));
                     let now = Instant::now();
                     let actual = [vision.yolo_ep, vision.ocr_ep];
+                    let auto = plan.auto_gpu();
+                    let mut external_fallback = false;
+                    for (i, ep) in actual.iter().enumerate() {
+                        if auto[i] && !adaptive.cpu[i] && *ep == Some(v2_vision::Ep::Cpu) {
+                            adaptive.note_external_cpu_fallback(now, i);
+                            external_fallback = true;
+                        }
+                    }
+                    if external_fallback {
+                        let mut st = lock(state);
+                        super::super::calibration::publish(&mut st, vision, adaptive.cpu);
+                        st.push_log(
+                            "warn",
+                            format!(
+                                "[自动调度] DirectML 运行期设备丢失，已热切回 CPU。{}",
+                                vision.ep_diagnostic()
+                            ),
+                        );
+                    }
                     for (i, sample) in samples.iter().enumerate() {
                         if actual[i] == Some(v2_vision::Ep::Dml) {
                             if let Some(s) = sample.as_ref() {

@@ -220,20 +220,26 @@ pub fn calibrate_with_thresholds(dir: &Path, options: &VisionOptions, frame: &Fr
         if let Some((expected, baseline)) = &y_base {
             if gpu.yolo_ep == Some(Ep::Dml) {
                 if let Some((got, ms)) = measure(stop, adapter_until, yolo_samples.len(), |i| yolo(&mut gpu, i)) {
-                    summary.push_str(&format!(" {} YOLO[{}];", a.name, ms.summary()));
-                    if got != *expected { summary.push_str(" YOLO 结果不一致，跳过该设备；"); }
-                    else if ms.wins(*baseline, y_best) { y_best = ms.cost(); yp = Some(a.index); }
-                    else { summary.push_str(" YOLO 延迟门槛或排序未胜出；"); }
+                    if gpu.yolo_ep != Some(Ep::Dml) { summary.push_str(" YOLO 测速期间回落 CPU，跳过该设备；"); }
+                    else {
+                        summary.push_str(&format!(" {} YOLO[{}];", a.name, ms.summary()));
+                        if got != *expected { summary.push_str(" YOLO 结果不一致，跳过该设备；"); }
+                        else if ms.wins(*baseline, y_best) { y_best = ms.cost(); yp = Some(a.index); }
+                        else { summary.push_str(" YOLO 延迟门槛或排序未胜出；"); }
+                    }
                 } else { summary.push_str(" YOLO 测速未完成或结果不稳定；"); }
             }
         }
         if let Some((expected, baseline)) = &o_base {
             if gpu.ocr_ep == Some(Ep::Dml) && gpu.ocr_tier() == ocr_tier {
                 if let Some((got, ms)) = measure(stop, adapter_until, ocr_samples.len(), |i| ocr(&mut gpu, i)) {
-                    summary.push_str(&format!(" {} OCR[{}];", a.name, ms.summary()));
-                    if got != *expected { summary.push_str(" OCR 结果不一致，跳过该设备；"); }
-                    else if ms.wins(*baseline, o_best) { o_best = ms.cost(); op = Some(a.index); }
-                    else { summary.push_str(" OCR 延迟门槛或排序未胜出；"); }
+                    if gpu.ocr_ep != Some(Ep::Dml) { summary.push_str(" OCR 测速期间回落 CPU，跳过该设备；"); }
+                    else {
+                        summary.push_str(&format!(" {} OCR[{}];", a.name, ms.summary()));
+                        if got != *expected { summary.push_str(" OCR 结果不一致，跳过该设备；"); }
+                        else if ms.wins(*baseline, o_best) { o_best = ms.cost(); op = Some(a.index); }
+                        else { summary.push_str(" OCR 延迟门槛或排序未胜出；"); }
+                    }
                 } else { summary.push_str(" OCR 测速未完成或结果不稳定；"); }
             } else { summary.push_str(" OCR 后端或档位不匹配；"); }
         }

@@ -377,10 +377,35 @@ fn wake_discards_old_load_without_resetting_backend_or_retry_limits() {
     assert_eq!(a.windows[1].failures, 0);
 }
 
+#[test]
+fn external_cpu_fallback_syncs_state_and_arms_retry_once() {
+    let mut a = Adaptive::default();
+    let now = Instant::now();
+    a.note_external_cpu_fallback(now, 0);
+    assert!(a.cpu[0]);
+    assert_eq!(a.windows[0].retry, Some(now + Duration::from_secs(120)));
+    assert_eq!(a.windows[0].len, 0);
+    a.windows[0].retried = true;
+    a.windows[0].retry = None;
+    a.note_external_cpu_fallback(now, 0);
+    assert!(a.windows[0].retry.is_none());
+}
+
 impl Adaptive {
     // Keep chosen backends and retry budgets; discard pre-suspend timings.
     pub(super) fn invalidate_samples(&mut self) {
         for window in &mut self.windows { window.clear_samples(); }
+    }
+
+    /// Record a mid-session DirectML device-loss fallback performed inside Vision
+    /// so Adaptive keeps tracking CPU state and can retry GPU after cooldown.
+    pub(super) fn note_external_cpu_fallback(&mut self, now: Instant, idx: usize) {
+        let Some(window) = self.windows.get_mut(idx) else { return };
+        self.cpu[idx] = true;
+        window.clear_samples();
+        if !window.retried {
+            window.retry = Some(now + Duration::from_secs(120));
+        }
     }
 
     pub fn observe(

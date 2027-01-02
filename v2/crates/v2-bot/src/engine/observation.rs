@@ -405,8 +405,19 @@ impl BotEngine {
                     words
                 }
                 Err(e) => {
-                    if parallel_yolo.is_some() {
-                        parallel_yolo = None;
+                    if let Some((yolo_elapsed, yolo_res)) = parallel_yolo.take() {
+                        self.costs.yolo = Some(yolo_elapsed);
+                        let failed = yolo_res.is_err();
+                        self.pending_samples[0] = Some(InferenceSample {
+                            elapsed: yolo_elapsed,
+                            failed,
+                        });
+                        if let Err(ye) = yolo_res {
+                            if ye.is::<v2_vision::YoloTimeoutError>() {
+                                self.consecutive_yolo_timeouts =
+                                    self.consecutive_yolo_timeouts.saturating_add(1);
+                            }
+                        }
                         self.last_detect_frame = None;
                         self.last_detects.clear();
                     }

@@ -76,15 +76,27 @@ fn stud_read_only_collection_does_not_attach_production_ledger_or_request_debit(
 }
 
 impl BotHost {
-    /// Serialize manual recovery with session admission and terminal cleanup.
+    /// Serialize manual recovery with session admission and terminal cleanup
+    /// without holding `self.state` across blocking Win32/sleep/I/O calls.
     pub(crate) fn rescue_window_checked(&self) -> Result<crate::tools::OkMessage, String> {
-        let mut st = lock(&self.state);
-        if st.running || st.starting || st.stopping || st.updating || st.rotation_owner.is_some()
-            || st.worker.as_ref().is_some_and(|w| !w.is_finished())
         {
-            return Err("任务正在运行、启动、停止或换号，请结束后恢复窗口".into());
+            let mut st = lock(&self.state);
+            if st.running || st.starting || st.stopping || st.updating || st.rescuing || st.rotation_owner.is_some()
+                || st.worker.as_ref().is_some_and(|w| !w.is_finished())
+            {
+                return Err("任务正在运行、启动、停止或换号，请结束后恢复窗口".into());
+            }
+            st.rescuing = true;
         }
+        struct RescueGuard<'a>(&'a Mutex<HostState>);
+        impl Drop for RescueGuard<'_> {
+            fn drop(&mut self) {
+                lock(self.0).rescuing = false;
+            }
+        }
+        let _guard = RescueGuard(&self.state);
         let result = crate::tools::rescue_game_window_inner(self.data_dir(), false);
+        let mut st = lock(&self.state);
         match &result {
             Ok(msg) => st.push_log("info", msg.message.clone()),
             Err(e) => st.note_error(format!("手动恢复窗口失败：{e}")),
@@ -224,7 +236,9 @@ impl BotHost {
         };
         drop(config_write);
         // 先停独立预览再进 start_inner，避免 worker_loop 与预览线程并发抢占游戏窗口捕获器。
-        let outcome = self.stop_standalone_preview()
+        let outcome = self.stop_standalone_preview();
+        lock(&self.sampling).set_standalone_stop(None);
+        let outcome = outcome
             .and_then(|()| self.start_inner(scenario_id, run, &stop, resume, cfg, stud_account));
         if outcome.is_err() {
             let mut st = lock(&self.state);
@@ -826,8 +840,9 @@ impl BotHost {
                 self.log("warn", "关闭前等待对局归档写盘超时");
             }
         }
-        // 独立预览线程自己持着捕获器，不停会一直抓帧。
+        // 独立预览线程与手动采样线程各自持着捕获器，不停会一直抓帧。
         let _ = self.stop_standalone_preview();
+        lock(&self.sampling).set_standalone_stop(None);
         // LAN 监控服务 + 网络监控线程。
         let _ = self.stop_lan_server();
         let _ = self.stop_net_monitor();

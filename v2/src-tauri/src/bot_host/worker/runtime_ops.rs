@@ -367,7 +367,9 @@ pub(super) fn maybe_rebuild_capture(
                 let mut st = lock(state);
                 st.diagnostic_telemetry
                     .record_recovery("capture", false, "首帧验证失败");
-                st.task_status.capture_reason = Some("等待可用首帧");
+                if st.task_status.capture_reason != Some("游戏窗口无响应") {
+                    st.task_status.capture_reason = Some("等待可用首帧");
+                }
                 st.push_log("warn", format!("捕获重建未通过首帧验证：{e}"));
             }
             tick.stale
