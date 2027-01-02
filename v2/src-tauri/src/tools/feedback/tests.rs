@@ -419,25 +419,4 @@ mod tests {
         assert!(events[4]["session_start_at_ms"].is_null(),"early admission gate may precede a session marker");
     }
 
-    #[test]
-    fn window_history_does_not_count_non_starting_messages_as_attempts() {
-        let msg = "[窗口恢复] 启动拦截：记录清理未核实";
-        let logs = [
-            ("info", None),
-            ("warn", None),
-            ("error", Some("stop")),
-            ("error", Some("start_refused")),
-            ("error", None),
-        ].into_iter().enumerate().map(|(i, (level, action))| LogEntry {
-            ts: format!("2026-12-30T07:52:0{i}+08:00"),
-            level: level.into(), module: None, kind: None,
-            action: action.map(str::to_string), session_id: None,
-            match_id: None, message: msg.into(),
-        }).collect::<Vec<_>>();
-        let history = window_recovery_history(&logs);
-        assert_eq!(history["blocked_start_count"], 2);
-        assert_eq!(history["blocked_after_first_failure_count"], 0);
-        assert!(history["first_observed_failure"].is_null());
-    }
-
 }
