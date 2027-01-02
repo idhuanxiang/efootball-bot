@@ -473,6 +473,14 @@ pub fn ep_diagnostic_line(
     )
 }
 
+/// Return type for [`Vision::recognize_and_detect`]: `(ocr_result, ocr_elapsed, yolo_result, yolo_elapsed)`.
+pub type ParallelFrameResult = (
+    Result<Vec<Word>, Box<dyn Error>>,
+    std::time::Duration,
+    Result<Vec<Detect>, Box<dyn Error>>,
+    std::time::Duration,
+);
+
 /// 装配好的视觉管线：YOLO26n + PP-OCR，共享一个 ort 环境
 ///（vision-core 的 `infer::env` 全进程单例）。
 pub struct Vision {
@@ -497,6 +505,8 @@ pub struct Vision {
     pub det_limit: u32,
     /// 实际生效的推理线程数（见 [`from_models_dir`] 的 `inference_threads`）。
     pub threads: usize,
+    /// 桌面流畅优先（低占用模式）时禁止并行跑 YOLO+OCR。
+    low_cpu_impact: bool,
     /// 是否开启碎词行重读（见 [`VisionOptions::line_reread`]）。
     line_reread: bool,
     /// 单帧最多重读行数（见 [`VisionOptions::max_lines`]）。
@@ -774,6 +784,7 @@ impl Vision {
             ocr_ep,
             det_limit,
             threads,
+            low_cpu_impact: options.low_cpu_impact,
             line_reread: options.line_reread,
             max_lines: options.max_lines,
             classes,
@@ -879,6 +890,19 @@ impl Vision {
             .unwrap_or("<unk>")
     }
 
+    /// 是否允许同一帧并行执行 YOLO 与 OCR（两者均已加载且跑在不同推理后端上，
+    /// 读取 YOLO 当前实时生效后端以防止运行期回落 CPU 后仍并行抢核）。
+    #[must_use]
+    pub fn can_parallel_ocr_and_yolo(&self) -> bool {
+        if self.threads < 4 || self.low_cpu_impact || self.ocr.is_none() {
+            return false;
+        }
+        matches!(
+            (self.yolo.as_ref().map(|y| y.effective_ep), self.ocr_ep),
+            (Some(y), Some(o)) if y != o
+        )
+    }
+
     /// YOLO 检测（阈值默认 [`YOLO_DEFAULT_SCORE_THRESH`] /
     /// [`YOLO_DEFAULT_IOU_THRESH`]）。
     pub fn detect(
@@ -887,7 +911,23 @@ impl Vision {
         score_thresh: f32,
         iou_thresh: f32,
     ) -> Result<Vec<Detect>, Box<dyn Error>> {
-        if self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        Self::detect_inner(
+            self.yolo.as_mut(),
+            self.stop_flag.as_deref(),
+            img,
+            score_thresh,
+            iou_thresh,
+        )
+    }
+
+    fn detect_inner(
+        yolo: Option<&mut YoloEngine>,
+        stop_flag: Option<&AtomicBool>,
+        img: &Bgra<'_>,
+        score_thresh: f32,
+        iou_thresh: f32,
+    ) -> Result<Vec<Detect>, Box<dyn Error>> {
+        if stop_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err("YOLO 已停止".into());
         }
         // The lower-layer preprocessor can fill an invalid input with padding.
@@ -895,7 +935,7 @@ impl Vision {
         if !frame_layout::valid_bgra(img) {
             return Err("Invalid BGRA frame for YOLO".into());
         }
-        let Some(yolo) = self.yolo.as_mut() else {
+        let Some(yolo) = yolo else {
             return Err("YOLO 模型未加载（models/yolo/yolo26n.onnx 缺失）".into());
         };
         let boxes = yolo.detect(img, score_thresh, iou_thresh)?;
@@ -909,26 +949,126 @@ impl Vision {
 
     /// Only ordinary menus may reuse identical crops; forced reads always bypass reuse.
     pub fn recognize_frame(&mut self, img: &Bgra<'_>, incremental: bool) -> Result<Vec<Word>, Box<dyn Error>> {
-        if self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        Self::recognize_frame_inner(
+            self.ocr.as_mut(),
+            self.ocr_tier,
+            self.line_reread,
+            self.max_lines,
+            &self.models_dir,
+            self.stop_flag.as_deref(),
+            img,
+            incremental,
+        )
+    }
+
+    /// Run OCR and YOLO for the same frame concurrently when they use distinct
+    /// execution providers (e.g. YOLO on DirectML and OCR on CPU); otherwise run sequentially.
+    pub fn recognize_and_detect(
+        &mut self,
+        img: &Bgra<'_>,
+        incremental: bool,
+        score_thresh: f32,
+        iou_thresh: f32,
+    ) -> ParallelFrameResult {
+        let parallel = self.can_parallel_ocr_and_yolo();
+        let stop_flag = self.stop_flag.as_deref();
+        let ocr_tier = self.ocr_tier;
+        let line_reread = self.line_reread;
+        let max_lines = self.max_lines;
+        let models_dir = &self.models_dir;
+        if parallel {
+            let yolo = self.yolo.as_mut();
+            let ocr = self.ocr.as_mut();
+            std::thread::scope(|scope| {
+                let yolo_handle = scope.spawn(move || {
+                    let started = std::time::Instant::now();
+                    let res = Self::detect_inner(yolo, stop_flag, img, score_thresh, iou_thresh)
+                        .map_err(|e| match e.downcast::<YoloTimeoutError>() {
+                            Ok(t) => Ok(*t),
+                            Err(other) => Err(other.to_string()),
+                        });
+                    (res, started.elapsed())
+                });
+                let ocr_started = std::time::Instant::now();
+                let ocr_res = Self::recognize_frame_inner(
+                    ocr,
+                    ocr_tier,
+                    line_reread,
+                    max_lines,
+                    models_dir,
+                    stop_flag,
+                    img,
+                    incremental,
+                );
+                let ocr_elapsed = ocr_started.elapsed();
+                let (yolo_res, yolo_elapsed) = match yolo_handle.join() {
+                    Ok((res, elapsed)) => (
+                        res.map_err(|err| match err {
+                            Ok(t) => Box::new(t) as Box<dyn Error>,
+                            Err(msg) => msg.into(),
+                        }),
+                        elapsed,
+                    ),
+                    Err(_) => (Err("YOLO 并行线程异常退出".into()), std::time::Duration::ZERO),
+                };
+                (ocr_res, ocr_elapsed, yolo_res, yolo_elapsed)
+            })
+        } else {
+            let ocr_started = std::time::Instant::now();
+            let ocr_res = Self::recognize_frame_inner(
+                self.ocr.as_mut(),
+                ocr_tier,
+                line_reread,
+                max_lines,
+                models_dir,
+                stop_flag,
+                img,
+                incremental,
+            );
+            let ocr_elapsed = ocr_started.elapsed();
+            let yolo_started = std::time::Instant::now();
+            let yolo_res = Self::detect_inner(
+                self.yolo.as_mut(),
+                stop_flag,
+                img,
+                score_thresh,
+                iou_thresh,
+            );
+            let yolo_elapsed = yolo_started.elapsed();
+            (ocr_res, ocr_elapsed, yolo_res, yolo_elapsed)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recognize_frame_inner(
+        ocr: Option<&mut rust_ocr::RustOcr>,
+        ocr_tier: OcrModelTier,
+        line_reread: bool,
+        max_lines: usize,
+        models_dir: &Path,
+        stop_flag: Option<&AtomicBool>,
+        img: &Bgra<'_>,
+        incremental: bool,
+    ) -> Result<Vec<Word>, Box<dyn Error>> {
+        if stop_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err("OCR 已停止".into());
         }
-        let engine = self.ocr.as_mut().ok_or("Rust OCR 模型未加载")?;
+        let engine = ocr.ok_or("Rust OCR 模型未加载")?;
         let mode = if incremental { rust_ocr::ReadMode::Menu } else { rust_ocr::ReadMode::Full };
         let mut words = engine.recognize(img, mode)?;
         let reread = std::time::Instant::now();
-        if self.ocr_tier == OcrModelTier::Tiny {
+        if ocr_tier == OcrModelTier::Tiny {
             join_replay_heading(&mut words);
         }
-        self.reread_long_lines(img, &mut words, incremental);
-        if !self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            if let Some(engine) = self.ocr.as_mut() {
-                let small = (self.ocr_tier == OcrModelTier::Tiny).then_some(self.models_dir.as_path());
-                weekly_text::reread(img, engine, &mut words, small, incremental);
-            }
+        if line_reread {
+            let ranges = fragment_lines(&words, max_lines);
+            Self::reread_lines_with(engine, stop_flag, img, &mut words, ranges, incremental);
         }
-        if let Some(engine) = self.ocr.as_mut() {
-            engine.timings.reread = reread.elapsed();
+        if !stop_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            let small = (ocr_tier == OcrModelTier::Tiny).then_some(models_dir);
+            weekly_text::reread(img, engine, &mut words, small, incremental);
         }
+        engine.timings.reread = reread.elapsed();
         Ok(words)
     }
 
@@ -1002,13 +1142,6 @@ impl Vision {
         self.reread_lines(img, &mut merged, ranges, false).then_some(merged)
     }
 
-    fn reread_long_lines(&mut self, img: &Bgra<'_>, words: &mut Vec<Word>, incremental: bool) {
-        if self.line_reread {
-            let ranges = fragment_lines(words, self.max_lines);
-            self.reread_lines(img, words, ranges, incremental);
-        }
-    }
-
     fn reread_lines(
         &mut self, img: &Bgra<'_>, words: &mut Vec<Word>,
         ranges: Vec<std::ops::Range<usize>>, incremental: bool,
@@ -1016,10 +1149,21 @@ impl Vision {
         let Some(engine) = self.ocr.as_mut() else {
             return false;
         };
+        Self::reread_lines_with(engine, self.stop_flag.as_deref(), img, words, ranges, incremental)
+    }
+
+    fn reread_lines_with(
+        engine: &mut rust_ocr::RustOcr,
+        stop_flag: Option<&AtomicBool>,
+        img: &Bgra<'_>,
+        words: &mut Vec<Word>,
+        ranges: Vec<std::ops::Range<usize>>,
+        incremental: bool,
+    ) -> bool {
         let mut changed = false;
         // 从后往前替换：splice 会改变后续下标，倒序处理使已算好的行区间保持有效。
         for range in ranges.into_iter().rev() {
-            if self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            if stop_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 break;
             }
             let line = &words[range.clone()];
@@ -1153,6 +1297,38 @@ fn inference_budget(available: Option<usize>, mask: usize) -> usize {
     let budget = available.map_or(4, |n| (n / 2).clamp(2, 8));
     // A zero mask can also mean multiple processor groups, not zero CPUs.
     if mask == 0 { budget } else { budget.min(mask.count_ones() as usize) }
+}
+
+#[test]
+fn can_parallel_ocr_and_yolo_requires_distinct_loaded_eps() {
+    let dummy = |yolo_ep, ocr_ep, threads, low_cpu_impact| Vision {
+        yolo: None,
+        ocr: None,
+        ocr_int8: false,
+        requested_ep: Ep::Cpu,
+        requested_ocr_ep: Ep::Cpu,
+        ocr_fallback_reason: None,
+        ocr_adapter_name: None,
+        yolo_ep,
+        ocr_ep,
+        det_limit: 800,
+        threads,
+        low_cpu_impact,
+        line_reread: false,
+        max_lines: REREAD_DEFAULT_MAX_LINES,
+        classes: Vec::new(),
+        models_dir: PathBuf::new(),
+        ocr_tier: OcrModelTier::Tiny,
+        stop_flag: None,
+    };
+    assert!(!dummy(None, Some(Ep::Cpu), 4, false).can_parallel_ocr_and_yolo());
+    assert!(!dummy(Some(Ep::Dml), None, 4, false).can_parallel_ocr_and_yolo());
+    assert!(!dummy(Some(Ep::Cpu), Some(Ep::Cpu), 4, false).can_parallel_ocr_and_yolo());
+    assert!(!dummy(Some(Ep::Dml), Some(Ep::Dml), 4, false).can_parallel_ocr_and_yolo());
+    assert!(!dummy(Some(Ep::Dml), Some(Ep::Cpu), 2, false).can_parallel_ocr_and_yolo());
+    assert!(!dummy(Some(Ep::Dml), Some(Ep::Cpu), 4, true).can_parallel_ocr_and_yolo());
+    // Engines are None in dummy, so still false until both models are actually loaded.
+    assert!(!dummy(Some(Ep::Dml), Some(Ep::Cpu), 4, false).can_parallel_ocr_and_yolo());
 }
 
 #[test]

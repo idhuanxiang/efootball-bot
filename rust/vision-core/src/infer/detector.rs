@@ -199,6 +199,8 @@ impl YoloEngine {
                 }
                 self.session = replacement;
                 self.cpu_fallback = None;
+                self.effective_ep = Ep::Cpu;
+                self.adapter_name = None;
             }
             self.reduce_threads = false;
         }

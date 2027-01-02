@@ -38,6 +38,20 @@ impl BotEngine {
         }
     }
 
+    pub(super) fn yolo_thresholds(&self) -> (f32, f32) {
+        let score_thresh = if self.cfg.yolo.score_threshold > 0.0 {
+            self.cfg.yolo.score_threshold as f32
+        } else {
+            YOLO_DEFAULT_SCORE_THRESH
+        };
+        let iou_thresh = if self.cfg.yolo.nms_iou > 0.0 {
+            self.cfg.yolo.nms_iou as f32
+        } else {
+            YOLO_DEFAULT_IOU_THRESH
+        };
+        (score_thresh, iou_thresh)
+    }
+
     pub(super) fn observe_detections(
         &mut self, frame: &Frame, vision: &mut Vision, frame_key: u64,
         enabled: bool, skip_pitch: bool,
@@ -51,16 +65,7 @@ impl BotEngine {
             if let Some(perf) = &self.session_performance { perf.yolo_skip(false); }
             return Ok(DetectionRead::Skipped);
         }
-        let score_thresh = if self.cfg.yolo.score_threshold > 0.0 {
-            self.cfg.yolo.score_threshold as f32
-        } else {
-            YOLO_DEFAULT_SCORE_THRESH
-        };
-        let iou_thresh = if self.cfg.yolo.nms_iou > 0.0 {
-            self.cfg.yolo.nms_iou as f32
-        } else {
-            YOLO_DEFAULT_IOU_THRESH
-        };
+        let (score_thresh, iou_thresh) = self.yolo_thresholds();
         let started = Instant::now();
         let result = vision.detect(&frame.as_bgra(), score_thresh, iou_thresh);
         self.costs.yolo = Some(started.elapsed());

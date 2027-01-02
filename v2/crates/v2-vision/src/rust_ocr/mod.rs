@@ -319,7 +319,8 @@ impl RustOcr {
             }
             let builder = Session::builder(env)?
                 .with_intra_threads(threads.max(1))?
-                .with_intra_op_spinning(intra_op_spinning)?;
+                .with_intra_op_spinning(intra_op_spinning)?
+                .with_config_entry("session.set_denormal_as_zero", "1")?;
             if intra_op_spinning {
                 Ok(builder
                     .with_config_entry("session.intra_op.spin_duration_us", "150")?
@@ -389,7 +390,7 @@ impl RustOcr {
             cache: reuse::MenuCache::default(),
             prior: reuse::MenuCache::default(),
             line_reuse: reuse::LineReuse::new(tiny || (
-                rec_threads == 2
+                (1..=4).contains(&rec_threads)
                     && det.file_name().is_some_and(|f| f == "PP-OCRv6_det_small.onnx")
                     && rec.file_name().is_some_and(|f| f == "PP-OCRv6_rec_small.onnx")
             )),
@@ -569,6 +570,7 @@ impl RustOcr {
                             Ok(Session::builder(vision_core::infer::env()?)?
                                 .with_intra_threads(roi_threads)?
                                 .with_intra_op_spinning(false)?
+                                .with_config_entry("session.set_denormal_as_zero", "1")?
                                 .commit_from_file(det_path)?)
                         };
                         load()
@@ -776,6 +778,7 @@ impl RustOcr {
                 let session = Session::builder(vision_core::infer::env()?)?
                     .with_intra_threads(review_threads)?
                     .with_intra_op_spinning(false)?
+                    .with_config_entry("session.set_denormal_as_zero", "1")?
                     .commit_from_file(dir.join("v6/PP-OCRv6_rec_small.onnx"))?;
                 Ok(Box::new(Recognition {
                     session, dict, resize: Resampler::new(REC_NORM, false), decoder: Decoder::default(),

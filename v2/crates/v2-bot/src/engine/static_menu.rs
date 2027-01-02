@@ -7,6 +7,9 @@ pub(super) struct Snapshot {
     layout: (u32, u32, u32),
     key: u64,
     pixels: Vec<u8>,
+    /// Verified top-band performance OSD exclusion rect:
+    /// `[left_byte, top_row, right_byte, bottom_row]`.
+    osd_rect: Option<[usize; 4]>,
     pub(super) probes: ScreenProbes,
     pub(super) hub_focus: Option<(Option<usize>, bool)>,
     repeats: u8,
@@ -14,16 +17,78 @@ pub(super) struct Snapshot {
     pressure: u8,
 }
 
+fn compute_osd_rect(
+    frame: &Frame,
+    osd_rect: Option<[f32; 4]>,
+    kept_words: &[Word],
+    detects: &[Detect],
+) -> Option<[usize; 4]> {
+    let [x0, y0, x1, y1] = osd_rect?;
+    let (w, h, stride) = (frame.w as usize, frame.h as usize, frame.stride as usize);
+    if w == 0 || h == 0 || stride < w * 4 || frame.bgra.len() < stride.saturating_mul(h) {
+        return None;
+    }
+    if !(0.0..1.0).contains(&x0) || !(0.0..=1.0).contains(&x1) || x0 >= x1
+        || !(0.0..0.12).contains(&y0) || !(0.0..=0.12).contains(&y1) || y0 >= y1
+    {
+        return None;
+    }
+    let pad_x = (0.015 * w as f32).max(8.0);
+    let pad_y = (0.010 * h as f32).max(4.0);
+    let max_bottom = ((0.12 * h as f32).ceil() as usize).min(h);
+    let left = ((x0 * w as f32 - pad_x).floor().max(0.0) as usize).min(w);
+    let right = ((x1 * w as f32 + pad_x).ceil().min(w as f32) as usize).min(w);
+    let top = ((y0 * h as f32 - pad_y).floor().max(0.0) as usize).min(max_bottom);
+    let bottom = ((y1 * h as f32 + pad_y).ceil() as usize).min(max_bottom);
+    let max_h = ((0.09 * h as f32).ceil() as usize).max(1);
+    let max_w = ((0.70 * w as f32).ceil() as usize).max(1);
+    if bottom <= top || right <= left || bottom - top > max_h || right - left > max_w {
+        return None;
+    }
+    let margin = 4usize;
+    let gl = left.saturating_sub(margin);
+    let gt = top.saturating_sub(margin);
+    let gr = right.saturating_add(margin).min(w);
+    let gb = bottom.saturating_add(margin).min(h);
+    let intersects = |rx0: f32, ry0: f32, rx1: f32, ry1: f32| {
+        let bx0 = (rx0.clamp(0.0, 1.0) * w as f32).floor() as usize;
+        let by0 = (ry0.clamp(0.0, 1.0) * h as f32).floor() as usize;
+        let bx1 = (rx1.clamp(0.0, 1.0) * w as f32).ceil() as usize;
+        let by1 = (ry1.clamp(0.0, 1.0) * h as f32).ceil() as usize;
+        bx0 < gr && bx1 > gl && by0 < gb && by1 > gt
+    };
+    if kept_words.iter().any(|word| intersects(word.x, word.y, word.x + word.w, word.y + word.h))
+        || detects.iter().any(|d| intersects(d.x, d.y, d.x + d.w, d.y + d.h))
+    {
+        return None;
+    }
+    Some([left * 4, top, right * 4, bottom])
+}
+
 impl Snapshot {
+    #[cfg(test)]
     pub(super) fn capture(
         frame: &Frame,
         key: u64,
         probes: ScreenProbes,
         previous: Option<Self>,
     ) -> Self {
+        Self::capture_with_osd(frame, key, probes, previous, None, &[], &[])
+    }
+
+    pub(super) fn capture_with_osd(
+        frame: &Frame,
+        key: u64,
+        probes: ScreenProbes,
+        previous: Option<Self>,
+        osd_rect: Option<[f32; 4]>,
+        kept_words: &[Word],
+        detects: &[Detect],
+    ) -> Self {
         let pressure = previous.as_ref()
             .filter(|s| s.layout == (frame.w, frame.h, frame.stride))
             .map_or(0, |s| s.pressure);
+        let verified_osd = compute_osd_rect(frame, osd_rect, kept_words, detects);
         let mut pixels = previous.map(|s| s.pixels).unwrap_or_default();
         // Release an oversized snapshot after a large resolution drop.
         if pixels.capacity() > 8 * 1024 * 1024 && pixels.capacity() > frame.bgra.len().saturating_mul(3) {
@@ -36,6 +101,7 @@ impl Snapshot {
             layout: (frame.w, frame.h, frame.stride),
             key,
             pixels,
+            osd_rect: verified_osd,
             probes,
             hub_focus: None,
             repeats: 0,
@@ -44,7 +110,27 @@ impl Snapshot {
         }
     }
     pub(super) fn exact_key(&mut self, frame: &Frame) -> Option<u64> {
-        if self.layout != (frame.w, frame.h, frame.stride) || self.pixels != frame.bgra {
+        if self.layout != (frame.w, frame.h, frame.stride) || self.pixels.len() != frame.bgra.len() {
+            return None;
+        }
+        let matched = match self.osd_rect {
+            None => self.pixels == frame.bgra,
+            Some([left_b, top, right_b, bottom]) => {
+                let (w, stride) = (frame.w as usize, frame.stride as usize);
+                let row_bytes = w * 4;
+                let top_end = top * stride;
+                let bot_start = bottom * stride;
+                self.pixels[..top_end] == frame.bgra[..top_end]
+                    && (top..bottom).all(|row| {
+                        let base = row * stride;
+                        self.pixels[base..base + left_b] == frame.bgra[base..base + left_b]
+                            && self.pixels[base + right_b..base + row_bytes]
+                                == frame.bgra[base + right_b..base + row_bytes]
+                    })
+                    && self.pixels[bot_start..] == frame.bgra[bot_start..]
+            }
+        };
+        if !matched {
             return None;
         }
         self.repeats = self.repeats.saturating_add(1);
@@ -156,6 +242,51 @@ fn release_replay_heavy_repaints_preserve_post_input_priority() {
     let next = Snapshot::capture(&resized, 43, Default::default(), Some(s));
     assert!(!next.under_pressure());
     assert!(!next.settled());
+}
+
+#[test]
+fn top_band_osd_exclusion_allows_only_verified_osd_pixel_changes() {
+    let w = 1280u32;
+    let h = 720u32;
+    let stride = w * 4;
+    let base = vec![0u8; (stride * h) as usize];
+    let frame = Frame { dbg: String::new(), w, h, stride, bgra: base };
+    let osd_rect = Some([0.30, 0.005, 0.65, 0.04]);
+    let kept = [Word { text: "前往比赛".into(), x: 0.10, y: 0.25, w: 0.15, h: 0.05, score: 0.99 }];
+    let mut snap = Snapshot::capture_with_osd(&frame, 77, ScreenProbes::default(), None, osd_rect, &kept, &[]);
+    assert!(snap.osd_rect.is_some());
+
+    // Changing pixels strictly inside the verified top-band OSD rect keeps exact_key valid.
+    let mut osd_tick = Frame { dbg: String::new(), w, h, stride, bgra: frame.bgra.clone() };
+    let [left_b, top, right_b, bottom] = snap.osd_rect.unwrap();
+    let inside = ((top + bottom) / 2) * stride as usize + left_b + 8;
+    osd_tick.bgra[inside] = 255;
+    osd_tick.bgra[inside + 1] = 128;
+    assert_eq!(snap.exact_key(&osd_tick), Some(77));
+
+    // Changing even one byte anywhere outside the rect invalidates exact_key.
+    for (label, idx) in [
+        ("left_same_row", top * stride as usize + left_b.saturating_sub(4)),
+        ("right_same_row", top * stride as usize + right_b + 4),
+        ("row_below", bottom * stride as usize + left_b + 4),
+        ("center", (h as usize / 2) * stride as usize + (w as usize / 2) * 4),
+        ("footer", (h as usize - 1) * stride as usize + 12),
+    ] {
+        let mut changed = Frame { dbg: String::new(), w, h, stride, bgra: frame.bgra.clone() };
+        changed.bgra[idx] = 1;
+        assert_eq!(snap.exact_key(&changed), None, "{label} must invalidate snapshot");
+    }
+
+    // Overlapping a kept word, overlapping a YOLO detect, or exceeding top band rejects exclusion.
+    let overlap_word = [Word { text: "我的联赛".into(), x: 0.29, y: 0.02, w: 0.05, h: 0.03, score: 0.95 }];
+    let s1 = Snapshot::capture_with_osd(&frame, 1, ScreenProbes::default(), None, osd_rect, &overlap_word, &[]);
+    assert!(s1.osd_rect.is_none());
+    let overlap_det = [Detect { c: 3, s: 0.9, x: 0.60, y: 0.01, w: 0.10, h: 0.04 }];
+    let s2 = Snapshot::capture_with_osd(&frame, 1, ScreenProbes::default(), None, osd_rect, &[], &overlap_det);
+    assert!(s2.osd_rect.is_none());
+    let too_low = Some([0.30, 0.01, 0.65, 0.15]);
+    let s3 = Snapshot::capture_with_osd(&frame, 1, ScreenProbes::default(), None, too_low, &[], &[]);
+    assert!(s3.osd_rect.is_none());
 }
 
 #[test]

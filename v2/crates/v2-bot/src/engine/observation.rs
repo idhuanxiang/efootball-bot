@@ -326,13 +326,31 @@ impl BotEngine {
             // Clear pending navigation only after this read succeeds.
         }
         let mut fresh_ocr = false;
+        let mut osd_rect: Option<[f32; 4]> = None;
+        let skip_pitch = policy.skip_detection(ocr_due, input_due);
+        let mut parallel_yolo = None;
         let mut words = if ocr_due {
-            let started = Instant::now();
             let incremental = !ocr_due_for_input && !self.collection_guard && !mostly_black
                 && !popup_or_transition && cue.is_none() && self.ocr_stale_failures == 0
                 && supports_incremental_ocr(self.last_page);
-            let result = vision.recognize_frame(&frame.as_bgra(), incremental);
-            let elapsed = started.elapsed();
+            let parallel_ok = detect_enabled
+                && self.last_detect_frame != Some(frame_key)
+                && !skip_pitch
+                && !defer_menu
+                && self.page_transition.menu_settle.is_none()
+                && self.ocr_stale_failures == 0
+                && vision.can_parallel_ocr_and_yolo();
+            let (result, elapsed) = if parallel_ok {
+                let (score_thresh, iou_thresh) = self.yolo_thresholds();
+                let (ocr_res, ocr_elapsed, yolo_res, yolo_elapsed) =
+                    vision.recognize_and_detect(&frame.as_bgra(), incremental, score_thresh, iou_thresh);
+                parallel_yolo = Some((yolo_elapsed, yolo_res));
+                (ocr_res, ocr_elapsed)
+            } else {
+                let started = Instant::now();
+                let ocr_res = vision.recognize_frame(&frame.as_bgra(), incremental);
+                (ocr_res, started.elapsed())
+            };
             self.pending_samples[1] = Some(InferenceSample { elapsed, failed: result.is_err() });
             self.costs.ocr = Some(elapsed);
             if result.is_ok() {
@@ -368,7 +386,8 @@ impl BotEngine {
                     // 先剔窗口标题栏装饰词，再剔 RTSS/Afterburner 性能浮层词。
                     // 两步都只过滤 OCR 词块，不裁切图像，YOLO/像素探针坐标不变。
                     let words = Self::filter_titlebar_words(Self::correct_words(words));
-                    let mut words = Self::filter_perf_osd(words);
+                    let (mut words, detected_osd) = Self::filter_perf_osd_with_rect(words);
+                    osd_rect = detected_osd;
                     super::menu_labels::repair_menu_labels(&mut words, &mut self.menu_repairs);
                     if let Some(cost) = super::menu_labels::review_league_debit_labels(
                         frame, &mut words, vision, &mut self.menu_repairs,
@@ -386,6 +405,11 @@ impl BotEngine {
                     words
                 }
                 Err(e) => {
+                    if parallel_yolo.is_some() {
+                        parallel_yolo = None;
+                        self.last_detect_frame = None;
+                        self.last_detects.clear();
+                    }
                     if force_ocr || self.last_words.is_empty() {
                         // A failed required refresh invalidates the previous evidence, even
                         // when the next capture has exactly the same pixels.
@@ -412,7 +436,6 @@ impl BotEngine {
         } else {
             self.last_words.clone()
         };
-        let skip_pitch = policy.skip_detection(ocr_due, input_due);
         use super::detection::DetectionRead;
         // A failed OCR attempt cannot authorize input, even on an unchanged image.
         // Keep the old words for diagnostics, but never mix them with new boxes.
@@ -452,6 +475,16 @@ impl BotEngine {
         } else if defer_menu_settle_yolo || defer_menu {
             if let Some(perf) = &self.session_performance { perf.defer_yolo(); }
             DetectionRead::Skipped
+        } else if let Some((yolo_elapsed, yolo_res)) = parallel_yolo.take() {
+            self.costs.yolo = Some(yolo_elapsed);
+            self.costs.overlapped = true;
+            let read = self.handle_detection_result(frame_key, yolo_res)?;
+            if matches!(read, DetectionRead::Fresh(_)) {
+                if let (Some(perf), Some(model)) = (&self.session_performance, &vision.yolo) {
+                    perf.yolo_stages([model.last_prep_ms, model.last_infer_ms, model.last_post_ms]);
+                }
+            }
+            read
         } else {
             self.observe_detections(frame, vision, frame_key, detect_enabled, skip_pitch)?
         };
@@ -516,11 +549,13 @@ impl BotEngine {
         // memory to at most one normal 4K BGRA capture. Recheck hub focus on each poll.
         if cacheable_menu && obs.popup_buttons.is_empty() && frame.bgra.len() <= 32 * 1024 * 1024 {
             let mut snapshot = match previous_menu {
-                Some(old) if exact.is_some() => old.refreshed(probes),
-                previous => static_menu::Snapshot::capture(frame, frame_key, probes, previous),
+                Some(old) if exact.is_some() && !fresh_ocr => old.refreshed(probes),
+                previous => static_menu::Snapshot::capture_with_osd(
+                    frame, frame_key, probes, previous, osd_rect, &obs.words, &obs.detects,
+                ),
             };
-            if let Some(cost) = self.costs.ocr {
-                snapshot.set_cost(cost.saturating_add(self.costs.yolo.unwrap_or_default()));
+            if self.costs.ocr.is_some() {
+                snapshot.set_cost(self.costs.total());
             }
             snapshot.hub_focus = Some((focused_hub_slot, hub_focus_needs_retry));
             self.static_ocr_pixels = Some(snapshot);
@@ -583,14 +618,32 @@ impl BotEngine {
 
     /// 顶部性能监控浮层词过滤（C# `DetectTopBandPerfOsd` 精简移植）。
     /// 词文本此时已经过 `correct_words` 和标题栏过滤，与 C# 的过滤顺序一致。
-    pub(super) fn filter_perf_osd(mut words: Vec<Word>) -> Vec<Word> {
+    pub(super) fn filter_perf_osd(words: Vec<Word>) -> Vec<Word> {
+        Self::filter_perf_osd_with_rect(words).0
+    }
+
+    /// Filter top-band performance OSD words and return their tight normalized
+    /// bounding box `[min_x, min_y, max_x, max_y]` when any OSD word was removed.
+    pub(super) fn filter_perf_osd_with_rect(words: Vec<Word>) -> (Vec<Word>, Option<[f32; 4]>) {
         let refs: Vec<(&str, f32, f32, f32, f32)> = words
             .iter()
             .map(|w| (w.text.as_str(), w.x, w.y, w.w, w.h))
             .collect();
-        let mut keep = crate::ocr_norm::perf_osd_keep_mask(&refs).into_iter();
-        words.retain(|_| keep.next().unwrap_or(true));
-        words
+        let keep = crate::ocr_norm::perf_osd_keep_mask(&refs);
+        let mut kept = Vec::with_capacity(words.len());
+        let mut rect: Option<[f32; 4]> = None;
+        for (word, is_kept) in words.into_iter().zip(keep) {
+            if is_kept {
+                kept.push(word);
+            } else {
+                let (x0, y0, x1, y1) = (word.x, word.y, word.x + word.w, word.y + word.h);
+                rect = Some(match rect {
+                    None => [x0, y0, x1, y1],
+                    Some([ax0, ay0, ax1, ay1]) => [ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)],
+                });
+            }
+        }
+        (kept, rect)
     }
 }
 
@@ -628,4 +681,38 @@ fn pitch_backoff_requires_sustained_latency() {
     assert_eq!(step(1, 150), 2);
     assert_eq!(step(2, 120), 2);
     assert_eq!(step(2, 80), 1);
+}
+
+#[test]
+fn filter_perf_osd_with_rect_tracks_removed_top_band_box() {
+    let w = |text: &str, x, y, width, h| Word {
+        text: text.into(),
+        x,
+        y,
+        w: width,
+        h,
+        score: 0.99,
+    };
+    let clean = vec![w("前往比赛", 0.10, 0.25, 0.15, 0.05)];
+    let (kept_clean, rect_clean) = BotEngine::filter_perf_osd_with_rect(clean);
+    assert_eq!(kept_clean.len(), 1);
+    assert_eq!(rect_clean, None);
+
+    let with_osd = vec![
+        w("FPS", 0.32, 0.006, 0.03, 0.02),
+        w("120", 0.36, 0.006, 0.03, 0.02),
+        w("CPU", 0.41, 0.006, 0.03, 0.02),
+        w("92°C", 0.45, 0.006, 0.04, 0.02),
+        w("GPU", 0.51, 0.006, 0.03, 0.02),
+        w("84°C", 0.55, 0.006, 0.04, 0.02),
+        w("前往比赛", 0.10, 0.25, 0.15, 0.05),
+    ];
+    let (kept, rect) = BotEngine::filter_perf_osd_with_rect(with_osd);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].text, "前往比赛");
+    let r = rect.expect("expected OSD bounding rect");
+    assert!((r[0] - 0.32).abs() < 1e-4);
+    assert!((r[1] - 0.006).abs() < 1e-4);
+    assert!((r[2] - 0.59).abs() < 1e-4);
+    assert!((r[3] - 0.026).abs() < 1e-4);
 }

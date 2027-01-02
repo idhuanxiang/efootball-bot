@@ -189,7 +189,11 @@ pub fn provider_builder(ep: Ep, threads: usize, device: Option<i32>, spin: bool)
     let b = Session::builder(env).map_err(|e| io_stage("session options", e))?
         .with_intra_threads(threads.max(1)).map_err(|e| io_stage("threads", e))?;
     let b = match ep {
-        Ep::Cpu => b.with_intra_op_spinning(spin).map_err(|e| io_stage("CPU options", e))?,
+        Ep::Cpu => b
+            .with_intra_op_spinning(spin)
+            .map_err(|e| io_stage("CPU options", e))?
+            .with_config_entry("session.set_denormal_as_zero", "1")
+            .map_err(|e| io_stage("CPU options", e))?,
         Ep::Dml => {
             let mut dml = ort::ep::DirectML::default();
             if let Some(device) = device { dml = dml.with_device_id(device); }

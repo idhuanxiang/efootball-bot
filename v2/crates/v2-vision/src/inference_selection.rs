@@ -42,6 +42,14 @@ fn decode_sample(bytes: &[u8]) -> std::io::Result<Frame> {
 }
 
 const TIMED_ROUNDS: usize = 5;
+const CPU_BASE_BUDGET: Duration = Duration::from_secs(12);
+const ADAPTER_MEASURE_BUDGET: Duration = Duration::from_secs(12);
+const OVERALL_CALIBRATION_CAP: Duration = Duration::from_secs(45);
+
+fn phase_deadline(now: Instant, overall_until: Instant, budget: Duration) -> Instant {
+    now.checked_add(budget)
+        .map_or(overall_until, |end| end.min(overall_until))
+}
 
 #[test]
 fn sustained_tail_is_costlier_than_isolated_peak() {
@@ -168,7 +176,7 @@ pub fn calibrate_with_thresholds(dir: &Path, options: &VisionOptions, frame: &Fr
         return (None, None, "[视觉] 物品测速样本无法解码".into());
     };
     let ocr_samples = [frame.as_bgra(), list.as_bgra(), reward.as_bgra(), items.as_bgra()];
-    let until = Instant::now() + Duration::from_secs(20);
+    let overall_until = Instant::now() + OVERALL_CALIBRATION_CAP;
     let mut options = options.clone();
     options.yolo_device = None;
     options.ocr_device = None;
@@ -187,8 +195,9 @@ pub fn calibrate_with_thresholds(dir: &Path, options: &VisionOptions, frame: &Fr
     let ocr = |v: &mut Vision, scene: usize| {
         super::inference_evidence::ocr_signature(v.recognize_frame(&ocr_samples[scene], false).ok()?)
     };
-    let y_base = y.then(|| measure(stop, until, yolo_samples.len(), |i| yolo(&mut cpu, i))).flatten();
-    let o_base = o.then(|| measure(stop, until, ocr_samples.len(), |i| ocr(&mut cpu, i))).flatten();
+    let cpu_until = phase_deadline(Instant::now(), overall_until, CPU_BASE_BUDGET);
+    let y_base = y.then(|| measure(stop, cpu_until, yolo_samples.len(), |i| yolo(&mut cpu, i))).flatten();
+    let o_base = o.then(|| measure(stop, cpu_until, ocr_samples.len(), |i| ocr(&mut cpu, i))).flatten();
     drop(cpu);
     let mut y_best = y_base.as_ref().map(|x| x.1.cost() * 0.9).unwrap_or(0.);
     let mut o_best = o_base.as_ref().map(|x| x.1.cost() * 0.9).unwrap_or(0.);
@@ -198,7 +207,7 @@ pub fn calibrate_with_thresholds(dir: &Path, options: &VisionOptions, frame: &Fr
         yolo_samples.len() * TIMED_ROUNDS, ocr_tier, ocr_samples.len() * TIMED_ROUNDS,
         cpu_init_ms, display(y_base.as_ref().map(|x| x.1)), display(o_base.as_ref().map(|x| x.1)));
     for a in adapters {
-        if (y_base.is_none() && o_base.is_none()) || stop.load(Ordering::Relaxed) || Instant::now() >= until { break; }
+        if (y_base.is_none() && o_base.is_none()) || stop.load(Ordering::Relaxed) || Instant::now() >= overall_until { break; }
         options.yolo_device = Some(a.index);
         options.ocr_device = Some(a.index);
         options.ocr_ep = if o_base.is_some() { Ep::Dml } else { Ep::Cpu };
@@ -207,9 +216,10 @@ pub fn calibrate_with_thresholds(dir: &Path, options: &VisionOptions, frame: &Fr
         summary.push_str(&format!(" {} init={:.1};", a.name, init.elapsed().as_secs_f64() * 1000.));
         if let Some(reason) = gpu.yolo.as_ref().and_then(|e|e.fallback_reason.as_ref()) { summary.push_str(&format!(" {} YOLO: {reason};", a.name)); }
         if let Some(reason) = &gpu.ocr_fallback_reason { summary.push_str(&format!(" {} OCR: {reason};", a.name)); }
+        let adapter_until = phase_deadline(Instant::now(), overall_until, ADAPTER_MEASURE_BUDGET);
         if let Some((expected, baseline)) = &y_base {
             if gpu.yolo_ep == Some(Ep::Dml) {
-                if let Some((got, ms)) = measure(stop, until, yolo_samples.len(), |i| yolo(&mut gpu, i)) {
+                if let Some((got, ms)) = measure(stop, adapter_until, yolo_samples.len(), |i| yolo(&mut gpu, i)) {
                     summary.push_str(&format!(" {} YOLO[{}];", a.name, ms.summary()));
                     if got != *expected { summary.push_str(" YOLO 结果不一致，跳过该设备；"); }
                     else if ms.wins(*baseline, y_best) { y_best = ms.cost(); yp = Some(a.index); }
@@ -219,7 +229,7 @@ pub fn calibrate_with_thresholds(dir: &Path, options: &VisionOptions, frame: &Fr
         }
         if let Some((expected, baseline)) = &o_base {
             if gpu.ocr_ep == Some(Ep::Dml) && gpu.ocr_tier() == ocr_tier {
-                if let Some((got, ms)) = measure(stop, until, ocr_samples.len(), |i| ocr(&mut gpu, i)) {
+                if let Some((got, ms)) = measure(stop, adapter_until, ocr_samples.len(), |i| ocr(&mut gpu, i)) {
                     summary.push_str(&format!(" {} OCR[{}];", a.name, ms.summary()));
                     if got != *expected { summary.push_str(" OCR 结果不一致，跳过该设备；"); }
                     else if ms.wins(*baseline, o_best) { o_best = ms.cost(); op = Some(a.index); }
@@ -328,6 +338,20 @@ mod tests {
         assert_eq!(parse("dml:2"), (Ep::Dml, Some(2)));
         assert_eq!(parse("dml:-1"), (Ep::Cpu, None));
         assert_eq!(parse("auto"), (Ep::Cpu, None));
+    }
+
+    #[test]
+    fn phase_deadline_caps_each_phase_without_exceeding_overall_limit() {
+        let now = Instant::now();
+        let overall = now + Duration::from_secs(20);
+        assert_eq!(
+            phase_deadline(now, overall, Duration::from_secs(12)),
+            now + Duration::from_secs(12)
+        );
+        assert_eq!(
+            phase_deadline(now, overall, Duration::from_secs(30)),
+            overall
+        );
     }
 
     #[test]

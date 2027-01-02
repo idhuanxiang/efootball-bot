@@ -452,3 +452,133 @@ fn from_models_dir_degrades_corrupt_yolo_but_keeps_ocr_missing() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn recognize_and_detect_matches_sequential_on_real_frame() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let models = root.join("src/EfootballBot/models");
+    let sample = root.join("tests/EfootballBot.Tests/TestData/match_start_page.png");
+    if !models.join("yolo/yolo26n.onnx").is_file() || !sample.is_file() {
+        eprintln!("skipping: models or match_start_page.png missing");
+        return;
+    }
+    let (pixels, w, h) = load_image_bgra(&sample).expect("decode match_start_page.png");
+    let frame = Bgra { data: &pixels, w, h, stride: w * 4 };
+    fn words_key(words: &[Word]) -> Vec<(&str, [u32; 5])> {
+        words
+            .iter()
+            .map(|word| {
+                (
+                    word.text.as_str(),
+                    [word.x, word.y, word.w, word.h, word.score].map(f32::to_bits),
+                )
+            })
+            .collect()
+    }
+    let dets_key = |dets: &[Detect]| -> Vec<(i32, [u32; 5])> {
+        dets.iter()
+            .map(|d| (d.c, [d.s, d.x, d.y, d.w, d.h].map(f32::to_bits)))
+            .collect()
+    };
+
+    let Ok(mut cpu_vision) = Vision::from_models_dir_with_threads(
+        &models,
+        Ep::Cpu,
+        VisionOptions {
+            tier: OcrModelTier::Tiny,
+            ocr_ep: Ep::Cpu,
+            prefer_int8: false,
+            ..Default::default()
+        },
+        4,
+    ) else {
+        eprintln!("skipping: ORT DLL unavailable for CPU Vision");
+        return;
+    };
+    assert!(!cpu_vision.can_parallel_ocr_and_yolo());
+    let seq_words = cpu_vision.recognize_frame(&frame, false).expect("cpu seq ocr");
+    let seq_dets = cpu_vision.detect(&frame, 0.25, 0.45).expect("cpu seq yolo");
+    let (par_words, _, par_dets, _) = cpu_vision.recognize_and_detect(&frame, false, 0.25, 0.45);
+    let par_words = par_words.expect("cpu fallback ocr");
+    let par_dets = par_dets.expect("cpu fallback yolo");
+    assert_eq!(words_key(&par_words), words_key(&seq_words));
+    assert_eq!(dets_key(&par_dets), dets_key(&seq_dets));
+    drop(cpu_vision);
+
+    if !ep_registration_available(Ep::Dml) {
+        eprintln!("skipping parallel DML check: DirectML unavailable");
+        return;
+    }
+    let mut adapters = inference_selection::eligible_adapters();
+    // Prefer Intel iGPU when present so idle measurements match calibration winner.
+    adapters.sort_by_key(|a| (!a.name.to_ascii_lowercase().contains("intel"), a.index));
+    let Some(adapter) = adapters.first() else {
+        eprintln!("skipping parallel DML check: no eligible adapters");
+        return;
+    };
+    let Ok(mut mixed) = Vision::from_models_dir_with_threads(
+        &models,
+        Ep::Dml,
+        VisionOptions {
+            tier: OcrModelTier::Tiny,
+            yolo_device: Some(adapter.index),
+            ocr_ep: Ep::Cpu,
+            ocr_device: None,
+            prefer_int8: false,
+            ..Default::default()
+        },
+        8,
+    ) else {
+        eprintln!("skipping parallel DML check: mixed Vision failed to load");
+        return;
+    };
+    if !mixed.can_parallel_ocr_and_yolo() {
+        eprintln!(
+            "skipping parallel DML check: fell back (yolo={:?} ocr={:?})",
+            mixed.yolo_ep, mixed.ocr_ep
+        );
+        return;
+    }
+    // Warmup both paths once, then verify exact parity.
+    let exp_words = mixed.recognize_frame(&frame, false).expect("mixed seq ocr");
+    let exp_dets = mixed.detect(&frame, 0.25, 0.45).expect("mixed seq yolo");
+    let (got_words, _, got_dets, _) = mixed.recognize_and_detect(&frame, false, 0.25, 0.45);
+    let got_words = got_words.expect("mixed par ocr");
+    let got_dets = got_dets.expect("mixed par yolo");
+    assert_eq!(words_key(&got_words), words_key(&exp_words));
+    assert_eq!(dets_key(&got_dets), dets_key(&exp_dets));
+
+    let p50 = |mut v: Vec<f64>| -> f64 {
+        v.sort_by(f64::total_cmp);
+        (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0
+    };
+    let mut seq_ms = Vec::with_capacity(6);
+    let mut par_ms = Vec::with_capacity(6);
+    let mut ocr_ms = Vec::with_capacity(6);
+    let mut yolo_ms = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let t_seq = std::time::Instant::now();
+        let sw = mixed.recognize_frame(&frame, false).expect("seq ocr");
+        let sd = mixed.detect(&frame, 0.25, 0.45).expect("seq yolo");
+        seq_ms.push(t_seq.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(words_key(&sw), words_key(&exp_words));
+        assert_eq!(dets_key(&sd), dets_key(&exp_dets));
+
+        let t_par = std::time::Instant::now();
+        let (pw, oe, pd, ye) = mixed.recognize_and_detect(&frame, false, 0.25, 0.45);
+        par_ms.push(t_par.elapsed().as_secs_f64() * 1000.0);
+        ocr_ms.push(oe.as_secs_f64() * 1000.0);
+        yolo_ms.push(ye.as_secs_f64() * 1000.0);
+        assert_eq!(words_key(&pw.expect("par ocr")), words_key(&exp_words));
+        assert_eq!(dets_key(&pd.expect("par yolo")), dets_key(&exp_dets));
+    }
+    println!(
+        "parallel_parity_ok adapter={}({}) seq_p50_ms={:.2} par_p50_ms={:.2} ocr_p50_ms={:.2} yolo_p50_ms={:.2}",
+        adapter.index,
+        adapter.name,
+        p50(seq_ms),
+        p50(par_ms),
+        p50(ocr_ms),
+        p50(yolo_ms),
+    );
+}
